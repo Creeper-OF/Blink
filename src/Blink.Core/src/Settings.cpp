@@ -83,7 +83,7 @@ AppSettings LoadSettings() {
             } else if (k == "accent_b") {
                 s.theme.accent.b = std::clamp(std::stof(v), 0.0f, 1.0f);
             } else if (k == "glass_intensity") {
-                s.theme.glass_intensity = std::clamp(std::stof(v), 0.0f, 1.0f);
+                s.theme.glass_intensity = std::clamp(std::stof(v), 0.10f, 1.0f);
             } else if (k == "surface_opacity") {
                 s.theme.surface_opacity = std::clamp(std::stof(v), 0.10f, 1.0f);
             } else if (k == "wallpaper_opacity") {

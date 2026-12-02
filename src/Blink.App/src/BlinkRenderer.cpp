@@ -363,6 +363,38 @@ void BlinkWindow::Render() {
         sy += 35.0f;
     }
 
+    // Remote Storage section in sidebar (WebDAV / SFTP + Add button)
+    sy += 8.0f;
+    if (sy + 54.0f < side_r.bottom) {
+        draw_text(L"远端存储 (WebDAV / SFTP)", {side_r.left + 14.0f, sy, side_r.right - 10.0f, sy + 18.0f},
+                  fmt_small_.Get(), br_muted.Get());
+        sy += 22.0f;
+
+        const ui::RectF add_rem{side_r.left + 8.0f, sy, side_r.right - 8.0f, sy + 26.0f};
+        if (push_hit(add_rem, HitKind::SidebarRemoteAdd)) {
+            dc->FillRoundedRectangle(ToRounded(add_rem, 6.0f), br_hover.Get());
+        } else {
+            dc->FillRoundedRectangle(ToRounded(add_rem, 6.0f), br_active.Get());
+        }
+        draw_text(L"＋ 添加 SFTP / WebDAV", add_rem, fmt_center_.Get(), br_accent.Get());
+        sy += 30.0f;
+
+        for (int i = 0; i < static_cast<int>(remotes_.size()); ++i) {
+            if (sy + 28.0f > side_r.bottom - 6.0f) break;
+            const ui::RectF rr{side_r.left + 8.0f, sy, side_r.right - 8.0f, sy + 26.0f};
+            const bool sel = (i == active_remote_idx_);
+            const bool hov = push_hit(rr, HitKind::SidebarRemoteItem, i);
+            if (sel) dc->FillRoundedRectangle(ToRounded(rr, 6.0f), br_accent_sub.Get());
+            else if (hov) dc->FillRoundedRectangle(ToRounded(rr, 6.0f), br_hover.Get());
+            const std::wstring prefix = (remotes_[static_cast<size_t>(i)].protocol == remote::RemoteProtocol::Sftp)
+                ? L"⚡ " : L"☁ ";
+            draw_text(prefix + remotes_[static_cast<size_t>(i)].name,
+                      {rr.left + 10.0f, rr.top, rr.right - 8.0f, rr.bottom},
+                      fmt_small_.Get(), br_text.Get());
+            sy += 28.0f;
+        }
+    }
+
     // 5. Main Workspace: Single Pane / Dual Split Pane + Optional Quick Look Preview Pane
     const float pane_left = kSidebarWidth + 10.0f;
     const float preview_w = (show_preview_pane_ && W > 960.0f) ? 286.0f : 0.0f;
@@ -509,8 +541,9 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
 
     const bool is_solid = (settings_.theme.backdrop == core::BackdropMode::Solid);
     if (!is_solid) {
-        const float glass_t = std::clamp(settings_.theme.glass_intensity, 0.0f, 1.0f);
-        draw_slider(L"毛玻璃强度", glass_t, static_cast<int>(glass_t * 100.0f + 0.5f),
+        const float glass_clamped = std::clamp(settings_.theme.glass_intensity, 0.10f, 1.0f);
+        const float glass_t = std::clamp((glass_clamped - 0.10f) / 0.90f, 0.0f, 1.0f);
+        draw_slider(L"毛玻璃强度", glass_t, static_cast<int>(glass_clamped * 100.0f + 0.5f),
                     HitKind::DrawerGlassSlider, glass_slider_rect_);
     } else {
         glass_slider_rect_ = {};

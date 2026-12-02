@@ -9,6 +9,7 @@
 #include "Blink/Core/Theme.h"
 #include "Blink/Core/ThreadPool.h"
 #include "Blink/FileOps/FileOps.h"
+#include "Blink/Remote/RemoteClient.h"
 #include "Blink/UI/Animation.h"
 #include "Blink/UI/DCompHost.h"
 
@@ -50,6 +51,8 @@ enum class HitKind : uint8_t {
     PreviewPropsBtn,
     SidebarPlace,
     SidebarDrive,
+    SidebarRemoteAdd,
+    SidebarRemoteItem,
     HomeDriveCard,
     HomePlaceCard,
     PaneActivate,
@@ -141,6 +144,9 @@ private:
     void LoadIndexAsync();
     void RebuildIndexAsync();
     void RunGlobalSearch(const std::wstring& query);
+    void AddRemoteConnection();
+    void BrowseRemoteProfile(int remote_idx, const std::wstring& remote_dir);
+    void DownloadRemoteItem(const std::wstring& remote_path, const std::wstring& file_name);
     void QueryDrivesAsync();
     void PickWallpaperFile();
     void ReloadWallpaperBitmap();
@@ -226,6 +232,9 @@ private:
     float col_drag_start_x_ = 0.0f;
     float col_drag_start_w_ = 0.0f;
     std::wstring rename_target_path_;
+    std::vector<remote::RemoteProfile> remotes_;
+    int active_remote_idx_ = -1;
+    std::wstring active_remote_dir_;
     std::wstring status_toast_;
     std::wstring index_status_text_;
     int hovered_hit_ = -1;

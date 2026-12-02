@@ -1,0 +1,313 @@
+#include "Blink/Remote/RemoteClient.h"
+
+#include <algorithm>
+#include <fstream>
+#include <shlobj.h>
+#include <sstream>
+#include <windows.h>
+
+namespace blink::remote {
+
+namespace {
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                      nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+std::wstring QuoteSftpBatchArg(const std::wstring& s) {
+    std::wstring out = L"\"";
+    for (wchar_t c : s) {
+        if (c == L'"' || c == L'\\') out.push_back(L'\\');
+        out.push_back(c);
+    }
+    out.push_back(L'"');
+    return out;
+}
+
+struct ProcOut {
+    bool ok = false;
+    DWORD exit_code = 1;
+    std::wstring output;
+};
+
+ProcOut RunSftpBatch(const RemoteProfile& prof, const std::wstring& batch_commands) {
+    ProcOut res;
+    if (!IsSafeSshToken(prof.endpoint) || (!prof.username.empty() && !IsSafeSshToken(prof.username))) {
+        res.output = L"SFTP 主机名或用户名包含不安全字符";
+        return res;
+    }
+
+    const std::wstring exe = ResolveSftpExecutable(prof.ssh_client_path);
+    if (exe.empty()) {
+        res.output = L"未找到 sftp.exe（可安装 Windows OpenSSH 客户端或在设置中指定路径）";
+        return res;
+    }
+
+    std::wstring cmd = L"\"" + exe + L"\"";
+    if (prof.port > 0) {
+        cmd += L" -P " + std::to_wstring(prof.port);
+    }
+    if (!prof.key_path.empty()) {
+        cmd += L" -i \"" + prof.key_path + L"\"";
+    }
+    // Use accept-new for smooth first-time host trust; never force BatchMode if user relies on interactive agent/askpass
+    cmd += L" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -b -";
+    cmd += L" -- ";
+    if (!prof.username.empty()) {
+        cmd += prof.username + L"@";
+    }
+    cmd += prof.endpoint;
+
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE in_rd = nullptr, in_wr = nullptr;
+    HANDLE out_rd = nullptr, out_wr = nullptr;
+    if (!CreatePipe(&in_rd, &in_wr, &sa, 0) || !CreatePipe(&out_rd, &out_wr, &sa, 0)) {
+        if (in_rd) CloseHandle(in_rd);
+        if (in_wr) CloseHandle(in_wr);
+        if (out_rd) CloseHandle(out_rd);
+        if (out_wr) CloseHandle(out_wr);
+        res.output = L"创建 SFTP 通信管道失败";
+        return res;
+    }
+    SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = in_rd;
+    si.hStdOutput = out_wr;
+    si.hStdError = out_wr;
+
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd_mut = cmd;
+    const BOOL started = CreateProcessW(
+        nullptr, cmd_mut.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(in_rd);
+    CloseHandle(out_wr);
+
+    if (started) {
+        const std::string utf8_in = WideToUtf8(batch_commands + L"\nbye\n");
+        DWORD written = 0;
+        WriteFile(in_wr, utf8_in.data(), static_cast<DWORD>(utf8_in.size()), &written, nullptr);
+        CloseHandle(in_wr);
+
+        std::string raw;
+        char buf[4096];
+        DWORD got = 0;
+        while (ReadFile(out_rd, buf, sizeof(buf), &got, nullptr) && got > 0) {
+            raw.append(buf, got);
+            if (raw.size() > 4 * 1024 * 1024) break;
+        }
+        WaitForSingleObject(pi.hProcess, 25000);
+        GetExitCodeProcess(pi.hProcess, &res.exit_code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        res.output = Utf8ToWide(raw);
+        res.ok = (res.exit_code == 0);
+    } else {
+        CloseHandle(in_wr);
+        res.output = L"无法启动 sftp.exe";
+    }
+    CloseHandle(out_rd);
+    return res;
+}
+
+std::wstring RemotesFilePath() {
+    PWSTR local = nullptr;
+    std::wstring dir = L".";
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)) && local) {
+        dir = local;
+        CoTaskMemFree(local);
+    }
+    dir += L"\\BlinkV2";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\remotes.ini";
+}
+
+} // namespace
+
+bool IsSafeSshToken(const std::wstring& token) {
+    if (token.empty() || token.front() == L'-') return false;
+    for (wchar_t c : token) {
+        if (c <= 0x20 || c == L';' || c == L'&' || c == L'|' || c == L'`' || c == L'"' || c == L'\'') {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::wstring ResolveSftpExecutable(const std::wstring& custom_path) {
+    if (!custom_path.empty() && GetFileAttributesW(custom_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return custom_path;
+    }
+    wchar_t found[MAX_PATH]{};
+    if (SearchPathW(nullptr, L"sftp.exe", nullptr, MAX_PATH, found, nullptr) > 0) {
+        return found;
+    }
+    const std::wstring sys_sftp = L"C:\\Windows\\System32\\OpenSSH\\sftp.exe";
+    if (GetFileAttributesW(sys_sftp.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return sys_sftp;
+    }
+    return {};
+}
+
+RemoteOpResult SftpList(const RemoteProfile& prof, const std::wstring& remote_dir) {
+    RemoteOpResult out;
+    const std::wstring target = remote_dir.empty() ? L"." : remote_dir;
+    const auto p = RunSftpBatch(prof, L"ls -la " + QuoteSftpBatchArg(target));
+    if (!p.ok) {
+        out.message = p.output.empty() ? L"SFTP 连接或列表失败" : p.output;
+        return out;
+    }
+
+    std::wstringstream ss(p.output);
+    std::wstring line;
+    while (std::getline(ss, line)) {
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        if (line.size() < 20 || (line[0] != L'-' && line[0] != L'd' && line[0] != L'l')) continue;
+
+        // Parse standard OpenSSH ls -la columns: perms links owner group size month day time name
+        std::wstringstream ls(line);
+        std::wstring perms, links, owner, group, size_s, mon, day, tm;
+        if (!(ls >> perms >> links >> owner >> group >> size_s >> mon >> day >> tm)) continue;
+        std::wstring name;
+        std::getline(ls, name);
+        while (!name.empty() && name.front() == L' ') name.erase(name.begin());
+        if (name.empty() || name == L"." || name == L"..") continue;
+
+        RemoteEntry e;
+        e.name = name;
+        e.is_directory = (perms[0] == L'd');
+        try { e.size_bytes = std::stoull(size_s); } catch (...) {}
+        e.modified_text = mon + L" " + day + L" " + tm;
+        std::wstring base = target;
+        if (!base.empty() && base.back() != L'/') base.push_back(L'/');
+        e.remote_path = base + name;
+        out.entries.push_back(std::move(e));
+    }
+    out.ok = true;
+    return out;
+}
+
+RemoteOpResult SftpDownload(const RemoteProfile& prof, const std::wstring& remote_path,
+                            const std::wstring& local_file) {
+    const auto p = RunSftpBatch(prof, L"get " + QuoteSftpBatchArg(remote_path) + L" " +
+                                      QuoteSftpBatchArg(local_file));
+    return {p.ok, p.exit_code, p.ok ? L"SFTP 下载完成" : p.output, {}};
+}
+
+RemoteOpResult SftpUpload(const RemoteProfile& prof, const std::wstring& local_file,
+                          const std::wstring& remote_path) {
+    // Direct upload without forcing hidden .part temp files or rename steps
+    const auto p = RunSftpBatch(prof, L"put " + QuoteSftpBatchArg(local_file) + L" " +
+                                      QuoteSftpBatchArg(remote_path));
+    return {p.ok, p.exit_code, p.ok ? L"SFTP 上传完成" : p.output, {}};
+}
+
+RemoteOpResult SftpMakeDir(const RemoteProfile& prof, const std::wstring& remote_dir) {
+    const auto p = RunSftpBatch(prof, L"mkdir " + QuoteSftpBatchArg(remote_dir));
+    return {p.ok, p.exit_code, p.ok ? L"SFTP 目录已创建" : p.output, {}};
+}
+
+RemoteOpResult SftpDelete(const RemoteProfile& prof, const std::wstring& remote_path, bool is_dir) {
+    const std::wstring verb = is_dir ? L"rmdir " : L"rm ";
+    const auto p = RunSftpBatch(prof, verb + QuoteSftpBatchArg(remote_path));
+    return {p.ok, p.exit_code, p.ok ? L"SFTP 已删除" : p.output, {}};
+}
+
+RemoteOpResult RemoteList(const RemoteProfile& prof, const std::wstring& remote_dir) {
+    return (prof.protocol == RemoteProtocol::WebDav)
+        ? WebDavList(prof, remote_dir) : SftpList(prof, remote_dir);
+}
+RemoteOpResult RemoteDownload(const RemoteProfile& prof, const std::wstring& remote_path,
+                              const std::wstring& local_file) {
+    return (prof.protocol == RemoteProtocol::WebDav)
+        ? WebDavDownload(prof, remote_path, local_file, true)
+        : SftpDownload(prof, remote_path, local_file);
+}
+RemoteOpResult RemoteUpload(const RemoteProfile& prof, const std::wstring& local_file,
+                            const std::wstring& remote_path) {
+    return (prof.protocol == RemoteProtocol::WebDav)
+        ? WebDavUpload(prof, local_file, remote_path, true)
+        : SftpUpload(prof, local_file, remote_path);
+}
+RemoteOpResult RemoteMakeDir(const RemoteProfile& prof, const std::wstring& remote_dir) {
+    return (prof.protocol == RemoteProtocol::WebDav)
+        ? WebDavMakeDir(prof, remote_dir) : SftpMakeDir(prof, remote_dir);
+}
+RemoteOpResult RemoteDelete(const RemoteProfile& prof, const std::wstring& remote_path, bool is_dir) {
+    return (prof.protocol == RemoteProtocol::WebDav)
+        ? WebDavDelete(prof, remote_path) : SftpDelete(prof, remote_path, is_dir);
+}
+
+std::vector<RemoteProfile> LoadRemoteProfiles() {
+    std::vector<RemoteProfile> list;
+    std::ifstream in(RemotesFilePath(), std::ios::binary);
+    if (!in) return list;
+
+    RemoteProfile cur;
+    bool in_sec = false;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        if (line.front() == '[' && line.back() == ']') {
+            if (in_sec && !cur.endpoint.empty()) list.push_back(cur);
+            cur = RemoteProfile{};
+            cur.name = Utf8ToWide(line.substr(1, line.size() - 2));
+            in_sec = true;
+            continue;
+        }
+        const size_t eq = line.find('=');
+        if (!in_sec || eq == std::string::npos) continue;
+        const std::string k = line.substr(0, eq);
+        const std::string v = line.substr(eq + 1);
+        if (k == "protocol") cur.protocol = (v == "sftp") ? RemoteProtocol::Sftp : RemoteProtocol::WebDav;
+        else if (k == "endpoint") cur.endpoint = Utf8ToWide(v);
+        else if (k == "port") { try { cur.port = static_cast<uint16_t>(std::stoi(v)); } catch (...) {} }
+        else if (k == "username") cur.username = Utf8ToWide(v);
+        else if (k == "key_path") cur.key_path = Utf8ToWide(v);
+        else if (k == "remote_root") cur.remote_root = Utf8ToWide(v);
+        else if (k == "allow_http") cur.allow_http = (v != "0");
+        else if (k == "allow_self_signed") cur.allow_self_signed = (v == "1");
+    }
+    if (in_sec && !cur.endpoint.empty()) list.push_back(cur);
+    return list;
+}
+
+bool SaveRemoteProfiles(const std::vector<RemoteProfile>& profiles) {
+    std::ofstream out(RemotesFilePath(), std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out << "# Blink v2 Remote Storage Connections\n";
+    for (const auto& p : profiles) {
+        out << "[" << WideToUtf8(p.name.empty() ? p.endpoint : p.name) << "]\n";
+        out << "protocol=" << (p.protocol == RemoteProtocol::Sftp ? "sftp" : "webdav") << "\n";
+        out << "endpoint=" << WideToUtf8(p.endpoint) << "\n";
+        out << "port=" << p.port << "\n";
+        out << "username=" << WideToUtf8(p.username) << "\n";
+        out << "key_path=" << WideToUtf8(p.key_path) << "\n";
+        out << "remote_root=" << WideToUtf8(p.remote_root) << "\n";
+        out << "allow_http=" << (p.allow_http ? 1 : 0) << "\n";
+        out << "allow_self_signed=" << (p.allow_self_signed ? 1 : 0) << "\n\n";
+    }
+    return out.good();
+}
+
+} // namespace blink::remote

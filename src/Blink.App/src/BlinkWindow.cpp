@@ -24,6 +24,7 @@ const wchar_t* kFolderColorKeys[] = {
 BlinkWindow::BlinkWindow(StartupOptions opts)
     : opts_(std::move(opts)) {
     settings_ = core::LoadSettings();
+    remotes_ = remote::LoadRemoteProfiles();
     palette_ = core::ResolvePalette(settings_.theme);
 
     TabWorkspace initial;
@@ -455,6 +456,7 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
     for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
         const auto& h = hits_[static_cast<size_t>(i)];
         if (!h.rect.Contains(x, y)) continue;
+        if (h.kind == HitKind::None) return; // Swallow clicks on overlay drawer background!
         if (h.kind == HitKind::ColResizeGrip && h.param >= 0 && h.param < 4) {
             resizing_col_ = h.param;
             col_drag_start_x_ = x;
@@ -534,6 +536,7 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
         const int active_p = ws.split_mode ? ws.active_pane : 0;
 
         switch (h.kind) {
+            case HitKind::None: return; // Swallow clicks on overlay drawer background!
             case HitKind::CaptionMin: ShowWindow(hwnd_, SW_MINIMIZE); return;
             case HitKind::CaptionMax: ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE); return;
             case HitKind::CaptionClose: PostMessageW(hwnd_, WM_CLOSE, 0, 0); return;
@@ -667,6 +670,14 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                 }
                 return;
             }
+            case HitKind::SidebarRemoteAdd:
+                AddRemoteConnection();
+                return;
+            case HitKind::SidebarRemoteItem:
+                if (h.param >= 0 && h.param < static_cast<int>(remotes_.size())) {
+                    BrowseRemoteProfile(h.param, remotes_[static_cast<size_t>(h.param)].remote_root);
+                }
+                return;
             case HitKind::SortHeader:
                 ws.panes[h.param2].ToggleSort(static_cast<core::SortField>(h.param));
                 Render();
@@ -723,7 +734,9 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
 void BlinkWindow::OnLButtonDblClk(float x, float y) {
     for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
         const auto& h = hits_[static_cast<size_t>(i)];
-        if (h.rect.Contains(x, y) && h.kind == HitKind::FileItem) {
+        if (!h.rect.Contains(x, y)) continue;
+        if (h.kind == HitKind::None) return; // Never leak dblclk through drawer!
+        if (h.kind == HitKind::FileItem) {
             ActivateVisibleItem(h.param2, h.param);
             return;
         }
@@ -733,6 +746,17 @@ void BlinkWindow::OnLButtonDblClk(float x, float y) {
 void BlinkWindow::OnRButtonUp(float x, float y) {
     const float W = host_.WidthDip();
     const float H = host_.HeightDip();
+
+    // Never leak right-clicks through the Appearance drawer!
+    for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
+        const auto& h = hits_[static_cast<size_t>(i)];
+        if (!h.rect.Contains(x, y)) continue;
+        if (h.kind == HitKind::None ||
+            (h.kind >= HitKind::DrawerBackdrop && h.kind <= HitKind::DrawerFolderColor)) {
+            return;
+        }
+        break;
+    }
 
     // 1. Right-clicked on a specific file or folder
     for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
@@ -1004,7 +1028,7 @@ void BlinkWindow::ApplySliderDrag(int slider_id, float x_dip, bool persist) {
     if (tr.Width() <= 1.0f) return;
     const float t = std::clamp((x_dip - tr.left) / tr.Width(), 0.0f, 1.0f);
     if (slider_id == 1) {
-        settings_.theme.glass_intensity = t;
+        settings_.theme.glass_intensity = 0.10f + 0.90f * t;
     } else if (slider_id == 2) {
         settings_.theme.surface_opacity = 0.10f + 0.90f * t;
     }

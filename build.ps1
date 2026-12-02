@@ -2,6 +2,7 @@
     [ValidateSet("Release", "Debug")]
     [string]$Configuration = "Release",
     [switch]$Clean,
+    [switch]$Package,
     [switch]$Run
 )
 
@@ -46,6 +47,24 @@ foreach ($Name in $Exes) {
 }
 $TotalMb = [Math]::Round($TotalBytes / 1MB, 3)
 Write-Host "[Blink v2] 全套总体积：$TotalMb MB ($BinDir)" -ForegroundColor Cyan
+
+if ($Package) {
+    $DistDir = Join-Path $Root ".build\v2\dist"
+    $StageDir = Join-Path $DistDir "Blink-v2.0.0-win64"
+    $ZipPath = Join-Path $DistDir "Blink-v2.0.0-win64-portable.zip"
+    if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
+    if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
+    New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+    foreach ($Name in $Exes) {
+        $P = Join-Path $BinDir $Name
+        if (Test-Path $P) { Copy-Item $P $StageDir }
+    }
+    Copy-Item (Join-Path $Root "README.md") $StageDir
+    Copy-Item (Join-Path $Root "LICENSE") $StageDir
+    Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath -CompressionLevel Optimal
+    $ZipKb = [Math]::Round((Get-Item $ZipPath).Length / 1024.0, 1)
+    Write-Host "[Blink v2] 便携包已生成：$ZipPath ($ZipKb KB)" -ForegroundColor Yellow
+}
 
 $ExePath = Join-Path $BinDir "Blink.exe"
 if ($Run -and (Test-Path $ExePath)) {

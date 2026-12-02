@@ -39,10 +39,10 @@ ThemePalette ResolvePalette(const ThemeConfig& cfg) {
     const bool dark = (cfg.color_mode == ColorMode::Dark) ||
                       (cfg.color_mode == ColorMode::System && QuerySystemDarkMode());
     const float op = std::clamp(cfg.surface_opacity, 0.10f, 1.0f);
-    const float glass = std::clamp(cfg.glass_intensity, 0.0f, 1.0f);
-    const bool is_solid = (cfg.backdrop == BackdropMode::Solid) || (glass <= 0.02f);
-    // When Solid OR Glass Intensity == 0%: pure transparent glass (no blur), opacity controlled by op.
-    // When Acrylic: ACCENT_ENABLE_ACRYLICBLURBEHIND provides the frosted blur, keep window_tint light!
+    const float glass = std::clamp(cfg.glass_intensity, 0.10f, 1.0f);
+    const bool is_solid = (cfg.backdrop == BackdropMode::Solid);
+    // Solid: pure transparent glass (no blur), opacity controlled by op (10%-100%).
+    // Acrylic/Mica: glass_intensity is clamped to 10%-100% so blur stays smooth with no 0% cliff.
     const float glass_tint_alpha = is_solid
         ? std::clamp(op * 0.92f, 0.06f, 0.98f)
         : (cfg.backdrop == BackdropMode::Acrylic

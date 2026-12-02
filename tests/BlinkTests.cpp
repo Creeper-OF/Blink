@@ -2,6 +2,7 @@
 #include "Blink/Core/FileBrowser.h"
 #include "Blink/Core/ThreadPool.h"
 #include "Blink/FileOps/FileOps.h"
+#include "Blink/Remote/RemoteClient.h"
 
 #include <cstdio>
 #include <fstream>
@@ -30,9 +31,45 @@ void TouchFile(const std::wstring& path, const std::string& content) {
 
 } // namespace
 
-int wmain() {
+int wmain(int argc, wchar_t** argv) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     SetConsoleOutputCP(CP_UTF8);
+
+    // Optional live localhost WebDAV end-to-end test mode
+    if (argc >= 3 && std::wstring(argv[1]) == L"--webdav-live") {
+        blink::remote::RemoteProfile prof;
+        prof.name = L"LocalTestDAV";
+        prof.protocol = blink::remote::RemoteProtocol::WebDav;
+        prof.endpoint = argv[2];
+        prof.username = L"admin";
+        prof.password = L"pass123";
+        prof.allow_http = true;
+
+        auto list1 = blink::remote::WebDavList(prof, L"/");
+        Check(list1.ok && !list1.entries.empty(), "WebDAV live PROPFIND lists Chinese/UTF-8 items");
+
+        wchar_t tmp[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp);
+        const std::wstring up_file = blink::core::JoinPath(tmp, L"blink_dav_up.txt");
+        const std::wstring dl_file = blink::core::JoinPath(tmp, L"blink_dav_dl.txt");
+        TouchFile(up_file, "hello blink webdav v2!");
+
+        auto up1 = blink::remote::WebDavUpload(prof, up_file, L"/uploaded.txt", true);
+        Check(up1.ok, "WebDAV live PUT uploads file");
+        auto up2 = blink::remote::WebDavUpload(prof, up_file, L"/uploaded.txt", true);
+        Check(up2.ok, "WebDAV live PUT allows overwrite without If-None-Match:* block");
+        auto dl = blink::remote::WebDavDownload(prof, L"/redirect_me", dl_file, true);
+        Check(dl.ok, "WebDAV live GET follows 302 redirect cleanly");
+        auto mk = blink::remote::WebDavMakeDir(prof, L"/new_remote_dir");
+        Check(mk.ok, "WebDAV live MKCOL creates remote directory");
+        auto del = blink::remote::WebDavDelete(prof, L"/uploaded.txt");
+        Check(del.ok, "WebDAV live DELETE removes remote file");
+
+        DeleteFileW(up_file.c_str());
+        DeleteFileW(dl_file.c_str());
+        CoUninitialize();
+        return g_failed == 0 ? 0 : 1;
+    }
 
     wchar_t tmp[MAX_PATH]{};
     GetTempPathW(MAX_PATH, tmp);
@@ -126,6 +163,15 @@ int wmain() {
     auto ext_res = idx.Search({L"ext:txt img", L"", false, false, 10}, &pool);
     Check(ext_res.hits.size() >= 2, "BLK6 ext:txt filter matches batch-renamed files");
     idx.Close();
+
+    // 7. Remote storage guards (SFTP arg-injection guard + WebDAV HTTP opt-in policy)
+    Check(!blink::remote::IsSafeSshToken(L"-oProxyCommand=calc"), "SFTP rejects leading-dash arg injection");
+    Check(!blink::remote::IsSafeSshToken(L"host;rm -rf /"), "SFTP rejects shell metacharacters");
+    Check(blink::remote::IsSafeSshToken(L"nas.home.local"), "SFTP accepts valid hostname");
+    blink::remote::RemoteProfile dav_no_http;
+    dav_no_http.endpoint = L"http://127.0.0.1:9/dav";
+    dav_no_http.allow_http = false;
+    Check(!blink::remote::WebDavList(dav_no_http, L"/").ok, "WebDAV blocks HTTP when allow_http=false");
 
     // Clean up temp folder
     blink::ops::DeletePathsPermanently(nullptr, {root}, true);
