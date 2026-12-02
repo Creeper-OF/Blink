@@ -124,9 +124,11 @@ void BlinkWindow::Render() {
     dc->Clear(D2D1::ColorF(0, 0.0f));
     dc->FillRectangle(D2D1::RectF(0, 0, W, H), br_tint.Get());
     if (wallpaper_bmp_) {
+        // Wallpaper blur is controlled exclusively by wallpaper_clarity (100% = crisp 0px blur),
+        // completely decoupled from window backdrop glass_intensity!
+        const float blur_sigma = (1.0f - std::clamp(settings_.wallpaper_clarity, 0.0f, 1.0f)) * 18.0f;
         ui::DrawWallpaperCover(dc, wallpaper_bmp_.Get(), W, H,
-                               settings_.wallpaper_opacity,
-                               settings_.theme.glass_intensity * 18.0f);
+                               settings_.wallpaper_opacity, blur_sigma);
     }
 
     // 2. Top Titlebar (Integrated Tabs + Crisp 1px Vector Caption Icons)
@@ -666,22 +668,29 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
     dc->DrawLine(D2D1::Point2F(x, y + 2.0f), D2D1::Point2F(x + cw, y + 2.0f), br_border.Get(), 1.0f);
     y += 12.0f;
 
-    // 5. Custom Background Wallpaper
+    // 5. Custom Background Wallpaper + Dedicated Clarity & Opacity Sliders
     label(L"自定义背景壁纸", x, y, cw, fmt_small_.Get(), br_muted.Get());
     y += 22.0f;
-    const ui::RectF pick_r{x, y, x + 112.0f, y + 26.0f};
-    const ui::RectF clr_r{x + 118.0f, y, x + 178.0f, y + 26.0f};
-    const ui::RectF dec_r{x + 188.0f, y, x + 232.0f, y + 26.0f};
-    const ui::RectF inc_r{x + 238.0f, y, x + cw, y + 26.0f};
+    const ui::RectF pick_r{x, y, x + cw * 0.62f, y + 26.0f};
+    const ui::RectF clr_r{x + cw * 0.62f + 8.0f, y, x + cw, y + 26.0f};
     dc->FillRoundedRectangle(ToRounded(pick_r, 6.0f), push_hit(pick_r, HitKind::DrawerWallpaperPick) ? br_hover.Get() : br_card.Get());
     dc->FillRoundedRectangle(ToRounded(clr_r, 6.0f), push_hit(clr_r, HitKind::DrawerWallpaperClear) ? br_hover.Get() : br_card.Get());
-    dc->FillRoundedRectangle(ToRounded(dec_r, 6.0f), push_hit(dec_r, HitKind::DrawerWallpaperAlpha, -1) ? br_hover.Get() : br_card.Get());
-    dc->FillRoundedRectangle(ToRounded(inc_r, 6.0f), push_hit(inc_r, HitKind::DrawerWallpaperAlpha, 1) ? br_hover.Get() : br_card.Get());
     dc->DrawTextW(L"选择图片", 4, fmt_center_.Get(), ToD2D(pick_r), br_text.Get());
-    dc->DrawTextW(L"清除", 2, fmt_center_.Get(), ToD2D(clr_r), br_text.Get());
-    dc->DrawTextW(L"淡", 1, fmt_center_.Get(), ToD2D(dec_r), br_text.Get());
-    dc->DrawTextW(L"浓", 1, fmt_center_.Get(), ToD2D(inc_r), br_text.Get());
-    y += 38.0f;
+    dc->DrawTextW(L"清除壁纸", 4, fmt_center_.Get(), ToD2D(clr_r), br_text.Get());
+    y += 34.0f;
+
+    if (wallpaper_bmp_) {
+        const float cl = std::clamp(settings_.wallpaper_clarity, 0.0f, 1.0f);
+        draw_slider(L"壁纸清晰度（100% 原图无模糊）", cl, static_cast<int>(cl * 100.0f + 0.5f),
+                    HitKind::DrawerWallpaperClaritySlider, wp_clarity_slider_rect_);
+        const float wop = std::clamp(settings_.wallpaper_opacity, 0.10f, 1.0f);
+        const float wop_t = std::clamp((wop - 0.10f) / 0.90f, 0.0f, 1.0f);
+        draw_slider(L"壁纸不透明度", wop_t, static_cast<int>(wop * 100.0f + 0.5f),
+                    HitKind::DrawerWallpaperOpacitySlider, wp_opacity_slider_rect_);
+    } else {
+        wp_clarity_slider_rect_ = {};
+        wp_opacity_slider_rect_ = {};
+    }
 
     // 6. Custom Folder Color
     if (y + 50.0f < dr.bottom) {

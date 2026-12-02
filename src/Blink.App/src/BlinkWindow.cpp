@@ -475,8 +475,12 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
             SetCapture(hwnd_);
             return;
         }
-        if (h.kind == HitKind::DrawerGlassSlider || h.kind == HitKind::DrawerOpacitySlider) {
-            dragging_slider_ = (h.kind == HitKind::DrawerGlassSlider) ? 1 : 2;
+        if (h.kind == HitKind::DrawerGlassSlider || h.kind == HitKind::DrawerOpacitySlider ||
+            h.kind == HitKind::DrawerWallpaperClaritySlider || h.kind == HitKind::DrawerWallpaperOpacitySlider) {
+            if (h.kind == HitKind::DrawerGlassSlider) dragging_slider_ = 1;
+            else if (h.kind == HitKind::DrawerOpacitySlider) dragging_slider_ = 2;
+            else if (h.kind == HitKind::DrawerWallpaperClaritySlider) dragging_slider_ = 3;
+            else dragging_slider_ = 4;
             SetCapture(hwnd_);
             ApplySliderDrag(dragging_slider_, x, false);
             return;
@@ -722,12 +726,6 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
             case HitKind::DrawerWallpaperClear:
                 settings_.theme.background_image_path.clear();
                 ReloadWallpaperBitmap();
-                core::SaveSettings(settings_);
-                Render();
-                return;
-            case HitKind::DrawerWallpaperAlpha:
-                settings_.wallpaper_opacity = std::clamp(
-                    settings_.wallpaper_opacity + (h.param > 0 ? 0.08f : -0.08f), 0.08f, 0.80f);
                 core::SaveSettings(settings_);
                 Render();
                 return;
@@ -1035,15 +1033,23 @@ void BlinkWindow::CommitEditOverlay(bool apply) {
 }
 
 void BlinkWindow::ApplySliderDrag(int slider_id, float x_dip, bool persist) {
-    const ui::RectF& tr = (slider_id == 1) ? glass_slider_rect_ : opacity_slider_rect_;
-    if (tr.Width() <= 1.0f) return;
-    const float t = std::clamp((x_dip - tr.left) / tr.Width(), 0.0f, 1.0f);
+    const ui::RectF* tr = nullptr;
+    if (slider_id == 1) tr = &glass_slider_rect_;
+    else if (slider_id == 2) tr = &opacity_slider_rect_;
+    else if (slider_id == 3) tr = &wp_clarity_slider_rect_;
+    else if (slider_id == 4) tr = &wp_opacity_slider_rect_;
+    if (!tr || tr->Width() <= 1.0f) return;
+
+    const float t = std::clamp((x_dip - tr->left) / tr->Width(), 0.0f, 1.0f);
     if (slider_id == 1) {
         settings_.theme.glass_intensity = 0.10f + 0.90f * t;
     } else if (slider_id == 2) {
         settings_.theme.surface_opacity = 0.10f + 0.90f * t;
+    } else if (slider_id == 3) {
+        settings_.wallpaper_clarity = t; // 0.0 = max blur, 1.0 = 100% razor sharp
+    } else if (slider_id == 4) {
+        settings_.wallpaper_opacity = 0.10f + 0.90f * t;
     }
-    // Only recompute Direct2D palette while dragging sliders (no redundant DWM attribute churn!)
     palette_ = core::ResolvePalette(settings_.theme);
     if (persist) {
         core::SaveSettings(settings_);

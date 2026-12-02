@@ -87,7 +87,9 @@ AppSettings LoadSettings() {
             } else if (k == "surface_opacity") {
                 s.theme.surface_opacity = std::clamp(std::stof(v), 0.10f, 1.0f);
             } else if (k == "wallpaper_opacity") {
-                s.wallpaper_opacity = std::clamp(std::stof(v), 0.05f, 0.85f);
+                s.wallpaper_opacity = std::clamp(std::stof(v), 0.10f, 1.0f);
+            } else if (k == "wallpaper_clarity") {
+                s.wallpaper_clarity = std::clamp(std::stof(v), 0.0f, 1.0f);
             } else if (k == "wallpaper_path") {
                 s.theme.background_image_path = Utf8ToWide(v);
             } else if (k == "default_view") {
@@ -126,6 +128,7 @@ bool SaveSettings(const AppSettings& s) {
     out << "glass_intensity=" << s.theme.glass_intensity << "\n";
     out << "surface_opacity=" << s.theme.surface_opacity << "\n";
     out << "wallpaper_opacity=" << s.wallpaper_opacity << "\n";
+    out << "wallpaper_clarity=" << s.wallpaper_clarity << "\n";
     out << "wallpaper_path=" << WideToUtf8(s.theme.background_image_path) << "\n";
     out << "default_view=" << static_cast<int>(s.default_view) << "\n";
     out << "show_hidden=" << (s.show_hidden ? 1 : 0) << "\n";

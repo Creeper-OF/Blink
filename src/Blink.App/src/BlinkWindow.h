@@ -68,7 +68,8 @@ enum class HitKind : uint8_t {
     DrawerAnim,
     DrawerWallpaperPick,
     DrawerWallpaperClear,
-    DrawerWallpaperAlpha,
+    DrawerWallpaperClaritySlider,
+    DrawerWallpaperOpacitySlider,
     DrawerFolderColor
 };
 
@@ -244,9 +245,11 @@ private:
     float drag_start_x_ = 0.0f;
     float drag_cur_x_ = 0.0f;
     bool tab_drag_moved_ = false;
-    int dragging_slider_ = 0; // 0=none, 1=glass_intensity, 2=surface_opacity
+    int dragging_slider_ = 0; // 0=none, 1=glass, 2=opacity, 3=wp_clarity, 4=wp_opacity
     ui::RectF glass_slider_rect_{};
     ui::RectF opacity_slider_rect_{};
+    ui::RectF wp_clarity_slider_rect_{};
+    ui::RectF wp_opacity_slider_rect_{};
 
     void ApplySliderDrag(int slider_id, float x_dip, bool persist);
 
