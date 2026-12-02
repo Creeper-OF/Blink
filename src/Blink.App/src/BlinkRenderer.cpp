@@ -479,7 +479,7 @@ void BlinkWindow::Render() {
         }
         ui::DrawFluentGlyph(dc, {add_rem.left + 10.0f, add_rem.top + 7.0f, add_rem.left + 24.0f, add_rem.top + 21.0f},
                             ui::FluentGlyph::Remote, palette_.accent, 1.3f);
-        draw_text(L"添加 SFTP / WebDAV", {add_rem.left + 32.0f, add_rem.top, add_rem.right - 6.0f, add_rem.bottom},
+        draw_text(L"添加 SFTP / WebDAV / SMB", {add_rem.left + 32.0f, add_rem.top, add_rem.right - 6.0f, add_rem.bottom},
                   fmt_small_.Get(), br_accent.Get());
         sy += 30.0f;
 

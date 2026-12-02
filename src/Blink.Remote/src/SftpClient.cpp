@@ -6,6 +6,7 @@
 #include <sstream>
 #include <wincred.h>
 #include <windows.h>
+#include <winnetwk.h>
 
 namespace blink::remote {
 
@@ -233,6 +234,39 @@ RemoteOpResult SftpDelete(const RemoteProfile& prof, const std::wstring& remote_
     return {p.ok, p.exit_code, p.ok ? L"SFTP 已删除" : p.output, {}};
 }
 
+bool SmbConnectShare(const RemoteProfile& prof, std::wstring& out_unc, std::wstring* out_err) {
+    std::wstring host = prof.endpoint;
+    while (!host.empty() && (host.front() == L'\\' || host.front() == L'/')) host.erase(host.begin());
+    while (!host.empty() && (host.back() == L'\\' || host.back() == L'/')) host.pop_back();
+    if (host.empty()) {
+        if (out_err) *out_err = L"SMB 主机名或 IP 不能为空";
+        return false;
+    }
+
+    std::wstring share = prof.remote_root;
+    for (auto& ch : share) if (ch == L'/') ch = L'\\';
+    while (!share.empty() && share.front() == L'\\') share.erase(share.begin());
+    while (!share.empty() && share.back() == L'\\') share.pop_back();
+
+    out_unc = share.empty() ? (L"\\\\" + host) : (L"\\\\" + host + L"\\" + share);
+
+    if (!prof.username.empty() || !prof.password.empty()) {
+        NETRESOURCEW nr{};
+        nr.dwType = RESOURCETYPE_DISK;
+        nr.lpRemoteName = const_cast<LPWSTR>(out_unc.c_str());
+        const DWORD rc = WNetAddConnection2W(
+            &nr,
+            prof.password.empty() ? nullptr : prof.password.c_str(),
+            prof.username.empty() ? nullptr : prof.username.c_str(),
+            0);
+        if (rc != NO_ERROR && rc != ERROR_SESSION_CREDENTIAL_CONFLICT && rc != ERROR_ALREADY_ASSIGNED) {
+            if (out_err) *out_err = L"SMB 认证失败 (错误码 " + std::to_wstring(rc) + L")";
+            return false;
+        }
+    }
+    return true;
+}
+
 RemoteOpResult RemoteList(const RemoteProfile& prof, const std::wstring& remote_dir) {
     return (prof.protocol == RemoteProtocol::WebDav)
         ? WebDavList(prof, remote_dir) : SftpList(prof, remote_dir);
@@ -323,7 +357,11 @@ std::vector<RemoteProfile> LoadRemoteProfiles() {
         if (!in_sec || eq == std::string::npos) continue;
         const std::string k = line.substr(0, eq);
         const std::string v = line.substr(eq + 1);
-        if (k == "protocol") cur.protocol = (v == "sftp") ? RemoteProtocol::Sftp : RemoteProtocol::WebDav;
+        if (k == "protocol") {
+            if (v == "sftp") cur.protocol = RemoteProtocol::Sftp;
+            else if (v == "smb") cur.protocol = RemoteProtocol::Smb;
+            else cur.protocol = RemoteProtocol::WebDav;
+        }
         else if (k == "endpoint") cur.endpoint = Utf8ToWide(v);
         else if (k == "port") { try { cur.port = static_cast<uint16_t>(std::stoi(v)); } catch (...) {} }
         else if (k == "username") cur.username = Utf8ToWide(v);
@@ -345,7 +383,8 @@ bool SaveRemoteProfiles(const std::vector<RemoteProfile>& profiles) {
     out << "# Blink v2 Remote Storage Connections (passwords stored securely in Windows Credential Manager)\n";
     for (const auto& p : profiles) {
         out << "[" << WideToUtf8(p.name.empty() ? p.endpoint : p.name) << "]\n";
-        out << "protocol=" << (p.protocol == RemoteProtocol::Sftp ? "sftp" : "webdav") << "\n";
+        out << "protocol=" << (p.protocol == RemoteProtocol::Sftp ? "sftp"
+                              : (p.protocol == RemoteProtocol::Smb ? "smb" : "webdav")) << "\n";
         out << "endpoint=" << WideToUtf8(p.endpoint) << "\n";
         out << "port=" << p.port << "\n";
         out << "username=" << WideToUtf8(p.username) << "\n";

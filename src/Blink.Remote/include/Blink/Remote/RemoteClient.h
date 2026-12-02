@@ -8,7 +8,8 @@ namespace blink::remote {
 
 enum class RemoteProtocol : uint8_t {
     WebDav = 0,
-    Sftp = 1
+    Sftp = 1,
+    Smb = 2
 };
 
 struct RemoteProfile {
@@ -61,6 +62,9 @@ RemoteOpResult SftpUpload(const RemoteProfile& prof, const std::wstring& local_f
                           const std::wstring& remote_path);
 RemoteOpResult SftpMakeDir(const RemoteProfile& prof, const std::wstring& remote_dir);
 RemoteOpResult SftpDelete(const RemoteProfile& prof, const std::wstring& remote_path, bool is_dir);
+
+// SMB (Windows UNC Share via WNetAddConnection2W): builds \\host\share and authenticates if credentials given.
+bool SmbConnectShare(const RemoteProfile& prof, std::wstring& out_unc, std::wstring* out_err = nullptr);
 
 // Unified dispatchers
 RemoteOpResult RemoteList(const RemoteProfile& prof, const std::wstring& remote_dir);

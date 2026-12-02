@@ -326,9 +326,20 @@ void BlinkWindow::BrowseRemoteProfile(int remote_idx, const std::wstring& remote
     const int p = ws.split_mode ? ws.active_pane : 0;
     auto& pane = ws.panes[p];
 
+    const auto prof = remotes_[static_cast<size_t>(remote_idx)];
+    if (prof.protocol == remote::RemoteProtocol::Smb) {
+        std::wstring unc, err;
+        if (remote::SmbConnectShare(prof, unc, &err)) {
+            NavigatePane(active_tab_, p, unc, true);
+        } else {
+            status_toast_ = err.empty() ? L"SMB 连接失败" : err;
+            Render();
+        }
+        return;
+    }
+
     active_remote_idx_ = remote_idx;
     active_remote_dir_ = remote_dir.empty() ? L"/" : remote_dir;
-    const auto prof = remotes_[static_cast<size_t>(remote_idx)];
 
     pane.current_path = (prof.protocol == remote::RemoteProtocol::Sftp ? L"sftp://" : L"webdav://") +
                         prof.name + L" " + active_remote_dir_;
