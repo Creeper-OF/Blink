@@ -1,0 +1,85 @@
+cmake_minimum_required(VERSION 3.24)
+project(BlinkV2 VERSION 2.0.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(MSVC)
+    add_compile_options(
+        /utf-8
+        /W4
+        /permissive-
+        /Zc:__cplusplus
+        /EHsc
+        /MP
+    )
+    add_compile_definitions(
+        UNICODE
+        _UNICODE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        _WIN32_WINNT=0x0A00
+        NTDDI_VERSION=0x0A00000C
+    )
+    # Use static CRT in Release for a 100% standalone single-file exe (< 1 MB)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_compile_options($<$<CONFIG:Release>:/O2> $<$<CONFIG:Release>:/GL> $<$<CONFIG:Release>:/Gw> $<$<CONFIG:Release>:/Gy>)
+    add_link_options($<$<CONFIG:Release>:/LTCG> $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
+endif()
+
+# ---------------------------------------------------------------------------
+# Blink.Core (multi-core thread pool, theme model, upcoming BLK6 index)
+# ---------------------------------------------------------------------------
+add_library(Blink.Core STATIC
+    src/Blink.Core/src/ThreadPool.cpp
+    src/Blink.Core/src/Theme.cpp
+)
+target_include_directories(Blink.Core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.Core/include
+)
+
+# ---------------------------------------------------------------------------
+# Blink.UI (Win32 + D3D11 + Direct2D 1.1 + DirectWrite + DirectComposition)
+# ---------------------------------------------------------------------------
+add_library(Blink.UI STATIC
+    src/Blink.UI/src/DCompHost.cpp
+    src/Blink.UI/src/Animation.cpp
+)
+target_include_directories(Blink.UI PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.UI/include
+)
+target_link_libraries(Blink.UI PUBLIC
+    Blink.Core
+    d3d11
+    dxgi
+    d2d1
+    dwrite
+    dcomp
+    dwmapi
+    uxtheme
+    windowscodecs
+    ole32
+    shell32
+    shlwapi
+    user32
+    gdi32
+)
+
+# ---------------------------------------------------------------------------
+# Blink.App (Main desktop executable)
+# ---------------------------------------------------------------------------
+add_executable(Blink WIN32
+    src/Blink.App/src/main.cpp
+    src/Blink.App/src/BlinkWindow.cpp
+    src/Blink.App/src/BlinkRenderer.cpp
+    src/Blink.App/src/Blink.manifest
+    src/Blink.App/src/Blink.rc
+)
+target_include_directories(Blink PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.App/src
+)
+target_link_libraries(Blink PRIVATE Blink.UI Blink.Core psapi)
+set_target_properties(Blink PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)

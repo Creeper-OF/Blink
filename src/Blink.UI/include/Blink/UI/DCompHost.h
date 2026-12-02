@@ -1,0 +1,73 @@
+#pragma once
+
+#include "Blink/Core/Theme.h"
+
+#include <cstdint>
+#include <d2d1_1.h>
+#include <d3d11_1.h>
+#include <dcomp.h>
+#include <dwrite_3.h>
+#include <dxgi1_3.h>
+#include <wrl/client.h>
+
+namespace blink::ui {
+
+using Microsoft::WRL::ComPtr;
+
+// Owns D3D11 + Direct2D 1.1 + DirectWrite + DirectComposition swapchain bound to an HWND.
+// Renders premultiplied alpha directly over Win11 DWM Mica / Acrylic backdrops.
+class DCompHost final {
+public:
+    DCompHost() = default;
+    ~DCompHost() = default;
+
+    DCompHost(const DCompHost&) = delete;
+    DCompHost& operator=(const DCompHost&) = delete;
+
+    bool Initialize(HWND hwnd, uint32_t width_px, uint32_t height_px, float dpi);
+    bool Resize(uint32_t width_px, uint32_t height_px, float dpi);
+    void ApplyWindowBackdrop(HWND hwnd, core::BackdropMode mode, bool dark_mode);
+
+    ID2D1DeviceContext* BeginDraw();
+    bool EndDraw(bool vsync = true);
+
+    IDWriteFactory* DWrite() const noexcept { return dwrite_factory_.Get(); }
+    ID2D1DeviceContext* Context() const noexcept { return d2d_context_.Get(); }
+    float Dpi() const noexcept { return dpi_; }
+    float WidthDip() const noexcept { return static_cast<float>(width_px_) * 96.0f / dpi_; }
+    float HeightDip() const noexcept { return static_cast<float>(height_px_) * 96.0f / dpi_; }
+
+    ComPtr<IDWriteTextFormat> CreateTextFormat(
+        const wchar_t* family,
+        float size_dip,
+        DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT valign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    ComPtr<ID2D1SolidColorBrush> CreateBrush(const core::ColorRgba& c);
+
+private:
+    bool CreateDeviceResources();
+    bool CreateSwapChain(uint32_t width_px, uint32_t height_px);
+    bool BindBackBuffer();
+
+    HWND hwnd_ = nullptr;
+    uint32_t width_px_ = 1;
+    uint32_t height_px_ = 1;
+    float dpi_ = 96.0f;
+
+    ComPtr<ID3D11Device> d3d_device_;
+    ComPtr<IDXGIDevice> dxgi_device_;
+    ComPtr<ID2D1Factory1> d2d_factory_;
+    ComPtr<ID2D1Device> d2d_device_;
+    ComPtr<ID2D1DeviceContext> d2d_context_;
+    ComPtr<IDWriteFactory> dwrite_factory_;
+
+    ComPtr<IDXGISwapChain1> swap_chain_;
+    ComPtr<ID2D1Bitmap1> target_bitmap_;
+    ComPtr<IDCompositionDevice> dcomp_device_;
+    ComPtr<IDCompositionTarget> dcomp_target_;
+    ComPtr<IDCompositionVisual> dcomp_visual_;
+};
+
+} // namespace blink::ui

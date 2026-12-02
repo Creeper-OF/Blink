@@ -1,0 +1,41 @@
+#include "BlinkWindow.h"
+
+#include <objbase.h>
+#include <shellapi.h>
+#include <string>
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
+    LARGE_INTEGER start_qpc{}, freq{};
+    QueryPerformanceCounter(&start_qpc);
+    QueryPerformanceFrequency(&freq);
+
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+
+    blink::app::StartupOptions opts;
+    opts.start_qpc = start_qpc.QuadPart;
+    opts.qpc_freq = freq.QuadPart > 0 ? freq.QuadPart : 1;
+
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv) {
+        for (int i = 1; i < argc; ++i) {
+            const std::wstring arg = argv[i];
+            if (arg == L"--measure-startup") {
+                opts.measure_startup = true;
+            } else if (arg == L"--measure-out" && i + 1 < argc) {
+                opts.measure_out_path = argv[++i];
+            }
+        }
+        LocalFree(argv);
+    }
+
+    blink::app::BlinkWindow window(std::move(opts));
+    int exit_code = 1;
+    if (window.Create(instance, cmd_show)) {
+        exit_code = window.RunMessageLoop();
+    }
+
+    CoUninitialize();
+    return exit_code;
+}

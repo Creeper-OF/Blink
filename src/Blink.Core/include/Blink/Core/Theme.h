@@ -1,0 +1,68 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+
+namespace blink::core {
+
+enum class BackdropMode : uint8_t {
+    Mica = 0,
+    MicaAlt = 1,
+    Acrylic = 2,
+    Solid = 3
+};
+
+enum class ColorMode : uint8_t {
+    System = 0,
+    Dark = 1,
+    Light = 2
+};
+
+enum class AnimationPreset : uint8_t {
+    None = 0,
+    Fast = 1,
+    Smooth = 2
+};
+
+struct ColorRgba {
+    float r = 0.0f;
+    float g = 0.0f;
+    float b = 0.0f;
+    float a = 1.0f;
+};
+
+struct ThemeConfig {
+    BackdropMode backdrop = BackdropMode::MicaAlt;
+    ColorMode color_mode = ColorMode::System;
+    AnimationPreset animation = AnimationPreset::Smooth;
+    ColorRgba accent = {0.29f, 0.62f, 1.00f, 1.0f}; // Fluent Sky Blue
+    float surface_opacity = 0.72f;                  // Adjustable glass translucency (0.25..1.0)
+    float corner_radius = 8.0f;
+    bool compact_rows = false;
+    std::wstring background_image_path;             // Optional custom wallpaper overlay
+    std::unordered_map<std::wstring, std::wstring> folder_icons; // Path -> icon path or preset key
+};
+
+struct ThemePalette {
+    bool is_dark = true;
+    ColorRgba window_tint;       // Drawn over DWM backdrop (alpha < 1 lets Mica/Acrylic shine through)
+    ColorRgba sidebar_bg;
+    ColorRgba card_bg;
+    ColorRgba card_hover;
+    ColorRgba card_active;
+    ColorRgba border;
+    ColorRgba text_primary;
+    ColorRgba text_secondary;
+    ColorRgba accent;
+    ColorRgba accent_subtle;
+    ColorRgba danger;
+};
+
+bool QuerySystemDarkMode();
+ColorRgba QuerySystemAccentColor();
+ThemePalette ResolvePalette(const ThemeConfig& cfg);
+const wchar_t* BackdropModeLabel(BackdropMode mode);
+const wchar_t* AnimationPresetLabel(AnimationPreset preset);
+
+} // namespace blink::core
