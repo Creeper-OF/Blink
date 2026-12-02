@@ -390,6 +390,45 @@ void BlinkWindow::Render() {
         sy += 32.0f;
     }
 
+    // Pinned Favorites section (user-curated quick shortcuts)
+    if (sy + 52.0f < side_r.bottom &&
+        (!settings_.pinned_folders.empty() || (!active_pane.current_path.empty() && !active_pane.is_search_view && active_remote_idx_ < 0))) {
+        sy += 6.0f;
+        dc->DrawLine(D2D1::Point2F(16.0f, sy - 3.0f), D2D1::Point2F(kSidebarWidth - 16.0f, sy - 3.0f), br_border.Get(), 1.0f);
+        draw_text(L"已固定收藏", {18.0f, sy + 2.0f, kSidebarWidth - 52.0f, sy + 20.0f},
+                  fmt_small_.Get(), br_muted.Get());
+        if (!active_pane.current_path.empty() && !active_pane.is_search_view && active_remote_idx_ < 0) {
+            const ui::RectF pin_btn{kSidebarWidth - 54.0f, sy + 1.0f, kSidebarWidth - 12.0f, sy + 20.0f};
+            if (push_hit(pin_btn, HitKind::SidebarPinAdd)) {
+                dc->FillRoundedRectangle(ToRounded(pin_btn, 5.0f), br_hover.Get());
+            }
+            draw_text(L"+ 固定", pin_btn, fmt_center_.Get(), br_accent.Get());
+        }
+        sy += 23.0f;
+        for (int i = 0; i < static_cast<int>(settings_.pinned_folders.size()); ++i) {
+            if (sy + 28.0f > side_r.bottom - 6.0f) break;
+            const std::wstring& pf = settings_.pinned_folders[static_cast<size_t>(i)];
+            const ui::RectF pr{10.0f, sy, kSidebarWidth - 10.0f, sy + 27.0f};
+            const ui::RectF rm_r{pr.right - 22.0f, pr.top + 4.0f, pr.right - 4.0f, pr.bottom - 4.0f};
+            const bool sel = (active_remote_idx_ < 0 && core::ToLowerFast(pf) == cur_lower);
+            const bool hov = push_hit(pr, HitKind::SidebarPinnedItem, i);
+            const bool hov_rm = push_hit(rm_r, HitKind::SidebarPinnedRemove, i);
+            if (sel) dc->FillRoundedRectangle(ToRounded(pr, 7.0f), br_accent_sub.Get());
+            else if (hov || hov_rm) dc->FillRoundedRectangle(ToRounded(pr, 7.0f), br_hover.Get());
+
+            const size_t sep = pf.find_last_of(L"\\/");
+            const std::wstring leaf = (sep != std::wstring::npos && sep + 1 < pf.size()) ? pf.substr(sep + 1) : pf;
+            ui::DrawFileIcon(dc, {pr.left + 10.0f, pr.top + 5.5f, pr.left + 26.0f, pr.top + 21.5f},
+                             core::FileCategory::Folder, false, false, palette_.is_dark);
+            draw_text(leaf, {pr.left + 32.0f, pr.top, pr.right - 24.0f, pr.bottom},
+                      sel ? fmt_body_bold_.Get() : fmt_small_.Get(), br_text.Get());
+            if (hov || hov_rm) {
+                draw_text(L"×", rm_r, fmt_center_.Get(), hov_rm ? br_danger.Get() : br_muted.Get());
+            }
+            sy += 28.0f;
+        }
+    }
+
     // Drives section
     sy += 8.0f;
     if (sy + 24.0f < side_r.bottom) {

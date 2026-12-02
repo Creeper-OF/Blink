@@ -24,6 +24,7 @@ struct AppSettings {
     std::vector<std::wstring> session_tabs;
     int session_active_tab = 0;
     std::wstring session_split_right_path;
+    std::vector<std::wstring> pinned_folders;
 };
 
 std::wstring SettingsFilePath();

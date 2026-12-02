@@ -109,6 +109,11 @@ AppSettings LoadSettings() {
                 if (s.session_tabs.size() < 10) {
                     s.session_tabs.push_back(Utf8ToWide(v));
                 }
+            } else if (k == "pinned_folder") {
+                const std::wstring pf = Utf8ToWide(v);
+                if (!pf.empty() && s.pinned_folders.size() < 12) {
+                    s.pinned_folders.push_back(pf);
+                }
             } else if (k.rfind("folder_icon:", 0) == 0) {
                 const std::wstring fpath = Utf8ToWide(k.substr(12));
                 const std::wstring icon_val = Utf8ToWide(v);
@@ -148,6 +153,9 @@ bool SaveSettings(const AppSettings& s) {
     out << "session_split_right=" << WideToUtf8(s.session_split_right_path) << "\n";
     for (const auto& t : s.session_tabs) {
         out << "session_tab=" << WideToUtf8(t) << "\n";
+    }
+    for (const auto& pf : s.pinned_folders) {
+        out << "pinned_folder=" << WideToUtf8(pf) << "\n";
     }
     for (const auto& [fpath, icon_val] : s.theme.folder_icons) {
         out << "folder_icon:" << WideToUtf8(fpath) << "=" << WideToUtf8(icon_val) << "\n";

@@ -850,6 +850,38 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
             case HitKind::SidebarRemoteAdd:
                 AddRemoteConnection();
                 return;
+            case HitKind::SidebarPinAdd: {
+                const std::wstring cur = ws.panes[active_p].current_path;
+                if (!cur.empty() && !ws.panes[active_p].is_search_view) {
+                    const std::wstring cl = core::ToLowerFast(cur);
+                    bool exists = false;
+                    for (const auto& pf : settings_.pinned_folders) {
+                        if (core::ToLowerFast(pf) == cl) { exists = true; break; }
+                    }
+                    if (!exists && settings_.pinned_folders.size() < 12) {
+                        settings_.pinned_folders.push_back(cur);
+                        core::SaveSettings(settings_);
+                        status_toast_ = L"已固定到侧边栏";
+                    } else if (exists) {
+                        status_toast_ = L"该目录已在侧边栏收藏中";
+                    }
+                    Render();
+                }
+                return;
+            }
+            case HitKind::SidebarPinnedItem:
+                if (h.param >= 0 && h.param < static_cast<int>(settings_.pinned_folders.size())) {
+                    NavigatePane(active_tab_, active_p, settings_.pinned_folders[static_cast<size_t>(h.param)]);
+                }
+                return;
+            case HitKind::SidebarPinnedRemove:
+                if (h.param >= 0 && h.param < static_cast<int>(settings_.pinned_folders.size())) {
+                    settings_.pinned_folders.erase(settings_.pinned_folders.begin() + h.param);
+                    core::SaveSettings(settings_);
+                    status_toast_ = L"已从侧边栏取消固定";
+                    Render();
+                }
+                return;
             case HitKind::SidebarRemoteItem:
                 if (h.param >= 0 && h.param < static_cast<int>(remotes_.size())) {
                     BrowseRemoteProfile(h.param, remotes_[static_cast<size_t>(h.param)].remote_root);
