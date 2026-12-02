@@ -49,11 +49,14 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     wc.lpszClassName = L"BlinkV2MainWindowClass";
     RegisterClassExW(&wc);
 
+    // Strip WS_SYSMENU so Win11 DWM never draws duplicate native _ / □ / × caption buttons
+    // over our custom Direct2D caption icons while preserving rounded corners, shadow & snapping.
+    const DWORD win_style = (WS_OVERLAPPEDWINDOW & ~WS_SYSMENU) | WS_CLIPCHILDREN;
     hwnd_ = CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP,
         wc.lpszClassName,
         L"Blink",
-        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        win_style,
         CW_USEDEFAULT, CW_USEDEFAULT,
         1260, 780,
         nullptr, nullptr, instance, this);
@@ -351,7 +354,6 @@ LRESULT BlinkWindow::OnNcHitTest(POINT screen_pt) {
     const float sc = 96.0f / host_.Dpi();
     const float x = pt.x * sc;
     const float y = pt.y * sc;
-    if (max_button_rect_.Contains(x, y)) return HTMAXBUTTON;
 
     if (y < kTitleBarHeight) {
         for (const auto& h : hits_) {
