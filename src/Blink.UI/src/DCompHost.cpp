@@ -173,7 +173,33 @@ void DCompHost::ApplyWindowBackdrop(HWND hwnd, core::BackdropMode mode, bool dar
     const DWORD corner = 2; // DWMWCP_ROUND
     DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
 
-    // Extend DWM glass frame across entire client area so Mica/Acrylic shows through alpha
+    if (mode == core::BackdropMode::Solid) {
+        // Guaranteed true crystal-clear per-pixel transparency on Win10/11:
+        // 1) Disable Mica/Acrylic backdrop (DWMSBT_NONE)
+        // 2) Reset extended frame margins to {0,0,0,0} so DWM doesn't fill an opaque black sheet
+        // 3) Enable DWM per-pixel alpha compositing with an empty HRGN (zero blur, pure glass!)
+        DWORD backdrop = 1; // DWMSBT_NONE
+        DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
+        const MARGINS margins = {0, 0, 0, 0};
+        DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+        HRGN empty_rgn = CreateRectRgn(0, 0, -1, -1);
+        DWM_BLURBEHIND bb{};
+        bb.dwFlags = DWM_BB_ENABLE | DWM_BB_BLURREGION;
+        bb.fEnable = TRUE;
+        bb.hRgnBlur = empty_rgn;
+        DwmEnableBlurBehindWindow(hwnd, &bb);
+        if (empty_rgn) DeleteObject(empty_rgn);
+        return;
+    }
+
+    // Clear legacy DWM_BLURBEHIND before enabling Win11 Mica / Mica Alt / Acrylic
+    DWM_BLURBEHIND bb_off{};
+    bb_off.dwFlags = DWM_BB_ENABLE;
+    bb_off.fEnable = FALSE;
+    DwmEnableBlurBehindWindow(hwnd, &bb_off);
+
+    // Extend DWM glass frame across entire client area so Mica / Mica Alt / Acrylic shows through alpha
     const MARGINS margins = {-1, -1, -1, -1};
     DwmExtendFrameIntoClientArea(hwnd, &margins);
 
@@ -182,7 +208,7 @@ void DCompHost::ApplyWindowBackdrop(HWND hwnd, core::BackdropMode mode, bool dar
     case core::BackdropMode::Mica: backdrop = 2; break;     // DWMSBT_MAINWINDOW
     case core::BackdropMode::MicaAlt: backdrop = 4; break;  // DWMSBT_TABBEDWINDOW
     case core::BackdropMode::Acrylic: backdrop = 3; break;  // DWMSBT_TRANSIENTWINDOW
-    case core::BackdropMode::Solid: backdrop = 1; break;    // DWMSBT_NONE
+    default: backdrop = 2; break;
     }
     DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
 }

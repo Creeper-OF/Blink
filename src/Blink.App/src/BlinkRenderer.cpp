@@ -113,9 +113,26 @@ void BlinkWindow::Render() {
     if (hov_max) dc->FillRectangle(ToD2D(r_max), br_hover.Get());
     if (hov_close) dc->FillRectangle(ToD2D(r_close), br_danger.Get());
 
-    draw_text(L"—", r_min, fmt_center_.Get(), br_text.Get());
-    draw_text(IsZoomed(hwnd_) ? L"❐" : L"☐", r_max, fmt_center_.Get(), br_text.Get());
-    draw_text(L"✕", r_close, fmt_center_.Get(), hov_close ? br_white.Get() : br_text.Get());
+    // Crisp native Win11 1px vector caption icons
+    {
+        const float cy_c = kTitleBarHeight * 0.5f;
+        const float mx = (r_min.left + r_min.right) * 0.5f;
+        dc->DrawLine(D2D1::Point2F(mx - 5.0f, cy_c), D2D1::Point2F(mx + 5.0f, cy_c), br_text.Get(), 1.1f);
+
+        const float xx = (r_max.left + r_max.right) * 0.5f;
+        if (IsZoomed(hwnd_)) {
+            dc->DrawRectangle(D2D1::RectF(xx - 4.5f, cy_c - 2.5f, xx + 2.5f, cy_c + 4.5f), br_text.Get(), 1.1f);
+            dc->DrawLine(D2D1::Point2F(xx - 2.5f, cy_c - 4.5f), D2D1::Point2F(xx + 4.5f, cy_c - 4.5f), br_text.Get(), 1.1f);
+            dc->DrawLine(D2D1::Point2F(xx + 4.5f, cy_c - 4.5f), D2D1::Point2F(xx + 4.5f, cy_c + 2.5f), br_text.Get(), 1.1f);
+        } else {
+            dc->DrawRectangle(D2D1::RectF(xx - 4.5f, cy_c - 4.5f, xx + 4.5f, cy_c + 4.5f), br_text.Get(), 1.1f);
+        }
+
+        const float cx = (r_close.left + r_close.right) * 0.5f;
+        ID2D1Brush* close_br = hov_close ? br_white.Get() : br_text.Get();
+        dc->DrawLine(D2D1::Point2F(cx - 4.5f, cy_c - 4.5f), D2D1::Point2F(cx + 4.5f, cy_c + 4.5f), close_br, 1.2f);
+        dc->DrawLine(D2D1::Point2F(cx + 4.5f, cy_c - 4.5f), D2D1::Point2F(cx - 4.5f, cy_c + 4.5f), close_br, 1.2f);
+    }
 
     // Brand mark
     dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(20.0f, kTitleBarHeight * 0.5f), 6.5f, 6.5f),
@@ -193,10 +210,10 @@ void BlinkWindow::Render() {
     nav_btn(L"↻", HitKind::NavRefresh, true);
     bx += 6.0f;
 
-    // Right-aligned compact action buttons: GlobalSearch | View | Split | Preview | Hidden | Appearance
-    const float right_tools_w = 352.0f;
-    const float filter_w = std::clamp((W - bx - right_tools_w) * 0.28f, 148.0f, 236.0f);
-    const float addr_right = std::max(bx + 110.0f, W - right_tools_w - filter_w - 20.0f);
+    // Right-aligned compact action buttons (exact width = 368px + 12px right margin so nothing EVER clips!)
+    const float right_tools_w = 376.0f;
+    const float filter_w = std::clamp((W - bx - right_tools_w) * 0.30f, 152.0f, 232.0f);
+    const float addr_right = std::max(bx + 100.0f, W - right_tools_w - filter_w - 16.0f);
 
     // Interactive Breadcrumb Address Bar (doubles as inline RenameBox on F2!)
     addr_bar_rect_ = {bx, tb_y + 4.0f, addr_right, tb_y + 34.0f};
@@ -259,7 +276,7 @@ void BlinkWindow::Render() {
         }
     }
 
-    // Right Action Buttons
+    // Right Action Buttons (total 362px, anchored strictly inside W - 10)
     float rx = filter_box_rect_.right + 8.0f;
     auto pill_btn = [&](const wchar_t* label, float w, HitKind k, bool active) {
         const ui::RectF r{rx, tb_y + 4.0f, rx + w, tb_y + 34.0f};
@@ -269,14 +286,14 @@ void BlinkWindow::Render() {
         dc->DrawRoundedRectangle(ToRounded(r, 7.0f),
                                  active ? br_accent.Get() : br_border.Get(), 1.0f);
         draw_text(label, r, fmt_center_.Get(), br_text.Get());
-        rx += w + 6.0f;
+        rx += w + 5.0f;
     };
-    pill_btn(global_search_mode_ ? L"⚡全盘" : L"⚡搜盘", 52.0f, HitKind::GlobalSearchToggle, global_search_mode_);
-    pill_btn(ViewModeShortLabel(active_pane.view_mode), 62.0f, HitKind::ViewModeToggle, false);
-    pill_btn(L"◫ 分屏", 52.0f, HitKind::SplitToggle, ws.split_mode);
-    pill_btn(L"◧ 预览", 52.0f, HitKind::PreviewToggle, show_preview_pane_);
-    pill_btn(L"◉ 隐藏", 52.0f, HitKind::HiddenToggle, settings_.show_hidden);
-    pill_btn(L"✦ 外观", 52.0f, HitKind::ThemeDrawerToggle, show_theme_drawer_);
+    pill_btn(global_search_mode_ ? L"⚡全盘" : L"⚡搜盘", 54.0f, HitKind::GlobalSearchToggle, global_search_mode_);
+    pill_btn(ViewModeShortLabel(active_pane.view_mode), 64.0f, HitKind::ViewModeToggle, false);
+    pill_btn(L"◫ 分屏", 54.0f, HitKind::SplitToggle, ws.split_mode);
+    pill_btn(L"◧ 预览", 54.0f, HitKind::PreviewToggle, show_preview_pane_);
+    pill_btn(L"◉ 隐藏", 54.0f, HitKind::HiddenToggle, settings_.show_hidden);
+    pill_btn(L"✦ 外观", 56.0f, HitKind::ThemeDrawerToggle, show_theme_drawer_);
 
     // 4. Left Frosted Navigation Sidebar
     const float body_top = kTitleBarHeight + kToolbarHeight + 2.0f;
@@ -429,6 +446,8 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
 
     dc->FillRoundedRectangle(ToRounded(dr, 12.0f), br_bg.Get());
     dc->DrawRoundedRectangle(ToRounded(dr, 12.0f), br_border.Get(), 1.2f);
+    // Swallow clicks/hovers inside drawer so underlying file list items never bleed through
+    hits_.push_back({dr, HitKind::None, 0, 0});
 
     auto push_hit = [&](const ui::RectF& r, HitKind k, int p = 0) -> bool {
         const int idx = static_cast<int>(hits_.size());
@@ -539,15 +558,15 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
     // Custom Background Wallpaper
     label(L"自定义背景壁纸", x, y, dw - 32.0f, fmt_small_.Get(), br_muted.Get());
     y += 22.0f;
-    const ui::RectF pick_r{x, y, x + 104.0f, y + 26.0f};
-    const ui::RectF clr_r{x + 110.0f, y, x + 174.0f, y + 26.0f};
-    const ui::RectF dec_r{x + 186.0f, y, x + 224.0f, y + 26.0f};
-    const ui::RectF inc_r{x + 230.0f, y, x + 268.0f, y + 26.0f};
+    const ui::RectF pick_r{x, y, x + 108.0f, y + 26.0f};
+    const ui::RectF clr_r{x + 114.0f, y, x + 172.0f, y + 26.0f};
+    const ui::RectF dec_r{x + 182.0f, y, x + 222.0f, y + 26.0f};
+    const ui::RectF inc_r{x + 228.0f, y, x + 268.0f, y + 26.0f};
     dc->FillRoundedRectangle(ToRounded(pick_r, 6.0f), push_hit(pick_r, HitKind::DrawerWallpaperPick) ? br_hover.Get() : br_card.Get());
     dc->FillRoundedRectangle(ToRounded(clr_r, 6.0f), push_hit(clr_r, HitKind::DrawerWallpaperClear) ? br_hover.Get() : br_card.Get());
     dc->FillRoundedRectangle(ToRounded(dec_r, 6.0f), push_hit(dec_r, HitKind::DrawerWallpaperAlpha, -1) ? br_hover.Get() : br_card.Get());
     dc->FillRoundedRectangle(ToRounded(inc_r, 6.0f), push_hit(inc_r, HitKind::DrawerWallpaperAlpha, 1) ? br_hover.Get() : br_card.Get());
-    dc->DrawTextW(L"选择图片...", 6, fmt_center_.Get(), ToD2D(pick_r), br_text.Get());
+    dc->DrawTextW(L"选择图片", 4, fmt_center_.Get(), ToD2D(pick_r), br_text.Get());
     dc->DrawTextW(L"清除", 2, fmt_center_.Get(), ToD2D(clr_r), br_text.Get());
     dc->DrawTextW(L"淡", 1, fmt_center_.Get(), ToD2D(dec_r), br_text.Get());
     dc->DrawTextW(L"浓", 1, fmt_center_.Get(), ToD2D(inc_r), br_text.Get());

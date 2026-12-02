@@ -117,7 +117,9 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
 
         const ui::RectF bar{r.left + 12.0f, r.top + 35.0f, r.right - 12.0f, r.top + 43.0f};
         dc->FillRoundedRectangle(ToRounded(bar, 4.0f), br_active.Get());
-        if (d.total_bytes > 0) {
+        constexpr uint64_t kMaxSaneDriveBytes = 100ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+        const bool sane_cap = (d.total_bytes > 0 && d.total_bytes < kMaxSaneDriveBytes);
+        if (sane_cap) {
             const float ratio = std::clamp(
                 static_cast<float>(d.total_bytes - d.free_bytes) / static_cast<float>(d.total_bytes),
                 0.02f, 1.0f);
@@ -125,9 +127,9 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
                 ToRounded({bar.left, bar.top, bar.left + bar.Width() * ratio, bar.bottom}, 4.0f),
                 br_accent.Get());
         }
-        const std::wstring cap = d.total_bytes > 0
+        const std::wstring cap = sane_cap
             ? (L"可用 " + FormatGb(d.free_bytes) + L" / 共 " + FormatGb(d.total_bytes))
-            : d.type_text;
+            : (d.type_text + L"（虚拟卷）");
         draw_text(cap, {r.left + 12.0f, r.top + 47.0f, r.right - 12.0f, r.bottom - 6.0f},
                   fmt_small_.Get(), br_muted.Get());
     }

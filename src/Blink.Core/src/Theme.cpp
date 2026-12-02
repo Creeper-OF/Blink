@@ -41,53 +41,45 @@ ThemePalette ResolvePalette(const ThemeConfig& cfg) {
     const float op = std::clamp(cfg.surface_opacity, 0.10f, 1.0f);
     const float glass = std::clamp(cfg.glass_intensity, 0.0f, 1.0f);
     const bool is_solid = (cfg.backdrop == BackdropMode::Solid);
-    // In Solid mode (DWMSBT_NONE), lowering surface_opacity yields pure crystal-clear glass transparency.
-    // In Mica/Acrylic modes, glass_intensity controls frosted haze and surface_opacity controls overall opacity.
-    const float frost_boost = 0.06f + 0.34f * glass;
+    // In Solid mode, lowering surface_opacity makes the entire window genuine transparent glass.
+    // In Mica/Acrylic modes, glass_intensity controls frosted haze (0=ultra-clear blur, 1=creamy frost)
+    // and surface_opacity controls card/sidebar opacity.
     const float glass_tint_alpha = is_solid
-        ? op
-        : std::clamp((frost_boost * 0.65f + 0.35f * op) * op, 0.02f, 0.96f);
+        ? std::clamp(op * 0.92f, 0.06f, 0.98f)
+        : std::clamp(glass * 0.52f * op, 0.0f, 0.85f);
 
     ThemePalette p{};
     p.is_dark = dark;
     p.accent = cfg.accent;
-    p.accent_subtle = {cfg.accent.r, cfg.accent.g, cfg.accent.b, dark ? 0.26f : 0.18f};
+    p.accent_subtle = {cfg.accent.r, cfg.accent.g, cfg.accent.b, dark ? 0.28f : 0.18f};
     p.danger = {0.91f, 0.27f, 0.27f, 1.0f};
 
     if (dark) {
-        const float luma = is_solid ? 0.09f : (0.08f + 0.06f * glass);
+        const float luma = is_solid ? 0.08f : (0.08f + 0.10f * glass);
         p.window_tint = {luma, luma + 0.01f, luma + 0.03f, glass_tint_alpha};
-        p.sidebar_bg = {0.12f, 0.13f, 0.16f,
-                        is_solid ? std::clamp(op * 0.55f, 0.08f, 0.96f)
-                                 : std::clamp((0.28f + 0.28f * glass) * op, 0.08f, 0.96f)};
-        p.card_bg = {0.15f, 0.16f, 0.20f,
-                     is_solid ? std::clamp(op * 0.65f, 0.10f, 0.98f)
-                              : std::clamp((0.46f + 0.30f * glass) * op, 0.12f, 0.98f)};
-        p.card_hover = {0.24f, 0.26f, 0.32f,
-                        is_solid ? std::clamp(op * 0.80f + 0.12f, 0.22f, 0.96f)
-                                 : std::clamp(0.76f * op + 0.12f, 0.25f, 0.96f)};
-        p.card_active = {0.20f, 0.22f, 0.28f,
-                         is_solid ? std::clamp(op * 0.82f + 0.10f, 0.22f, 0.98f)
-                                  : std::clamp(0.84f * op + 0.10f, 0.30f, 0.98f)};
-        p.border = {1.0f, 1.0f, 1.0f, is_solid ? (0.14f + 0.06f * op) : (0.08f + 0.07f * glass)};
-        p.text_primary = {0.96f, 0.97f, 0.99f, 1.0f};
-        p.text_secondary = {0.72f, 0.76f, 0.82f, 1.0f};
+        p.sidebar_bg = {0.11f, 0.12f, 0.15f,
+                        is_solid ? std::clamp(op * 0.48f, 0.05f, 0.96f)
+                                 : std::clamp((0.12f + 0.42f * glass) * op, 0.04f, 0.95f)};
+        p.card_bg = {0.14f, 0.15f, 0.19f,
+                     is_solid ? std::clamp(op * 0.56f, 0.06f, 0.98f)
+                              : std::clamp((0.18f + 0.46f * glass) * op, 0.06f, 0.96f)};
+        p.card_hover = {0.24f, 0.27f, 0.34f, std::clamp(op * 0.68f + 0.14f, 0.18f, 0.92f)};
+        p.card_active = {0.20f, 0.23f, 0.29f, std::clamp(op * 0.72f + 0.12f, 0.18f, 0.95f)};
+        p.border = {1.0f, 1.0f, 1.0f, is_solid ? (0.16f + 0.06f * op) : (0.10f + 0.08f * glass)};
+        p.text_primary = {0.97f, 0.98f, 1.00f, 1.0f};
+        p.text_secondary = {0.74f, 0.78f, 0.84f, 1.0f};
     } else {
-        const float luma = is_solid ? 0.97f : (0.95f + 0.04f * glass);
+        const float luma = is_solid ? 0.97f : (0.94f + 0.05f * glass);
         p.window_tint = {luma, luma + 0.01f, 1.0f, glass_tint_alpha};
         p.sidebar_bg = {0.96f, 0.97f, 1.0f,
-                        is_solid ? std::clamp(op * 0.58f, 0.10f, 0.96f)
-                                 : std::clamp((0.34f + 0.30f * glass) * op, 0.10f, 0.96f)};
+                        is_solid ? std::clamp(op * 0.52f, 0.06f, 0.96f)
+                                 : std::clamp((0.16f + 0.44f * glass) * op, 0.05f, 0.95f)};
         p.card_bg = {1.0f, 1.0f, 1.0f,
-                     is_solid ? std::clamp(op * 0.68f, 0.12f, 0.98f)
-                              : std::clamp((0.52f + 0.32f * glass) * op, 0.15f, 0.98f)};
-        p.card_hover = {0.92f, 0.94f, 0.98f,
-                        is_solid ? std::clamp(op * 0.82f + 0.10f, 0.24f, 0.96f)
-                                 : std::clamp(0.82f * op + 0.10f, 0.30f, 0.96f)};
-        p.card_active = {1.0f, 1.0f, 1.0f,
-                         is_solid ? std::clamp(op * 0.86f + 0.08f, 0.26f, 0.98f)
-                                  : std::clamp(0.88f * op + 0.08f, 0.35f, 0.98f)};
-        p.border = {0.0f, 0.0f, 0.0f, is_solid ? (0.12f + 0.05f * op) : (0.07f + 0.06f * glass)};
+                     is_solid ? std::clamp(op * 0.62f, 0.08f, 0.98f)
+                              : std::clamp((0.22f + 0.48f * glass) * op, 0.08f, 0.96f)};
+        p.card_hover = {0.92f, 0.94f, 0.98f, std::clamp(op * 0.72f + 0.12f, 0.20f, 0.92f)};
+        p.card_active = {1.0f, 1.0f, 1.0f, std::clamp(op * 0.78f + 0.10f, 0.22f, 0.95f)};
+        p.border = {0.0f, 0.0f, 0.0f, is_solid ? (0.14f + 0.05f * op) : (0.09f + 0.06f * glass)};
         p.text_primary = {0.09f, 0.11f, 0.14f, 1.0f};
         p.text_secondary = {0.36f, 0.40f, 0.46f, 1.0f};
     }
