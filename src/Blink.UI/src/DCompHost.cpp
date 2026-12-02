@@ -13,42 +13,6 @@
 #define DWMWA_SYSTEMBACKDROP_TYPE 38
 #endif
 
-namespace {
-
-enum ACCENT_STATE : int {
-    ACCENT_DISABLED = 0,
-    ACCENT_ENABLE_GRADIENT = 1,
-    ACCENT_ENABLE_TRANSPARENTGRADIENT = 2,
-    ACCENT_ENABLE_BLURBEHIND = 3,
-    ACCENT_ENABLE_ACRYLICBLURBEHIND = 4,
-    ACCENT_ENABLE_HOSTBACKDROP = 5
-};
-
-struct ACCENT_POLICY {
-    ACCENT_STATE AccentState;
-    DWORD AccentFlags;
-    DWORD GradientColor;
-    DWORD AnimationId;
-};
-
-struct WINDOWCOMPOSITIONATTRIBDATA {
-    int Attrib;
-    PVOID pvData;
-    SIZE_T cbData;
-};
-
-void ApplyAccentPolicy(HWND hwnd, ACCENT_STATE state, DWORD flags, DWORD abgr) {
-    using Fn = BOOL(WINAPI*)(HWND, WINDOWCOMPOSITIONATTRIBDATA*);
-    static Fn fn = reinterpret_cast<Fn>(
-        GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute"));
-    if (!fn) return;
-    ACCENT_POLICY pol{state, flags, abgr, 0};
-    WINDOWCOMPOSITIONATTRIBDATA data{19 /*WCA_ACCENT_POLICY*/, &pol, sizeof(pol)};
-    fn(hwnd, &data);
-}
-
-} // namespace
-
 namespace blink::ui {
 
 bool DCompHost::Initialize(HWND hwnd, uint32_t width_px, uint32_t height_px, float dpi) {
@@ -203,16 +167,15 @@ bool DCompHost::Resize(uint32_t width_px, uint32_t height_px, float dpi) {
 }
 
 void DCompHost::ApplyWindowBackdrop(HWND hwnd, core::BackdropMode mode, bool dark_mode,
-                                    float glass_intensity, float surface_opacity, bool force_opaque) {
+                                    float /*glass_intensity*/, float /*surface_opacity*/, bool force_opaque) {
     const BOOL dark = dark_mode ? TRUE : FALSE;
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
 
     const DWORD corner = 2; // DWMWCP_ROUND
     DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
 
-    // Case 1: Foreground window is maximized/fullscreen -> clean opaque mode to save GPU
+    // Case 1: Maximized/fullscreen app took focus -> clean opaque solid
     if (force_opaque) {
-        ApplyAccentPolicy(hwnd, ACCENT_DISABLED, 0, 0);
         DWM_BLURBEHIND bb_off{DWM_BB_ENABLE, FALSE, nullptr, FALSE};
         DwmEnableBlurBehindWindow(hwnd, &bb_off);
         DWORD backdrop = 1; // DWMSBT_NONE
@@ -222,9 +185,8 @@ void DCompHost::ApplyWindowBackdrop(HWND hwnd, core::BackdropMode mode, bool dar
         return;
     }
 
-    // Case 2: Solid -> PURE transparent glass with ZERO blur (controlled by opacity 10%-100%)
+    // Case 2: Solid -> PURE transparent glass (no blur, zero flicker, opacity 10%-100%)
     if (mode == core::BackdropMode::Solid) {
-        ApplyAccentPolicy(hwnd, ACCENT_DISABLED, 0, 0);
         DWORD backdrop = 1; // DWMSBT_NONE
         DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
         const MARGINS margins = {0, 0, 0, 0};
@@ -237,34 +199,19 @@ void DCompHost::ApplyWindowBackdrop(HWND hwnd, core::BackdropMode mode, bool dar
         return;
     }
 
-    // Case 3: Acrylic 毛玻璃 (10%-100%) -> smooth light blur (10%-35%) to rich Acrylic (36%-100%)
-    if (mode == core::BackdropMode::Acrylic) {
-        DWORD backdrop = 1;
-        DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
-        DWM_BLURBEHIND bb_off{DWM_BB_ENABLE, FALSE, nullptr, FALSE};
-        DwmEnableBlurBehindWindow(hwnd, &bb_off);
-        const MARGINS margins = {0, 0, 0, 0};
-        DwmExtendFrameIntoClientArea(hwnd, &margins);
-
-        const float g = std::clamp(glass_intensity, 0.10f, 1.0f);
-        const uint8_t alpha = static_cast<uint8_t>(std::clamp(g * surface_opacity * 175.0f, 12.0f, 210.0f));
-        const uint8_t rgb = dark_mode ? 0x18 : 0xF2;
-        const DWORD abgr = (static_cast<DWORD>(alpha) << 24) |
-                           (static_cast<DWORD>(rgb) << 16) |
-                           (static_cast<DWORD>(rgb) << 8) | rgb;
-        const ACCENT_STATE st = (g < 0.36f) ? ACCENT_ENABLE_BLURBEHIND : ACCENT_ENABLE_ACRYLICBLURBEHIND;
-        ApplyAccentPolicy(hwnd, st, 2, abgr);
-        return;
-    }
-
-    // Case 4: Mica / Mica Alt
-    ApplyAccentPolicy(hwnd, ACCENT_DISABLED, 0, 0);
+    // Case 3: Official Win11 DWM Mica / Mica Alt / Acrylic (ZERO drag flicker, ZERO black frames!)
     DWM_BLURBEHIND bb_off{DWM_BB_ENABLE, FALSE, nullptr, FALSE};
     DwmEnableBlurBehindWindow(hwnd, &bb_off);
     const MARGINS margins = {-1, -1, -1, -1};
     DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-    DWORD backdrop = (mode == core::BackdropMode::Mica) ? 2u : 4u;
+    DWORD backdrop = 4; // DWMSBT_TABBEDWINDOW (Mica Alt)
+    switch (mode) {
+    case core::BackdropMode::Mica: backdrop = 2; break;     // DWMSBT_MAINWINDOW
+    case core::BackdropMode::MicaAlt: backdrop = 4; break;  // DWMSBT_TABBEDWINDOW
+    case core::BackdropMode::Acrylic: backdrop = 3; break;  // DWMSBT_TRANSIENTWINDOW
+    default: backdrop = 2; break;
+    }
     DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
 }
 

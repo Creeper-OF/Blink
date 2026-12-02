@@ -45,9 +45,7 @@ ThemePalette ResolvePalette(const ThemeConfig& cfg) {
     // Acrylic/Mica: glass_intensity is clamped to 10%-100% so blur stays smooth with no 0% cliff.
     const float glass_tint_alpha = is_solid
         ? std::clamp(op * 0.92f, 0.06f, 0.98f)
-        : (cfg.backdrop == BackdropMode::Acrylic
-               ? std::clamp(glass * 0.18f * op, 0.02f, 0.45f)
-               : std::clamp(glass * 0.48f * op, 0.02f, 0.80f));
+        : std::clamp(glass * 0.56f * op, 0.03f, 0.85f);
 
     ThemePalette p{};
     p.is_dark = dark;

@@ -1032,7 +1032,11 @@ void BlinkWindow::ApplySliderDrag(int slider_id, float x_dip, bool persist) {
     } else if (slider_id == 2) {
         settings_.theme.surface_opacity = 0.10f + 0.90f * t;
     }
-    RefreshTheme(persist);
+    // Only recompute Direct2D palette while dragging sliders (no redundant DWM attribute churn!)
+    palette_ = core::ResolvePalette(settings_.theme);
+    if (persist) {
+        core::SaveSettings(settings_);
+    }
     Render();
 }
 
@@ -1075,13 +1079,6 @@ void BlinkWindow::RefreshTheme(bool persist) {
     if (inactive_opaque_) {
         effective.backdrop = core::BackdropMode::Solid;
         effective.surface_opacity = 1.0f;
-    } else if (!window_is_active_ &&
-               (effective_backdrop == core::BackdropMode::Mica ||
-                effective_backdrop == core::BackdropMode::MicaAlt) &&
-               settings_.theme.glass_intensity > 0.02f) {
-        // Native Win11 Mica forces itself opaque when unfocused; keep Acrylic translucency
-        // when unfocused unless the new foreground window is maximized/fullscreen!
-        effective_backdrop = core::BackdropMode::Acrylic;
     }
     palette_ = core::ResolvePalette(effective);
     host_.ApplyWindowBackdrop(hwnd_, effective_backdrop, palette_.is_dark,
