@@ -34,6 +34,8 @@ endif()
 add_library(Blink.Core STATIC
     src/Blink.Core/src/ThreadPool.cpp
     src/Blink.Core/src/Theme.cpp
+    src/Blink.Core/src/FileBrowser.cpp
+    src/Blink.Core/src/Settings.cpp
 )
 target_include_directories(Blink.Core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.Core/include
@@ -45,6 +47,7 @@ target_include_directories(Blink.Core PUBLIC
 add_library(Blink.UI STATIC
     src/Blink.UI/src/DCompHost.cpp
     src/Blink.UI/src/Animation.cpp
+    src/Blink.UI/src/IconPainter.cpp
 )
 target_include_directories(Blink.UI PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.UI/include
@@ -71,15 +74,18 @@ target_link_libraries(Blink.UI PUBLIC
 # ---------------------------------------------------------------------------
 add_executable(Blink WIN32
     src/Blink.App/src/main.cpp
+    src/Blink.App/src/FilePane.cpp
     src/Blink.App/src/BlinkWindow.cpp
+    src/Blink.App/src/BlinkNavigation.cpp
     src/Blink.App/src/BlinkRenderer.cpp
+    src/Blink.App/src/BlinkPaneRenderer.cpp
     src/Blink.App/src/Blink.manifest
     src/Blink.App/src/Blink.rc
 )
 target_include_directories(Blink PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.App/src
 )
-target_link_libraries(Blink PRIVATE Blink.UI Blink.Core psapi)
+target_link_libraries(Blink PRIVATE Blink.UI Blink.Core psapi comdlg32)
 set_target_properties(Blink PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )

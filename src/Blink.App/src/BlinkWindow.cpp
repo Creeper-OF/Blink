@@ -1,8 +1,6 @@
 #include "BlinkWindow.h"
 
 #include <algorithm>
-#include <fstream>
-#include <psapi.h>
 #include <windowsx.h>
 
 namespace blink::app {
@@ -17,43 +15,27 @@ constexpr core::ColorRgba kAccentSwatches[] = {
     {0.93f, 0.36f, 0.54f, 1.0f}, // Rose Coral
 };
 
-double CurrentWorkingSetMb() {
-    PROCESS_MEMORY_COUNTERS_EX pmc{};
-    if (GetProcessMemoryInfo(GetCurrentProcess(),
-                             reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
-                             sizeof(pmc))) {
-        return static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
-    }
-    return 0.0;
-}
-
-std::wstring DriveTypeName(UINT t) {
-    switch (t) {
-        case DRIVE_FIXED: return L"本地磁盘";
-        case DRIVE_REMOVABLE: return L"可移动设备";
-        case DRIVE_REMOTE: return L"网络映射盘";
-        case DRIVE_CDROM: return L"光驱 / ISO";
-        case DRIVE_RAMDISK: return L"内存盘";
-        default: return L"存储卷";
-    }
-}
+const wchar_t* kFolderColorKeys[] = {
+    L"gold", L"blue", L"violet", L"mint", L"rose", L"slate"
+};
 
 } // namespace
 
 BlinkWindow::BlinkWindow(StartupOptions opts)
     : opts_(std::move(opts)) {
-    theme_cfg_.accent = core::QuerySystemAccentColor();
-    palette_ = core::ResolvePalette(theme_cfg_);
+    settings_ = core::LoadSettings();
+    palette_ = core::ResolvePalette(settings_.theme);
 
-    tabs_.push_back({L"主页 · 快速访问", L"Blink://Home"});
-    tabs_.push_back({L"工作区 · Blink v2", L"D:\\Work\\project\\Blink_文件管理器"});
-    tabs_.push_back({L"下载", L"C:\\Users\\Downloads"});
+    TabWorkspace initial;
+    initial.split_mode = settings_.split_pane;
+    initial.panes[0].view_mode = settings_.default_view;
+    initial.panes[1].view_mode = settings_.default_view;
+    tabs_.push_back(std::move(initial));
 }
 
 BlinkWindow::~BlinkWindow() {
-    if (hwnd_ && animating_) {
-        KillTimer(hwnd_, kAnimTimerId);
-    }
+    if (hwnd_ && animating_) KillTimer(hwnd_, kAnimTimerId);
+    if (edit_font_) DeleteObject(edit_font_);
 }
 
 bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
@@ -66,18 +48,27 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     wc.lpszClassName = L"BlinkV2MainWindowClass";
     RegisterClassExW(&wc);
 
-    const DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-    const DWORD ex_style = WS_EX_NOREDIRECTIONBITMAP;
-
     hwnd_ = CreateWindowExW(
-        ex_style,
+        WS_EX_NOREDIRECTIONBITMAP,
         wc.lpszClassName,
-        L"Blink v2",
-        style,
+        L"Blink",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT,
-        1180, 740,
+        1260, 780,
         nullptr, nullptr, instance, this);
     if (!hwnd_) return false;
+
+    // Hidden child Edit control for native IME address bar & instant filter input
+    edit_hwnd_ = CreateWindowExW(
+        0, L"EDIT", L"",
+        WS_CHILD | ES_AUTOHSCROLL | ES_LEFT,
+        0, 0, 100, 24,
+        hwnd_, reinterpret_cast<HMENU>(101), instance, nullptr);
+    if (edit_hwnd_) {
+        SetWindowLongPtrW(edit_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        orig_edit_proc_ = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(edit_hwnd_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&BlinkWindow::StaticEditProc)));
+    }
 
     const float dpi = static_cast<float>(GetDpiForWindow(hwnd_));
     RECT rc{};
@@ -87,16 +78,22 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
 
     if (!host_.Initialize(hwnd_, w, h, dpi)) return false;
     InitTextFormats();
-    RefreshTheme();
+    ReloadWallpaperBitmap();
+    RefreshTheme(false);
 
-    // Ensure non-client frame recalculates once before showing.
     SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
                  SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
     ShowWindow(hwnd_, cmd_show);
     UpdateWindow(hwnd_);
 
     QueryDrivesAsync();
-    Render();
+    if (!opts_.bench_dir.empty()) {
+        NavigatePane(0, 0, opts_.bench_dir, true);
+    } else if (!opts_.initial_path.empty()) {
+        NavigatePane(0, 0, opts_.initial_path, true);
+    } else {
+        Render();
+    }
     return true;
 }
 
@@ -122,6 +119,26 @@ LRESULT CALLBACK BlinkWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
     return self ? self->WndProc(msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+LRESULT CALLBACK BlinkWindow::StaticEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* self = reinterpret_cast<BlinkWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (self && msg == WM_KEYDOWN) {
+        if (wp == VK_RETURN) {
+            self->CommitEditOverlay(true);
+            return 0;
+        }
+        if (wp == VK_ESCAPE) {
+            self->CommitEditOverlay(false);
+            return 0;
+        }
+    }
+    if (self && msg == WM_KILLFOCUS) {
+        self->CommitEditOverlay(self->edit_mode_ == EditOverlayMode::FilterBox);
+    }
+    return (self && self->orig_edit_proc_)
+        ? CallWindowProcW(self->orig_edit_proc_, hwnd, msg, wp, lp)
+        : DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_NCCALCSIZE:
@@ -130,18 +147,15 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             return OnNcHitTest({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-            mmi->ptMinTrackSize = {760, 480};
+            mmi->ptMinTrackSize = {820, 520};
             return 0;
         }
         case WM_SIZE:
-            if (wp != SIZE_MINIMIZED) {
-                OnSize(LOWORD(lp), HIWORD(lp));
-            }
+            if (wp != SIZE_MINIMIZED) OnSize(LOWORD(lp), HIWORD(lp));
             return 0;
         case WM_DPICHANGED: {
-            const auto* suggested = reinterpret_cast<RECT*>(lp);
-            SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top,
-                         suggested->right - suggested->left, suggested->bottom - suggested->top,
+            const auto* s = reinterpret_cast<RECT*>(lp);
+            SetWindowPos(hwnd_, nullptr, s->left, s->top, s->right - s->left, s->bottom - s->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
             RECT rc{};
             GetClientRect(hwnd_, &rc);
@@ -152,29 +166,83 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SETTINGCHANGE:
-            RefreshTheme();
+            RefreshTheme(false);
             Render();
             return 0;
+        case WM_COMMAND:
+            if (HIWORD(wp) == EN_CHANGE && reinterpret_cast<HWND>(lp) == edit_hwnd_ &&
+                edit_mode_ == EditOverlayMode::FilterBox) {
+                wchar_t buf[512]{};
+                GetWindowTextW(edit_hwnd_, buf, static_cast<int>(std::size(buf)));
+                tabs_[static_cast<size_t>(active_tab_)].Active().SetFilter(buf);
+                Render();
+            }
+            return 0;
+        case WM_CTLCOLOREDIT: {
+            HDC hdc = reinterpret_cast<HDC>(wp);
+            const COLORREF bg = palette_.is_dark ? RGB(34, 37, 44) : RGB(248, 250, 253);
+            const COLORREF fg = palette_.is_dark ? RGB(244, 246, 250) : RGB(22, 24, 28);
+            SetTextColor(hdc, fg);
+            SetBkColor(hdc, bg);
+            static HBRUSH dark_br = CreateSolidBrush(RGB(34, 37, 44));
+            static HBRUSH light_br = CreateSolidBrush(RGB(248, 250, 253));
+            return reinterpret_cast<LRESULT>(palette_.is_dark ? dark_br : light_br);
+        }
         case WM_MOUSEMOVE: {
-            const float scale = 96.0f / host_.Dpi();
-            OnMouseMove(static_cast<float>(GET_X_LPARAM(lp)) * scale,
-                        static_cast<float>(GET_Y_LPARAM(lp)) * scale);
+            const float sc = 96.0f / host_.Dpi();
+            OnMouseMove(GET_X_LPARAM(lp) * sc, GET_Y_LPARAM(lp) * sc);
             return 0;
         }
         case WM_MOUSELEAVE:
             OnMouseLeave();
             return 0;
-        case WM_LBUTTONUP: {
-            const float scale = 96.0f / host_.Dpi();
-            OnLButtonUp(static_cast<float>(GET_X_LPARAM(lp)) * scale,
-                        static_cast<float>(GET_Y_LPARAM(lp)) * scale);
+        case WM_LBUTTONDOWN: {
+            const float sc = 96.0f / host_.Dpi();
+            OnLButtonDown(GET_X_LPARAM(lp) * sc, GET_Y_LPARAM(lp) * sc);
             return 0;
         }
+        case WM_LBUTTONUP: {
+            const float sc = 96.0f / host_.Dpi();
+            OnLButtonUp(GET_X_LPARAM(lp) * sc, GET_Y_LPARAM(lp) * sc);
+            return 0;
+        }
+        case WM_LBUTTONDBLCLK: {
+            const float sc = 96.0f / host_.Dpi();
+            OnLButtonDblClk(GET_X_LPARAM(lp) * sc, GET_Y_LPARAM(lp) * sc);
+            return 0;
+        }
+        case WM_MBUTTONUP: {
+            const float sc = 96.0f / host_.Dpi();
+            OnMButtonUp(GET_X_LPARAM(lp) * sc, GET_Y_LPARAM(lp) * sc);
+            return 0;
+        }
+        case WM_XBUTTONUP:
+            if (HIWORD(wp) == XBUTTON1) GoBack();
+            else if (HIWORD(wp) == XBUTTON2) GoForward();
+            return TRUE;
+        case WM_MOUSEWHEEL: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd_, &pt);
+            const float sc = 96.0f / host_.Dpi();
+            OnMouseWheel(GET_WHEEL_DELTA_WPARAM(wp), pt.x * sc, pt.y * sc);
+            return 0;
+        }
+        case WM_KEYDOWN:
+            OnKeyDown(wp);
+            return 0;
+        case WM_SYSKEYDOWN:
+            if (wp == VK_LEFT) { GoBack(); return 0; }
+            if (wp == VK_RIGHT) { GoForward(); return 0; }
+            if (wp == VK_UP) { GoUp(); return 0; }
+            return DefWindowProcW(hwnd_, msg, wp, lp);
         case WM_TIMER:
             OnTimer(wp);
             return 0;
         case kMsgDrivesReady:
             Render();
+            return 0;
+        case kMsgListingReady:
+            DrainListingResults();
             return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
@@ -209,31 +277,27 @@ LRESULT BlinkWindow::OnNcHitTest(POINT screen_pt) {
     RECT wr{};
     GetWindowRect(hwnd_, &wr);
     const int border = static_cast<int>(6.0f * host_.Dpi() / 96.0f);
-
     if (!IsZoomed(hwnd_)) {
-        const bool left = screen_pt.x < wr.left + border;
-        const bool right = screen_pt.x >= wr.right - border;
-        const bool top = screen_pt.y < wr.top + border;
-        const bool bottom = screen_pt.y >= wr.bottom - border;
-        if (top && left) return HTTOPLEFT;
-        if (top && right) return HTTOPRIGHT;
-        if (bottom && left) return HTBOTTOMLEFT;
-        if (bottom && right) return HTBOTTOMRIGHT;
-        if (left) return HTLEFT;
-        if (right) return HTRIGHT;
-        if (top) return HTTOP;
-        if (bottom) return HTBOTTOM;
+        const bool l = screen_pt.x < wr.left + border;
+        const bool r = screen_pt.x >= wr.right - border;
+        const bool t = screen_pt.y < wr.top + border;
+        const bool b = screen_pt.y >= wr.bottom - border;
+        if (t && l) return HTTOPLEFT;
+        if (t && r) return HTTOPRIGHT;
+        if (b && l) return HTBOTTOMLEFT;
+        if (b && r) return HTBOTTOMRIGHT;
+        if (l) return HTLEFT;
+        if (r) return HTRIGHT;
+        if (t) return HTTOP;
+        if (b) return HTBOTTOM;
     }
 
-    POINT client_pt = screen_pt;
-    ScreenToClient(hwnd_, &client_pt);
-    const float scale = 96.0f / host_.Dpi();
-    const float x = static_cast<float>(client_pt.x) * scale;
-    const float y = static_cast<float>(client_pt.y) * scale;
-
-    if (max_button_rect_.Contains(x, y)) {
-        return HTMAXBUTTON; // Enables native Win11 Snap Layouts flyout!
-    }
+    POINT pt = screen_pt;
+    ScreenToClient(hwnd_, &pt);
+    const float sc = 96.0f / host_.Dpi();
+    const float x = pt.x * sc;
+    const float y = pt.y * sc;
+    if (max_button_rect_.Contains(x, y)) return HTMAXBUTTON;
 
     if (y < kTitleBarHeight) {
         for (const auto& h : hits_) {
@@ -244,21 +308,45 @@ LRESULT BlinkWindow::OnNcHitTest(POINT screen_pt) {
     return HTCLIENT;
 }
 
-void BlinkWindow::OnSize(uint32_t width_px, uint32_t height_px) {
-    if (width_px == 0 || height_px == 0) return;
-    host_.Resize(width_px, height_px, static_cast<float>(GetDpiForWindow(hwnd_)));
+void BlinkWindow::OnSize(uint32_t w, uint32_t h) {
+    if (w == 0 || h == 0) return;
+    CommitEditOverlay(false);
+    host_.Resize(w, h, static_cast<float>(GetDpiForWindow(hwnd_)));
     Render();
 }
 
-void BlinkWindow::OnMouseMove(float x_dip, float y_dip) {
+void BlinkWindow::OnMouseMove(float x, float y) {
     if (!tracking_mouse_) {
         TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd_, 0};
         TrackMouseEvent(&tme);
         tracking_mouse_ = true;
     }
+
+    // Tab drag-reorder handling
+    if (dragging_tab_ >= 0 && (GetKeyState(VK_LBUTTON) & 0x8000)) {
+        drag_cur_x_ = x;
+        if (std::abs(drag_cur_x_ - drag_start_x_) > 18.0f) {
+            tab_drag_moved_ = true;
+            for (const auto& h : hits_) {
+                if (h.kind == HitKind::TabSelect && h.param != dragging_tab_ &&
+                    x >= h.rect.left && x <= h.rect.right) {
+                    std::swap(tabs_[static_cast<size_t>(dragging_tab_)],
+                              tabs_[static_cast<size_t>(h.param)]);
+                    dragging_tab_ = h.param;
+                    active_tab_ = h.param;
+                    drag_start_x_ = x;
+                    KickAnimation();
+                    break;
+                }
+            }
+            Render();
+            return;
+        }
+    }
+
     int found = -1;
     for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
-        if (hits_[static_cast<size_t>(i)].rect.Contains(x_dip, y_dip)) {
+        if (hits_[static_cast<size_t>(i)].rect.Contains(x, y)) {
             found = i;
             break;
         }
@@ -271,27 +359,66 @@ void BlinkWindow::OnMouseMove(float x_dip, float y_dip) {
 
 void BlinkWindow::OnMouseLeave() {
     tracking_mouse_ = false;
+    dragging_tab_ = -1;
     if (hovered_hit_ != -1) {
         hovered_hit_ = -1;
         Render();
     }
 }
 
-void BlinkWindow::OnLButtonUp(float x_dip, float y_dip) {
+void BlinkWindow::OnLButtonDown(float x, float y) {
+    if (edit_mode_ != EditOverlayMode::None) {
+        CommitEditOverlay(edit_mode_ == EditOverlayMode::FilterBox);
+    }
+    SetFocus(hwnd_);
+
     for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
         const auto& h = hits_[static_cast<size_t>(i)];
-        if (!h.rect.Contains(x_dip, y_dip)) continue;
+        if (!h.rect.Contains(x, y)) continue;
+        if (h.kind == HitKind::TabSelect) {
+            dragging_tab_ = h.param;
+            drag_start_x_ = x;
+            drag_cur_x_ = x;
+            tab_drag_moved_ = false;
+            return;
+        }
+        if (h.kind == HitKind::FileItem) {
+            auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+            ws.active_pane = h.param2;
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            ws.panes[h.param2].ClickRow(h.param, ctrl, shift);
+            Render();
+            return;
+        }
+        if (h.kind == HitKind::PaneActivate) {
+            tabs_[static_cast<size_t>(active_tab_)].active_pane = h.param;
+            Render();
+            return;
+        }
+    }
+}
+
+void BlinkWindow::OnLButtonUp(float x, float y) {
+    const bool was_dragging = tab_drag_moved_;
+    dragging_tab_ = -1;
+    tab_drag_moved_ = false;
+    if (was_dragging) {
+        Render();
+        return;
+    }
+
+    for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
+        const auto& h = hits_[static_cast<size_t>(i)];
+        if (!h.rect.Contains(x, y)) continue;
+
+        auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+        const int active_p = ws.split_mode ? ws.active_pane : 0;
 
         switch (h.kind) {
-            case HitKind::CaptionMin:
-                ShowWindow(hwnd_, SW_MINIMIZE);
-                return;
-            case HitKind::CaptionMax:
-                ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
-                return;
-            case HitKind::CaptionClose:
-                PostMessageW(hwnd_, WM_CLOSE, 0, 0);
-                return;
+            case HitKind::CaptionMin: ShowWindow(hwnd_, SW_MINIMIZE); return;
+            case HitKind::CaptionMax: ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE); return;
+            case HitKind::CaptionClose: PostMessageW(hwnd_, WM_CLOSE, 0, 0); return;
             case HitKind::TabSelect:
                 active_tab_ = h.param;
                 KickAnimation();
@@ -306,43 +433,275 @@ void BlinkWindow::OnLButtonUp(float x_dip, float y_dip) {
                 }
                 return;
             case HitKind::TabAdd:
-                if (tabs_.size() < 8) {
-                    const int num = static_cast<int>(tabs_.size()) + 1;
-                    tabs_.push_back({L"新标签页 " + std::to_wstring(num), L"Blink://NewTab"});
+                if (tabs_.size() < 10) {
+                    TabWorkspace nw;
+                    nw.panes[0].view_mode = settings_.default_view;
+                    nw.panes[1].view_mode = settings_.default_view;
+                    tabs_.push_back(std::move(nw));
                     active_tab_ = static_cast<int>(tabs_.size()) - 1;
                     KickAnimation();
                     Render();
                 }
                 return;
-            case HitKind::SidebarItem:
-                active_sidebar_ = h.param;
+            case HitKind::NavBack: GoBack(); return;
+            case HitKind::NavForward: GoForward(); return;
+            case HitKind::NavUp: GoUp(); return;
+            case HitKind::NavRefresh: RefreshActivePane(); return;
+            case HitKind::CrumbClick:
+                if (h.param >= 0 && h.param < static_cast<int>(active_crumbs_.size())) {
+                    NavigatePane(active_tab_, active_p, active_crumbs_[static_cast<size_t>(h.param)].full_path);
+                }
+                return;
+            case HitKind::AddressEdit:
+                BeginEditOverlay(EditOverlayMode::AddressBar);
+                return;
+            case HitKind::FilterEdit:
+                BeginEditOverlay(EditOverlayMode::FilterBox);
+                return;
+            case HitKind::FilterClear:
+                ws.Active().SetFilter(L"");
                 Render();
                 return;
-            case HitKind::BackdropMode:
-                theme_cfg_.backdrop = static_cast<core::BackdropMode>(h.param);
-                RefreshTheme();
+            case HitKind::ViewModeToggle: {
+                auto& p = ws.Active();
+                p.view_mode = static_cast<core::ViewMode>((static_cast<int>(p.view_mode) + 1) % 3);
+                settings_.default_view = p.view_mode;
+                core::SaveSettings(settings_);
                 Render();
                 return;
-            case HitKind::ColorMode:
-                theme_cfg_.color_mode = static_cast<core::ColorMode>(h.param);
-                RefreshTheme();
+            }
+            case HitKind::SplitToggle:
+                ws.split_mode = !ws.split_mode;
+                if (ws.split_mode && ws.panes[1].current_path.empty() && !ws.panes[0].current_path.empty()) {
+                    NavigatePane(active_tab_, 1, ws.panes[0].current_path, true);
+                }
+                settings_.split_pane = ws.split_mode;
+                core::SaveSettings(settings_);
                 Render();
                 return;
-            case HitKind::AccentSwatch:
+            case HitKind::HiddenToggle:
+                settings_.show_hidden = !settings_.show_hidden;
+                core::SaveSettings(settings_);
+                RefreshActivePane();
+                return;
+            case HitKind::ThemeDrawerToggle:
+                show_theme_drawer_ = !show_theme_drawer_;
+                Render();
+                return;
+            case HitKind::SidebarPlace:
+            case HitKind::HomePlaceCard: {
+                std::wstring target;
+                {
+                    std::lock_guard<std::mutex> lock(data_mutex_);
+                    if (h.param >= 0 && h.param < static_cast<int>(places_.size())) {
+                        target = places_[static_cast<size_t>(h.param)].path;
+                    }
+                }
+                const int target_pane = (h.kind == HitKind::HomePlaceCard) ? h.param2 : active_p;
+                ws.active_pane = target_pane;
+                NavigatePane(active_tab_, target_pane, target);
+                return;
+            }
+            case HitKind::SidebarDrive:
+            case HitKind::HomeDriveCard: {
+                std::wstring target;
+                {
+                    std::lock_guard<std::mutex> lock(data_mutex_);
+                    if (h.param >= 0 && h.param < static_cast<int>(drives_.size())) {
+                        target = drives_[static_cast<size_t>(h.param)].root;
+                    }
+                }
+                if (!target.empty()) {
+                    const int target_pane = (h.kind == HitKind::HomeDriveCard) ? h.param2 : active_p;
+                    ws.active_pane = target_pane;
+                    NavigatePane(active_tab_, target_pane, target);
+                }
+                return;
+            }
+            case HitKind::SortHeader:
+                ws.panes[h.param2].ToggleSort(static_cast<core::SortField>(h.param));
+                Render();
+                return;
+            case HitKind::DrawerBackdrop:
+                settings_.theme.backdrop = static_cast<core::BackdropMode>(h.param);
+                RefreshTheme(true);
+                Render();
+                return;
+            case HitKind::DrawerColorMode:
+                settings_.theme.color_mode = static_cast<core::ColorMode>(h.param);
+                RefreshTheme(true);
+                Render();
+                return;
+            case HitKind::DrawerAccent:
                 if (h.param >= 0 && h.param < static_cast<int>(std::size(kAccentSwatches))) {
-                    theme_cfg_.accent = kAccentSwatches[h.param];
-                    RefreshTheme();
+                    settings_.theme.accent = kAccentSwatches[h.param];
+                    RefreshTheme(true);
                     Render();
                 }
                 return;
-            case HitKind::AnimPreset:
-                theme_cfg_.animation = static_cast<core::AnimationPreset>(h.param);
+            case HitKind::DrawerAnim:
+                settings_.theme.animation = static_cast<core::AnimationPreset>(h.param);
+                core::SaveSettings(settings_);
                 KickAnimation();
                 Render();
+                return;
+            case HitKind::DrawerWallpaperPick:
+                PickWallpaperFile();
+                return;
+            case HitKind::DrawerWallpaperClear:
+                settings_.theme.background_image_path.clear();
+                ReloadWallpaperBitmap();
+                core::SaveSettings(settings_);
+                Render();
+                return;
+            case HitKind::DrawerWallpaperAlpha:
+                settings_.wallpaper_opacity = std::clamp(
+                    settings_.wallpaper_opacity + (h.param > 0 ? 0.08f : -0.08f), 0.08f, 0.80f);
+                core::SaveSettings(settings_);
+                Render();
+                return;
+            case HitKind::DrawerFolderColor:
+                if (h.param >= 0 && h.param < static_cast<int>(std::size(kFolderColorKeys))) {
+                    ApplyCustomFolderColor(kFolderColorKeys[h.param]);
+                }
                 return;
             default:
                 break;
         }
+    }
+}
+
+void BlinkWindow::OnLButtonDblClk(float x, float y) {
+    for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
+        const auto& h = hits_[static_cast<size_t>(i)];
+        if (h.rect.Contains(x, y) && h.kind == HitKind::FileItem) {
+            ActivateVisibleItem(h.param2, h.param);
+            return;
+        }
+    }
+}
+
+void BlinkWindow::OnMButtonUp(float x, float y) {
+    for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
+        const auto& h = hits_[static_cast<size_t>(i)];
+        if (h.rect.Contains(x, y) && h.kind == HitKind::TabSelect && tabs_.size() > 1) {
+            tabs_.erase(tabs_.begin() + h.param);
+            active_tab_ = std::min(active_tab_, static_cast<int>(tabs_.size()) - 1);
+            KickAnimation();
+            Render();
+            return;
+        }
+    }
+}
+
+void BlinkWindow::OnMouseWheel(int delta, float x, float y) {
+    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    int target_pane = ws.split_mode ? ws.active_pane : 0;
+    if (ws.split_mode) {
+        if (ws.panes[0].viewport_rect.Contains(x, y)) target_pane = 0;
+        else if (ws.panes[1].viewport_rect.Contains(x, y)) target_pane = 1;
+    }
+    auto& pane = ws.panes[target_pane];
+    const float step = -static_cast<float>(delta) / 120.0f * 104.0f;
+    pane.scroll_y.target = std::clamp(pane.scroll_y.target + step, 0.0f, pane.max_scroll);
+    KickAnimation();
+}
+
+void BlinkWindow::OnKeyDown(WPARAM vk) {
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    auto& pane = ws.Active();
+    const int active_p = ws.split_mode ? ws.active_pane : 0;
+
+    if (ctrl) {
+        if (vk == 'L') { BeginEditOverlay(EditOverlayMode::AddressBar); return; }
+        if (vk == 'F') { BeginEditOverlay(EditOverlayMode::FilterBox); return; }
+        if (vk == 'A') { pane.SelectAll(); Render(); return; }
+        if (vk == 'T' && tabs_.size() < 10) {
+            TabWorkspace nw;
+            nw.panes[0].view_mode = settings_.default_view;
+            tabs_.push_back(std::move(nw));
+            active_tab_ = static_cast<int>(tabs_.size()) - 1;
+            KickAnimation();
+            Render();
+            return;
+        }
+        if (vk == 'W' && tabs_.size() > 1) {
+            tabs_.erase(tabs_.begin() + active_tab_);
+            active_tab_ = std::min(active_tab_, static_cast<int>(tabs_.size()) - 1);
+            KickAnimation();
+            Render();
+            return;
+        }
+        if (vk == VK_TAB && tabs_.size() > 1) {
+            active_tab_ = (active_tab_ + (shift ? static_cast<int>(tabs_.size()) - 1 : 1)) %
+                          static_cast<int>(tabs_.size());
+            KickAnimation();
+            Render();
+            return;
+        }
+        if (vk == VK_OEM_5) { // Ctrl+\ toggle dual pane
+            ws.split_mode = !ws.split_mode;
+            Render();
+            return;
+        }
+        return;
+    }
+
+    const float row_h = (pane.view_mode == core::ViewMode::Compact) ? 26.0f : 32.0f;
+    switch (vk) {
+        case VK_F5: RefreshActivePane(); break;
+        case VK_F3: ws.split_mode = !ws.split_mode; Render(); break;
+        case VK_BACK: GoUp(); break;
+        case VK_RETURN:
+            if (pane.focused_row >= 0) ActivateVisibleItem(active_p, pane.focused_row);
+            break;
+        case VK_ESCAPE:
+            if (show_theme_drawer_) { show_theme_drawer_ = false; Render(); }
+            else if (!pane.filter_text.empty()) { pane.SetFilter(L""); Render(); }
+            break;
+        case VK_UP:
+            pane.MoveFocus(-1, shift);
+            pane.EnsureRowVisible(pane.focused_row, row_h, pane.viewport_rect.Height());
+            KickAnimation();
+            Render();
+            break;
+        case VK_DOWN:
+            pane.MoveFocus(1, shift);
+            pane.EnsureRowVisible(pane.focused_row, row_h, pane.viewport_rect.Height());
+            KickAnimation();
+            Render();
+            break;
+        case VK_PRIOR:
+            pane.MoveFocus(-12, shift);
+            pane.EnsureRowVisible(pane.focused_row, row_h, pane.viewport_rect.Height());
+            KickAnimation();
+            Render();
+            break;
+        case VK_NEXT:
+            pane.MoveFocus(12, shift);
+            pane.EnsureRowVisible(pane.focused_row, row_h, pane.viewport_rect.Height());
+            KickAnimation();
+            Render();
+            break;
+        case VK_HOME:
+            pane.ClickRow(0, false, shift);
+            pane.EnsureRowVisible(0, row_h, pane.viewport_rect.Height());
+            KickAnimation();
+            Render();
+            break;
+        case VK_END:
+            if (!pane.visible_indices.empty()) {
+                const int last = static_cast<int>(pane.visible_indices.size()) - 1;
+                pane.ClickRow(last, false, shift);
+                pane.EnsureRowVisible(last, row_h, pane.viewport_rect.Height());
+                KickAnimation();
+                Render();
+            }
+            break;
+        default:
+            break;
     }
 }
 
@@ -355,19 +714,80 @@ void BlinkWindow::OnTimer(UINT_PTR timer_id) {
         0.001f, 0.05f);
     last_tick_qpc_ = now.QuadPart;
 
-    const bool m1 = tab_ind_x_.Step(dt, theme_cfg_.animation);
-    const bool m2 = tab_ind_w_.Step(dt, theme_cfg_.animation);
-    Render();
+    bool moving = tab_ind_x_.Step(dt, settings_.theme.animation) |
+                  tab_ind_w_.Step(dt, settings_.theme.animation);
+    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    moving |= ws.panes[0].scroll_y.Step(dt, settings_.theme.animation);
+    if (ws.split_mode) {
+        moving |= ws.panes[1].scroll_y.Step(dt, settings_.theme.animation);
+    }
 
-    if (!m1 && !m2) {
+    Render();
+    if (!moving) {
         KillTimer(hwnd_, kAnimTimerId);
         animating_ = false;
     }
 }
 
-void BlinkWindow::RefreshTheme() {
-    palette_ = core::ResolvePalette(theme_cfg_);
-    host_.ApplyWindowBackdrop(hwnd_, theme_cfg_.backdrop, palette_.is_dark);
+void BlinkWindow::BeginEditOverlay(EditOverlayMode mode) {
+    if (!edit_hwnd_ || mode == EditOverlayMode::None) return;
+    edit_mode_ = mode;
+    const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    const ui::RectF& r = (mode == EditOverlayMode::AddressBar) ? addr_bar_rect_ : filter_box_rect_;
+    const float s = host_.Dpi() / 96.0f;
+
+    if (edit_font_) DeleteObject(edit_font_);
+    edit_font_ = CreateFontW(
+        -static_cast<int>(13.5f * s), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_SWISS, L"Segoe UI Variable Text");
+    SendMessageW(edit_hwnd_, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE);
+
+    const std::wstring init_text = (mode == EditOverlayMode::AddressBar)
+        ? pane.current_path : pane.filter_text;
+    SetWindowTextW(edit_hwnd_, init_text.c_str());
+
+    MoveWindow(edit_hwnd_,
+               static_cast<int>((r.left + 8.0f) * s),
+               static_cast<int>((r.top + 6.0f) * s),
+               static_cast<int>(std::max(40.0f, r.Width() - 16.0f) * s),
+               static_cast<int>(std::max(18.0f, r.Height() - 12.0f) * s),
+               TRUE);
+    ShowWindow(edit_hwnd_, SW_SHOW);
+    SetFocus(edit_hwnd_);
+    SendMessageW(edit_hwnd_, EM_SETSEL, 0, -1);
+}
+
+void BlinkWindow::CommitEditOverlay(bool apply) {
+    if (edit_mode_ == EditOverlayMode::None || !edit_hwnd_) return;
+    const EditOverlayMode mode = edit_mode_;
+    edit_mode_ = EditOverlayMode::None;
+
+    wchar_t buf[1024]{};
+    GetWindowTextW(edit_hwnd_, buf, static_cast<int>(std::size(buf)));
+    ShowWindow(edit_hwnd_, SW_HIDE);
+    SetFocus(hwnd_);
+
+    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    const int active_p = ws.split_mode ? ws.active_pane : 0;
+    if (apply) {
+        if (mode == EditOverlayMode::AddressBar) {
+            NavigatePane(active_tab_, active_p, buf, true);
+        } else if (mode == EditOverlayMode::FilterBox) {
+            ws.panes[active_p].SetFilter(buf);
+            Render();
+        }
+    } else {
+        Render();
+    }
+}
+
+void BlinkWindow::RefreshTheme(bool persist) {
+    palette_ = core::ResolvePalette(settings_.theme);
+    host_.ApplyWindowBackdrop(hwnd_, settings_.theme.backdrop, palette_.is_dark);
+    if (persist) {
+        core::SaveSettings(settings_);
+    }
 }
 
 void BlinkWindow::KickAnimation() {
@@ -378,69 +798,6 @@ void BlinkWindow::KickAnimation() {
     if (!animating_) {
         SetTimer(hwnd_, kAnimTimerId, 8, nullptr);
         animating_ = true;
-    }
-}
-
-void BlinkWindow::QueryDrivesAsync() {
-    HWND target = hwnd_;
-    pool_.Post(core::TaskLane::Realtime, [this, target]() {
-        std::vector<DriveSummary> found;
-        const DWORD mask = GetLogicalDrives();
-        for (int i = 0; i < 26; ++i) {
-            if ((mask & (1u << i)) == 0) continue;
-            wchar_t root[4] = {static_cast<wchar_t>(L'A' + i), L':', L'\\', L'\0'};
-            const UINT dtype = GetDriveTypeW(root);
-            if (dtype == DRIVE_UNKNOWN || dtype == DRIVE_NO_ROOT_DIR) continue;
-
-            DriveSummary d;
-            d.root = root;
-            d.type_text = DriveTypeName(dtype);
-
-            wchar_t vol_name[MAX_PATH]{};
-            if (GetVolumeInformationW(root, vol_name, MAX_PATH, nullptr, nullptr, nullptr, nullptr, 0) &&
-                vol_name[0] != L'\0') {
-                d.label = vol_name;
-            } else {
-                d.label = d.type_text;
-            }
-
-            ULARGE_INTEGER avail{}, total{}, free_b{};
-            if (GetDiskFreeSpaceExW(root, &avail, &total, &free_b)) {
-                d.total_bytes = total.QuadPart;
-                d.free_bytes = avail.QuadPart;
-            }
-            found.push_back(std::move(d));
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(drives_mutex_);
-            drives_ = std::move(found);
-        }
-        PostMessageW(target, kMsgDrivesReady, 0, 0);
-    });
-}
-
-void BlinkWindow::RecordFirstFrameMetrics() {
-    if (first_frame_recorded_) return;
-    first_frame_recorded_ = true;
-
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    startup_ms_ = static_cast<double>(now.QuadPart - opts_.start_qpc) * 1000.0 /
-                  static_cast<double>(opts_.qpc_freq);
-    working_set_mb_ = CurrentWorkingSetMb();
-
-    if (opts_.measure_startup) {
-        if (!opts_.measure_out_path.empty()) {
-            std::ofstream out(opts_.measure_out_path, std::ios::binary | std::ios::trunc);
-            if (out) {
-                out << "startup_ms=" << startup_ms_ << "\n"
-                    << "first_frame_ms=" << last_frame_ms_ << "\n"
-                    << "working_set_mb=" << working_set_mb_ << "\n"
-                    << "workers=" << pool_.WorkerCount() << "\n";
-            }
-        }
-        PostMessageW(hwnd_, WM_CLOSE, 0, 0);
     }
 }
 

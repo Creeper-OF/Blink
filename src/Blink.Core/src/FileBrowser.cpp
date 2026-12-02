@@ -1,0 +1,328 @@
+#include "Blink/Core/FileBrowser.h"
+
+#include <algorithm>
+#include <cwchar>
+#include <cwctype>
+#include <shlobj.h>
+#include <windows.h>
+
+namespace blink::core {
+
+namespace {
+
+constexpr DWORD kCloudOfflineAttrs =
+    FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN;
+
+std::wstring KnownFolderPath(REFKNOWNFOLDERID id) {
+    PWSTR raw = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &raw)) && raw) {
+        std::wstring result(raw);
+        CoTaskMemFree(raw);
+        return result;
+    }
+    return {};
+}
+
+std::wstring DriveTypeLabel(UINT t) {
+    switch (t) {
+        case DRIVE_FIXED: return L"本地磁盘";
+        case DRIVE_REMOVABLE: return L"可移动设备";
+        case DRIVE_REMOTE: return L"网络磁盘";
+        case DRIVE_CDROM: return L"光驱 / ISO";
+        case DRIVE_RAMDISK: return L"内存盘";
+        default: return L"存储卷";
+    }
+}
+
+std::wstring FormatWin32Error(DWORD err) {
+    if (err == 0) return {};
+    LPWSTR buf = nullptr;
+    const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                        FORMAT_MESSAGE_IGNORE_INSERTS;
+    const DWORD len = FormatMessageW(flags, nullptr, err, 0, reinterpret_cast<LPWSTR>(&buf), 0, nullptr);
+    std::wstring msg;
+    if (len > 0 && buf) {
+        msg.assign(buf, len);
+        while (!msg.empty() && (msg.back() == L'\r' || msg.back() == L'\n')) msg.pop_back();
+        LocalFree(buf);
+    } else {
+        msg = L"Windows 错误码 " + std::to_wstring(err);
+    }
+    return msg;
+}
+
+} // namespace
+
+std::wstring ToLowerFast(const std::wstring& s) {
+    std::wstring out = s;
+    for (auto& ch : out) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        } else if (ch >= 0x80) {
+            ch = static_cast<wchar_t>(std::towlower(ch));
+        }
+    }
+    return out;
+}
+
+bool ContainsCaseInsensitive(const std::wstring& haystack_lower, const std::wstring& needle_lower) {
+    if (needle_lower.empty()) return true;
+    return haystack_lower.find(needle_lower) != std::wstring::npos;
+}
+
+FileCategory ClassifyExtension(const std::wstring& ext, bool is_dir) {
+    if (is_dir) return FileCategory::Folder;
+    if (ext.empty()) return FileCategory::Generic;
+    if (ext == L"png" || ext == L"jpg" || ext == L"jpeg" || ext == L"webp" || ext == L"gif" ||
+        ext == L"bmp" || ext == L"ico" || ext == L"svg" || ext == L"avif" || ext == L"heic" ||
+        ext == L"tif" || ext == L"tiff") return FileCategory::Image;
+    if (ext == L"mp4" || ext == L"mkv" || ext == L"mov" || ext == L"avi" || ext == L"webm" ||
+        ext == L"wmv" || ext == L"flv" || ext == L"m4v") return FileCategory::Video;
+    if (ext == L"mp3" || ext == L"flac" || ext == L"wav" || ext == L"ogg" || ext == L"m4a" ||
+        ext == L"aac" || ext == L"opus") return FileCategory::Audio;
+    if (ext == L"zip" || ext == L"7z" || ext == L"rar" || ext == L"tar" || ext == L"gz" ||
+        ext == L"bz2" || ext == L"xz" || ext == L"zst" || ext == L"iso") return FileCategory::Archive;
+    if (ext == L"pdf" || ext == L"doc" || ext == L"docx" || ext == L"xls" || ext == L"xlsx" ||
+        ext == L"ppt" || ext == L"pptx" || ext == L"epub") return FileCategory::Document;
+    if (ext == L"exe" || ext == L"msi" || ext == L"bat" || ext == L"cmd" || ext == L"ps1" ||
+        ext == L"dll" || ext == L"lnk") return FileCategory::Executable;
+    if (ext == L"txt" || ext == L"md" || ext == L"json" || ext == L"yaml" || ext == L"yml" ||
+        ext == L"xml" || ext == L"ini" || ext == L"toml" || ext == L"csv" || ext == L"log" ||
+        ext == L"c" || ext == L"h" || ext == L"cpp" || ext == L"hpp" || ext == L"cc" ||
+        ext == L"py" || ext == L"js" || ext == L"ts" || ext == L"tsx" || ext == L"jsx" ||
+        ext == L"rs" || ext == L"go" || ext == L"java" || ext == L"cs" || ext == L"html" ||
+        ext == L"css" || ext == L"sql" || ext == L"sh" || ext == L"cmake") return FileCategory::TextCode;
+    return FileCategory::Generic;
+}
+
+std::wstring NormalizeDirectoryPath(const std::wstring& raw) {
+    std::wstring p = raw;
+    while (!p.empty() && (p.front() == L' ' || p.front() == L'"')) p.erase(p.begin());
+    while (!p.empty() && (p.back() == L' ' || p.back() == L'"')) p.pop_back();
+    if (p.empty()) return {};
+
+    for (auto& ch : p) {
+        if (ch == L'/') ch = L'\\';
+    }
+    // Keep drive root trailing slash (e.g. "C:" -> "C:\")
+    if (p.size() == 2 && p[1] == L':') {
+        p.push_back(L'\\');
+        return p;
+    }
+    // Trim redundant trailing backslashes except root ("C:\" or "\\server\share")
+    while (p.size() > 3 && p.back() == L'\\') {
+        p.pop_back();
+    }
+    return p;
+}
+
+std::wstring ParentDirectoryPath(const std::wstring& dir_path) {
+    const std::wstring p = NormalizeDirectoryPath(dir_path);
+    if (p.empty()) return {};
+    // Drive root like "C:\" -> go to Home ("")
+    if (p.size() == 3 && p[1] == L':' && p[2] == L'\\') return {};
+    const size_t slash = p.find_last_of(L'\\');
+    if (slash == std::wstring::npos) return {};
+    // UNC root like "\\server\share"
+    if (p.starts_with(L"\\\\")) {
+        const size_t first_sep = p.find(L'\\', 2);
+        if (first_sep == std::wstring::npos || slash <= first_sep) return {};
+    }
+    if (slash == 2 && p[1] == L':') return p.substr(0, 3);
+    return p.substr(0, slash);
+}
+
+std::wstring JoinPath(const std::wstring& base, const std::wstring& child) {
+    if (base.empty()) return child;
+    if (base.back() == L'\\') return base + child;
+    return base + L"\\" + child;
+}
+
+DirectoryListing EnumerateDirectory(const std::wstring& dir_path, bool show_hidden) {
+    LARGE_INTEGER t0{}, t1{}, freq{};
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+
+    DirectoryListing out;
+    out.path = NormalizeDirectoryPath(dir_path);
+    if (out.path.empty()) return out;
+
+    // Support long paths (> 260 chars) seamlessly via \\?\ or \\?\UNC\ prefix when needed.
+    std::wstring query = JoinPath(out.path, L"*");
+    if (query.size() >= MAX_PATH && !query.starts_with(L"\\\\?\\")) {
+        if (query.starts_with(L"\\\\")) {
+            query = L"\\\\?\\UNC\\" + query.substr(2);
+        } else {
+            query = L"\\\\?\\" + query;
+        }
+    }
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileExW(
+        query.c_str(),
+        FindExInfoBasic,
+        &fd,
+        FindExSearchNameMatch,
+        nullptr,
+        FIND_FIRST_EX_LARGE_FETCH);
+
+    if (h == INVALID_HANDLE_VALUE) {
+        out.win32_error = GetLastError();
+        if (out.win32_error != ERROR_FILE_NOT_FOUND && out.win32_error != ERROR_NO_MORE_FILES) {
+            out.error_message = FormatWin32Error(out.win32_error);
+        } else {
+            out.win32_error = 0;
+        }
+    } else {
+        out.entries.reserve(256);
+        do {
+            const wchar_t* n = fd.cFileName;
+            if (n[0] == L'.' && (n[1] == L'\0' || (n[1] == L'.' && n[2] == L'\0'))) {
+                continue;
+            }
+            const bool hidden = (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != 0;
+            if (!show_hidden && hidden) continue;
+
+            FileEntry e;
+            e.name = n;
+            e.name_lower = ToLowerFast(e.name);
+            e.attributes = fd.dwFileAttributes;
+            e.is_directory = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            e.is_hidden = hidden;
+            e.is_reparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            e.is_cloud_offline = (fd.dwFileAttributes & kCloudOfflineAttrs) != 0;
+            e.size_bytes = e.is_directory
+                ? 0ULL
+                : ((static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow);
+            e.modified_ft = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                            fd.ftLastWriteTime.dwLowDateTime;
+
+            if (!e.is_directory) {
+                const size_t dot = e.name_lower.find_last_of(L'.');
+                if (dot != std::wstring::npos && dot > 0 && dot + 1 < e.name_lower.size()) {
+                    e.extension = e.name_lower.substr(dot + 1);
+                }
+            }
+            e.category = ClassifyExtension(e.extension, e.is_directory);
+            out.entries.push_back(std::move(e));
+        } while (FindNextFileW(h, &fd));
+
+        FindClose(h);
+    }
+
+    QueryPerformanceCounter(&t1);
+    out.elapsed_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                     static_cast<double>(freq.QuadPart > 0 ? freq.QuadPart : 1);
+    return out;
+}
+
+std::vector<DriveInfo> EnumerateDrives() {
+    std::vector<DriveInfo> result;
+    const DWORD mask = GetLogicalDrives();
+    for (int i = 0; i < 26; ++i) {
+        if ((mask & (1u << i)) == 0) continue;
+        wchar_t root[4] = {static_cast<wchar_t>(L'A' + i), L':', L'\\', L'\0'};
+        const UINT dtype = GetDriveTypeW(root);
+        if (dtype == DRIVE_UNKNOWN || dtype == DRIVE_NO_ROOT_DIR) continue;
+
+        DriveInfo d;
+        d.root = root;
+        d.drive_type = dtype;
+        d.type_text = DriveTypeLabel(dtype);
+
+        wchar_t vol[MAX_PATH]{};
+        if (GetVolumeInformationW(root, vol, MAX_PATH, nullptr, nullptr, nullptr, nullptr, 0) && vol[0]) {
+            d.label = vol;
+        } else {
+            d.label = d.type_text;
+        }
+
+        ULARGE_INTEGER avail{}, total{}, free_b{};
+        if (GetDiskFreeSpaceExW(root, &avail, &total, &free_b)) {
+            d.total_bytes = total.QuadPart;
+            d.free_bytes = avail.QuadPart;
+        }
+        result.push_back(std::move(d));
+    }
+    return result;
+}
+
+std::vector<KnownPlace> EnumerateKnownPlaces() {
+    std::vector<KnownPlace> places;
+    places.push_back({L"主页与磁盘", L"", L"⌂"});
+
+    auto try_add = [&](const wchar_t* label, REFKNOWNFOLDERID id, const wchar_t* glyph) {
+        const auto p = KnownFolderPath(id);
+        if (!p.empty()) places.push_back({label, p, glyph});
+    };
+    try_add(L"桌面", FOLDERID_Desktop, L"▣");
+    try_add(L"下载", FOLDERID_Downloads, L"↓");
+    try_add(L"文档", FOLDERID_Documents, L"▤");
+    try_add(L"图片", FOLDERID_Pictures, L"◫");
+    try_add(L"音乐", FOLDERID_Music, L"♪");
+    try_add(L"视频", FOLDERID_Videos, L"▶");
+
+    // Check OneDrive env var if present
+    wchar_t od[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"OneDrive", od, MAX_PATH) > 0) {
+        places.push_back({L"OneDrive", od, L"☁"});
+    }
+    return places;
+}
+
+std::wstring FormatFileSize(uint64_t bytes) {
+    wchar_t buf[32]{};
+    if (bytes < 1024ULL) {
+        std::swprintf(buf, std::size(buf), L"%llu B", static_cast<unsigned long long>(bytes));
+    } else if (bytes < 1024ULL * 1024ULL) {
+        std::swprintf(buf, std::size(buf), L"%.1f KB", static_cast<double>(bytes) / 1024.0);
+    } else if (bytes < 1024ULL * 1024ULL * 1024ULL) {
+        std::swprintf(buf, std::size(buf), L"%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+    } else {
+        std::swprintf(buf, std::size(buf), L"%.2f GB",
+                      static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
+    }
+    return buf;
+}
+
+std::wstring FormatFileTimeShort(uint64_t ft64) {
+    if (ft64 == 0) return L"-";
+    FILETIME ft{static_cast<DWORD>(ft64 & 0xFFFFFFFFULL), static_cast<DWORD>(ft64 >> 32)};
+    FILETIME local_ft{};
+    SYSTEMTIME st{};
+    if (!FileTimeToLocalFileTime(&ft, &local_ft) || !FileTimeToSystemTime(&local_ft, &st)) {
+        return L"-";
+    }
+    wchar_t buf[32]{};
+    std::swprintf(buf, std::size(buf), L"%04u/%02u/%02u %02u:%02u",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    return buf;
+}
+
+void SortEntries(std::vector<FileEntry>& entries, SortField field, bool ascending) {
+    std::sort(entries.begin(), entries.end(), [&](const FileEntry& a, const FileEntry& b) {
+        if (a.is_directory != b.is_directory) {
+            return a.is_directory > b.is_directory; // Always folders first
+        }
+        int cmp = 0;
+        switch (field) {
+            case SortField::Name:
+                cmp = a.name_lower.compare(b.name_lower);
+                break;
+            case SortField::Modified:
+                cmp = (a.modified_ft < b.modified_ft) ? -1 : (a.modified_ft > b.modified_ft ? 1 : 0);
+                break;
+            case SortField::Type:
+                cmp = a.extension.compare(b.extension);
+                if (cmp == 0) cmp = a.name_lower.compare(b.name_lower);
+                break;
+            case SortField::Size:
+                cmp = (a.size_bytes < b.size_bytes) ? -1 : (a.size_bytes > b.size_bytes ? 1 : 0);
+                break;
+        }
+        if (cmp == 0) cmp = a.name_lower.compare(b.name_lower);
+        return ascending ? (cmp < 0) : (cmp > 0);
+    });
+}
+
+} // namespace blink::core

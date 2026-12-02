@@ -1,0 +1,81 @@
+#pragma once
+
+#include "Blink/Core/FileBrowser.h"
+#include "Blink/Core/Settings.h"
+#include "Blink/UI/Animation.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace blink::app {
+
+struct PathCrumb {
+    std::wstring label;
+    std::wstring full_path;
+};
+
+struct FilePane {
+    std::wstring current_path; // Empty = Home (This PC + Quick Access)
+    std::wstring filter_text;
+    std::wstring error_message;
+    double last_load_ms = 0.0;
+    bool is_loading = false;
+    uint64_t load_generation = 0;
+
+    std::vector<std::wstring> history;
+    int history_index = -1;
+
+    std::vector<core::FileEntry> entries;
+    std::vector<uint32_t> visible_indices; // Indices into entries after filter
+    std::vector<uint8_t> selected;         // Parallel to visible_indices
+
+    int focused_row = -1;
+    int anchor_row = -1;
+
+    core::SortField sort_field = core::SortField::Name;
+    bool sort_asc = true;
+    core::ViewMode view_mode = core::ViewMode::Details;
+
+    ui::SpringFloat scroll_y;
+    float max_scroll = 0.0f;
+    ui::RectF viewport_rect{};
+
+    // State helpers
+    std::wstring DisplayTitle() const;
+    std::vector<PathCrumb> BuildBreadcrumbs() const;
+
+    bool CanGoBack() const noexcept { return history_index > 0; }
+    bool CanGoForward() const noexcept {
+        return history_index >= 0 && history_index + 1 < static_cast<int>(history.size());
+    }
+    bool CanGoUp() const noexcept { return !current_path.empty(); }
+
+    void PushHistory(const std::wstring& path);
+    void ApplyListing(core::DirectoryListing listing, uint64_t generation);
+    void SetFilter(const std::wstring& query);
+    void RebuildVisible();
+    void ToggleSort(core::SortField field);
+
+    void ClearSelection();
+    void SelectAll();
+    void ClickRow(int row, bool ctrl, bool shift);
+    void MoveFocus(int delta, bool shift);
+    void EnsureRowVisible(int row, float row_height, float viewport_height);
+
+    size_t SelectedCount() const;
+    uint64_t SelectedTotalBytes() const;
+    const core::FileEntry* EntryAtVisible(int vis_idx) const;
+    std::wstring FullPathAtVisible(int vis_idx) const;
+};
+
+struct TabWorkspace {
+    FilePane panes[2];
+    bool split_mode = false;
+    int active_pane = 0;
+
+    FilePane& Active() noexcept { return panes[split_mode ? active_pane : 0]; }
+    const FilePane& Active() const noexcept { return panes[split_mode ? active_pane : 0]; }
+};
+
+} // namespace blink::app

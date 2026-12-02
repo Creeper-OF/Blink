@@ -1,8 +1,9 @@
 #include "BlinkWindow.h"
 
+#include "Blink/UI/IconPainter.h"
+
 #include <algorithm>
 #include <cstdio>
-#include <cwchar>
 
 namespace blink::app {
 
@@ -16,6 +17,10 @@ constexpr core::ColorRgba kAccentSwatches[] = {
     {0.93f, 0.36f, 0.54f, 1.0f},
 };
 
+const wchar_t* kFolderColorKeys[] = {
+    L"gold", L"blue", L"violet", L"mint", L"rose", L"slate"
+};
+
 D2D1_RECT_F ToD2D(const ui::RectF& r) {
     return D2D1::RectF(r.left, r.top, r.right, r.bottom);
 }
@@ -24,30 +29,28 @@ D2D1_ROUNDED_RECT ToRounded(const ui::RectF& r, float radius) {
     return D2D1::RoundedRect(ToD2D(r), radius, radius);
 }
 
-std::wstring FormatGb(uint64_t bytes) {
-    wchar_t buf[32]{};
-    const double gb = static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0);
-    std::swprintf(buf, std::size(buf), L"%.1f GB", gb);
-    return buf;
-}
-
-std::wstring FormatDecimal(double val, const wchar_t* unit) {
-    wchar_t buf[32]{};
-    std::swprintf(buf, std::size(buf), L"%.1f %s", val, unit);
-    return buf;
+const wchar_t* ViewModeShortLabel(core::ViewMode m) {
+    switch (m) {
+        case core::ViewMode::Details: return L"☰ 详细";
+        case core::ViewMode::Grid:    return L"⊞ 网格";
+        case core::ViewMode::Compact: return L"≡ 紧凑";
+    }
+    return L"详细";
 }
 
 } // namespace
 
 void BlinkWindow::InitTextFormats() {
     const wchar_t* font = L"Segoe UI Variable Text";
-    fmt_title_ = host_.CreateTextFormat(font, 18.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    fmt_body_ = host_.CreateTextFormat(font, 13.0f, DWRITE_FONT_WEIGHT_NORMAL);
-    fmt_body_bold_ = host_.CreateTextFormat(font, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    fmt_small_ = host_.CreateTextFormat(font, 11.5f, DWRITE_FONT_WEIGHT_NORMAL);
-    fmt_metric_ = host_.CreateTextFormat(font, 22.0f, DWRITE_FONT_WEIGHT_BOLD);
+    fmt_title_ = host_.CreateTextFormat(font, 16.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    fmt_body_ = host_.CreateTextFormat(font, 12.8f, DWRITE_FONT_WEIGHT_NORMAL);
+    fmt_body_bold_ = host_.CreateTextFormat(font, 12.8f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    fmt_small_ = host_.CreateTextFormat(font, 11.2f, DWRITE_FONT_WEIGHT_NORMAL);
+    fmt_right_ = host_.CreateTextFormat(
+        font, 12.2f, DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     fmt_center_ = host_.CreateTextFormat(
-        font, 12.5f, DWRITE_FONT_WEIGHT_NORMAL,
+        font, 12.2f, DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
 
@@ -75,9 +78,9 @@ void BlinkWindow::Render() {
     auto br_danger = host_.CreateBrush(palette_.danger);
     auto br_white = host_.CreateBrush({1.0f, 1.0f, 1.0f, 1.0f});
 
-    auto push_hit = [&](const ui::RectF& r, HitKind k, int p = 0) -> bool {
+    auto push_hit = [&](const ui::RectF& r, HitKind k, int p = 0, int p2 = 0) -> bool {
         const int idx = static_cast<int>(hits_.size());
-        hits_.push_back({r, k, p});
+        hits_.push_back({r, k, p, p2});
         return idx == hovered_hit_;
     };
 
@@ -87,11 +90,14 @@ void BlinkWindow::Render() {
                       D2D1_DRAW_TEXT_OPTIONS_CLIP);
     };
 
-    // 1. Premultiplied backdrop tint (alpha < 1 lets DWM Mica / Acrylic shine through)
+    // 1. Backdrop tint + optional custom wallpaper cover
     dc->Clear(D2D1::ColorF(0, 0.0f));
     dc->FillRectangle(D2D1::RectF(0, 0, W, H), br_tint.Get());
+    if (wallpaper_bmp_) {
+        ui::DrawWallpaperCover(dc, wallpaper_bmp_.Get(), W, H, settings_.wallpaper_opacity);
+    }
 
-    // 2. Top Titlebar: Brand mark + Multi-tab strip + Caption buttons
+    // 2. Top Titlebar (Integrated Tabs + Win11 Caption Buttons)
     const float btn_w = 46.0f;
     const ui::RectF r_close{W - btn_w, 0.0f, W, kTitleBarHeight};
     const ui::RectF r_max{W - btn_w * 2.0f, 0.0f, W - btn_w, kTitleBarHeight};
@@ -101,7 +107,6 @@ void BlinkWindow::Render() {
     const bool hov_min = push_hit(r_min, HitKind::CaptionMin);
     const bool hov_max = push_hit(r_max, HitKind::CaptionMax);
     const bool hov_close = push_hit(r_close, HitKind::CaptionClose);
-
     if (hov_min) dc->FillRectangle(ToD2D(r_min), br_hover.Get());
     if (hov_max) dc->FillRectangle(ToD2D(r_max), br_hover.Get());
     if (hov_close) dc->FillRectangle(ToD2D(r_close), br_danger.Get());
@@ -110,23 +115,20 @@ void BlinkWindow::Render() {
     draw_text(IsZoomed(hwnd_) ? L"❐" : L"☐", r_max, fmt_center_.Get(), br_text.Get());
     draw_text(L"✕", r_close, fmt_center_.Get(), hov_close ? br_white.Get() : br_text.Get());
 
-    // Brand badge on far left of titlebar
-    dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(22.0f, kTitleBarHeight * 0.5f), 7.0f, 7.0f),
+    // Brand mark
+    dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(20.0f, kTitleBarHeight * 0.5f), 6.5f, 6.5f),
                     br_accent.Get());
-    draw_text(L"Blink", {36.0f, 0.0f, 92.0f, kTitleBarHeight}, fmt_body_bold_.Get(), br_text.Get());
+    draw_text(L"Blink", {34.0f, 0.0f, 84.0f, kTitleBarHeight}, fmt_body_bold_.Get(), br_text.Get());
 
-    // Tabs
-    float tx = 98.0f;
-    const float max_tabs_right = r_min.left - 44.0f;
-    const float avail_w = std::max(120.0f, max_tabs_right - tx);
-    const float tab_w = std::clamp(avail_w / static_cast<float>(std::max<size_t>(1, tabs_.size())),
-                                   110.0f, 188.0f);
-
+    // Tabs strip
+    float tx = 86.0f;
+    const float tabs_avail = std::max(120.0f, r_min.left - tx - 42.0f);
+    const float tab_w = std::clamp(tabs_avail / static_cast<float>(std::max<size_t>(1, tabs_.size())),
+                                   108.0f, 184.0f);
     for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
-        const ui::RectF tr{tx, 6.0f, tx + tab_w - 6.0f, kTitleBarHeight - 4.0f};
+        const ui::RectF tr{tx, 5.0f, tx + tab_w - 5.0f, kTitleBarHeight - 3.0f};
         const bool active = (i == active_tab_);
         const bool hov = push_hit(tr, HitKind::TabSelect, i);
-
         if (active) {
             dc->FillRoundedRectangle(ToRounded(tr, 7.0f), br_active.Get());
             dc->DrawRoundedRectangle(ToRounded(tr, 7.0f), br_border.Get(), 1.0f);
@@ -142,13 +144,13 @@ void BlinkWindow::Render() {
             dc->FillRoundedRectangle(ToRounded(tr, 7.0f), br_hover.Get());
         }
 
-        draw_text(tabs_[static_cast<size_t>(i)].title,
-                  {tr.left + 10.0f, tr.top, tr.right - 26.0f, tr.bottom},
+        const std::wstring title = tabs_[static_cast<size_t>(i)].Active().DisplayTitle();
+        draw_text(title, {tr.left + 10.0f, tr.top, tr.right - 24.0f, tr.bottom},
                   active ? fmt_body_bold_.Get() : fmt_body_.Get(),
                   active ? br_text.Get() : br_muted.Get());
 
         if (tabs_.size() > 1) {
-            const ui::RectF cr{tr.right - 24.0f, tr.top + 5.0f, tr.right - 4.0f, tr.bottom - 5.0f};
+            const ui::RectF cr{tr.right - 22.0f, tr.top + 5.0f, tr.right - 4.0f, tr.bottom - 5.0f};
             if (push_hit(cr, HitKind::TabClose, i)) {
                 dc->FillRoundedRectangle(ToRounded(cr, 4.0f), br_hover.Get());
             }
@@ -157,198 +159,216 @@ void BlinkWindow::Render() {
         tx += tab_w;
     }
 
-    // Animated spring indicator beneath active tab
     if (tab_ind_initialized_) {
-        const ui::RectF ind{tab_ind_x_.value, kTitleBarHeight - 6.5f,
-                            tab_ind_x_.value + tab_ind_w_.value, kTitleBarHeight - 3.5f};
-        dc->FillRoundedRectangle(ToRounded(ind, 1.5f), br_accent.Get());
+        dc->FillRoundedRectangle(
+            ToRounded({tab_ind_x_.value, kTitleBarHeight - 5.5f,
+                       tab_ind_x_.value + tab_ind_w_.value, kTitleBarHeight - 3.0f}, 1.5f),
+            br_accent.Get());
     }
 
-    // "+" Add tab button
-    const ui::RectF add_r{tx + 2.0f, 8.0f, tx + 30.0f, kTitleBarHeight - 6.0f};
+    const ui::RectF add_r{tx + 2.0f, 7.0f, tx + 30.0f, kTitleBarHeight - 5.0f};
     if (push_hit(add_r, HitKind::TabAdd)) {
         dc->FillRoundedRectangle(ToRounded(add_r, 6.0f), br_hover.Get());
     }
     draw_text(L"+", add_r, fmt_center_.Get(), br_text.Get());
 
-    // 3. Left Navigation Sidebar
-    const ui::RectF side_r{10.0f, kTitleBarHeight + 4.0f, kSidebarWidth, H - 10.0f};
+    // 3. Sleek Command & Breadcrumb Toolbar (Win11 + Pulse hybrid)
+    const float tb_y = kTitleBarHeight + 2.0f;
+    const auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    const auto& active_pane = ws.Active();
+
+    float bx = 12.0f;
+    auto nav_btn = [&](const wchar_t* glyph, HitKind kind, bool enabled) {
+        const ui::RectF r{bx, tb_y + 4.0f, bx + 30.0f, tb_y + 34.0f};
+        const bool hov = enabled && push_hit(r, kind);
+        if (hov) dc->FillRoundedRectangle(ToRounded(r, 6.0f), br_hover.Get());
+        draw_text(glyph, r, fmt_center_.Get(), enabled ? br_text.Get() : br_muted.Get());
+        bx += 32.0f;
+    };
+    nav_btn(L"←", HitKind::NavBack, active_pane.CanGoBack());
+    nav_btn(L"→", HitKind::NavForward, active_pane.CanGoForward());
+    nav_btn(L"↑", HitKind::NavUp, active_pane.CanGoUp());
+    nav_btn(L"↻", HitKind::NavRefresh, true);
+    bx += 6.0f;
+
+    // Right-aligned compact action buttons: View | Split | Hidden | Appearance
+    const float right_tools_w = 236.0f;
+    const float filter_w = std::clamp((W - bx - right_tools_w) * 0.27f, 150.0f, 240.0f);
+    const float addr_right = std::max(bx + 140.0f, W - right_tools_w - filter_w - 20.0f);
+
+    // Interactive Breadcrumb Address Bar
+    addr_bar_rect_ = {bx, tb_y + 4.0f, addr_right, tb_y + 34.0f};
+    dc->FillRoundedRectangle(ToRounded(addr_bar_rect_, 7.0f), br_card.Get());
+    dc->DrawRoundedRectangle(ToRounded(addr_bar_rect_, 7.0f), br_border.Get(), 1.0f);
+    push_hit(addr_bar_rect_, HitKind::AddressEdit);
+
+    active_crumbs_ = active_pane.BuildBreadcrumbs();
+    float cx_crumb = addr_bar_rect_.left + 8.0f;
+    for (int i = 0; i < static_cast<int>(active_crumbs_.size()); ++i) {
+        const auto& c = active_crumbs_[static_cast<size_t>(i)];
+        const float est_w = std::clamp(static_cast<float>(c.label.size()) * 9.5f + 16.0f, 36.0f, 140.0f);
+        if (cx_crumb + est_w > addr_bar_rect_.right - 22.0f) break;
+        const ui::RectF cr{cx_crumb, addr_bar_rect_.top + 3.0f, cx_crumb + est_w, addr_bar_rect_.bottom - 3.0f};
+        if (push_hit(cr, HitKind::CrumbClick, i)) {
+            dc->FillRoundedRectangle(ToRounded(cr, 5.0f), br_hover.Get());
+        }
+        draw_text(c.label, cr, fmt_center_.Get(),
+                  (i + 1 == static_cast<int>(active_crumbs_.size())) ? br_text.Get() : br_muted.Get());
+        cx_crumb += est_w;
+        if (i + 1 < static_cast<int>(active_crumbs_.size()) && cx_crumb + 12.0f < addr_bar_rect_.right - 16.0f) {
+            draw_text(L"›", {cx_crumb, cr.top, cx_crumb + 12.0f, cr.bottom}, fmt_center_.Get(), br_muted.Get());
+            cx_crumb += 12.0f;
+        }
+    }
+
+    // Instant Filter Box (Ctrl+F)
+    filter_box_rect_ = {addr_right + 8.0f, tb_y + 4.0f, addr_right + 8.0f + filter_w, tb_y + 34.0f};
+    dc->FillRoundedRectangle(ToRounded(filter_box_rect_, 7.0f), br_card.Get());
+    dc->DrawRoundedRectangle(ToRounded(filter_box_rect_, 7.0f),
+                             active_pane.filter_text.empty() ? br_border.Get() : br_accent.Get(), 1.0f);
+    push_hit(filter_box_rect_, HitKind::FilterEdit);
+
+    if (edit_mode_ != EditOverlayMode::FilterBox) {
+        const std::wstring ftxt = active_pane.filter_text.empty()
+            ? L"⌕ 筛选当前目录 (Ctrl+F)"
+            : (L"⌕ " + active_pane.filter_text);
+        draw_text(ftxt, {filter_box_rect_.left + 10.0f, filter_box_rect_.top,
+                         filter_box_rect_.right - 24.0f, filter_box_rect_.bottom},
+                  fmt_small_.Get(),
+                  active_pane.filter_text.empty() ? br_muted.Get() : br_text.Get());
+        if (!active_pane.filter_text.empty()) {
+            const ui::RectF clr{filter_box_rect_.right - 22.0f, filter_box_rect_.top + 4.0f,
+                                filter_box_rect_.right - 4.0f, filter_box_rect_.bottom - 4.0f};
+            if (push_hit(clr, HitKind::FilterClear)) {
+                dc->FillRoundedRectangle(ToRounded(clr, 4.0f), br_hover.Get());
+            }
+            draw_text(L"×", clr, fmt_center_.Get(), br_muted.Get());
+        }
+    }
+
+    // Right Action Buttons
+    float rx = filter_box_rect_.right + 8.0f;
+    auto pill_btn = [&](const wchar_t* label, float w, HitKind k, bool active) {
+        const ui::RectF r{rx, tb_y + 4.0f, rx + w, tb_y + 34.0f};
+        const bool hov = push_hit(r, k);
+        dc->FillRoundedRectangle(ToRounded(r, 7.0f),
+                                 active ? br_accent_sub.Get() : (hov ? br_hover.Get() : br_card.Get()));
+        dc->DrawRoundedRectangle(ToRounded(r, 7.0f),
+                                 active ? br_accent.Get() : br_border.Get(), 1.0f);
+        draw_text(label, r, fmt_center_.Get(), br_text.Get());
+        rx += w + 6.0f;
+    };
+    pill_btn(ViewModeShortLabel(active_pane.view_mode), 64.0f, HitKind::ViewModeToggle, false);
+    pill_btn(L"◫ 分屏", 54.0f, HitKind::SplitToggle, ws.split_mode);
+    pill_btn(L"◉ 隐藏", 52.0f, HitKind::HiddenToggle, settings_.show_hidden);
+    pill_btn(L"✦ 外观", 54.0f, HitKind::ThemeDrawerToggle, show_theme_drawer_);
+
+    // 4. Left Frosted Navigation Sidebar
+    const float body_top = kTitleBarHeight + kToolbarHeight + 2.0f;
+    const float body_bottom = H - kStatusBarHeight - 6.0f;
+    const ui::RectF side_r{10.0f, body_top, kSidebarWidth, body_bottom};
     dc->FillRoundedRectangle(ToRounded(side_r, 10.0f), br_sidebar.Get());
     dc->DrawRoundedRectangle(ToRounded(side_r, 10.0f), br_border.Get(), 1.0f);
 
-    static const wchar_t* kNavItems[] = {
-        L"⌂  主页与概览",
-        L"★  快速访问",
-        L"▤  此电脑与磁盘",
-        L"☁  OneDrive / 云盘",
-        L"⇄  网络与 WSL",
-        L"⚡ 远端 SFTP / WebDAV"
-    };
-    float ny = side_r.top + 14.0f;
-    for (int i = 0; i < static_cast<int>(std::size(kNavItems)); ++i) {
-        const ui::RectF nr{side_r.left + 10.0f, ny, side_r.right - 10.0f, ny + 34.0f};
-        const bool sel = (i == active_sidebar_);
-        const bool hov = push_hit(nr, HitKind::SidebarItem, i);
-        if (sel) {
-            dc->FillRoundedRectangle(ToRounded(nr, 7.0f), br_accent_sub.Get());
-            dc->FillRoundedRectangle(
-                ToRounded({nr.left + 2.0f, nr.top + 8.0f, nr.left + 5.0f, nr.bottom - 8.0f}, 1.5f),
-                br_accent.Get());
-        } else if (hov) {
-            dc->FillRoundedRectangle(ToRounded(nr, 7.0f), br_hover.Get());
-        }
-        draw_text(kNavItems[i], {nr.left + 14.0f, nr.top, nr.right - 8.0f, nr.bottom},
-                  sel ? fmt_body_bold_.Get() : fmt_body_.Get(), br_text.Get());
-        ny += 38.0f;
-    }
-
-    // 4. Main Content Area
-    const float cx = kSidebarWidth + 16.0f;
-    const float cw = W - cx - 14.0f;
-    float cy = kTitleBarHeight + 6.0f;
-
-    // Breadcrumb + Instant Search bar
-    const float search_w = std::min(280.0f, cw * 0.34f);
-    const ui::RectF addr_r{cx, cy, cx + cw - search_w - 10.0f, cy + 36.0f};
-    const ui::RectF search_r{addr_r.right + 10.0f, cy, cx + cw, cy + 36.0f};
-    dc->FillRoundedRectangle(ToRounded(addr_r, 8.0f), br_card.Get());
-    dc->DrawRoundedRectangle(ToRounded(addr_r, 8.0f), br_border.Get(), 1.0f);
-    draw_text(L"  " + tabs_[static_cast<size_t>(active_tab_)].path, addr_r,
-              fmt_body_.Get(), br_text.Get());
-
-    dc->FillRoundedRectangle(ToRounded(search_r, 8.0f), br_card.Get());
-    dc->DrawRoundedRectangle(ToRounded(search_r, 8.0f), br_border.Get(), 1.0f);
-    draw_text(L"  ⌕  秒搜全盘文件 (M2 接入 BLK6)", search_r, fmt_body_.Get(), br_muted.Get());
-    cy += 48.0f;
-
-    // Theme & Backdrop Live Studio Card
-    const ui::RectF studio_r{cx, cy, cx + cw, cy + 92.0f};
-    dc->FillRoundedRectangle(ToRounded(studio_r, 10.0f), br_card.Get());
-    dc->DrawRoundedRectangle(ToRounded(studio_r, 10.0f), br_border.Get(), 1.0f);
-    draw_text(L"外观与窗口材质实时切换（零第三方框架 · 原生 Win11 DirectComposition）",
-              {studio_r.left + 14.0f, studio_r.top + 8.0f, studio_r.right - 14.0f, studio_r.top + 28.0f},
-              fmt_body_bold_.Get(), br_text.Get());
-
-    // Row 1: Backdrop + Color Mode pills
-    float px = studio_r.left + 14.0f;
-    const float py1 = studio_r.top + 34.0f;
-    for (int m = 0; m < 4; ++m) {
-        const auto mode = static_cast<core::BackdropMode>(m);
-        const ui::RectF pr{px, py1, px + 76.0f, py1 + 24.0f};
-        const bool sel = (theme_cfg_.backdrop == mode);
-        const bool hov = push_hit(pr, HitKind::BackdropMode, m);
-        dc->FillRoundedRectangle(ToRounded(pr, 6.0f),
-                                 sel ? br_accent.Get() : (hov ? br_hover.Get() : br_active.Get()));
-        draw_text(core::BackdropModeLabel(mode), pr, fmt_center_.Get(),
-                  sel ? br_white.Get() : br_text.Get());
-        px += 82.0f;
-    }
-
-    px += 12.0f;
-    static const wchar_t* kColorLabels[] = {L"跟随系统", L"深色", L"浅色"};
-    for (int c = 0; c < 3; ++c) {
-        const ui::RectF pr{px, py1, px + 68.0f, py1 + 24.0f};
-        const bool sel = (static_cast<int>(theme_cfg_.color_mode) == c);
-        const bool hov = push_hit(pr, HitKind::ColorMode, c);
-        dc->FillRoundedRectangle(ToRounded(pr, 6.0f),
-                                 sel ? br_accent.Get() : (hov ? br_hover.Get() : br_active.Get()));
-        draw_text(kColorLabels[c], pr, fmt_center_.Get(), sel ? br_white.Get() : br_text.Get());
-        px += 74.0f;
-    }
-
-    // Row 2: Animation Presets + Accent Swatches
-    px = studio_r.left + 14.0f;
-    const float py2 = studio_r.top + 63.0f;
-    for (int a = 0; a < 3; ++a) {
-        const auto preset = static_cast<core::AnimationPreset>(a);
-        const ui::RectF pr{px, py2, px + 84.0f, py2 + 22.0f};
-        const bool sel = (theme_cfg_.animation == preset);
-        const bool hov = push_hit(pr, HitKind::AnimPreset, a);
-        dc->FillRoundedRectangle(ToRounded(pr, 6.0f),
-                                 sel ? br_accent_sub.Get() : (hov ? br_hover.Get() : br_active.Get()));
-        draw_text(core::AnimationPresetLabel(preset), pr, fmt_center_.Get(), br_text.Get());
-        px += 90.0f;
-    }
-    px += 14.0f;
-    for (int s = 0; s < static_cast<int>(std::size(kAccentSwatches)); ++s) {
-        const ui::RectF sr{px, py2 + 1.0f, px + 20.0f, py2 + 21.0f};
-        push_hit(sr, HitKind::AccentSwatch, s);
-        auto br_sw = host_.CreateBrush(kAccentSwatches[s]);
-        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px + 10.0f, py2 + 11.0f), 8.5f, 8.5f),
-                        br_sw.Get());
-        px += 26.0f;
-    }
-    cy += 104.0f;
-
-    // 4 Live Telemetry Cards
-    const float card_gap = 10.0f;
-    const float card_w = (cw - card_gap * 3.0f) / 4.0f;
-    const std::wstring metric_titles[4] = {L"冷启动首帧", L"单帧渲染", L"当前内存", L"多核并行池"};
-    const std::wstring metric_vals[4] = {
-        startup_ms_ > 0.0 ? FormatDecimal(startup_ms_, L"ms") : L"测量中...",
-        FormatDecimal(last_frame_ms_, L"ms"),
-        FormatDecimal(working_set_mb_, L"MB"),
-        std::to_wstring(pool_.WorkerCount()) + L" 线程"
-    };
-    for (int i = 0; i < 4; ++i) {
-        const ui::RectF mr{cx + i * (card_w + card_gap), cy,
-                           cx + i * (card_w + card_gap) + card_w, cy + 72.0f};
-        dc->FillRoundedRectangle(ToRounded(mr, 10.0f), br_card.Get());
-        dc->DrawRoundedRectangle(ToRounded(mr, 10.0f), br_border.Get(), 1.0f);
-        draw_text(metric_titles[i], {mr.left + 12.0f, mr.top + 8.0f, mr.right - 12.0f, mr.top + 26.0f},
-                  fmt_small_.Get(), br_muted.Get());
-        draw_text(metric_vals[i], {mr.left + 12.0f, mr.top + 28.0f, mr.right - 12.0f, mr.bottom - 8.0f},
-                  fmt_metric_.Get(), br_accent.Get());
-    }
-    cy += 86.0f;
-
-    // Live Drives Grid
-    draw_text(L"本机与挂载存储卷（后台多核异步读取，不阻塞界面启动）",
-              {cx, cy, cx + cw, cy + 24.0f}, fmt_body_bold_.Get(), br_text.Get());
-    cy += 30.0f;
-
-    std::vector<DriveSummary> local_drives;
+    std::vector<core::KnownPlace> local_places;
+    std::vector<core::DriveInfo> local_drives;
     {
-        std::lock_guard<std::mutex> lock(drives_mutex_);
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        local_places = places_;
         local_drives = drives_;
     }
 
-    const int cols = cw > 700.0f ? 3 : 2;
-    const float dw = (cw - card_gap * static_cast<float>(cols - 1)) / static_cast<float>(cols);
-    const float dh = 76.0f;
-    for (size_t i = 0; i < local_drives.size(); ++i) {
-        const int col = static_cast<int>(i) % cols;
-        const int row = static_cast<int>(i) / cols;
-        const float dx = cx + col * (dw + card_gap);
-        const float dy = cy + row * (dh + card_gap);
-        if (dy + dh > H - 10.0f) break;
+    float sy = side_r.top + 10.0f;
+    const std::wstring cur_lower = core::ToLowerFast(active_pane.current_path);
+    for (int i = 0; i < static_cast<int>(local_places.size()); ++i) {
+        if (sy + 30.0f > side_r.bottom - 10.0f) break;
+        const auto& pl = local_places[static_cast<size_t>(i)];
+        const ui::RectF nr{side_r.left + 8.0f, sy, side_r.right - 8.0f, sy + 30.0f};
+        const bool sel = (core::ToLowerFast(pl.path) == cur_lower);
+        const bool hov = push_hit(nr, HitKind::SidebarPlace, i);
+        if (sel) {
+            dc->FillRoundedRectangle(ToRounded(nr, 6.0f), br_accent_sub.Get());
+            dc->FillRoundedRectangle(
+                ToRounded({nr.left + 2.0f, nr.top + 7.0f, nr.left + 5.0f, nr.bottom - 7.0f}, 1.5f),
+                br_accent.Get());
+        } else if (hov) {
+            dc->FillRoundedRectangle(ToRounded(nr, 6.0f), br_hover.Get());
+        }
+        draw_text(pl.icon_glyph + L"  " + pl.name, {nr.left + 12.0f, nr.top, nr.right - 8.0f, nr.bottom},
+                  sel ? fmt_body_bold_.Get() : fmt_body_.Get(), br_text.Get());
+        sy += 32.0f;
+    }
 
-        const auto& d = local_drives[i];
-        const ui::RectF dr{dx, dy, dx + dw, dy + dh};
-        dc->FillRoundedRectangle(ToRounded(dr, 10.0f), br_card.Get());
-        dc->DrawRoundedRectangle(ToRounded(dr, 10.0f), br_border.Get(), 1.0f);
+    // Drives section in sidebar
+    sy += 8.0f;
+    if (sy + 20.0f < side_r.bottom) {
+        draw_text(L"此电脑与磁盘", {side_r.left + 14.0f, sy, side_r.right - 10.0f, sy + 18.0f},
+                  fmt_small_.Get(), br_muted.Get());
+        sy += 22.0f;
+    }
+    for (int i = 0; i < static_cast<int>(local_drives.size()); ++i) {
+        if (sy + 34.0f > side_r.bottom - 6.0f) break;
+        const auto& d = local_drives[static_cast<size_t>(i)];
+        const ui::RectF dr{side_r.left + 8.0f, sy, side_r.right - 8.0f, sy + 32.0f};
+        const bool sel = (core::ToLowerFast(d.root) == cur_lower);
+        const bool hov = push_hit(dr, HitKind::SidebarDrive, i);
+        if (sel) dc->FillRoundedRectangle(ToRounded(dr, 6.0f), br_accent_sub.Get());
+        else if (hov) dc->FillRoundedRectangle(ToRounded(dr, 6.0f), br_hover.Get());
 
-        draw_text(d.label + L" (" + d.root.substr(0, 2) + L")",
-                  {dr.left + 12.0f, dr.top + 8.0f, dr.right - 12.0f, dr.top + 28.0f},
-                  fmt_body_bold_.Get(), br_text.Get());
-
-        const ui::RectF bar_bg{dr.left + 12.0f, dr.top + 36.0f, dr.right - 12.0f, dr.top + 44.0f};
-        dc->FillRoundedRectangle(ToRounded(bar_bg, 4.0f), br_active.Get());
+        draw_text(L"▤  " + d.label + L" (" + d.root.substr(0, 2) + L")",
+                  {dr.left + 12.0f, dr.top + 2.0f, dr.right - 8.0f, dr.top + 20.0f},
+                  fmt_small_.Get(), br_text.Get());
         if (d.total_bytes > 0) {
-            const float used_ratio = std::clamp(
+            const float ratio = std::clamp(
                 static_cast<float>(d.total_bytes - d.free_bytes) / static_cast<float>(d.total_bytes),
                 0.02f, 1.0f);
-            const ui::RectF bar_fg{bar_bg.left, bar_bg.top,
-                                   bar_bg.left + bar_bg.Width() * used_ratio, bar_bg.bottom};
-            dc->FillRoundedRectangle(ToRounded(bar_fg, 4.0f), br_accent.Get());
+            const ui::RectF bg{dr.left + 14.0f, dr.bottom - 7.0f, dr.right - 12.0f, dr.bottom - 4.0f};
+            dc->FillRoundedRectangle(ToRounded(bg, 1.5f), br_active.Get());
+            dc->FillRoundedRectangle(
+                ToRounded({bg.left, bg.top, bg.left + bg.Width() * ratio, bg.bottom}, 1.5f),
+                br_accent.Get());
         }
-
-        const std::wstring cap_text = d.total_bytes > 0
-            ? (L"可用 " + FormatGb(d.free_bytes) + L" / 共 " + FormatGb(d.total_bytes))
-            : d.type_text;
-        draw_text(cap_text, {dr.left + 12.0f, dr.top + 48.0f, dr.right - 12.0f, dr.bottom - 6.0f},
-                  fmt_small_.Get(), br_muted.Get());
+        sy += 35.0f;
     }
+
+    // 5. Main Workspace: Single Pane or Pulse-style Dual Split Pane
+    const float pane_left = kSidebarWidth + 10.0f;
+    const float pane_right = W - 10.0f;
+    if (ws.split_mode) {
+        const float mid = pane_left + (pane_right - pane_left - 8.0f) * 0.5f;
+        RenderPane(dc, 0, {pane_left, body_top, mid, body_bottom}, ws.active_pane == 0);
+        RenderPane(dc, 1, {mid + 8.0f, body_top, pane_right, body_bottom}, ws.active_pane == 1);
+    } else {
+        RenderPane(dc, 0, {pane_left, body_top, pane_right, body_bottom}, true);
+    }
+
+    // 6. Slide-Over Theme Studio Drawer (optional overlay)
+    if (show_theme_drawer_) {
+        RenderThemeDrawer(dc, W, H);
+    }
+
+    // 7. Bottom Status Bar
+    const ui::RectF stat_r{10.0f, H - kStatusBarHeight - 2.0f, W - 10.0f, H - 4.0f};
+    const size_t sel_cnt = active_pane.SelectedCount();
+    wchar_t stat_left[256]{};
+    if (active_pane.current_path.empty()) {
+        std::swprintf(stat_left, std::size(stat_left), L"主页 · %zu 个驱动器", local_drives.size());
+    } else if (sel_cnt > 0) {
+        const std::wstring sel_sz = core::FormatFileSize(active_pane.SelectedTotalBytes());
+        std::swprintf(stat_left, std::size(stat_left), L"%zu 项（已选 %zu 项 · %ls）",
+                      active_pane.visible_indices.size(), sel_cnt, sel_sz.c_str());
+    } else {
+        std::swprintf(stat_left, std::size(stat_left), L"%zu 项 · 加载 %.1f ms",
+                      active_pane.visible_indices.size(), active_pane.last_load_ms);
+    }
+    draw_text(stat_left, {stat_r.left + 6.0f, stat_r.top, stat_r.left + 460.0f, stat_r.bottom},
+              fmt_small_.Get(), br_muted.Get());
+
+    wchar_t stat_right[160]{};
+    std::swprintf(stat_right, std::size(stat_right), L"渲染 %.1f ms · %ls · Blink v2",
+                  last_frame_ms_, core::BackdropModeLabel(settings_.theme.backdrop));
+    draw_text(stat_right, {stat_r.right - 340.0f, stat_r.top, stat_r.right - 6.0f, stat_r.bottom},
+              fmt_right_.Get(), br_muted.Get());
 
     host_.EndDraw(true);
 
@@ -356,7 +376,123 @@ void BlinkWindow::Render() {
     QueryPerformanceCounter(&frame_end);
     last_frame_ms_ = static_cast<double>(frame_end.QuadPart - frame_start.QuadPart) * 1000.0 /
                      static_cast<double>(opts_.qpc_freq);
-    RecordFirstFrameMetrics();
+    RecordMetricsAndMaybeExit();
+}
+
+void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
+    const float dw = 310.0f;
+    const ui::RectF dr{W - dw - 12.0f, kTitleBarHeight + kToolbarHeight + 6.0f,
+                       W - 12.0f, H - kStatusBarHeight - 10.0f};
+
+    auto br_bg = host_.CreateBrush(palette_.is_dark
+        ? core::ColorRgba{0.12f, 0.13f, 0.16f, 0.94f}
+        : core::ColorRgba{0.97f, 0.98f, 1.00f, 0.95f});
+    auto br_border = host_.CreateBrush(palette_.border);
+    auto br_card = host_.CreateBrush(palette_.card_active);
+    auto br_hover = host_.CreateBrush(palette_.card_hover);
+    auto br_accent = host_.CreateBrush(palette_.accent);
+    auto br_text = host_.CreateBrush(palette_.text_primary);
+    auto br_muted = host_.CreateBrush(palette_.text_secondary);
+    auto br_white = host_.CreateBrush({1.0f, 1.0f, 1.0f, 1.0f});
+
+    dc->FillRoundedRectangle(ToRounded(dr, 12.0f), br_bg.Get());
+    dc->DrawRoundedRectangle(ToRounded(dr, 12.0f), br_border.Get(), 1.2f);
+
+    auto push_hit = [&](const ui::RectF& r, HitKind k, int p = 0) -> bool {
+        const int idx = static_cast<int>(hits_.size());
+        hits_.push_back({r, k, p, 0});
+        return idx == hovered_hit_;
+    };
+    auto label = [&](const std::wstring& s, float x, float y, float w, IDWriteTextFormat* f, ID2D1Brush* b) {
+        dc->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), f,
+                      D2D1::RectF(x, y, x + w, y + 22.0f), b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    };
+
+    float y = dr.top + 14.0f;
+    const float x = dr.left + 16.0f;
+    label(L"外观与个性化工作台", x, y, dw - 32.0f, fmt_title_.Get(), br_text.Get());
+    y += 32.0f;
+
+    // Backdrop mode
+    label(L"窗口材质 (Win11 DWM)", x, y, dw - 32.0f, fmt_small_.Get(), br_muted.Get());
+    y += 22.0f;
+    for (int m = 0; m < 4; ++m) {
+        const float px = x + (m % 2) * 140.0f;
+        const float py = y + (m / 2) * 30.0f;
+        const ui::RectF r{px, py, px + 132.0f, py + 24.0f};
+        const bool sel = (static_cast<int>(settings_.theme.backdrop) == m);
+        const bool hov = push_hit(r, HitKind::DrawerBackdrop, m);
+        dc->FillRoundedRectangle(ToRounded(r, 6.0f), sel ? br_accent.Get() : (hov ? br_hover.Get() : br_card.Get()));
+        dc->DrawTextW(core::BackdropModeLabel(static_cast<core::BackdropMode>(m)),
+                      static_cast<UINT32>(wcslen(core::BackdropModeLabel(static_cast<core::BackdropMode>(m)))),
+                      fmt_center_.Get(), ToD2D(r), sel ? br_white.Get() : br_text.Get());
+    }
+    y += 68.0f;
+
+    // Color mode
+    label(L"色彩模式", x, y, dw - 32.0f, fmt_small_.Get(), br_muted.Get());
+    y += 22.0f;
+    static const wchar_t* kModes[] = {L"跟随系统", L"深色", L"浅色"};
+    for (int c = 0; c < 3; ++c) {
+        const ui::RectF r{x + c * 92.0f, y, x + c * 92.0f + 86.0f, y + 24.0f};
+        const bool sel = (static_cast<int>(settings_.theme.color_mode) == c);
+        const bool hov = push_hit(r, HitKind::DrawerColorMode, c);
+        dc->FillRoundedRectangle(ToRounded(r, 6.0f), sel ? br_accent.Get() : (hov ? br_hover.Get() : br_card.Get()));
+        dc->DrawTextW(kModes[c], static_cast<UINT32>(wcslen(kModes[c])), fmt_center_.Get(),
+                      ToD2D(r), sel ? br_white.Get() : br_text.Get());
+    }
+    y += 38.0f;
+
+    // Accent swatches
+    label(L"主题强调色", x, y, dw - 32.0f, fmt_small_.Get(), br_muted.Get());
+    y += 24.0f;
+    for (int s = 0; s < static_cast<int>(std::size(kAccentSwatches)); ++s) {
+        const ui::RectF r{x + s * 34.0f, y, x + s * 34.0f + 24.0f, y + 24.0f};
+        push_hit(r, HitKind::DrawerAccent, s);
+        auto br_sw = host_.CreateBrush(kAccentSwatches[s]);
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.left + 12.0f, r.top + 12.0f), 10.0f, 10.0f), br_sw.Get());
+    }
+    y += 36.0f;
+
+    // Animation preset
+    label(L"动效档位 (120Hz 弹簧)", x, y, dw - 32.0f, fmt_small_.Get(), br_muted.Get());
+    y += 22.0f;
+    for (int a = 0; a < 3; ++a) {
+        const ui::RectF r{x + a * 92.0f, y, x + a * 92.0f + 86.0f, y + 24.0f};
+        const bool sel = (static_cast<int>(settings_.theme.animation) == a);
+        const bool hov = push_hit(r, HitKind::DrawerAnim, a);
+        dc->FillRoundedRectangle(ToRounded(r, 6.0f), sel ? br_accent.Get() : (hov ? br_hover.Get() : br_card.Get()));
+        const wchar_t* lbl = core::AnimationPresetLabel(static_cast<core::AnimationPreset>(a));
+        dc->DrawTextW(lbl, static_cast<UINT32>(wcslen(lbl)), fmt_center_.Get(),
+                      ToD2D(r), sel ? br_white.Get() : br_text.Get());
+    }
+    y += 38.0f;
+
+    // Custom Background Wallpaper
+    label(L"自定义背景壁纸", x, y, dw - 32.0f, fmt_small_.Get(), br_muted.Get());
+    y += 22.0f;
+    const ui::RectF pick_r{x, y, x + 104.0f, y + 26.0f};
+    const ui::RectF clr_r{x + 110.0f, y, x + 174.0f, y + 26.0f};
+    const ui::RectF dec_r{x + 186.0f, y, x + 224.0f, y + 26.0f};
+    const ui::RectF inc_r{x + 230.0f, y, x + 268.0f, y + 26.0f};
+    dc->FillRoundedRectangle(ToRounded(pick_r, 6.0f), push_hit(pick_r, HitKind::DrawerWallpaperPick) ? br_hover.Get() : br_card.Get());
+    dc->FillRoundedRectangle(ToRounded(clr_r, 6.0f), push_hit(clr_r, HitKind::DrawerWallpaperClear) ? br_hover.Get() : br_card.Get());
+    dc->FillRoundedRectangle(ToRounded(dec_r, 6.0f), push_hit(dec_r, HitKind::DrawerWallpaperAlpha, -1) ? br_hover.Get() : br_card.Get());
+    dc->FillRoundedRectangle(ToRounded(inc_r, 6.0f), push_hit(inc_r, HitKind::DrawerWallpaperAlpha, 1) ? br_hover.Get() : br_card.Get());
+    dc->DrawTextW(L"选择图片...", 6, fmt_center_.Get(), ToD2D(pick_r), br_text.Get());
+    dc->DrawTextW(L"清除", 2, fmt_center_.Get(), ToD2D(clr_r), br_text.Get());
+    dc->DrawTextW(L"淡", 1, fmt_center_.Get(), ToD2D(dec_r), br_text.Get());
+    dc->DrawTextW(L"浓", 1, fmt_center_.Get(), ToD2D(inc_r), br_text.Get());
+    y += 40.0f;
+
+    // Custom Folder Icon Color for selected/current folder
+    label(L"自定义选中文件夹颜色", x, y, dw - 32.0f, fmt_small_.Get(), br_muted.Get());
+    y += 24.0f;
+    for (int f = 0; f < static_cast<int>(std::size(kFolderColorKeys)); ++f) {
+        const ui::RectF r{x + f * 38.0f, y, x + f * 38.0f + 26.0f, y + 26.0f};
+        push_hit(r, HitKind::DrawerFolderColor, f);
+        ui::DrawFileIcon(dc, r, core::FileCategory::Folder, false, false, palette_.is_dark, kFolderColorKeys[f]);
+    }
 }
 
 } // namespace blink::app

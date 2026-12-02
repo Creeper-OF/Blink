@@ -1,5 +1,8 @@
 #pragma once
 
+#include "FilePane.h"
+#include "Blink/Core/FileBrowser.h"
+#include "Blink/Core/Settings.h"
 #include "Blink/Core/Theme.h"
 #include "Blink/Core/ThreadPool.h"
 #include "Blink/UI/Animation.h"
@@ -7,6 +10,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <queue>
 #include <string>
 #include <vector>
 #include <windows.h>
@@ -21,30 +25,47 @@ enum class HitKind : uint8_t {
     TabSelect,
     TabClose,
     TabAdd,
-    SidebarItem,
-    BackdropMode,
-    ColorMode,
-    AccentSwatch,
-    AnimPreset
+    NavBack,
+    NavForward,
+    NavUp,
+    NavRefresh,
+    CrumbClick,
+    AddressEdit,
+    FilterEdit,
+    FilterClear,
+    ViewModeToggle,
+    SplitToggle,
+    HiddenToggle,
+    ThemeDrawerToggle,
+    SidebarPlace,
+    SidebarDrive,
+    HomeDriveCard,
+    HomePlaceCard,
+    PaneActivate,
+    SortHeader,
+    FileItem,
+    // Theme drawer controls
+    DrawerBackdrop,
+    DrawerColorMode,
+    DrawerAccent,
+    DrawerAnim,
+    DrawerWallpaperPick,
+    DrawerWallpaperClear,
+    DrawerWallpaperAlpha,
+    DrawerFolderColor
 };
 
 struct HitTarget {
     ui::RectF rect;
     HitKind kind = HitKind::None;
     int param = 0;
+    int param2 = 0; // pane index or secondary id
 };
 
-struct TabState {
-    std::wstring title;
-    std::wstring path;
-};
-
-struct DriveSummary {
-    std::wstring root;
-    std::wstring label;
-    std::wstring type_text;
-    uint64_t total_bytes = 0;
-    uint64_t free_bytes = 0;
+enum class EditOverlayMode : uint8_t {
+    None = 0,
+    AddressBar,
+    FilterBox
 };
 
 struct StartupOptions {
@@ -52,6 +73,15 @@ struct StartupOptions {
     int64_t qpc_freq = 1;
     bool measure_startup = false;
     std::wstring measure_out_path;
+    std::wstring bench_dir;
+    std::wstring initial_path;
+};
+
+struct AsyncListingResult {
+    int tab_idx = 0;
+    int pane_idx = 0;
+    uint64_t generation = 0;
+    core::DirectoryListing listing;
 };
 
 class BlinkWindow final {
@@ -64,6 +94,7 @@ public:
 
 private:
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK StaticEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT WndProc(UINT msg, WPARAM wp, LPARAM lp);
 
     LRESULT OnNcCalcSize(WPARAM wp, LPARAM lp);
@@ -71,41 +102,86 @@ private:
     void OnSize(uint32_t width_px, uint32_t height_px);
     void OnMouseMove(float x_dip, float y_dip);
     void OnMouseLeave();
+    void OnLButtonDown(float x_dip, float y_dip);
     void OnLButtonUp(float x_dip, float y_dip);
+    void OnLButtonDblClk(float x_dip, float y_dip);
+    void OnMButtonUp(float x_dip, float y_dip);
+    void OnMouseWheel(int delta, float x_dip, float y_dip);
+    void OnKeyDown(WPARAM vk);
     void OnTimer(UINT_PTR timer_id);
 
-    void RefreshTheme();
-    void KickAnimation();
-    void QueryDrivesAsync();
-    void RecordFirstFrameMetrics();
+    // Inline Win32 Edit overlay for Address Bar (Ctrl+L) and Instant Filter (Ctrl+F)
+    void BeginEditOverlay(EditOverlayMode mode);
+    void CommitEditOverlay(bool apply);
 
-    // Implemented in BlinkRenderer.cpp
+    // Navigation & async I/O (BlinkNavigation.cpp)
+    void NavigatePane(int tab_idx, int pane_idx, const std::wstring& raw_path, bool push_history = true);
+    void GoBack();
+    void GoForward();
+    void GoUp();
+    void RefreshActivePane();
+    void ActivateVisibleItem(int pane_idx, int vis_idx);
+    void DrainListingResults();
+    void QueryDrivesAsync();
+    void PickWallpaperFile();
+    void ReloadWallpaperBitmap();
+    void ApplyCustomFolderColor(const std::wstring& color_key);
+    void RecordMetricsAndMaybeExit();
+
+    // Theme & Animation
+    void RefreshTheme(bool persist = false);
+    void KickAnimation();
+
+    // Rendering (BlinkRenderer.cpp + BlinkPaneRenderer.cpp)
     void InitTextFormats();
     void Render();
+    void RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::RectF& bounds, bool is_focused_pane);
+    void RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui::RectF& bounds);
+    void RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H);
 
     static constexpr UINT kMsgDrivesReady = WM_APP + 1;
+    static constexpr UINT kMsgListingReady = WM_APP + 2;
     static constexpr UINT_PTR kAnimTimerId = 1;
-    static constexpr float kTitleBarHeight = 42.0f;
-    static constexpr float kSidebarWidth = 228.0f;
+    static constexpr float kTitleBarHeight = 40.0f;
+    static constexpr float kToolbarHeight = 44.0f;
+    static constexpr float kStatusBarHeight = 28.0f;
+    static constexpr float kSidebarWidth = 216.0f;
 
     StartupOptions opts_;
     HWND hwnd_ = nullptr;
+    HWND edit_hwnd_ = nullptr;
+    WNDPROC orig_edit_proc_ = nullptr;
+    HFONT edit_font_ = nullptr;
+    EditOverlayMode edit_mode_ = EditOverlayMode::None;
+
     bool tracking_mouse_ = false;
     bool first_frame_recorded_ = false;
+    bool bench_completed_ = false;
     double startup_ms_ = 0.0;
     double last_frame_ms_ = 0.0;
     double working_set_mb_ = 0.0;
 
     core::ThreadPool pool_;
-    core::ThemeConfig theme_cfg_;
+    core::AppSettings settings_;
     core::ThemePalette palette_;
     ui::DCompHost host_;
+    ui::ComPtr<ID2D1Bitmap1> wallpaper_bmp_;
 
-    std::vector<TabState> tabs_;
+    std::vector<TabWorkspace> tabs_;
     int active_tab_ = 0;
-    int active_sidebar_ = 0;
+    bool show_theme_drawer_ = false;
     int hovered_hit_ = -1;
+
+    // Tab drag-reorder state
+    int dragging_tab_ = -1;
+    float drag_start_x_ = 0.0f;
+    float drag_cur_x_ = 0.0f;
+    bool tab_drag_moved_ = false;
+
     ui::RectF max_button_rect_{};
+    ui::RectF addr_bar_rect_{};
+    ui::RectF filter_box_rect_{};
+    std::vector<PathCrumb> active_crumbs_;
     std::vector<HitTarget> hits_;
 
     ui::SpringFloat tab_ind_x_;
@@ -114,14 +190,17 @@ private:
     int64_t last_tick_qpc_ = 0;
     bool animating_ = false;
 
-    std::mutex drives_mutex_;
-    std::vector<DriveSummary> drives_;
+    std::mutex data_mutex_;
+    std::vector<core::DriveInfo> drives_;
+    std::vector<core::KnownPlace> places_;
+    std::queue<AsyncListingResult> listing_queue_;
 
+    // Cached D2D text formats
     ui::ComPtr<IDWriteTextFormat> fmt_title_;
     ui::ComPtr<IDWriteTextFormat> fmt_body_;
     ui::ComPtr<IDWriteTextFormat> fmt_body_bold_;
     ui::ComPtr<IDWriteTextFormat> fmt_small_;
-    ui::ComPtr<IDWriteTextFormat> fmt_metric_;
+    ui::ComPtr<IDWriteTextFormat> fmt_right_;
     ui::ComPtr<IDWriteTextFormat> fmt_center_;
 };
 

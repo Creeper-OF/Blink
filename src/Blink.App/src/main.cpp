@@ -25,6 +25,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
                 opts.measure_startup = true;
             } else if (arg == L"--measure-out" && i + 1 < argc) {
                 opts.measure_out_path = argv[++i];
+            } else if (arg == L"--bench-dir" && i + 1 < argc) {
+                opts.bench_dir = argv[++i];
+            } else if (arg == L"--open" && i + 1 < argc) {
+                opts.initial_path = argv[++i];
             }
         }
         LocalFree(argv);
