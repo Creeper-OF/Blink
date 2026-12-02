@@ -1,6 +1,7 @@
 #include "RemoteDialog.h"
 
 #include <commdlg.h>
+#include <dwmapi.h>
 #include <string>
 
 namespace blink::app {
@@ -32,9 +33,12 @@ struct DialogState {
     remote::RemoteProfile* out = nullptr;
     remote::RemoteProtocol proto = remote::RemoteProtocol::Sftp;
     bool is_edit = false;
+    bool is_dark = true;
     bool accepted = false;
     bool done = false;
     HFONT font = nullptr;
+    HBRUSH br_bg = nullptr;
+    HBRUSH br_edit = nullptr;
 };
 
 std::wstring GetItemText(HWND hwnd, int id) {
@@ -111,6 +115,12 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                    CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS,
                                    L"Segoe UI Variable Text");
+            st->br_bg = CreateSolidBrush(st->is_dark ? RGB(28, 30, 38) : RGB(246, 248, 252));
+            st->br_edit = CreateSolidBrush(st->is_dark ? RGB(42, 45, 56) : RGB(255, 255, 255));
+            const BOOL dark_attr = st->is_dark ? TRUE : FALSE;
+            DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark_attr, sizeof(dark_attr));
+            const DWORD corner = 2 /*DWMWCP_ROUND*/;
+            DwmSetWindowAttribute(hwnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
 
             auto add = [&](const wchar_t* cls, const wchar_t* txt, DWORD style,
                            int x, int y, int w, int h, int id, DWORD ex = 0) {
@@ -161,12 +171,12 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             add(L"BUTTON", L"信任自签证书 / 私有 CA（HTTPS）",
                 WS_TABSTOP | BS_AUTOCHECKBOX, 102, 230, 340, 22, kIdAllowSelfSigned);
 
-            // Row 8: Protocol hint
-            add(L"STATIC", L"", 0, 18, 266, 428, 34, kIdHint);
+            // Row 8: Protocol hint (generous height so 2 lines never clip!)
+            add(L"STATIC", L"", 0, 18, 266, 442, 44, kIdHint);
 
             // Row 9: Action buttons
-            add(L"BUTTON", L"保存并连接", WS_TABSTOP | BS_DEFPUSHBUTTON, 246, 310, 104, 30, kIdOk);
-            add(L"BUTTON", L"取消", WS_TABSTOP, 358, 310, 88, 30, kIdCancel);
+            add(L"BUTTON", L"保存并连接", WS_TABSTOP | BS_DEFPUSHBUTTON, 254, 322, 106, 32, kIdOk);
+            add(L"BUTTON", L"取消", WS_TABSTOP, 368, 322, 88, 32, kIdCancel);
 
             SyncProtocolLayout(hwnd, st);
             if (st->is_edit && st->out) {
@@ -307,14 +317,40 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_ERASEBKGND:
+            if (st && st->br_bg) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                FillRect(reinterpret_cast<HDC>(wp), &rc, st->br_bg);
+                return 1;
+            }
+            break;
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN:
+            if (st && st->br_bg) {
+                HDC hdc = reinterpret_cast<HDC>(wp);
+                SetTextColor(hdc, st->is_dark ? RGB(234, 238, 246) : RGB(24, 28, 36));
+                SetBkColor(hdc, st->is_dark ? RGB(28, 30, 38) : RGB(246, 248, 252));
+                return reinterpret_cast<LRESULT>(st->br_bg);
+            }
+            break;
+        case WM_CTLCOLOREDIT:
+            if (st && st->br_edit) {
+                HDC hdc = reinterpret_cast<HDC>(wp);
+                SetTextColor(hdc, st->is_dark ? RGB(242, 245, 252) : RGB(20, 24, 32));
+                SetBkColor(hdc, st->is_dark ? RGB(42, 45, 56) : RGB(255, 255, 255));
+                return reinterpret_cast<LRESULT>(st->br_edit);
+            }
+            break;
         case WM_CLOSE:
             if (st) st->done = true;
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
-            if (st && st->font) {
-                DeleteObject(st->font);
-                st->font = nullptr;
+            if (st) {
+                if (st->font) { DeleteObject(st->font); st->font = nullptr; }
+                if (st->br_bg) { DeleteObject(st->br_bg); st->br_bg = nullptr; }
+                if (st->br_edit) { DeleteObject(st->br_edit); st->br_edit = nullptr; }
             }
             return 0;
         default:
@@ -324,7 +360,8 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 } // namespace
 
-bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profile, bool is_edit) {
+bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profile,
+                                   bool is_edit, bool is_dark) {
     WNDCLASSEXW wc{sizeof(wc)};
     wc.lpfnWndProc = RemoteDlgProc;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -336,11 +373,12 @@ bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profil
     DialogState st;
     st.out = &out_profile;
     st.is_edit = is_edit;
+    st.is_dark = is_dark;
 
     RECT pr{};
     GetWindowRect(owner, &pr);
-    const int w = 478;
-    const int h = 392;
+    const int w = 492;
+    const int h = 414;
     const int x = pr.left + ((pr.right - pr.left) - w) / 2;
     const int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
 

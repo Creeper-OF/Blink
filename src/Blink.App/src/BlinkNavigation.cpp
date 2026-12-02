@@ -131,6 +131,7 @@ void BlinkWindow::GoUp() {
 
 void BlinkWindow::RefreshActivePane() {
     if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
+        remote::ClearRemoteListCache();
         BrowseRemoteProfile(active_remote_idx_, active_remote_dir_);
         return;
     }
@@ -338,7 +339,7 @@ void BlinkWindow::RunGlobalSearch(const std::wstring& query) {
 
 void BlinkWindow::AddRemoteConnection() {
     remote::RemoteProfile prof;
-    if (!ShowAddRemoteConnectionDialog(hwnd_, prof)) return;
+    if (!ShowAddRemoteConnectionDialog(hwnd_, prof, false, palette_.is_dark)) return;
     remotes_.push_back(prof);
     remote::SaveRemoteProfiles(remotes_);
     const int idx = static_cast<int>(remotes_.size()) - 1;
@@ -412,22 +413,39 @@ void BlinkWindow::BrowseRemoteProfile(int remote_idx, const std::wstring& remote
 
 void BlinkWindow::DownloadRemoteItem(const std::wstring& remote_path, const std::wstring& file_name) {
     if (active_remote_idx_ < 0 || active_remote_idx_ >= static_cast<int>(remotes_.size())) return;
-    wchar_t save_buf[MAX_PATH * 2]{};
-    wcsncpy_s(save_buf, file_name.c_str(), _TRUNCATE);
 
-    OPENFILENAMEW ofn{sizeof(ofn)};
-    ofn.hwndOwner = hwnd_;
-    ofn.lpstrFilter = L"所有文件 (*.*)\0*.*\0";
-    ofn.lpstrFile = save_buf;
-    ofn.nMaxFile = static_cast<DWORD>(std::size(save_buf));
-    // Keep OFN_OVERWRITEPROMPT enabled so user can explicitly confirm overwriting local files!
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-    if (!GetSaveFileNameW(&ofn)) return;
+    // RaiDrive-style seamless open: download to local cache (%TEMP%\BlinkRemoteCache)
+    // in the background with our floating progress card, then immediately open with default app!
+    wchar_t temp_buf[MAX_PATH * 2]{};
+    GetTempPathW(static_cast<DWORD>(std::size(temp_buf)), temp_buf);
+    const std::wstring cache_dir = std::wstring(temp_buf) + L"BlinkRemoteCache";
+    CreateDirectoryW(cache_dir.c_str(), nullptr);
+    const std::wstring local_path = core::JoinPath(cache_dir, file_name);
 
     const auto prof = remotes_[static_cast<size_t>(active_remote_idx_)];
-    const auto res = remote::RemoteDownload(prof, remote_path, save_buf);
-    status_toast_ = res.ok ? (L"已下载：" + file_name) : res.message;
+    transfer_active_ = true;
+    transfer_phase_ = 0.0f;
+    transfer_label_ = L"正在缓存并打开 " + file_name + L"…";
+    status_toast_ = transfer_label_;
+    KickAnimation();
     Render();
+
+    HWND target = hwnd_;
+    pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, remote_path, local_path, file_name]() {
+        const auto r = remote::RemoteDownload(prof, remote_path, local_path);
+        std::wstring toast;
+        if (r.ok) {
+            ShellExecuteW(nullptr, nullptr, local_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            toast = L"已打开远端文件：" + file_name;
+        } else {
+            toast = r.message.empty() ? L"远端文件下载失败" : r.message;
+        }
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            transfer_result_toast_ = std::move(toast);
+        }
+        PostMessageW(target, kMsgTransferDone, 0, 0);
+    });
 }
 
 void BlinkWindow::QueryDrivesAsync() {

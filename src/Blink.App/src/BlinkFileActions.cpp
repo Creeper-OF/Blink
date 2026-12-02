@@ -288,7 +288,7 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
             if (ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
                 const auto old_prof = remotes_[static_cast<size_t>(ridx)];
                 auto edited = old_prof;
-                if (ShowAddRemoteConnectionDialog(hwnd_, edited, true)) {
+                if (ShowAddRemoteConnectionDialog(hwnd_, edited, true, palette_.is_dark)) {
                     if (old_prof.endpoint != edited.endpoint || old_prof.username != edited.username) {
                         remote::DeleteRemoteCredential(L"BlinkV2:Remote:" + old_prof.endpoint + L"|" + old_prof.username);
                     }

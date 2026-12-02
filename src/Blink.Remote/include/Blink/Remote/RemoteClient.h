@@ -55,7 +55,8 @@ RemoteOpResult WebDavDelete(const RemoteProfile& prof, const std::wstring& remot
 // and direct upload/download with strict SSH argument-injection guard.
 bool IsSafeSshToken(const std::wstring& token);
 std::wstring ResolveSftpExecutable(const std::wstring& custom_path = {});
-RemoteOpResult SftpList(const RemoteProfile& prof, const std::wstring& remote_dir);
+RemoteOpResult SftpList(const RemoteProfile& prof, const std::wstring& remote_dir, bool force_refresh = false);
+void ClearRemoteListCache();
 RemoteOpResult SftpDownload(const RemoteProfile& prof, const std::wstring& remote_path,
                             const std::wstring& local_file);
 RemoteOpResult SftpUpload(const RemoteProfile& prof, const std::wstring& local_file,
@@ -67,7 +68,7 @@ RemoteOpResult SftpDelete(const RemoteProfile& prof, const std::wstring& remote_
 bool SmbConnectShare(const RemoteProfile& prof, std::wstring& out_unc, std::wstring* out_err = nullptr);
 
 // Unified dispatchers
-RemoteOpResult RemoteList(const RemoteProfile& prof, const std::wstring& remote_dir);
+RemoteOpResult RemoteList(const RemoteProfile& prof, const std::wstring& remote_dir, bool force_refresh = false);
 RemoteOpResult RemoteDownload(const RemoteProfile& prof, const std::wstring& remote_path,
                               const std::wstring& local_file);
 RemoteOpResult RemoteUpload(const RemoteProfile& prof, const std::wstring& local_file,
