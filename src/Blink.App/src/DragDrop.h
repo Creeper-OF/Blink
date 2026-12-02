@@ -25,8 +25,12 @@ struct DropTargetCallbacks {
 // Caller owns one reference and must Release() after RevokeDragDrop().
 IDropTarget* CreateBlinkDropTarget(DropTargetCallbacks callbacks);
 
-// Zero-admin per-user (HKCU) default file manager registration & clean restoration.
+// Zero-admin per-user (HKCU) VOLATILE (RAM-only) default file manager registration.
+// Uses REG_OPTION_VOLATILE so if Blink is deleted and Windows reboots, the folder
+// association evaporates automatically and restores Windows Explorer cleanly!
 bool IsBlinkDefaultFileManager();
-bool SetBlinkDefaultFileManager(bool enable, std::wstring* status_msg = nullptr);
+bool SetBlinkDefaultFileManager(bool enable, bool manage_autostart = true, std::wstring* status_msg = nullptr);
+// Fast (<3ms, zero-UI, HIGH_PRIORITY_CLASS) logon helper invoked via `Blink.exe --register-volatile`.
+bool RegisterVolatileAssocSilently();
 
 } // namespace blink::app

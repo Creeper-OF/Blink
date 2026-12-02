@@ -19,6 +19,7 @@ struct AppSettings {
     bool split_pane = false;
     float wallpaper_opacity = 0.55f; // 0.10..1.00
     float wallpaper_clarity = 1.00f; // 1.00 = crystal sharp (0 blur), 0.00 = max blur
+    bool default_fm_prompted = false;
 };
 
 std::wstring SettingsFilePath();

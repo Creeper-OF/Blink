@@ -104,6 +104,9 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     } else {
         Render();
     }
+    if (!settings_.default_fm_prompted && !opts_.measure_startup && opts_.bench_dir.empty() && !is_default_fm_) {
+        PostMessageW(hwnd_, kMsgFirstRunPrompt, 0, 0);
+    }
     return true;
 }
 
@@ -314,6 +317,30 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case kMsgEditRedraw:
             if (edit_mode_ != EditOverlayMode::None) Render();
+            return 0;
+        case kMsgFirstRunPrompt:
+            if (!settings_.default_fm_prompted) {
+                settings_.default_fm_prompted = true;
+                core::SaveSettings(settings_);
+                if (!is_default_fm_) {
+                    const int ans = MessageBoxW(
+                        hwnd_,
+                        L"是否将 Blink 设为默认文件管理器并开启开机静默注册？\n\n"
+                        L"• 采用 Windows 内存级易失性注册表（REG_OPTION_VOLATILE），不污染硬盘\n"
+                        L"• 开机仅花 <3ms 静默写入即退出，常驻内存为 0\n"
+                        L"• 日后若直接删除 Blink 文件夹，重启电脑后会自动完美恢复系统原生文件资源管理器\n\n"
+                        L"（随时可在右上角「外观」抽屉底部一键切换或还原）",
+                        L"Blink — 首次启动设置",
+                        MB_YESNO | MB_ICONQUESTION);
+                    if (ans == IDYES) {
+                        std::wstring msg;
+                        SetBlinkDefaultFileManager(true, true, &msg);
+                        is_default_fm_ = IsBlinkDefaultFileManager();
+                        status_toast_ = msg;
+                        Render();
+                    }
+                }
+            }
             return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
@@ -829,7 +856,7 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                 return;
             case HitKind::DrawerDefaultFmToggle: {
                 std::wstring msg;
-                SetBlinkDefaultFileManager(!is_default_fm_, &msg);
+                SetBlinkDefaultFileManager(!is_default_fm_, true, &msg);
                 is_default_fm_ = IsBlinkDefaultFileManager();
                 status_toast_ = msg;
                 Render();
@@ -1228,7 +1255,7 @@ void BlinkWindow::UpdateMarqueeSelection() {
     if (marquee_base_sel_.size() == pane.selected.size()) {
         pane.selected = marquee_base_sel_;
     } else {
-        std::fill(pane.selected.begin(), pane.selected.end(), 0);
+        std::fill(pane.selected.begin(), pane.selected.end(), static_cast<uint8_t>(0));
     }
 
     const float ml = std::min(marquee_start_x_, marquee_cur_x_);

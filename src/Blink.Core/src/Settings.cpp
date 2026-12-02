@@ -99,6 +99,8 @@ AppSettings LoadSettings() {
                 s.show_hidden = (v != "0");
             } else if (k == "split_pane") {
                 s.split_pane = (v == "1");
+            } else if (k == "default_fm_prompted") {
+                s.default_fm_prompted = (v == "1");
             } else if (k.rfind("folder_icon:", 0) == 0) {
                 const std::wstring fpath = Utf8ToWide(k.substr(12));
                 const std::wstring icon_val = Utf8ToWide(v);
@@ -133,6 +135,7 @@ bool SaveSettings(const AppSettings& s) {
     out << "default_view=" << static_cast<int>(s.default_view) << "\n";
     out << "show_hidden=" << (s.show_hidden ? 1 : 0) << "\n";
     out << "split_pane=" << (s.split_pane ? 1 : 0) << "\n";
+    out << "default_fm_prompted=" << (s.default_fm_prompted ? 1 : 0) << "\n";
     for (const auto& [fpath, icon_val] : s.theme.folder_icons) {
         out << "folder_icon:" << WideToUtf8(fpath) << "=" << WideToUtf8(icon_val) << "\n";
     }

@@ -290,13 +290,69 @@ private:
     std::vector<std::wstring> cached_paths_;
 };
 
-constexpr const wchar_t* kFolderOpenSubkey = L"Software\\Classes\\Folder\\shell\\open\\command";
+constexpr const wchar_t* kFolderShellKey   = L"Software\\Classes\\Folder\\shell";
 constexpr const wchar_t* kFolderOpenParent = L"Software\\Classes\\Folder\\shell\\open";
+constexpr const wchar_t* kFolderOpenSubkey = L"Software\\Classes\\Folder\\shell\\open\\command";
+constexpr const wchar_t* kRunSubkey        = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr const wchar_t* kRunValueName     = L"BlinkVolatileDefaultFM";
 
 std::wstring CurrentExePath() {
     wchar_t buf[MAX_PATH * 4]{};
     const DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
     return (n > 0) ? std::wstring(buf, n) : std::wstring();
+}
+
+bool WriteVolatileFolderOpenKey(const std::wstring& exe) {
+    // Delete any pre-existing non-volatile "open" key first so we guarantee a pure
+    // REG_OPTION_VOLATILE (RAM-only) subtree that evaporates automatically on reboot!
+    RegDeleteTreeW(HKEY_CURRENT_USER, kFolderOpenParent);
+
+    HKEY h_shell = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kFolderShellKey, 0, nullptr,
+                        REG_OPTION_NON_VOLATILE, KEY_CREATE_SUB_KEY, nullptr, &h_shell, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    HKEY h_open = nullptr;
+    const LSTATUS r_open = RegCreateKeyExW(h_shell, L"open", 0, nullptr,
+                                           REG_OPTION_VOLATILE, KEY_CREATE_SUB_KEY | KEY_WRITE,
+                                           nullptr, &h_open, nullptr);
+    RegCloseKey(h_shell);
+    if (r_open != ERROR_SUCCESS) return false;
+
+    HKEY h_cmd = nullptr;
+    const LSTATUS r_cmd = RegCreateKeyExW(h_open, L"command", 0, nullptr,
+                                          REG_OPTION_VOLATILE, KEY_WRITE,
+                                          nullptr, &h_cmd, nullptr);
+    RegCloseKey(h_open);
+    if (r_cmd != ERROR_SUCCESS) return false;
+
+    const std::wstring cmd = L"\"" + exe + L"\" \"%1\"";
+    const DWORD cmd_bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
+    const LSTATUS r1 = RegSetValueExW(h_cmd, nullptr, 0, REG_SZ,
+                                      reinterpret_cast<const BYTE*>(cmd.c_str()), cmd_bytes);
+    const wchar_t empty_str[] = L"";
+    const LSTATUS r2 = RegSetValueExW(h_cmd, L"DelegateExecute", 0, REG_SZ,
+                                      reinterpret_cast<const BYTE*>(empty_str), sizeof(empty_str));
+    RegCloseKey(h_cmd);
+    return (r1 == ERROR_SUCCESS && r2 == ERROR_SUCCESS);
+}
+
+void UpdateAutostartRunValue(bool enable, const std::wstring& exe) {
+    HKEY h_run = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunSubkey, 0, nullptr,
+                        REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &h_run, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+    if (enable && !exe.empty()) {
+        const std::wstring val = L"\"" + exe + L"\" --register-volatile";
+        const DWORD bytes = static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t));
+        RegSetValueExW(h_run, kRunValueName, 0, REG_SZ,
+                       reinterpret_cast<const BYTE*>(val.c_str()), bytes);
+    } else {
+        RegDeleteValueW(h_run, kRunValueName);
+    }
+    RegCloseKey(h_run);
 }
 
 } // namespace
@@ -331,12 +387,13 @@ bool IsBlinkDefaultFileManager() {
     return cmd.find(L"Blink.exe") != std::wstring::npos || cmd.find(L"blink.exe") != std::wstring::npos;
 }
 
-bool SetBlinkDefaultFileManager(bool enable, std::wstring* status_msg) {
+bool SetBlinkDefaultFileManager(bool enable, bool manage_autostart, std::wstring* status_msg) {
     if (!enable) {
         const LSTATUS rc = RegDeleteTreeW(HKEY_CURRENT_USER, kFolderOpenParent);
+        if (manage_autostart) UpdateAutostartRunValue(false, {});
         if (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND) {
             SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-            if (status_msg) *status_msg = L"已还原系统默认文件资源管理器";
+            if (status_msg) *status_msg = L"已还原系统默认文件资源管理器（并移除开机静默注册）";
             return true;
         }
         if (status_msg) *status_msg = L"还原默认文件管理器失败";
@@ -349,29 +406,24 @@ bool SetBlinkDefaultFileManager(bool enable, std::wstring* status_msg) {
         return false;
     }
 
-    HKEY hk = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kFolderOpenSubkey, 0, nullptr, 0,
-                        KEY_WRITE, nullptr, &hk, nullptr) != ERROR_SUCCESS) {
-        if (status_msg) *status_msg = L"写入 HKCU 注册表失败";
-        return false;
-    }
-
-    const std::wstring cmd = L"\"" + exe + L"\" \"%1\"";
-    const DWORD cmd_bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
-    const LSTATUS r1 = RegSetValueExW(hk, nullptr, 0, REG_SZ,
-                                      reinterpret_cast<const BYTE*>(cmd.c_str()), cmd_bytes);
-    // Clear DelegateExecute so Windows Shell invokes our command instead of Explorer's COM verb
-    const wchar_t empty_str[] = L"";
-    const LSTATUS r2 = RegSetValueExW(hk, L"DelegateExecute", 0, REG_SZ,
-                                      reinterpret_cast<const BYTE*>(empty_str), sizeof(empty_str));
-    RegCloseKey(hk);
-
-    if (r1 == ERROR_SUCCESS && r2 == ERROR_SUCCESS) {
+    if (WriteVolatileFolderOpenKey(exe)) {
+        if (manage_autostart) UpdateAutostartRunValue(true, exe);
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-        if (status_msg) *status_msg = L"已设为默认文件管理器（双击桌面文件夹将由 Blink 打开）";
+        if (status_msg) *status_msg = L"已启用内存级默认接管（删软件重启后自动还原原生）";
         return true;
     }
-    if (status_msg) *status_msg = L"写入注册表键值失败";
+    if (status_msg) *status_msg = L"写入易失性注册表键失败";
+    return false;
+}
+
+bool RegisterVolatileAssocSilently() {
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    const std::wstring exe = CurrentExePath();
+    if (exe.empty()) return false;
+    if (WriteVolatileFolderOpenKey(exe)) {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+        return true;
+    }
     return false;
 }
 

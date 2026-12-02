@@ -191,6 +191,7 @@ private:
     static constexpr UINT kMsgListingReady = WM_APP + 2;
     static constexpr UINT kMsgIndexReady = WM_APP + 3;
     static constexpr UINT kMsgEditRedraw = WM_APP + 4;
+    static constexpr UINT kMsgFirstRunPrompt = WM_APP + 5;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr float kTitleBarHeight = 40.0f;
     static constexpr float kToolbarHeight = 44.0f;

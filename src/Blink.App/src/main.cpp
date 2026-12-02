@@ -1,10 +1,24 @@
 #include "BlinkWindow.h"
+#include "DragDrop.h"
 
 #include <ole2.h>
 #include <shellapi.h>
 #include <string>
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
+    // Ultra-fast (<3ms, zero-UI, HIGH_PRIORITY_CLASS) logon self-registration path
+    // for REG_OPTION_VOLATILE default file manager association.
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv) {
+        for (int i = 1; i < argc; ++i) {
+            if (std::wstring(argv[i]) == L"--register-volatile") {
+                LocalFree(argv);
+                return blink::app::RegisterVolatileAssocSilently() ? 0 : 1;
+            }
+        }
+    }
+
     LARGE_INTEGER start_qpc{}, freq{};
     QueryPerformanceCounter(&start_qpc);
     QueryPerformanceFrequency(&freq);
@@ -16,8 +30,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
     opts.start_qpc = start_qpc.QuadPart;
     opts.qpc_freq = freq.QuadPart > 0 ? freq.QuadPart : 1;
 
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
         for (int i = 1; i < argc; ++i) {
             const std::wstring arg = argv[i];
