@@ -23,7 +23,8 @@ if ($Clean -and (Test-Path $BuildDir)) {
     Remove-Item -Recurse -Force $BuildDir
 }
 
-$env:VSLANG = "1033"
+# Do not override VSLANG=1033 on Chinese-only MSVC installs: CMake must detect the
+# real localized /showIncludes prefix ("注意: 包含文件:") so Ninja tracks header deps.
 $env:PATH = "$CmakeBin;$NinjaBin;$env:PATH"
 $EnvCmd = "call `"$VcVars`" && cmake -S `"$Root`" -B `"$BuildDir`" -G Ninja -DCMAKE_BUILD_TYPE=$Configuration && cmake --build `"$BuildDir`" --parallel"
 

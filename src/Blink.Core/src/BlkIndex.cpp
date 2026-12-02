@@ -278,13 +278,16 @@ BlkSearchResult BlkIndex::Search(const BlkSearchQuery& q, ThreadPool* pool) cons
         int32_t score;
     };
 
-    const uint32_t workers = (pool && n >= 8192) ? std::max<uint32_t>(1, pool->WorkerCount()) : 1;
-    std::vector<std::vector<RawMatch>> shards(workers);
-    std::vector<uint32_t> shard_totals(workers, 0);
+    // ThreadPool::ParallelFor dispatches up to (WorkerCount() + 1) concurrent chunks
+    // (slot 0 on the calling thread, slots 1..WorkerCount() on worker threads).
+    // Allocate one dedicated shard per slot so two threads NEVER collide on the same vector!
+    const uint32_t shard_count = (pool && n >= 8192) ? (pool->WorkerCount() + 1u) : 1u;
+    std::vector<std::vector<RawMatch>> shards(shard_count);
+    std::vector<uint32_t> shard_totals(shard_count, 0);
 
     auto scan_range = [&](size_t begin, size_t end, uint32_t widx) {
-        const uint32_t slot = widx % workers;
-        auto& out = shards[slot];
+        if (widx >= shard_count) return;
+        auto& out = shards[widx];
         uint32_t local_total = 0;
         const size_t shard_cap = static_cast<size_t>(cap) * 2 + 64;
 
@@ -295,8 +298,11 @@ BlkSearchResult BlkIndex::Search(const BlkSearchQuery& q, ThreadPool* pool) cons
             if (files_only && is_dir) continue;
             if (ext_filter_hash != 0 && node.ext_hash != ext_filter_hash) continue;
 
-            const char* lstr = lower_arena_ + node.lower_off;
-            const size_t llen = node.name_len;
+            const size_t loff = node.lower_off;
+            const size_t llen = (loff < header_->lower_arena_bytes)
+                ? std::min<size_t>(node.name_len, static_cast<size_t>(header_->lower_arena_bytes - loff))
+                : 0;
+            const char* lstr = (llen > 0) ? (lower_arena_ + loff) : "";
 
             bool all_ok = true;
             int32_t score = is_dir ? 25 : 0;
@@ -308,9 +314,11 @@ BlkSearchResult BlkIndex::Search(const BlkSearchQuery& q, ThreadPool* pool) cons
                 } else if (node.pinyin_off != kInvalidNode &&
                            node.pinyin_off < header_->pinyin_arena_bytes) {
                     const char* py = pinyin_arena_ + node.pinyin_off;
-                    const size_t pylen = std::strlen(py);
+                    const size_t max_py = static_cast<size_t>(header_->pinyin_arena_bytes - node.pinyin_off);
+                    const void* nul = std::memchr(py, '\0', max_py);
+                    const size_t pylen = nul ? static_cast<size_t>(static_cast<const char*>(nul) - py) : max_py;
                     if (ContainsAsciiLower(py, pylen, tok)) {
-                        score += (std::memcmp(py, tok.data(), tok.size()) == 0) ? 45 : 15;
+                        score += (pylen >= tok.size() && std::memcmp(py, tok.data(), tok.size()) == 0) ? 45 : 15;
                     } else {
                         all_ok = false;
                         break;
@@ -328,17 +336,17 @@ BlkSearchResult BlkIndex::Search(const BlkSearchQuery& q, ThreadPool* pool) cons
                 out.push_back({static_cast<uint32_t>(i), score});
             }
         }
-        shard_totals[slot] += local_total;
+        shard_totals[widx] += local_total;
     };
 
-    if (pool && workers > 1) {
+    if (pool && shard_count > 1) {
         pool->ParallelFor(TaskLane::Realtime, n, 4096, scan_range);
     } else {
         scan_range(0, n, 0);
     }
 
     std::vector<RawMatch> merged;
-    for (uint32_t s = 0; s < workers; ++s) {
+    for (uint32_t s = 0; s < shard_count; ++s) {
         res.total_matches += shard_totals[s];
         merged.insert(merged.end(), shards[s].begin(), shards[s].end());
     }
