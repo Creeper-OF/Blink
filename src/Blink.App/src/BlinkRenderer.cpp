@@ -499,29 +499,53 @@ void BlinkWindow::Render() {
         }
     }
 
-    // 5. Main Workspace: Single Pane / Dual Split Pane + Optional Preview Pane
+    // 5. Main Workspace: Single Pane / Dual Split Pane + Spring-Animated Preview Pane
     const float pane_left = kSidebarWidth + 10.0f;
-    const float preview_w = (show_preview_pane_ && W > 960.0f) ? 290.0f : 0.0f;
+    const float preview_t = std::clamp(preview_anim_.value, 0.0f, 1.0f);
+    const float preview_w = (W > 960.0f && preview_t > 0.01f) ? (290.0f * preview_t) : 0.0f;
     const float pane_right = W - 10.0f - (preview_w > 0.0f ? (preview_w + 8.0f) : 0.0f);
+    auto render_pane_gliding = [&](int pidx, const ui::RectF& pb, bool focused) {
+        const float dy = (1.0f - std::clamp(pane_enter_anim_[pidx].value, 0.0f, 1.0f)) * 10.0f;
+        if (dy > 0.1f) {
+            dc->PushAxisAlignedClip(ToD2D(pb), D2D1_ANTIALIAS_MODE_ALIASED);
+            dc->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, dy));
+            RenderPane(dc, pidx, pb, focused);
+            dc->SetTransform(D2D1::Matrix3x2F::Identity());
+            dc->PopAxisAlignedClip();
+        } else {
+            RenderPane(dc, pidx, pb, focused);
+        }
+    };
     if (ws.split_mode) {
         const float mid = pane_left + (pane_right - pane_left - 8.0f) * 0.5f;
-        RenderPane(dc, 0, {pane_left, body_top + 6.0f, mid, body_bottom - 6.0f}, ws.active_pane == 0);
-        RenderPane(dc, 1, {mid + 8.0f, body_top + 6.0f, pane_right, body_bottom - 6.0f}, ws.active_pane == 1);
+        render_pane_gliding(0, {pane_left, body_top + 6.0f, mid, body_bottom - 6.0f}, ws.active_pane == 0);
+        render_pane_gliding(1, {mid + 8.0f, body_top + 6.0f, pane_right, body_bottom - 6.0f}, ws.active_pane == 1);
     } else {
-        RenderPane(dc, 0, {pane_left, body_top + 6.0f, pane_right, body_bottom - 6.0f}, true);
+        render_pane_gliding(0, {pane_left, body_top + 6.0f, pane_right, body_bottom - 6.0f}, true);
     }
-    if (preview_w > 0.0f) {
-        RenderPreviewPane(dc, {pane_right + 8.0f, body_top + 6.0f, W - 10.0f, body_bottom - 6.0f});
+    if (preview_w > 4.0f) {
+        const ui::RectF prev_clip{pane_right + 8.0f, body_top + 6.0f, W - 10.0f, body_bottom - 6.0f};
+        const ui::RectF prev_full{pane_right + 8.0f, body_top + 6.0f, pane_right + 8.0f + 290.0f, body_bottom - 6.0f};
+        dc->PushAxisAlignedClip(ToD2D(prev_clip), D2D1_ANTIALIAS_MODE_ALIASED);
+        RenderPreviewPane(dc, prev_full);
+        dc->PopAxisAlignedClip();
     }
 
-    // 6. Slide-Over Appearance Studio Drawer
-    if (show_theme_drawer_) {
+    // 6. Slide-Over Appearance Studio Drawer (Spring Slide-In / Slide-Out)
+    const float drawer_t = std::clamp(drawer_anim_.value, 0.0f, 1.0f);
+    if (show_theme_drawer_ || drawer_t > 0.01f) {
+        const float dx = (1.0f - drawer_t) * 340.0f;
+        if (dx > 0.1f) dc->SetTransform(D2D1::Matrix3x2F::Translation(dx, 0.0f));
         RenderThemeDrawer(dc, W, H);
+        if (dx > 0.1f) dc->SetTransform(D2D1::Matrix3x2F::Identity());
     }
 
-    // 6b. Instant Win11-Replica Fluent Context Menu
+    // 6b. Instant Win11-Replica Fluent Context Menu (Smooth Downward Open Glide)
     if (ctx_menu_.open) {
+        const float dy = (1.0f - std::clamp(ctx_anim_.value, 0.0f, 1.0f)) * -8.0f;
+        if (std::abs(dy) > 0.1f) dc->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, dy));
         ctx_menu_.Render(dc, host_, palette_, fmt_body_.Get(), fmt_small_.Get(), fmt_center_.Get());
+        if (std::abs(dy) > 0.1f) dc->SetTransform(D2D1::Matrix3x2F::Identity());
     }
 
     // 7. Clean Bottom Status Bar

@@ -4,6 +4,7 @@
 #include <fstream>
 #include <shlobj.h>
 #include <sstream>
+#include <wincred.h>
 #include <windows.h>
 
 namespace blink::remote {
@@ -257,6 +258,46 @@ RemoteOpResult RemoteDelete(const RemoteProfile& prof, const std::wstring& remot
         ? WebDavDelete(prof, remote_path) : SftpDelete(prof, remote_path, is_dir);
 }
 
+std::wstring CredentialKeyForProfile(const RemoteProfile& p) {
+    return L"BlinkV2:Remote:" + p.endpoint + L"|" + p.username;
+}
+
+bool SaveRemoteCredential(const std::wstring& target_key, const std::wstring& username, const std::wstring& password) {
+    if (target_key.empty()) return false;
+    if (password.empty()) {
+        return DeleteRemoteCredential(target_key);
+    }
+    CREDENTIALW cred{};
+    cred.Type = CRED_TYPE_GENERIC;
+    cred.TargetName = const_cast<LPWSTR>(target_key.c_str());
+    cred.UserName = const_cast<LPWSTR>(username.c_str());
+    cred.CredentialBlobSize = static_cast<DWORD>(password.size() * sizeof(wchar_t));
+    cred.CredentialBlob = reinterpret_cast<LPBYTE>(const_cast<wchar_t*>(password.data()));
+    cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
+    return CredWriteW(&cred, 0) != FALSE;
+}
+
+std::wstring LoadRemoteCredential(const std::wstring& target_key) {
+    if (target_key.empty()) return {};
+    PCREDENTIALW cred = nullptr;
+    if (!CredReadW(target_key.c_str(), CRED_TYPE_GENERIC, 0, &cred) || !cred) {
+        return {};
+    }
+    std::wstring pw;
+    if (cred->CredentialBlob && cred->CredentialBlobSize >= sizeof(wchar_t)) {
+        pw.assign(reinterpret_cast<const wchar_t*>(cred->CredentialBlob),
+                  cred->CredentialBlobSize / sizeof(wchar_t));
+    }
+    CredFree(cred);
+    return pw;
+}
+
+bool DeleteRemoteCredential(const std::wstring& target_key) {
+    if (target_key.empty()) return false;
+    if (CredDeleteW(target_key.c_str(), CRED_TYPE_GENERIC, 0)) return true;
+    return GetLastError() == ERROR_NOT_FOUND;
+}
+
 std::vector<RemoteProfile> LoadRemoteProfiles() {
     std::vector<RemoteProfile> list;
     std::ifstream in(RemotesFilePath(), std::ios::binary);
@@ -269,7 +310,10 @@ std::vector<RemoteProfile> LoadRemoteProfiles() {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty() || line[0] == '#') continue;
         if (line.front() == '[' && line.back() == ']') {
-            if (in_sec && !cur.endpoint.empty()) list.push_back(cur);
+            if (in_sec && !cur.endpoint.empty()) {
+                cur.password = LoadRemoteCredential(CredentialKeyForProfile(cur));
+                list.push_back(cur);
+            }
             cur = RemoteProfile{};
             cur.name = Utf8ToWide(line.substr(1, line.size() - 2));
             in_sec = true;
@@ -288,14 +332,17 @@ std::vector<RemoteProfile> LoadRemoteProfiles() {
         else if (k == "allow_http") cur.allow_http = (v != "0");
         else if (k == "allow_self_signed") cur.allow_self_signed = (v == "1");
     }
-    if (in_sec && !cur.endpoint.empty()) list.push_back(cur);
+    if (in_sec && !cur.endpoint.empty()) {
+        cur.password = LoadRemoteCredential(CredentialKeyForProfile(cur));
+        list.push_back(cur);
+    }
     return list;
 }
 
 bool SaveRemoteProfiles(const std::vector<RemoteProfile>& profiles) {
     std::ofstream out(RemotesFilePath(), std::ios::binary | std::ios::trunc);
     if (!out) return false;
-    out << "# Blink v2 Remote Storage Connections\n";
+    out << "# Blink v2 Remote Storage Connections (passwords stored securely in Windows Credential Manager)\n";
     for (const auto& p : profiles) {
         out << "[" << WideToUtf8(p.name.empty() ? p.endpoint : p.name) << "]\n";
         out << "protocol=" << (p.protocol == RemoteProtocol::Sftp ? "sftp" : "webdav") << "\n";
@@ -306,6 +353,9 @@ bool SaveRemoteProfiles(const std::vector<RemoteProfile>& profiles) {
         out << "remote_root=" << WideToUtf8(p.remote_root) << "\n";
         out << "allow_http=" << (p.allow_http ? 1 : 0) << "\n";
         out << "allow_self_signed=" << (p.allow_self_signed ? 1 : 0) << "\n\n";
+        if (!p.password.empty()) {
+            SaveRemoteCredential(CredentialKeyForProfile(p), p.username, p.password);
+        }
     }
     return out.good();
 }

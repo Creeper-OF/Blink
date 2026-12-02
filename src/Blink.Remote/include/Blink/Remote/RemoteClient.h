@@ -72,7 +72,12 @@ RemoteOpResult RemoteMakeDir(const RemoteProfile& prof, const std::wstring& remo
 RemoteOpResult RemoteDelete(const RemoteProfile& prof, const std::wstring& remote_path, bool is_dir);
 
 // Saved remote profiles persistence (%LOCALAPPDATA%\BlinkV2\remotes.ini)
+// Passwords are NEVER written to remotes.ini; they are encrypted & stored in
+// Windows Credential Manager (wincred.h).
 std::vector<RemoteProfile> LoadRemoteProfiles();
 bool SaveRemoteProfiles(const std::vector<RemoteProfile>& profiles);
+bool SaveRemoteCredential(const std::wstring& target_key, const std::wstring& username, const std::wstring& password);
+std::wstring LoadRemoteCredential(const std::wstring& target_key);
+bool DeleteRemoteCredential(const std::wstring& target_key);
 
 } // namespace blink::remote

@@ -219,7 +219,9 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
             break;
         case CtxAction::QuickPreview:
             show_preview_pane_ = true;
+            preview_anim_.target = 1.0f;
             RefreshPreviewForSelection();
+            KickAnimation();
             Render();
             break;
         case CtxAction::Cut: CopySelected(true); break;

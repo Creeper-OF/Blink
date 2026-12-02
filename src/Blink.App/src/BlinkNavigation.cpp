@@ -41,6 +41,11 @@ void BlinkWindow::NavigatePane(int tab_idx, int pane_idx, const std::wstring& ra
         pane.saved_focused_row = pane.focused_row;
     } else {
         pane.preserve_scroll_next_load = false;
+        if (tab_idx == active_tab_ && !norm.empty()) {
+            pane_enter_anim_[pane_idx].Snap(0.0f);
+            pane_enter_anim_[pane_idx].target = 1.0f;
+            KickAnimation();
+        }
     }
     pane.current_path = norm;
     pane.filter_text.clear();

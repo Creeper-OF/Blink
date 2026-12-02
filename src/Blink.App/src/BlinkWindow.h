@@ -304,6 +304,10 @@ private:
 
     ui::SpringFloat tab_ind_x_;
     ui::SpringFloat tab_ind_w_;
+    ui::SpringFloat drawer_anim_;
+    ui::SpringFloat preview_anim_;
+    ui::SpringFloat ctx_anim_;
+    ui::SpringFloat pane_enter_anim_[2];
     bool tab_ind_initialized_ = false;
     int64_t last_tick_qpc_ = 0;
     bool animating_ = false;

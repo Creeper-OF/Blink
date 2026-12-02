@@ -165,10 +165,18 @@ int wmain(int argc, wchar_t** argv) {
     Check(ext_res.hits.size() >= 2, "BLK6 ext:txt filter matches batch-renamed files");
     idx.Close();
 
-    // 7. Remote storage guards (SFTP arg-injection guard + WebDAV HTTP opt-in policy)
+    // 7. Remote storage guards & Windows Credential Manager secure storage
     Check(!blink::remote::IsSafeSshToken(L"-oProxyCommand=calc"), "SFTP rejects leading-dash arg injection");
     Check(!blink::remote::IsSafeSshToken(L"host;rm -rf /"), "SFTP rejects shell metacharacters");
     Check(blink::remote::IsSafeSshToken(L"nas.home.local"), "SFTP accepts valid hostname");
+    {
+        const std::wstring cred_key = L"BlinkV2:UnitTest:CredProbe";
+        const bool saved = blink::remote::SaveRemoteCredential(cred_key, L"tester", L"s3cr3t!pass");
+        const std::wstring loaded = blink::remote::LoadRemoteCredential(cred_key);
+        const bool deleted = blink::remote::DeleteRemoteCredential(cred_key);
+        Check(saved && loaded == L"s3cr3t!pass" && deleted,
+              "Windows Credential Manager encrypts, reads, and deletes remote password");
+    }
 
     // 8. Live Directory Watcher (ReadDirectoryChangesW + debounce + clean Stop)
     {

@@ -29,6 +29,11 @@ BlinkWindow::BlinkWindow(StartupOptions opts)
     remotes_ = remote::LoadRemoteProfiles();
     palette_ = core::ResolvePalette(settings_.theme);
     is_default_fm_ = IsBlinkDefaultFileManager();
+    drawer_anim_.Snap(0.0f);
+    preview_anim_.Snap(0.0f);
+    ctx_anim_.Snap(1.0f);
+    pane_enter_anim_[0].Snap(1.0f);
+    pane_enter_anim_[1].Snap(1.0f);
 
     TabWorkspace initial;
     initial.split_mode = settings_.split_pane;
@@ -806,7 +811,9 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                 return;
             case HitKind::PreviewToggle:
                 show_preview_pane_ = !show_preview_pane_;
+                preview_anim_.target = show_preview_pane_ ? 1.0f : 0.0f;
                 RefreshPreviewForSelection();
+                KickAnimation();
                 Render();
                 return;
             case HitKind::PreviewOpenBtn:
@@ -831,6 +838,8 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                 return;
             case HitKind::ThemeDrawerToggle:
                 show_theme_drawer_ = !show_theme_drawer_;
+                drawer_anim_.target = show_theme_drawer_ ? 1.0f : 0.0f;
+                KickAnimation();
                 Render();
                 return;
             case HitKind::SidebarPlace:
@@ -1001,6 +1010,9 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
             const bool is_dir = e ? e->is_directory : false;
             const bool is_arch = e ? (!e->is_directory && ops::IsSupportedArchiveExt(e->extension)) : false;
             ctx_menu_.OpenForItem(h.param2, x, y, W, H, is_dir, is_arch);
+            ctx_anim_.Snap(0.0f);
+            ctx_anim_.target = 1.0f;
+            KickAnimation();
             Render();
             return;
         }
@@ -1015,6 +1027,9 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
             auto& pane = ws.panes[h.param];
             if (!pane.current_path.empty()) {
                 ctx_menu_.OpenForEmpty(h.param, x, y, W, H);
+                ctx_anim_.Snap(0.0f);
+                ctx_anim_.target = 1.0f;
+                KickAnimation();
                 Render();
                 return;
             }
@@ -1103,18 +1118,20 @@ void BlinkWindow::OnKeyDown(WPARAM vk) {
         case VK_DELETE: DeleteSelected(shift); break;
         case VK_SPACE:
             show_preview_pane_ = !show_preview_pane_;
+            preview_anim_.target = show_preview_pane_ ? 1.0f : 0.0f;
             RefreshPreviewForSelection();
+            KickAnimation();
             Render();
             break;
         case VK_F5: RefreshActivePane(); break;
-        case VK_F3: ws.split_mode = !ws.split_mode; Render(); break;
+        case VK_F3: ws.split_mode = !ws.split_mode; SyncPaneWatchers(); Render(); break;
         case VK_BACK: GoUp(); break;
         case VK_RETURN:
             if (pane.focused_row >= 0) ActivateVisibleItem(active_p, pane.focused_row);
             break;
         case VK_ESCAPE:
             if (ctx_menu_.open) { ctx_menu_.Close(); Render(); }
-            else if (show_theme_drawer_) { show_theme_drawer_ = false; Render(); }
+            else if (show_theme_drawer_) { show_theme_drawer_ = false; drawer_anim_.target = 0.0f; KickAnimation(); Render(); }
             else if (!pane.filter_text.empty()) { pane.SetFilter(L""); Render(); }
             break;
         case VK_UP:
@@ -1173,7 +1190,12 @@ void BlinkWindow::OnTimer(UINT_PTR timer_id) {
     last_tick_qpc_ = now.QuadPart;
 
     bool moving = tab_ind_x_.Step(dt, settings_.theme.animation) |
-                  tab_ind_w_.Step(dt, settings_.theme.animation);
+                  tab_ind_w_.Step(dt, settings_.theme.animation) |
+                  drawer_anim_.Step(dt, settings_.theme.animation) |
+                  preview_anim_.Step(dt, settings_.theme.animation) |
+                  ctx_anim_.Step(dt, settings_.theme.animation) |
+                  pane_enter_anim_[0].Step(dt, settings_.theme.animation) |
+                  pane_enter_anim_[1].Step(dt, settings_.theme.animation);
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     moving |= ws.panes[0].scroll_y.Step(dt, settings_.theme.animation);
     if (ws.split_mode) {

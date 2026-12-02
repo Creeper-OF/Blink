@@ -96,7 +96,7 @@ add_library(Blink.Remote STATIC
 target_include_directories(Blink.Remote PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.Remote/include
 )
-target_link_libraries(Blink.Remote PUBLIC Blink.Core winhttp shell32 ole32)
+target_link_libraries(Blink.Remote PUBLIC Blink.Core winhttp shell32 ole32 advapi32)
 
 # ---------------------------------------------------------------------------
 # Blink.App (Main desktop executable)
