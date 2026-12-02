@@ -97,6 +97,38 @@ ProcOut RunSftpBatch(const RemoteProfile& prof, const std::wstring& batch_comman
             }
         }
         if (!askpass_exe.empty() && GetFileAttributesW(askpass_exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            // Windows OpenSSH's posix_spawnp mangles non-ASCII (e.g. Chinese) or spaced paths in SSH_ASKPASS!
+            // Stage a pure-ASCII copy under %LOCALAPPDATA%\BlinkV2\blink_askpass.exe if needed.
+            bool needs_ascii_stage = false;
+            for (wchar_t ch : askpass_exe) {
+                if (ch > 127 || ch == L' ') { needs_ascii_stage = true; break; }
+            }
+            if (needs_ascii_stage) {
+                wchar_t short_buf[MAX_PATH * 2]{};
+                const DWORD sn = GetShortPathNameW(askpass_exe.c_str(), short_buf, static_cast<DWORD>(std::size(short_buf)));
+                bool short_ok = (sn > 0 && sn < std::size(short_buf));
+                if (short_ok) {
+                    for (DWORD i = 0; i < sn; ++i) {
+                        if (short_buf[i] > 127 || short_buf[i] == L' ') { short_ok = false; break; }
+                    }
+                }
+                if (short_ok) {
+                    askpass_exe.assign(short_buf, sn);
+                } else {
+                    PWSTR local = nullptr;
+                    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)) && local) {
+                        std::wstring stage_dir = std::wstring(local) + L"\\BlinkV2";
+                        CoTaskMemFree(local);
+                        CreateDirectoryW(stage_dir.c_str(), nullptr);
+                        const std::wstring staged = stage_dir + L"\\blink_askpass.exe";
+                        CopyFileW(askpass_exe.c_str(), staged.c_str(), FALSE);
+                        if (GetFileAttributesW(staged.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                            askpass_exe = staged;
+                        }
+                    }
+                }
+            }
+
             LPWCH raw_env = GetEnvironmentStringsW();
             if (raw_env) {
                 const wchar_t* p = raw_env;
