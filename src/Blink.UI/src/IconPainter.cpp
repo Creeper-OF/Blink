@@ -192,4 +192,149 @@ void DrawFileIcon(ID2D1DeviceContext* dc, const RectF& b, core::FileCategory cat
     }
 }
 
+void DrawFluentGlyph(ID2D1DeviceContext* dc, const RectF& b, FluentGlyph g,
+                     const core::ColorRgba& color, float stroke) {
+    if (!dc) return;
+    ComPtr<ID2D1SolidColorBrush> br;
+    dc->CreateSolidColorBrush(ToColorF(color), &br);
+    if (!br) return;
+
+    const float s = std::min(b.Width(), b.Height());
+    const float x = b.left + (b.Width() - s) * 0.5f;
+    const float y = b.top + (b.Height() - s) * 0.5f;
+    const float cx = x + s * 0.5f;
+    const float cy = y + s * 0.5f;
+
+    auto line = [&](float x1, float y1, float x2, float y2) {
+        dc->DrawLine(D2D1::Point2F(x + x1 * s, y + y1 * s),
+                     D2D1::Point2F(x + x2 * s, y + y2 * s), br.Get(), stroke);
+    };
+    auto rrect = [&](float l, float t, float r, float bt, float rad) {
+        dc->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(x + l * s, y + t * s, x + r * s, y + bt * s),
+                              rad * s, rad * s), br.Get(), stroke);
+    };
+
+    switch (g) {
+        case FluentGlyph::Home:
+            line(0.14f, 0.48f, 0.50f, 0.16f);
+            line(0.50f, 0.16f, 0.86f, 0.48f);
+            line(0.24f, 0.42f, 0.24f, 0.84f);
+            line(0.76f, 0.42f, 0.76f, 0.84f);
+            line(0.24f, 0.84f, 0.76f, 0.84f);
+            break;
+        case FluentGlyph::Desktop:
+            rrect(0.12f, 0.18f, 0.88f, 0.68f, 0.10f);
+            line(0.50f, 0.68f, 0.50f, 0.84f);
+            line(0.32f, 0.84f, 0.68f, 0.84f);
+            break;
+        case FluentGlyph::Downloads:
+            line(0.50f, 0.16f, 0.50f, 0.66f);
+            line(0.30f, 0.48f, 0.50f, 0.68f);
+            line(0.70f, 0.48f, 0.50f, 0.68f);
+            line(0.18f, 0.82f, 0.82f, 0.82f);
+            break;
+        case FluentGlyph::Documents:
+            rrect(0.22f, 0.12f, 0.78f, 0.88f, 0.08f);
+            line(0.34f, 0.36f, 0.66f, 0.36f);
+            line(0.34f, 0.54f, 0.66f, 0.54f);
+            line(0.34f, 0.70f, 0.54f, 0.70f);
+            break;
+        case FluentGlyph::Pictures:
+            rrect(0.14f, 0.18f, 0.86f, 0.82f, 0.10f);
+            line(0.20f, 0.72f, 0.44f, 0.48f);
+            line(0.44f, 0.48f, 0.60f, 0.62f);
+            line(0.56f, 0.58f, 0.70f, 0.44f);
+            line(0.70f, 0.44f, 0.82f, 0.72f);
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 0.33f * s, y + 0.34f * s), s * 0.06f, s * 0.06f), br.Get());
+            break;
+        case FluentGlyph::Music:
+            line(0.42f, 0.72f, 0.42f, 0.22f);
+            line(0.42f, 0.22f, 0.78f, 0.16f);
+            line(0.78f, 0.16f, 0.78f, 0.64f);
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x + 0.32f * s, y + 0.74f * s), s * 0.10f, s * 0.08f), br.Get(), stroke);
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x + 0.68f * s, y + 0.66f * s), s * 0.10f, s * 0.08f), br.Get(), stroke);
+            break;
+        case FluentGlyph::Videos:
+            rrect(0.12f, 0.20f, 0.88f, 0.80f, 0.10f);
+            line(0.42f, 0.36f, 0.64f, 0.50f);
+            line(0.64f, 0.50f, 0.42f, 0.64f);
+            line(0.42f, 0.64f, 0.42f, 0.36f);
+            break;
+        case FluentGlyph::Cloud:
+            rrect(0.16f, 0.46f, 0.84f, 0.76f, 0.15f);
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x + 0.44f * s, y + 0.44f * s), s * 0.18f, s * 0.16f), br.Get(), stroke);
+            break;
+        case FluentGlyph::Drive:
+            rrect(0.12f, 0.28f, 0.88f, 0.74f, 0.10f);
+            line(0.14f, 0.56f, 0.86f, 0.56f);
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 0.72f * s, y + 0.65f * s), s * 0.05f, s * 0.05f), br.Get());
+            break;
+        case FluentGlyph::Remote:
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), s * 0.36f, s * 0.36f), br.Get(), stroke);
+            line(0.14f, 0.50f, 0.86f, 0.50f);
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), s * 0.18f, s * 0.36f), br.Get(), stroke);
+            break;
+        case FluentGlyph::Back:
+            line(0.76f, 0.50f, 0.24f, 0.50f);
+            line(0.46f, 0.26f, 0.22f, 0.50f);
+            line(0.46f, 0.74f, 0.22f, 0.50f);
+            break;
+        case FluentGlyph::Forward:
+            line(0.24f, 0.50f, 0.76f, 0.50f);
+            line(0.54f, 0.26f, 0.78f, 0.50f);
+            line(0.54f, 0.74f, 0.78f, 0.50f);
+            break;
+        case FluentGlyph::Up:
+            line(0.50f, 0.78f, 0.50f, 0.22f);
+            line(0.26f, 0.46f, 0.50f, 0.22f);
+            line(0.74f, 0.46f, 0.50f, 0.22f);
+            break;
+        case FluentGlyph::Refresh:
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), s * 0.30f, s * 0.30f), br.Get(), stroke);
+            line(0.68f, 0.20f, 0.82f, 0.36f);
+            line(0.82f, 0.36f, 0.62f, 0.38f);
+            break;
+        case FluentGlyph::Search:
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x + 0.44f * s, y + 0.44f * s), s * 0.24f, s * 0.24f), br.Get(), stroke);
+            line(0.62f, 0.62f, 0.84f, 0.84f);
+            break;
+        case FluentGlyph::SplitPane:
+            rrect(0.14f, 0.18f, 0.86f, 0.82f, 0.10f);
+            line(0.50f, 0.18f, 0.50f, 0.82f);
+            break;
+        case FluentGlyph::PreviewPane:
+            rrect(0.14f, 0.18f, 0.86f, 0.82f, 0.10f);
+            line(0.62f, 0.18f, 0.62f, 0.82f);
+            break;
+        case FluentGlyph::Palette:
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), s * 0.36f, s * 0.34f), br.Get(), stroke);
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 0.38f * s, y + 0.40f * s), s * 0.06f, s * 0.06f), br.Get());
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 0.58f * s, y + 0.36f * s), s * 0.06f, s * 0.06f), br.Get());
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 0.62f * s, y + 0.58f * s), s * 0.06f, s * 0.06f), br.Get());
+            break;
+        case FluentGlyph::Eye:
+            rrect(0.12f, 0.30f, 0.88f, 0.70f, 0.20f);
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), s * 0.11f, s * 0.11f), br.Get());
+            break;
+        case FluentGlyph::ViewDetails:
+            line(0.16f, 0.28f, 0.84f, 0.28f);
+            line(0.16f, 0.50f, 0.84f, 0.50f);
+            line(0.16f, 0.72f, 0.84f, 0.72f);
+            break;
+        case FluentGlyph::ViewGrid:
+            rrect(0.16f, 0.16f, 0.44f, 0.44f, 0.06f);
+            rrect(0.56f, 0.16f, 0.84f, 0.44f, 0.06f);
+            rrect(0.16f, 0.56f, 0.44f, 0.84f, 0.06f);
+            rrect(0.56f, 0.56f, 0.84f, 0.84f, 0.06f);
+            break;
+        case FluentGlyph::ViewCompact:
+            line(0.16f, 0.24f, 0.84f, 0.24f);
+            line(0.16f, 0.42f, 0.84f, 0.42f);
+            line(0.16f, 0.60f, 0.84f, 0.60f);
+            line(0.16f, 0.78f, 0.84f, 0.78f);
+            break;
+    }
+}
+
 } // namespace blink::ui

@@ -64,59 +64,69 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
         drives = drives_;
     }
 
-    float y = b.top + 14.0f;
-    const float x = b.left + 16.0f;
-    const float cw = b.Width() - 32.0f;
-    const float gap = 10.0f;
+    auto br_rim = host_.CreateBrush(palette_.is_dark
+        ? core::ColorRgba{1.0f, 1.0f, 1.0f, 0.12f}
+        : core::ColorRgba{1.0f, 1.0f, 1.0f, 0.78f});
+
+    float y = b.top + 18.0f;
+    const float x = b.left + 20.0f;
+    const float cw = b.Width() - 40.0f;
+    const float gap = 12.0f;
 
     draw_text(L"常用位置", {x, y, x + cw, y + 24.0f}, fmt_title_.Get(), br_text.Get());
-    y += 30.0f;
+    y += 34.0f;
 
-    const int p_cols = std::max(2, static_cast<int>(cw / 168.0f));
+    const int p_cols = std::max(2, static_cast<int>(cw / 176.0f));
     const float pw = (cw - gap * static_cast<float>(p_cols - 1)) / static_cast<float>(p_cols);
     int placed = 0;
     for (int i = 1; i < static_cast<int>(places.size()); ++i) {
         const int col = placed % p_cols;
         const int row = placed / p_cols;
-        const ui::RectF r{x + col * (pw + gap), y + row * 56.0f,
-                          x + col * (pw + gap) + pw, y + row * 56.0f + 46.0f};
+        const ui::RectF r{x + col * (pw + gap), y + row * 58.0f,
+                          x + col * (pw + gap) + pw, y + row * 58.0f + 46.0f};
         if (r.bottom > b.bottom - 120.0f) break;
         const bool hov = push_hit(r, HitKind::HomePlaceCard, i);
-        dc->FillRoundedRectangle(ToRounded(r, 8.0f), hov ? br_hover.Get() : br_card.Get());
-        dc->DrawRoundedRectangle(ToRounded(r, 8.0f), br_border.Get(), 1.0f);
-        ui::DrawFileIcon(dc, {r.left + 10.0f, r.top + 10.0f, r.left + 36.0f, r.top + 36.0f},
+        dc->FillRoundedRectangle(ToRounded(r, 9.0f), hov ? br_hover.Get() : br_card.Get());
+        dc->DrawRoundedRectangle(ToRounded(r, 9.0f), br_border.Get(), 0.8f);
+        dc->DrawLine(D2D1::Point2F(r.left + 10.0f, r.top + 0.5f),
+                     D2D1::Point2F(r.right - 10.0f, r.top + 0.5f), br_rim.Get(), 1.0f);
+        ui::DrawFileIcon(dc, {r.left + 12.0f, r.top + 10.0f, r.left + 38.0f, r.top + 36.0f},
                          core::FileCategory::Folder, false, false, palette_.is_dark);
         draw_text(places[static_cast<size_t>(i)].name,
-                  {r.left + 44.0f, r.top, r.right - 10.0f, r.bottom}, fmt_body_bold_.Get(), br_text.Get());
+                  {r.left + 46.0f, r.top, r.right - 10.0f, r.bottom}, fmt_body_bold_.Get(), br_text.Get());
         placed++;
     }
 
     const int place_rows = (placed + p_cols - 1) / p_cols;
-    y += static_cast<float>(place_rows) * 56.0f + 16.0f;
+    y += static_cast<float>(place_rows) * 58.0f + 22.0f;
 
     draw_text(L"设备和驱动器", {x, y, x + cw, y + 24.0f}, fmt_title_.Get(), br_text.Get());
-    y += 30.0f;
+    y += 34.0f;
 
-    const int d_cols = std::max(1, static_cast<int>(cw / 240.0f));
+    const int d_cols = std::max(1, static_cast<int>(cw / 256.0f));
     const float dw = (cw - gap * static_cast<float>(d_cols - 1)) / static_cast<float>(d_cols);
     for (int i = 0; i < static_cast<int>(drives.size()); ++i) {
         const int col = i % d_cols;
         const int row = i / d_cols;
-        const ui::RectF r{x + col * (dw + gap), y + row * 84.0f,
-                          x + col * (dw + gap) + dw, y + row * 84.0f + 74.0f};
+        const ui::RectF r{x + col * (dw + gap), y + row * 90.0f,
+                          x + col * (dw + gap) + dw, y + row * 90.0f + 78.0f};
         if (r.bottom > b.bottom - 8.0f) break;
 
         const auto& d = drives[static_cast<size_t>(i)];
         const bool hov = push_hit(r, HitKind::HomeDriveCard, i);
-        dc->FillRoundedRectangle(ToRounded(r, 9.0f), hov ? br_hover.Get() : br_card.Get());
-        dc->DrawRoundedRectangle(ToRounded(r, 9.0f), br_border.Get(), 1.0f);
+        dc->FillRoundedRectangle(ToRounded(r, 10.0f), hov ? br_hover.Get() : br_card.Get());
+        dc->DrawRoundedRectangle(ToRounded(r, 10.0f), br_border.Get(), 0.8f);
+        dc->DrawLine(D2D1::Point2F(r.left + 12.0f, r.top + 0.5f),
+                     D2D1::Point2F(r.right - 12.0f, r.top + 0.5f), br_rim.Get(), 1.0f);
 
+        ui::DrawFluentGlyph(dc, {r.left + 14.0f, r.top + 12.0f, r.left + 32.0f, r.top + 30.0f},
+                            ui::FluentGlyph::Drive, palette_.accent, 1.45f);
         draw_text(d.label + L" (" + d.root.substr(0, 2) + L")",
-                  {r.left + 12.0f, r.top + 8.0f, r.right - 12.0f, r.top + 28.0f},
+                  {r.left + 40.0f, r.top + 10.0f, r.right - 12.0f, r.top + 30.0f},
                   fmt_body_bold_.Get(), br_text.Get());
 
-        const ui::RectF bar{r.left + 12.0f, r.top + 35.0f, r.right - 12.0f, r.top + 43.0f};
-        dc->FillRoundedRectangle(ToRounded(bar, 4.0f), br_active.Get());
+        const ui::RectF bar{r.left + 14.0f, r.top + 39.0f, r.right - 14.0f, r.top + 46.0f};
+        dc->FillRoundedRectangle(ToRounded(bar, 3.5f), br_active.Get());
         constexpr uint64_t kMaxSaneDriveBytes = 100ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL;
         const bool sane_cap = (d.total_bytes > 0 && d.total_bytes < kMaxSaneDriveBytes);
         if (sane_cap) {
@@ -147,9 +157,13 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
     auto br_accent = host_.CreateBrush(palette_.accent);
     auto br_sel = host_.CreateBrush(palette_.accent_subtle);
 
-    dc->FillRoundedRectangle(ToRounded(b, 10.0f), br_card.Get());
-    dc->DrawRoundedRectangle(ToRounded(b, 10.0f), br_border.Get(),
-                             (is_focused_pane && ws.split_mode) ? 1.5f : 1.0f);
+    // Open, airy workspace canvas in single-pane mode; crisp active border only in dual-pane split mode
+    if (ws.split_mode) {
+        dc->FillRoundedRectangle(ToRounded(b, 10.0f), br_card.Get());
+        dc->DrawRoundedRectangle(ToRounded(b, 10.0f), br_border.Get(), is_focused_pane ? 1.4f : 0.8f);
+    } else if (!pane.current_path.empty() || pane.is_search_view) {
+        dc->FillRoundedRectangle(ToRounded(b, 10.0f), br_card.Get());
+    }
 
     hits_.push_back({b, HitKind::PaneActivate, pane_idx, 0});
 

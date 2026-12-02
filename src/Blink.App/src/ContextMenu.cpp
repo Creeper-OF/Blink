@@ -163,17 +163,26 @@ void CtxMenuState::Render(ID2D1DeviceContext* dc, ui::DCompHost& host,
     if (!open || !dc) return;
 
     auto br_bg = host.CreateBrush(pal.is_dark
-        ? core::ColorRgba{0.13f, 0.14f, 0.17f, 0.96f}
-        : core::ColorRgba{0.98f, 0.99f, 1.00f, 0.97f});
+        ? core::ColorRgba{0.11f, 0.12f, 0.15f, 0.97f}
+        : core::ColorRgba{0.98f, 0.99f, 1.00f, 0.98f});
+    auto br_shadow = host.CreateBrush({0.0f, 0.0f, 0.0f, pal.is_dark ? 0.34f : 0.14f});
+    auto br_rim = host.CreateBrush(pal.is_dark
+        ? core::ColorRgba{1.0f, 1.0f, 1.0f, 0.18f}
+        : core::ColorRgba{1.0f, 1.0f, 1.0f, 0.85f});
     auto br_border = host.CreateBrush(pal.border);
     auto br_hover = host.CreateBrush(pal.card_hover);
     auto br_text = host.CreateBrush(pal.text_primary);
     auto br_muted = host.CreateBrush(pal.text_secondary);
     auto br_danger = host.CreateBrush(pal.danger);
 
-    // Subtle elevation halo + crisp Win11 rounded menu card
+    // Soft floating drop shadow + crisp Win11 rounded menu card + top specular highlight
+    const ui::RectF sh{popup_rect.left + 2.0f, popup_rect.top + 4.0f,
+                       popup_rect.right + 2.0f, popup_rect.bottom + 5.0f};
+    dc->FillRoundedRectangle(ToRounded(sh, 11.0f), br_shadow.Get());
     dc->FillRoundedRectangle(ToRounded(popup_rect, 10.0f), br_bg.Get());
-    dc->DrawRoundedRectangle(ToRounded(popup_rect, 10.0f), br_border.Get(), 1.2f);
+    dc->DrawRoundedRectangle(ToRounded(popup_rect, 10.0f), br_border.Get(), 1.0f);
+    dc->DrawLine(D2D1::Point2F(popup_rect.left + 12.0f, popup_rect.top + 0.5f),
+                 D2D1::Point2F(popup_rect.right - 12.0f, popup_rect.top + 0.5f), br_rim.Get(), 1.0f);
 
     // Top Win11 quick-action icon row
     for (size_t i = 0; i < quick_bar.size() && i < quick_rects.size(); ++i) {

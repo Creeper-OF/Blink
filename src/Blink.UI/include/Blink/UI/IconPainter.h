@@ -23,6 +23,35 @@ void DrawWallpaperCover(ID2D1DeviceContext* dc, ID2D1Bitmap1* bmp, float width, 
 // Resolves a built-in folder color preset key (e.g. L"blue", L"mint", L"violet", L"rose", L"gold").
 core::ColorRgba ResolveFolderColor(const std::wstring& preset_key);
 
+enum class FluentGlyph : uint8_t {
+    Home = 0,
+    Desktop,
+    Downloads,
+    Documents,
+    Pictures,
+    Music,
+    Videos,
+    Cloud,
+    Drive,
+    Remote,
+    Back,
+    Forward,
+    Up,
+    Refresh,
+    Search,
+    SplitPane,
+    PreviewPane,
+    Palette,
+    Eye,
+    ViewDetails,
+    ViewGrid,
+    ViewCompact
+};
+
+// Draws a razor-sharp, uniform-stroke Fluent line-art vector icon at any DPI.
+void DrawFluentGlyph(ID2D1DeviceContext* dc, const RectF& bounds, FluentGlyph glyph,
+                     const core::ColorRgba& color, float stroke = 1.35f);
+
 // Draws a crisp Fluent-style vector icon for a file or folder at any size/DPI.
 void DrawFileIcon(
     ID2D1DeviceContext* dc,
