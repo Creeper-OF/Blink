@@ -80,6 +80,26 @@ void CtxMenuState::OpenForEmpty(int pane_idx, float x, float y, float win_w, flo
     LayoutPopup(x, y, win_w, win_h);
 }
 
+void CtxMenuState::OpenForRemote(int remote_idx, float x, float y, float win_w, float win_h) {
+    open = true;
+    for_items = false;
+    target_pane = remote_idx; // Reuse target_pane to store target remote index
+    anchor_x = x;
+    anchor_y = y;
+    hovered_quick = -1;
+    hovered_item = -1;
+    quick_bar.clear();
+
+    items = {
+        {L"▶", L"连接 / 打开", L"", CtxAction::RemoteConnect, false, false},
+        {L"✎", L"编辑连接设置", L"", CtxAction::RemoteEdit, false, false},
+        {L"", L"", L"", CtxAction::None, true, false},
+        {L"✕", L"删除此连接", L"", CtxAction::RemoteDelete, false, true},
+    };
+
+    LayoutPopup(x, y, win_w, win_h);
+}
+
 void CtxMenuState::LayoutPopup(float x, float y, float win_w, float win_h) {
     const float w = 258.0f;
     const float pad = 8.0f;

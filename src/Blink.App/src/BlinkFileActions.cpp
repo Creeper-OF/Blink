@@ -1,5 +1,6 @@
 #include "BlinkWindow.h"
 #include "BatchRenameDialog.h"
+#include "RemoteDialog.h"
 
 #include "Blink/UI/IconPainter.h"
 
@@ -273,6 +274,50 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
             GetCursorPos(&pt);
             auto paths = SelectedPathsOfActivePane();
             if (!paths.empty()) LaunchShellHost(paths, false, pt);
+            break;
+        }
+        case CtxAction::RemoteConnect: {
+            const int ridx = ctx_menu_.target_pane;
+            if (ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
+                BrowseRemoteProfile(ridx, remotes_[static_cast<size_t>(ridx)].remote_root);
+            }
+            break;
+        }
+        case CtxAction::RemoteEdit: {
+            const int ridx = ctx_menu_.target_pane;
+            if (ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
+                const auto old_prof = remotes_[static_cast<size_t>(ridx)];
+                auto edited = old_prof;
+                if (ShowAddRemoteConnectionDialog(hwnd_, edited, true)) {
+                    if (old_prof.endpoint != edited.endpoint || old_prof.username != edited.username) {
+                        remote::DeleteRemoteCredential(L"BlinkV2:Remote:" + old_prof.endpoint + L"|" + old_prof.username);
+                    }
+                    remotes_[static_cast<size_t>(ridx)] = edited;
+                    remote::SaveRemoteProfiles(remotes_);
+                    status_toast_ = L"已更新远端连接：" + edited.name;
+                    BrowseRemoteProfile(ridx, edited.remote_root);
+                } else {
+                    Render();
+                }
+            }
+            break;
+        }
+        case CtxAction::RemoteDelete: {
+            const int ridx = ctx_menu_.target_pane;
+            if (ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
+                const auto prof = remotes_[static_cast<size_t>(ridx)];
+                remote::DeleteRemoteCredential(L"BlinkV2:Remote:" + prof.endpoint + L"|" + prof.username);
+                remotes_.erase(remotes_.begin() + ridx);
+                if (active_remote_idx_ == ridx) {
+                    active_remote_idx_ = -1;
+                    active_remote_dir_.clear();
+                } else if (active_remote_idx_ > ridx) {
+                    --active_remote_idx_;
+                }
+                remote::SaveRemoteProfiles(remotes_);
+                status_toast_ = L"已删除远端连接：" + prof.name;
+                Render();
+            }
             break;
         }
         default:

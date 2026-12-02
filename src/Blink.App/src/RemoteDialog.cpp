@@ -31,6 +31,7 @@ constexpr int kIdCancel = IDCANCEL;
 struct DialogState {
     remote::RemoteProfile* out = nullptr;
     remote::RemoteProtocol proto = remote::RemoteProtocol::Sftp;
+    bool is_edit = false;
     bool accepted = false;
     bool done = false;
     HFONT font = nullptr;
@@ -168,6 +169,26 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             add(L"BUTTON", L"取消", WS_TABSTOP, 358, 310, 88, 30, kIdCancel);
 
             SyncProtocolLayout(hwnd, st);
+            if (st->is_edit && st->out) {
+                const auto& p = *st->out;
+                st->proto = p.protocol;
+                CheckRadioButton(hwnd, kIdProtoSftp, kIdProtoSmb,
+                                 p.protocol == remote::RemoteProtocol::Sftp ? kIdProtoSftp
+                                 : (p.protocol == remote::RemoteProtocol::Smb ? kIdProtoSmb : kIdProtoWebDav));
+                if (p.protocol == remote::RemoteProtocol::WebDav) {
+                    const bool is_https = (p.endpoint.rfind(L"http://", 0) != 0);
+                    CheckDlgButton(hwnd, kIdUseHttps, is_https ? BST_CHECKED : BST_UNCHECKED);
+                }
+                SyncProtocolLayout(hwnd, st);
+                SetDlgItemTextW(hwnd, kIdName, p.name.c_str());
+                SetDlgItemTextW(hwnd, kIdHost, p.endpoint.c_str());
+                if (p.port > 0) SetDlgItemTextW(hwnd, kIdPort, std::to_wstring(p.port).c_str());
+                if (!p.remote_root.empty()) SetDlgItemTextW(hwnd, kIdPath, p.remote_root.c_str());
+                SetDlgItemTextW(hwnd, kIdUser, p.username.c_str());
+                SetDlgItemTextW(hwnd, kIdPass, p.password.c_str());
+                SetDlgItemTextW(hwnd, kIdKey, p.key_path.c_str());
+                CheckDlgButton(hwnd, kIdAllowSelfSigned, p.allow_self_signed ? BST_CHECKED : BST_UNCHECKED);
+            }
             SetFocus(GetDlgItem(hwnd, kIdHost));
             return 0;
         }
@@ -303,7 +324,7 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 } // namespace
 
-bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profile) {
+bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profile, bool is_edit) {
     WNDCLASSEXW wc{sizeof(wc)};
     wc.lpfnWndProc = RemoteDlgProc;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -314,6 +335,7 @@ bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profil
 
     DialogState st;
     st.out = &out_profile;
+    st.is_edit = is_edit;
 
     RECT pr{};
     GetWindowRect(owner, &pr);
@@ -326,7 +348,7 @@ bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profil
     HWND dlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME,
         wc.lpszClassName,
-        L"添加远端存储 (SFTP / WebDAV / SMB)",
+        is_edit ? L"编辑远端存储连接 (SFTP / WebDAV / SMB)" : L"添加远端存储 (SFTP / WebDAV / SMB)",
         WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
         x, y, w, h,
         owner, nullptr, wc.hInstance, &st);

@@ -31,7 +31,10 @@ enum class CtxAction : uint8_t {
     ToggleSplit,
     OpenTerminal,
     Properties,
-    SystemMoreOptions
+    SystemMoreOptions,
+    RemoteConnect,
+    RemoteEdit,
+    RemoteDelete
 };
 
 struct CtxMenuItem {
@@ -66,6 +69,7 @@ struct CtxMenuState {
     void OpenForItem(int pane_idx, float x, float y, float win_w, float win_h,
                      bool is_dir, bool is_archive);
     void OpenForEmpty(int pane_idx, float x, float y, float win_w, float win_h);
+    void OpenForRemote(int remote_idx, float x, float y, float win_w, float win_h);
 
     bool UpdateHover(float x, float y);
     CtxAction HitTestClick(float x, float y) const;

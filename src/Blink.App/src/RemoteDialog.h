@@ -6,8 +6,8 @@
 
 namespace blink::app {
 
-// Opens a clean, IME-friendly native "Add SFTP / WebDAV Connection" window.
-// Returns true if the user clicked Connect/Save and populates out_profile.
-bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profile);
+// Opens a clean, IME-friendly native "Add / Edit Remote Storage Connection" window.
+// When is_edit is true, pre-populates all fields from out_profile.
+bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profile, bool is_edit = false);
 
 } // namespace blink::app
