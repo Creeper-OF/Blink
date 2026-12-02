@@ -59,9 +59,12 @@ void BlinkWindow::NavigatePane(int tab_idx, int pane_idx, const std::wstring& ra
         pane.visible_indices.clear();
         pane.selected.clear();
         pane.scroll_y.Snap(0.0f);
+        if (tab_idx == active_tab_) SyncPaneWatchers();
         Render();
         return;
     }
+
+    if (tab_idx == active_tab_) SyncPaneWatchers();
 
     pane.is_loading = true;
     const uint64_t gen = pane.load_generation;

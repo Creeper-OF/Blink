@@ -4,6 +4,7 @@
 #include "FilePane.h"
 #include "PreviewPane.h"
 #include "Blink/Core/BlkIndex.h"
+#include "Blink/Core/DirWatcher.h"
 #include "Blink/Core/FileBrowser.h"
 #include "Blink/Core/Settings.h"
 #include "Blink/Core/Theme.h"
@@ -192,6 +193,7 @@ private:
     static constexpr UINT kMsgIndexReady = WM_APP + 3;
     static constexpr UINT kMsgEditRedraw = WM_APP + 4;
     static constexpr UINT kMsgFirstRunPrompt = WM_APP + 5;
+    static constexpr UINT kMsgDirChanged = WM_APP + 6;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr float kTitleBarHeight = 40.0f;
     static constexpr float kToolbarHeight = 44.0f;
@@ -258,6 +260,10 @@ private:
     void UpdateMarqueeSelection();
     void RegisterOleDropTarget();
     void RevokeOleDropTarget();
+    void SyncPaneWatchers();
+    void SaveTabSession();
+
+    core::DirWatcher pane_watchers_[2];
 
     // Rubber-band marquee selection state
     bool marquee_active_ = false;

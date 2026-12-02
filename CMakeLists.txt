@@ -39,6 +39,7 @@ add_library(Blink.Core STATIC
     src/Blink.Core/src/Pinyin.cpp
     src/Blink.Core/src/BlkIndex.cpp
     src/Blink.Core/src/BlkBuilder.cpp
+    src/Blink.Core/src/DirWatcher.cpp
 )
 target_include_directories(Blink.Core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.Core/include

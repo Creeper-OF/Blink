@@ -101,6 +101,14 @@ AppSettings LoadSettings() {
                 s.split_pane = (v == "1");
             } else if (k == "default_fm_prompted") {
                 s.default_fm_prompted = (v == "1");
+            } else if (k == "session_active_tab") {
+                s.session_active_tab = std::max(0, std::stoi(v));
+            } else if (k == "session_split_right") {
+                s.session_split_right_path = Utf8ToWide(v);
+            } else if (k == "session_tab") {
+                if (s.session_tabs.size() < 10) {
+                    s.session_tabs.push_back(Utf8ToWide(v));
+                }
             } else if (k.rfind("folder_icon:", 0) == 0) {
                 const std::wstring fpath = Utf8ToWide(k.substr(12));
                 const std::wstring icon_val = Utf8ToWide(v);
@@ -136,6 +144,11 @@ bool SaveSettings(const AppSettings& s) {
     out << "show_hidden=" << (s.show_hidden ? 1 : 0) << "\n";
     out << "split_pane=" << (s.split_pane ? 1 : 0) << "\n";
     out << "default_fm_prompted=" << (s.default_fm_prompted ? 1 : 0) << "\n";
+    out << "session_active_tab=" << s.session_active_tab << "\n";
+    out << "session_split_right=" << WideToUtf8(s.session_split_right_path) << "\n";
+    for (const auto& t : s.session_tabs) {
+        out << "session_tab=" << WideToUtf8(t) << "\n";
+    }
     for (const auto& [fpath, icon_val] : s.theme.folder_icons) {
         out << "folder_icon:" << WideToUtf8(fpath) << "=" << WideToUtf8(icon_val) << "\n";
     }

@@ -1,4 +1,5 @@
 #include "Blink/Core/BlkIndex.h"
+#include "Blink/Core/DirWatcher.h"
 #include "Blink/Core/FileBrowser.h"
 #include "Blink/Core/ThreadPool.h"
 #include "Blink/FileOps/FileOps.h"
@@ -168,6 +169,20 @@ int wmain(int argc, wchar_t** argv) {
     Check(!blink::remote::IsSafeSshToken(L"-oProxyCommand=calc"), "SFTP rejects leading-dash arg injection");
     Check(!blink::remote::IsSafeSshToken(L"host;rm -rf /"), "SFTP rejects shell metacharacters");
     Check(blink::remote::IsSafeSshToken(L"nas.home.local"), "SFTP accepts valid hostname");
+
+    // 8. Live Directory Watcher (ReadDirectoryChangesW + debounce + clean Stop)
+    {
+        std::atomic<int> notify_count{0};
+        blink::core::DirWatcher watcher;
+        watcher.Watch(root, [&]() { notify_count.fetch_add(1, std::memory_order_relaxed); });
+        Sleep(80);
+        TouchFile(blink::core::JoinPath(root, L"live_watch_probe.txt"), "hello");
+        for (int wait_i = 0; wait_i < 25 && notify_count.load() == 0; ++wait_i) {
+            Sleep(40);
+        }
+        Check(notify_count.load() >= 1, "DirWatcher detects live file creation via ReadDirectoryChangesW");
+        watcher.Stop();
+    }
     blink::remote::RemoteProfile dav_no_http;
     dav_no_http.endpoint = L"http://127.0.0.1:9/dav";
     dav_no_http.allow_http = false;

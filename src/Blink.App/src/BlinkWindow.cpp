@@ -38,6 +38,8 @@ BlinkWindow::BlinkWindow(StartupOptions opts)
 }
 
 BlinkWindow::~BlinkWindow() {
+    pane_watchers_[0].Stop();
+    pane_watchers_[1].Stop();
     RevokeOleDropTarget();
     if (hwnd_ && animating_) KillTimer(hwnd_, kAnimTimerId);
     if (edit_font_) DeleteObject(edit_font_);
@@ -101,6 +103,29 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
         NavigatePane(0, 0, opts_.bench_dir, true);
     } else if (!opts_.initial_path.empty()) {
         NavigatePane(0, 0, opts_.initial_path, true);
+    } else if (!settings_.session_tabs.empty() && !opts_.measure_startup) {
+        tabs_.clear();
+        for (const auto& tpath : settings_.session_tabs) {
+            TabWorkspace tw;
+            tw.split_mode = settings_.split_pane;
+            tw.panes[0].view_mode = settings_.default_view;
+            tw.panes[1].view_mode = settings_.default_view;
+            tabs_.push_back(std::move(tw));
+        }
+        active_tab_ = std::clamp(settings_.session_active_tab, 0,
+                                 std::max(0, static_cast<int>(tabs_.size()) - 1));
+        for (int i = 0; i < static_cast<int>(settings_.session_tabs.size()); ++i) {
+            const std::wstring& p = settings_.session_tabs[static_cast<size_t>(i)];
+            if (!p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                NavigatePane(i, 0, p, true);
+            }
+        }
+        if (settings_.split_pane && !settings_.session_split_right_path.empty() &&
+            GetFileAttributesW(settings_.session_split_right_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            NavigatePane(active_tab_, 1, settings_.session_split_right_path, true);
+        }
+        SyncPaneWatchers();
+        Render();
     } else {
         Render();
     }
@@ -351,7 +376,21 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_ERASEBKGND:
             return 1;
+        case kMsgDirChanged: {
+            const int p = static_cast<int>(wp);
+            if (active_remote_idx_ < 0 && active_tab_ >= 0 &&
+                active_tab_ < static_cast<int>(tabs_.size()) && p >= 0 && p <= 1) {
+                const auto& pane = tabs_[static_cast<size_t>(active_tab_)].panes[p];
+                if (!pane.current_path.empty() && !pane.is_search_view && !pane.is_loading) {
+                    NavigatePane(active_tab_, p, pane.current_path, false);
+                }
+            }
+            return 0;
+        }
         case WM_DESTROY:
+            pane_watchers_[0].Stop();
+            pane_watchers_[1].Stop();
+            SaveTabSession();
             PostQuitMessage(0);
             return 0;
         default:
@@ -677,6 +716,7 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
             case HitKind::CaptionClose: PostMessageW(hwnd_, WM_CLOSE, 0, 0); return;
             case HitKind::TabSelect:
                 active_tab_ = h.param;
+                SyncPaneWatchers();
                 KickAnimation();
                 Render();
                 return;
@@ -684,6 +724,7 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                 if (tabs_.size() > 1 && h.param >= 0 && h.param < static_cast<int>(tabs_.size())) {
                     tabs_.erase(tabs_.begin() + h.param);
                     active_tab_ = std::min(active_tab_, static_cast<int>(tabs_.size()) - 1);
+                    SyncPaneWatchers();
                     KickAnimation();
                     Render();
                 }
@@ -695,6 +736,7 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                     nw.panes[1].view_mode = settings_.default_view;
                     tabs_.push_back(std::move(nw));
                     active_tab_ = static_cast<int>(tabs_.size()) - 1;
+                    SyncPaneWatchers();
                     KickAnimation();
                     Render();
                 }
@@ -1427,6 +1469,45 @@ void BlinkWindow::RevokeOleDropTarget() {
         static_cast<IDropTarget*>(drop_target_)->Release();
         drop_target_ = nullptr;
     }
+}
+
+void BlinkWindow::SyncPaneWatchers() {
+    if (!hwnd_ || active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) {
+        pane_watchers_[0].Stop();
+        pane_watchers_[1].Stop();
+        return;
+    }
+    const auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    HWND target = hwnd_;
+    for (int p = 0; p < 2; ++p) {
+        const bool active_pane_visible = (p == 0) || ws.split_mode;
+        const auto& pane = ws.panes[p];
+        if (active_pane_visible && active_remote_idx_ < 0 &&
+            !pane.current_path.empty() && !pane.is_search_view) {
+            pane_watchers_[p].Watch(pane.current_path, [target, p]() {
+                PostMessageW(target, kMsgDirChanged, static_cast<WPARAM>(p), 0);
+            });
+        } else {
+            pane_watchers_[p].Stop();
+        }
+    }
+}
+
+void BlinkWindow::SaveTabSession() {
+    if (opts_.measure_startup || !opts_.bench_dir.empty()) return;
+    settings_.session_tabs.clear();
+    for (const auto& t : tabs_) {
+        settings_.session_tabs.push_back(t.panes[0].is_search_view ? L"" : t.panes[0].current_path);
+    }
+    settings_.session_active_tab = std::clamp(active_tab_, 0, std::max(0, static_cast<int>(tabs_.size()) - 1));
+    if (active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
+        const auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+        settings_.split_pane = ws.split_mode;
+        settings_.session_split_right_path = (ws.split_mode && !ws.panes[1].is_search_view)
+            ? ws.panes[1].current_path
+            : L"";
+    }
+    core::SaveSettings(settings_);
 }
 
 } // namespace blink::app
