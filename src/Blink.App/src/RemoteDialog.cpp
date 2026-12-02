@@ -78,9 +78,9 @@ void SyncProtocolLayout(HWND hwnd, DialogState* st) {
         SetDlgItemTextW(hwnd, kIdLblHost, L"主机 / IP:");
         SetDlgItemTextW(hwnd, kIdLblPath, L"起始目录:");
         SetDlgItemTextW(hwnd, kIdPort, L"22");
-        SetDlgItemTextW(hwnd, kIdPath, L".");
+        SetDlgItemTextW(hwnd, kIdPath, L"/");
         SetDlgItemTextW(hwnd, kIdHint,
-                        L"SFTP 基于 SSH 加密协议（默认端口 22，无需填写 http/https），仅填域名或 IP 即可。");
+                        L"SFTP 基于 SSH 加密协议（默认端口 22，无需填写 http/https），默认挂载根目录 /。");
     } else if (is_dav) {
         const bool https = (IsDlgButtonChecked(hwnd, kIdUseHttps) == BST_CHECKED);
         SetDlgItemTextW(hwnd, kIdLblHost, L"域名 / IP:");
@@ -141,7 +141,7 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             // Row 4: Path / Share + HTTPS toggle (WebDAV)
             add(L"STATIC", L"起始目录:", 0, 18, 124, 76, 22, kIdLblPath);
-            add(L"EDIT", L".", WS_TABSTOP | ES_AUTOHSCROLL, 102, 120, 232, 26, kIdPath, WS_EX_CLIENTEDGE);
+            add(L"EDIT", L"/", WS_TABSTOP | ES_AUTOHSCROLL, 102, 120, 232, 26, kIdPath, WS_EX_CLIENTEDGE);
             HWND cb_https = add(L"BUTTON", L"启用 HTTPS", WS_TABSTOP | BS_AUTOCHECKBOX,
                                 344, 122, 104, 22, kIdUseHttps);
             SendMessageW(cb_https, BM_SETCHECK, BST_CHECKED, 0);
@@ -252,7 +252,7 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (slash != std::wstring::npos) host = host.substr(0, slash);
                     st->out->endpoint = host;
                     st->out->port = (port == 0) ? 22 : port;
-                    st->out->remote_root = path.empty() ? L"." : path;
+                    st->out->remote_root = path.empty() ? L"/" : path;
                     st->out->allow_http = false;
                 } else if (st->proto == remote::RemoteProtocol::WebDav) {
                     const bool https = (IsDlgButtonChecked(hwnd, kIdUseHttps) == BST_CHECKED);

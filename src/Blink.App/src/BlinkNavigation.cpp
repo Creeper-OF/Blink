@@ -106,6 +106,14 @@ void BlinkWindow::GoForward() {
 }
 
 void BlinkWindow::GoUp() {
+    if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
+        std::wstring d = active_remote_dir_;
+        while (d.size() > 1 && d.back() == L'/') d.pop_back();
+        const size_t slash = d.find_last_of(L'/');
+        const std::wstring parent = (slash == std::wstring::npos || slash == 0) ? L"/" : d.substr(0, slash);
+        BrowseRemoteProfile(active_remote_idx_, parent);
+        return;
+    }
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     const int p = ws.split_mode ? ws.active_pane : 0;
     auto& pane = ws.panes[p];
@@ -114,6 +122,10 @@ void BlinkWindow::GoUp() {
 }
 
 void BlinkWindow::RefreshActivePane() {
+    if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
+        BrowseRemoteProfile(active_remote_idx_, active_remote_dir_);
+        return;
+    }
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     const int p = ws.split_mode ? ws.active_pane : 0;
     if (ws.panes[p].current_path.empty()) {
@@ -340,6 +352,7 @@ void BlinkWindow::BrowseRemoteProfile(int remote_idx, const std::wstring& remote
 
     active_remote_idx_ = remote_idx;
     active_remote_dir_ = remote_dir.empty() ? L"/" : remote_dir;
+    SyncPaneWatchers();
 
     pane.current_path = (prof.protocol == remote::RemoteProtocol::Sftp ? L"sftp://" : L"webdav://") +
                         prof.name + L" " + active_remote_dir_;
