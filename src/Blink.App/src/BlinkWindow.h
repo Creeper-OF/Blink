@@ -1,11 +1,13 @@
 #pragma once
 
 #include "FilePane.h"
+#include "PreviewPane.h"
 #include "Blink/Core/BlkIndex.h"
 #include "Blink/Core/FileBrowser.h"
 #include "Blink/Core/Settings.h"
 #include "Blink/Core/Theme.h"
 #include "Blink/Core/ThreadPool.h"
+#include "Blink/FileOps/FileOps.h"
 #include "Blink/UI/Animation.h"
 #include "Blink/UI/DCompHost.h"
 
@@ -38,8 +40,13 @@ enum class HitKind : uint8_t {
     IndexRebuildClick,
     ViewModeToggle,
     SplitToggle,
+    PreviewToggle,
     HiddenToggle,
     ThemeDrawerToggle,
+    PreviewOpenBtn,
+    PreviewRenameBtn,
+    PreviewExtractBtn,
+    PreviewPropsBtn,
     SidebarPlace,
     SidebarDrive,
     HomeDriveCard,
@@ -70,7 +77,8 @@ struct HitTarget {
 enum class EditOverlayMode : uint8_t {
     None = 0,
     AddressBar,
-    FilterBox
+    FilterBox,
+    RenameBox
 };
 
 struct StartupOptions {
@@ -110,6 +118,7 @@ private:
     void OnLButtonDown(float x_dip, float y_dip);
     void OnLButtonUp(float x_dip, float y_dip);
     void OnLButtonDblClk(float x_dip, float y_dip);
+    void OnRButtonUp(float x_dip, float y_dip);
     void OnMButtonUp(float x_dip, float y_dip);
     void OnMouseWheel(int delta, float x_dip, float y_dip);
     void OnKeyDown(WPARAM vk);
@@ -136,6 +145,21 @@ private:
     void ApplyCustomFolderColor(const std::wstring& color_key);
     void RecordMetricsAndMaybeExit();
 
+    // Everyday File Operations & Preview (BlinkFileActions.cpp)
+    std::vector<std::wstring> SelectedPathsOfActivePane() const;
+    void CopySelected(bool is_cut);
+    void PasteIntoActivePane();
+    void DeleteSelected(bool permanent);
+    void CreateNewFolderInActivePane();
+    void BeginRenameSelected();
+    void CommitRenameText(const std::wstring& new_name);
+    void UndoLastOp();
+    void RedoLastOp();
+    void LaunchShellHost(const std::vector<std::wstring>& paths, bool properties, POINT screen_pt);
+    void RefreshPreviewForSelection();
+    void ExtractSelectedArchive();
+    void RenderPreviewPane(ID2D1DeviceContext* dc, const ui::RectF& bounds);
+
     // Theme & Animation
     void RefreshTheme(bool persist = false);
     void KickAnimation();
@@ -146,10 +170,12 @@ private:
     void RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::RectF& bounds, bool is_focused_pane);
     void RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui::RectF& bounds);
     void RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H);
+    void RenderActiveEditOverlay(ID2D1DeviceContext* dc, const ui::RectF& box_rect);
 
     static constexpr UINT kMsgDrivesReady = WM_APP + 1;
     static constexpr UINT kMsgListingReady = WM_APP + 2;
     static constexpr UINT kMsgIndexReady = WM_APP + 3;
+    static constexpr UINT kMsgEditRedraw = WM_APP + 4;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr float kTitleBarHeight = 40.0f;
     static constexpr float kToolbarHeight = 44.0f;
@@ -179,9 +205,14 @@ private:
     std::vector<TabWorkspace> tabs_;
     int active_tab_ = 0;
     bool show_theme_drawer_ = false;
+    bool show_preview_pane_ = false;
     bool global_search_mode_ = false;
     bool index_building_ = false;
     core::BlkIndex blk_index_;
+    ops::UndoManager undo_mgr_;
+    PreviewData preview_data_;
+    std::wstring rename_target_path_;
+    std::wstring status_toast_;
     std::wstring index_status_text_;
     int hovered_hit_ = -1;
 

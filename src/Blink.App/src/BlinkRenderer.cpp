@@ -193,44 +193,55 @@ void BlinkWindow::Render() {
     nav_btn(L"↻", HitKind::NavRefresh, true);
     bx += 6.0f;
 
-    // Right-aligned compact action buttons: GlobalSearch | View | Split | Hidden | Appearance
-    const float right_tools_w = 294.0f;
-    const float filter_w = std::clamp((W - bx - right_tools_w) * 0.28f, 156.0f, 248.0f);
-    const float addr_right = std::max(bx + 120.0f, W - right_tools_w - filter_w - 20.0f);
+    // Right-aligned compact action buttons: GlobalSearch | View | Split | Preview | Hidden | Appearance
+    const float right_tools_w = 352.0f;
+    const float filter_w = std::clamp((W - bx - right_tools_w) * 0.28f, 148.0f, 236.0f);
+    const float addr_right = std::max(bx + 110.0f, W - right_tools_w - filter_w - 20.0f);
 
-    // Interactive Breadcrumb Address Bar
+    // Interactive Breadcrumb Address Bar (doubles as inline RenameBox on F2!)
     addr_bar_rect_ = {bx, tb_y + 4.0f, addr_right, tb_y + 34.0f};
+    const bool addr_editing = (edit_mode_ == EditOverlayMode::AddressBar || edit_mode_ == EditOverlayMode::RenameBox);
     dc->FillRoundedRectangle(ToRounded(addr_bar_rect_, 7.0f), br_card.Get());
-    dc->DrawRoundedRectangle(ToRounded(addr_bar_rect_, 7.0f), br_border.Get(), 1.0f);
+    dc->DrawRoundedRectangle(ToRounded(addr_bar_rect_, 7.0f),
+                             addr_editing ? br_accent.Get() : br_border.Get(),
+                             addr_editing ? 1.5f : 1.0f);
     push_hit(addr_bar_rect_, HitKind::AddressEdit);
 
     active_crumbs_ = active_pane.BuildBreadcrumbs();
-    float cx_crumb = addr_bar_rect_.left + 8.0f;
-    for (int i = 0; i < static_cast<int>(active_crumbs_.size()); ++i) {
-        const auto& c = active_crumbs_[static_cast<size_t>(i)];
-        const float est_w = std::clamp(static_cast<float>(c.label.size()) * 9.5f + 16.0f, 36.0f, 140.0f);
-        if (cx_crumb + est_w > addr_bar_rect_.right - 22.0f) break;
-        const ui::RectF cr{cx_crumb, addr_bar_rect_.top + 3.0f, cx_crumb + est_w, addr_bar_rect_.bottom - 3.0f};
-        if (push_hit(cr, HitKind::CrumbClick, i)) {
-            dc->FillRoundedRectangle(ToRounded(cr, 5.0f), br_hover.Get());
-        }
-        draw_text(c.label, cr, fmt_center_.Get(),
-                  (i + 1 == static_cast<int>(active_crumbs_.size())) ? br_text.Get() : br_muted.Get());
-        cx_crumb += est_w;
-        if (i + 1 < static_cast<int>(active_crumbs_.size()) && cx_crumb + 12.0f < addr_bar_rect_.right - 16.0f) {
-            draw_text(L"›", {cx_crumb, cr.top, cx_crumb + 12.0f, cr.bottom}, fmt_center_.Get(), br_muted.Get());
-            cx_crumb += 12.0f;
+    if (addr_editing) {
+        RenderActiveEditOverlay(dc, addr_bar_rect_);
+    } else {
+        float cx_crumb = addr_bar_rect_.left + 8.0f;
+        for (int i = 0; i < static_cast<int>(active_crumbs_.size()); ++i) {
+            const auto& c = active_crumbs_[static_cast<size_t>(i)];
+            const float est_w = std::clamp(static_cast<float>(c.label.size()) * 9.5f + 16.0f, 36.0f, 140.0f);
+            if (cx_crumb + est_w > addr_bar_rect_.right - 22.0f) break;
+            const ui::RectF cr{cx_crumb, addr_bar_rect_.top + 3.0f, cx_crumb + est_w, addr_bar_rect_.bottom - 3.0f};
+            if (push_hit(cr, HitKind::CrumbClick, i)) {
+                dc->FillRoundedRectangle(ToRounded(cr, 5.0f), br_hover.Get());
+            }
+            draw_text(c.label, cr, fmt_center_.Get(),
+                      (i + 1 == static_cast<int>(active_crumbs_.size())) ? br_text.Get() : br_muted.Get());
+            cx_crumb += est_w;
+            if (i + 1 < static_cast<int>(active_crumbs_.size()) && cx_crumb + 12.0f < addr_bar_rect_.right - 16.0f) {
+                draw_text(L"›", {cx_crumb, cr.top, cx_crumb + 12.0f, cr.bottom}, fmt_center_.Get(), br_muted.Get());
+                cx_crumb += 12.0f;
+            }
         }
     }
 
-    // Instant Filter Box (Ctrl+F)
+    // Instant Filter / Global Search Box (Ctrl+F / Ctrl+K)
     filter_box_rect_ = {addr_right + 8.0f, tb_y + 4.0f, addr_right + 8.0f + filter_w, tb_y + 34.0f};
     dc->FillRoundedRectangle(ToRounded(filter_box_rect_, 7.0f), br_card.Get());
     dc->DrawRoundedRectangle(ToRounded(filter_box_rect_, 7.0f),
-                             active_pane.filter_text.empty() ? br_border.Get() : br_accent.Get(), 1.0f);
+                             (edit_mode_ == EditOverlayMode::FilterBox || !active_pane.filter_text.empty())
+                                 ? br_accent.Get() : br_border.Get(),
+                             edit_mode_ == EditOverlayMode::FilterBox ? 1.5f : 1.0f);
     push_hit(filter_box_rect_, HitKind::FilterEdit);
 
-    if (edit_mode_ != EditOverlayMode::FilterBox) {
+    if (edit_mode_ == EditOverlayMode::FilterBox) {
+        RenderActiveEditOverlay(dc, filter_box_rect_);
+    } else {
         const std::wstring ftxt = active_pane.filter_text.empty()
             ? (global_search_mode_ ? L"⚡ 全盘秒搜/拼音 (Ctrl+K)" : L"⌕ 筛选当前目录 (Ctrl+F)")
             : ((global_search_mode_ ? L"⚡ " : L"⌕ ") + active_pane.filter_text);
@@ -261,10 +272,11 @@ void BlinkWindow::Render() {
         rx += w + 6.0f;
     };
     pill_btn(global_search_mode_ ? L"⚡全盘" : L"⚡搜盘", 52.0f, HitKind::GlobalSearchToggle, global_search_mode_);
-    pill_btn(ViewModeShortLabel(active_pane.view_mode), 64.0f, HitKind::ViewModeToggle, false);
-    pill_btn(L"◫ 分屏", 54.0f, HitKind::SplitToggle, ws.split_mode);
+    pill_btn(ViewModeShortLabel(active_pane.view_mode), 62.0f, HitKind::ViewModeToggle, false);
+    pill_btn(L"◫ 分屏", 52.0f, HitKind::SplitToggle, ws.split_mode);
+    pill_btn(L"◧ 预览", 52.0f, HitKind::PreviewToggle, show_preview_pane_);
     pill_btn(L"◉ 隐藏", 52.0f, HitKind::HiddenToggle, settings_.show_hidden);
-    pill_btn(L"✦ 外观", 54.0f, HitKind::ThemeDrawerToggle, show_theme_drawer_);
+    pill_btn(L"✦ 外观", 52.0f, HitKind::ThemeDrawerToggle, show_theme_drawer_);
 
     // 4. Left Frosted Navigation Sidebar
     const float body_top = kTitleBarHeight + kToolbarHeight + 2.0f;
@@ -334,15 +346,19 @@ void BlinkWindow::Render() {
         sy += 35.0f;
     }
 
-    // 5. Main Workspace: Single Pane or Pulse-style Dual Split Pane
+    // 5. Main Workspace: Single Pane / Dual Split Pane + Optional Quick Look Preview Pane
     const float pane_left = kSidebarWidth + 10.0f;
-    const float pane_right = W - 10.0f;
+    const float preview_w = (show_preview_pane_ && W > 960.0f) ? 286.0f : 0.0f;
+    const float pane_right = W - 10.0f - (preview_w > 0.0f ? (preview_w + 8.0f) : 0.0f);
     if (ws.split_mode) {
         const float mid = pane_left + (pane_right - pane_left - 8.0f) * 0.5f;
         RenderPane(dc, 0, {pane_left, body_top, mid, body_bottom}, ws.active_pane == 0);
         RenderPane(dc, 1, {mid + 8.0f, body_top, pane_right, body_bottom}, ws.active_pane == 1);
     } else {
         RenderPane(dc, 0, {pane_left, body_top, pane_right, body_bottom}, true);
+    }
+    if (preview_w > 0.0f) {
+        RenderPreviewPane(dc, {pane_right + 8.0f, body_top, W - 10.0f, body_bottom});
     }
 
     // 6. Slide-Over Theme Studio Drawer (optional overlay)
@@ -367,7 +383,11 @@ void BlinkWindow::Render() {
         std::swprintf(stat_left, std::size(stat_left), L"%zu 项 · 加载 %.1f ms",
                       active_pane.visible_indices.size(), active_pane.last_load_ms);
     }
-    draw_text(stat_left, {stat_r.left + 6.0f, stat_r.top, stat_r.left + 460.0f, stat_r.bottom},
+    std::wstring left_status(stat_left);
+    if (!status_toast_.empty()) {
+        left_status += L"  |  " + status_toast_;
+    }
+    draw_text(left_status, {stat_r.left + 6.0f, stat_r.top, stat_r.right - 396.0f, stat_r.bottom},
               fmt_small_.Get(), br_muted.Get());
 
     const ui::RectF idx_pill{stat_r.right - 390.0f, stat_r.top + 2.0f, stat_r.right - 220.0f, stat_r.bottom - 2.0f};
@@ -463,11 +483,17 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
         y += 22.0f;
     };
 
-    const float glass_t = std::clamp(settings_.theme.glass_intensity, 0.0f, 1.0f);
-    const float op_t = std::clamp((settings_.theme.surface_opacity - 0.15f) / 0.85f, 0.0f, 1.0f);
-    draw_slider(L"毛玻璃强度", glass_t, static_cast<int>(glass_t * 100.0f + 0.5f),
-                HitKind::DrawerGlassSlider, glass_slider_rect_);
-    draw_slider(L"不透明强度", op_t, static_cast<int>(settings_.theme.surface_opacity * 100.0f + 0.5f),
+    const bool is_solid = (settings_.theme.backdrop == core::BackdropMode::Solid);
+    if (!is_solid) {
+        const float glass_t = std::clamp(settings_.theme.glass_intensity, 0.0f, 1.0f);
+        draw_slider(L"毛玻璃强度", glass_t, static_cast<int>(glass_t * 100.0f + 0.5f),
+                    HitKind::DrawerGlassSlider, glass_slider_rect_);
+    } else {
+        glass_slider_rect_ = {};
+    }
+    const float op_t = std::clamp((settings_.theme.surface_opacity - 0.10f) / 0.90f, 0.0f, 1.0f);
+    draw_slider(is_solid ? L"不透明强度（低值呈透明玻璃感）" : L"不透明强度",
+                op_t, static_cast<int>(settings_.theme.surface_opacity * 100.0f + 0.5f),
                 HitKind::DrawerOpacitySlider, opacity_slider_rect_);
     y += 4.0f;
 
@@ -535,6 +561,64 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
         push_hit(r, HitKind::DrawerFolderColor, f);
         ui::DrawFileIcon(dc, r, core::FileCategory::Folder, false, false, palette_.is_dark, kFolderColorKeys[f]);
     }
+}
+
+void BlinkWindow::RenderActiveEditOverlay(ID2D1DeviceContext* dc, const ui::RectF& box_rect) {
+    if (!dc || !edit_hwnd_ || !host_.DWrite()) return;
+
+    wchar_t buf[1024]{};
+    const int len = GetWindowTextW(edit_hwnd_, buf, static_cast<int>(std::size(buf)));
+    const std::wstring text(buf, static_cast<size_t>(std::max(0, len)));
+
+    DWORD sel_start = 0, sel_end = 0;
+    SendMessageW(edit_hwnd_, EM_GETSEL, reinterpret_cast<WPARAM>(&sel_start),
+                 reinterpret_cast<LPARAM>(&sel_end));
+
+    const ui::RectF inner{box_rect.left + 8.0f, box_rect.top + 3.0f,
+                          box_rect.right - 8.0f, box_rect.bottom - 3.0f};
+    const float inner_w = std::max(10.0f, inner.Width());
+    const float inner_h = std::max(10.0f, inner.Height());
+
+    auto br_text = host_.CreateBrush(palette_.text_primary);
+    auto br_accent = host_.CreateBrush(palette_.accent);
+    auto br_sel = host_.CreateBrush(palette_.accent_subtle);
+
+    dc->PushAxisAlignedClip(ToD2D(inner), D2D1_ANTIALIAS_MODE_ALIASED);
+
+    ui::ComPtr<IDWriteTextLayout> layout;
+    if (SUCCEEDED(host_.DWrite()->CreateTextLayout(
+            text.c_str(), static_cast<UINT32>(text.size()),
+            fmt_body_.Get(), 4096.0f, inner_h, &layout))) {
+        FLOAT caret_x = 0.0f, caret_y = 0.0f;
+        DWRITE_HIT_TEST_METRICS cm{};
+        layout->HitTestTextPosition(sel_end, FALSE, &caret_x, &caret_y, &cm);
+
+        // Keep caret inside visible box when text overflows horizontally
+        const float scroll_x = (caret_x > inner_w - 6.0f) ? (caret_x - (inner_w - 6.0f)) : 0.0f;
+        const float origin_x = inner.left - scroll_x;
+
+        if (sel_end > sel_start) {
+            FLOAT sx0 = 0.0f, sy0 = 0.0f, sx1 = 0.0f, sy1 = 0.0f;
+            DWRITE_HIT_TEST_METRICS m0{}, m1{};
+            layout->HitTestTextPosition(sel_start, FALSE, &sx0, &sy0, &m0);
+            layout->HitTestTextPosition(sel_end, FALSE, &sx1, &sy1, &m1);
+            dc->FillRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(origin_x + sx0, inner.top + 2.0f, origin_x + sx1, inner.bottom - 2.0f),
+                    3.0f, 3.0f),
+                br_sel.Get());
+        }
+
+        dc->DrawTextLayout(D2D1::Point2F(origin_x, inner.top), layout.Get(), br_text.Get(),
+                           D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+        // Crisp vertical accent caret
+        const float cx = origin_x + caret_x;
+        dc->FillRectangle(D2D1::RectF(cx, inner.top + 3.0f, cx + 1.8f, inner.bottom - 3.0f),
+                          br_accent.Get());
+    }
+
+    dc->PopAxisAlignedClip();
 }
 
 } // namespace blink::app

@@ -74,13 +74,27 @@ target_link_libraries(Blink.UI PUBLIC
 )
 
 # ---------------------------------------------------------------------------
+# Blink.FileOps (Native Copy/Move/Recycle/Rename/Clipboard/Undo/Archive)
+# ---------------------------------------------------------------------------
+add_library(Blink.FileOps STATIC
+    src/Blink.FileOps/src/FileOps.cpp
+    src/Blink.FileOps/src/BatchAndArchive.cpp
+)
+target_include_directories(Blink.FileOps PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.FileOps/include
+)
+target_link_libraries(Blink.FileOps PUBLIC Blink.Core shell32 ole32 user32)
+
+# ---------------------------------------------------------------------------
 # Blink.App (Main desktop executable)
 # ---------------------------------------------------------------------------
 add_executable(Blink WIN32
     src/Blink.App/src/main.cpp
     src/Blink.App/src/FilePane.cpp
+    src/Blink.App/src/PreviewPane.cpp
     src/Blink.App/src/BlinkWindow.cpp
     src/Blink.App/src/BlinkNavigation.cpp
+    src/Blink.App/src/BlinkFileActions.cpp
     src/Blink.App/src/BlinkRenderer.cpp
     src/Blink.App/src/BlinkPaneRenderer.cpp
     src/Blink.App/src/Blink.manifest
@@ -89,7 +103,7 @@ add_executable(Blink WIN32
 target_include_directories(Blink PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.App/src
 )
-target_link_libraries(Blink PRIVATE Blink.UI Blink.Core psapi comdlg32)
+target_link_libraries(Blink PRIVATE Blink.UI Blink.Core Blink.FileOps psapi comdlg32)
 set_target_properties(Blink PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
@@ -113,5 +127,27 @@ add_executable(blinkctl
 )
 target_link_libraries(blinkctl PRIVATE Blink.Core shell32 ole32)
 set_target_properties(blinkctl PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+# ---------------------------------------------------------------------------
+# BlinkShellHost (Isolated native Shell IContextMenu + Properties host)
+# ---------------------------------------------------------------------------
+add_executable(BlinkShellHost WIN32
+    src/Blink.ShellHost/src/main.cpp
+)
+target_link_libraries(BlinkShellHost PRIVATE shell32 ole32 user32)
+set_target_properties(BlinkShellHost PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+# ---------------------------------------------------------------------------
+# BlinkTests (Real runtime unit & integration test suite, zero grep fakes)
+# ---------------------------------------------------------------------------
+add_executable(BlinkTests
+    tests/BlinkTests.cpp
+)
+target_link_libraries(BlinkTests PRIVATE Blink.Core Blink.FileOps ole32 shell32)
+set_target_properties(BlinkTests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )

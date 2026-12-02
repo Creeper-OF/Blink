@@ -33,7 +33,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $BinDir = Join-Path $BuildDir "bin"
-$Exes = @("Blink.exe", "BlinkIndexService.exe", "blinkctl.exe")
+$Exes = @("Blink.exe", "BlinkIndexService.exe", "blinkctl.exe", "BlinkShellHost.exe")
 $TotalBytes = 0
 foreach ($Name in $Exes) {
     $P = Join-Path $BinDir $Name

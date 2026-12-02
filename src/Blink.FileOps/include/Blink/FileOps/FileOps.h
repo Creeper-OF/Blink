@@ -1,0 +1,89 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+#include <windows.h>
+
+namespace blink::ops {
+
+struct OpResult {
+    bool ok = false;
+    uint32_t win32_error = 0;
+    std::wstring message;
+    std::wstring created_or_target_path;
+};
+
+struct ClipboardPayload {
+    std::vector<std::wstring> paths;
+    bool is_cut = false;
+};
+
+enum class UndoKind : uint8_t {
+    Rename = 0,
+    Move = 1,
+    NewFolder = 2
+};
+
+struct UndoRecord {
+    UndoKind kind = UndoKind::Rename;
+    std::wstring before_path;
+    std::wstring after_path;
+};
+
+struct BatchRenamePreview {
+    std::wstring old_name;
+    std::wstring new_name;
+    std::wstring full_old_path;
+    bool conflict = false;
+};
+
+struct ArchiveItem {
+    std::wstring name;
+    bool is_dir = false;
+    uint64_t size_bytes = 0;
+};
+
+// Native non-paranoid file operations (supports OneDrive, junctions, UNC, \\wsl$, dotfiles).
+OpResult CopyOrMovePaths(HWND owner, const std::vector<std::wstring>& sources,
+                         const std::wstring& dest_dir, bool is_move);
+OpResult DeletePathsToRecycleBin(HWND owner, const std::vector<std::wstring>& paths);
+OpResult DeletePathsPermanently(HWND owner, const std::vector<std::wstring>& paths, bool confirmed);
+OpResult RenamePath(const std::wstring& old_full_path, const std::wstring& new_name);
+OpResult CreateNewFolder(const std::wstring& parent_dir, const std::wstring& base_name = L"新建文件夹");
+OpResult CreateNewTextFile(const std::wstring& parent_dir, const std::wstring& base_name = L"新建文本文档.txt");
+
+// Third-party-friendly Windows Clipboard (CF_HDROP + Preferred DropEffect).
+bool SetClipboardFiles(HWND owner, const std::vector<std::wstring>& paths, bool is_cut);
+ClipboardPayload ReadClipboardFiles(HWND owner);
+
+// Safe Undo/Redo stack (no .blink-history-* temp folder pollution).
+class UndoManager final {
+public:
+    void Push(UndoRecord rec);
+    bool CanUndo() const noexcept { return !undo_.empty(); }
+    bool CanRedo() const noexcept { return !redo_.empty(); }
+    OpResult Undo();
+    OpResult Redo();
+
+private:
+    std::vector<UndoRecord> undo_;
+    std::vector<UndoRecord> redo_;
+};
+
+// Batch Renamer: prefix/suffix/find-replace/counter preview + safe atomic execution.
+std::vector<BatchRenamePreview> PreviewBatchRename(
+    const std::vector<std::wstring>& full_paths,
+    const std::wstring& find_text,
+    const std::wstring& replace_text,
+    const std::wstring& prefix,
+    const std::wstring& suffix,
+    bool add_counter = false);
+OpResult ExecuteBatchRename(const std::vector<BatchRenamePreview>& plan, UndoManager* undo = nullptr);
+
+// Native Archive listing & extraction via Windows 11 libarchive (ZIP, 7z, RAR, TAR, GZ, XZ, ZST).
+bool IsSupportedArchiveExt(const std::wstring& ext_lower);
+std::vector<ArchiveItem> ListArchiveEntries(const std::wstring& archive_path);
+OpResult ExtractArchiveToDir(const std::wstring& archive_path, const std::wstring& dest_dir);
+
+} // namespace blink::ops

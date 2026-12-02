@@ -1,0 +1,341 @@
+#include "BlinkWindow.h"
+
+#include "Blink/UI/IconPainter.h"
+
+#include <algorithm>
+#include <cstdio>
+
+namespace blink::app {
+
+namespace {
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                      nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+D2D1_RECT_F ToD2D(const ui::RectF& r) {
+    return D2D1::RectF(r.left, r.top, r.right, r.bottom);
+}
+
+D2D1_ROUNDED_RECT ToRounded(const ui::RectF& r, float radius) {
+    return D2D1::RoundedRect(ToD2D(r), radius, radius);
+}
+
+} // namespace
+
+std::vector<std::wstring> BlinkWindow::SelectedPathsOfActivePane() const {
+    std::vector<std::wstring> out;
+    if (active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return out;
+    const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    for (size_t i = 0; i < pane.selected.size() && i < pane.visible_indices.size(); ++i) {
+        if (pane.selected[i]) {
+            const std::wstring p = pane.FullPathAtVisible(static_cast<int>(i));
+            if (!p.empty()) out.push_back(p);
+        }
+    }
+    if (out.empty() && pane.focused_row >= 0) {
+        const std::wstring p = pane.FullPathAtVisible(pane.focused_row);
+        if (!p.empty()) out.push_back(p);
+    }
+    return out;
+}
+
+void BlinkWindow::CopySelected(bool is_cut) {
+    const auto paths = SelectedPathsOfActivePane();
+    if (paths.empty()) return;
+    if (ops::SetClipboardFiles(hwnd_, paths, is_cut)) {
+        status_toast_ = (is_cut ? L"已剪切 " : L"已复制 ") + std::to_wstring(paths.size()) + L" 项到剪贴板";
+        Render();
+    }
+}
+
+void BlinkWindow::PasteIntoActivePane() {
+    auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (pane.current_path.empty() || pane.is_search_view) return;
+
+    const auto payload = ops::ReadClipboardFiles(hwnd_);
+    if (payload.paths.empty()) {
+        status_toast_ = L"剪贴板中没有可粘贴的文件";
+        Render();
+        return;
+    }
+
+    const auto res = ops::CopyOrMovePaths(hwnd_, payload.paths, pane.current_path, payload.is_cut);
+    status_toast_ = res.ok
+        ? (std::wstring(payload.is_cut ? L"移动完成 (" : L"复制完成 (") +
+           std::to_wstring(payload.paths.size()) + L" 项)")
+        : res.message;
+    RefreshActivePane();
+}
+
+void BlinkWindow::DeleteSelected(bool permanent) {
+    const auto paths = SelectedPathsOfActivePane();
+    if (paths.empty()) return;
+
+    ops::OpResult res;
+    if (permanent) {
+        const std::wstring prompt = L"确定要永久删除这 " + std::to_wstring(paths.size()) +
+                                    L" 个项目吗？\n\n此操作不可恢复（不会进入回收站）。";
+        if (MessageBoxW(hwnd_, prompt.c_str(), L"Blink - 确认永久删除",
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+            return;
+        }
+        res = ops::DeletePathsPermanently(hwnd_, paths, true);
+    } else {
+        res = ops::DeletePathsToRecycleBin(hwnd_, paths);
+    }
+    status_toast_ = res.ok
+        ? (permanent ? L"已永久删除选中项" : L"已移入回收站")
+        : res.message;
+    RefreshActivePane();
+}
+
+void BlinkWindow::CreateNewFolderInActivePane() {
+    auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (pane.current_path.empty() || pane.is_search_view) return;
+    const auto res = ops::CreateNewFolder(pane.current_path);
+    if (res.ok) {
+        undo_mgr_.Push({ops::UndoKind::NewFolder, L"", res.created_or_target_path});
+        status_toast_ = L"已新建文件夹";
+        RefreshActivePane();
+    } else {
+        status_toast_ = res.message;
+        Render();
+    }
+}
+
+void BlinkWindow::BeginRenameSelected() {
+    auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (pane.focused_row < 0) return;
+    const auto* e = pane.EntryAtVisible(pane.focused_row);
+    if (!e) return;
+    rename_target_path_ = pane.FullPathAtVisible(pane.focused_row);
+    if (rename_target_path_.empty()) return;
+    BeginEditOverlay(EditOverlayMode::RenameBox);
+}
+
+void BlinkWindow::CommitRenameText(const std::wstring& new_name) {
+    if (rename_target_path_.empty() || new_name.empty()) return;
+    const auto res = ops::RenamePath(rename_target_path_, new_name);
+    if (res.ok) {
+        undo_mgr_.Push({ops::UndoKind::Rename, rename_target_path_, res.created_or_target_path});
+        status_toast_ = L"已重命名为 " + new_name;
+        RefreshActivePane();
+    } else {
+        status_toast_ = res.message;
+        Render();
+    }
+    rename_target_path_.clear();
+}
+
+void BlinkWindow::UndoLastOp() {
+    const auto res = undo_mgr_.Undo();
+    status_toast_ = res.ok ? L"已撤销上一步操作" : res.message;
+    RefreshActivePane();
+}
+
+void BlinkWindow::RedoLastOp() {
+    const auto res = undo_mgr_.Redo();
+    status_toast_ = res.ok ? L"已重做操作" : res.message;
+    RefreshActivePane();
+}
+
+void BlinkWindow::LaunchShellHost(const std::vector<std::wstring>& paths, bool properties, POINT screen_pt) {
+    if (paths.empty()) return;
+    wchar_t exe_dir[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe_dir, MAX_PATH);
+    const std::wstring host_exe = core::JoinPath(core::ParentDirectoryPath(exe_dir), L"BlinkShellHost.exe");
+    if (GetFileAttributesW(host_exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        status_toast_ = L"未找到 BlinkShellHost.exe";
+        Render();
+        return;
+    }
+
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return;
+    SetHandleInformation(wr, HANDLE_FLAG_INHERIT, 0);
+
+    std::wstring cmd = L"\"" + host_exe + L"\"";
+    if (properties) {
+        cmd += L" --properties";
+    } else {
+        cmd += L" --x " + std::to_wstring(screen_pt.x) + L" --y " + std::to_wstring(screen_pt.y);
+    }
+
+    STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = rd;
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(rd);
+        std::string payload;
+        for (const auto& p : paths) {
+            payload += WideToUtf8(p);
+            payload.push_back('\n');
+        }
+        DWORD written = 0;
+        WriteFile(wr, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr);
+        CloseHandle(wr);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else {
+        CloseHandle(rd);
+        CloseHandle(wr);
+    }
+}
+
+void BlinkWindow::RefreshPreviewForSelection() {
+    if (!show_preview_pane_) return;
+    const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (pane.focused_row < 0) {
+        preview_data_ = {};
+        return;
+    }
+    const auto* e = pane.EntryAtVisible(pane.focused_row);
+    if (!e) {
+        preview_data_ = {};
+        return;
+    }
+    const std::wstring full = pane.FullPathAtVisible(pane.focused_row);
+    if (full == preview_data_.full_path && preview_data_.kind != PreviewKind::Empty) return;
+    preview_data_ = BuildPreviewData(host_.Context(), full, *e);
+}
+
+void BlinkWindow::ExtractSelectedArchive() {
+    if (preview_data_.kind != PreviewKind::Archive || preview_data_.full_path.empty()) return;
+    const std::wstring parent = core::ParentDirectoryPath(preview_data_.full_path);
+    const size_t dot = preview_data_.name.find_last_of(L'.');
+    const std::wstring folder_name = (dot != std::wstring::npos && dot > 0)
+        ? preview_data_.name.substr(0, dot)
+        : (preview_data_.name + L"_extracted");
+    const std::wstring dest = core::JoinPath(parent, folder_name);
+    const auto res = ops::ExtractArchiveToDir(preview_data_.full_path, dest);
+    status_toast_ = res.ok ? (L"已解压到 " + folder_name) : res.message;
+    RefreshActivePane();
+}
+
+void BlinkWindow::RenderPreviewPane(ID2D1DeviceContext* dc, const ui::RectF& b) {
+    auto br_card = host_.CreateBrush(palette_.card_bg);
+    auto br_active = host_.CreateBrush(palette_.card_active);
+    auto br_hover = host_.CreateBrush(palette_.card_hover);
+    auto br_border = host_.CreateBrush(palette_.border);
+    auto br_text = host_.CreateBrush(palette_.text_primary);
+    auto br_muted = host_.CreateBrush(palette_.text_secondary);
+    auto br_accent = host_.CreateBrush(palette_.accent);
+
+    dc->FillRoundedRectangle(ToRounded(b, 10.0f), br_card.Get());
+    dc->DrawRoundedRectangle(ToRounded(b, 10.0f), br_border.Get(), 1.0f);
+
+    auto draw_text = [&](const std::wstring& s, const ui::RectF& r, IDWriteTextFormat* f, ID2D1Brush* br) {
+        dc->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), f, ToD2D(r), br,
+                      D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    };
+
+    if (preview_data_.kind == PreviewKind::Empty) {
+        draw_text(L"选中任意文件或文件夹\n按 Space 切换快速预览", b, fmt_center_.Get(), br_muted.Get());
+        return;
+    }
+
+    float y = b.top + 14.0f;
+    const float x = b.left + 14.0f;
+    const float cw = b.Width() - 28.0f;
+
+    draw_text(preview_data_.name, {x, y, x + cw, y + 24.0f}, fmt_body_bold_.Get(), br_text.Get());
+    y += 28.0f;
+
+    // Preview box
+    const float box_h = std::min(220.0f, b.Height() * 0.42f);
+    const ui::RectF pbox{x, y, x + cw, y + box_h};
+    dc->FillRoundedRectangle(ToRounded(pbox, 8.0f), br_active.Get());
+    dc->DrawRoundedRectangle(ToRounded(pbox, 8.0f), br_border.Get(), 1.0f);
+
+    if (preview_data_.kind == PreviewKind::Image && preview_data_.image_bmp) {
+        const auto sz = preview_data_.image_bmp->GetSize();
+        if (sz.width > 0 && sz.height > 0) {
+            const float sc = std::min((pbox.Width() - 12.0f) / sz.width,
+                                      (pbox.Height() - 12.0f) / sz.height);
+            const float dw = sz.width * sc;
+            const float dh = sz.height * sc;
+            const float dx = pbox.left + (pbox.Width() - dw) * 0.5f;
+            const float dy = pbox.top + (pbox.Height() - dh) * 0.5f;
+            dc->DrawBitmap(preview_data_.image_bmp.Get(), D2D1::RectF(dx, dy, dx + dw, dy + dh),
+                           1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        }
+    } else if (preview_data_.kind == PreviewKind::Text || preview_data_.kind == PreviewKind::CloudOffline) {
+        ui::ComPtr<IDWriteTextFormat> wrap_fmt;
+        if (host_.DWrite() && SUCCEEDED(host_.DWrite()->CreateTextFormat(
+                L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"zh-CN", &wrap_fmt))) {
+            wrap_fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            dc->DrawTextW(preview_data_.text_snippet.c_str(),
+                          static_cast<UINT32>(preview_data_.text_snippet.size()),
+                          wrap_fmt.Get(),
+                          D2D1::RectF(pbox.left + 8.0f, pbox.top + 8.0f, pbox.right - 8.0f, pbox.bottom - 8.0f),
+                          br_text.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    } else if (preview_data_.kind == PreviewKind::Archive) {
+        float ay = pbox.top + 8.0f;
+        for (const auto& item : preview_data_.archive_items) {
+            if (ay + 18.0f > pbox.bottom - 6.0f) break;
+            draw_text(item, {pbox.left + 8.0f, ay, pbox.right - 8.0f, ay + 18.0f}, fmt_small_.Get(), br_text.Get());
+            ay += 18.0f;
+        }
+    } else {
+        ui::DrawFileIcon(dc, {pbox.left + cw * 0.5f - 36.0f, pbox.top + box_h * 0.5f - 36.0f,
+                              pbox.left + cw * 0.5f + 36.0f, pbox.top + box_h * 0.5f + 36.0f},
+                         preview_data_.kind == PreviewKind::Folder ? core::FileCategory::Folder : core::FileCategory::Generic,
+                         false, false, palette_.is_dark);
+    }
+    y += box_h + 14.0f;
+
+    // Metadata details
+    auto meta_row = [&](const wchar_t* k, const std::wstring& v) {
+        if (y + 20.0f > b.bottom - 48.0f) return;
+        draw_text(k, {x, y, x + 64.0f, y + 20.0f}, fmt_small_.Get(), br_muted.Get());
+        draw_text(v, {x + 68.0f, y, x + cw, y + 20.0f}, fmt_small_.Get(), br_text.Get());
+        y += 22.0f;
+    };
+    meta_row(L"类型", preview_data_.type_label);
+    if (preview_data_.kind != PreviewKind::Folder || preview_data_.size_bytes > 0) {
+        meta_row(L"大小", core::FormatFileSize(preview_data_.size_bytes));
+    }
+    if (preview_data_.image_w > 0 && preview_data_.image_h > 0) {
+        meta_row(L"尺寸", std::to_wstring(preview_data_.image_w) + L" × " + std::to_wstring(preview_data_.image_h));
+    }
+    meta_row(L"修改时间", core::FormatFileTimeShort(preview_data_.modified_ft));
+    meta_row(L"路径", preview_data_.full_path);
+
+    // Quick action buttons
+    y += 10.0f;
+    auto act_btn = [&](const wchar_t* lbl, float bx, float bw, HitKind k) {
+        const ui::RectF r{bx, y, bx + bw, y + 28.0f};
+        const int idx = static_cast<int>(hits_.size());
+        hits_.push_back({r, k, 0, 0});
+        dc->FillRoundedRectangle(ToRounded(r, 6.0f), (idx == hovered_hit_) ? br_hover.Get() : br_active.Get());
+        dc->DrawRoundedRectangle(ToRounded(r, 6.0f), br_border.Get(), 1.0f);
+        draw_text(lbl, r, fmt_center_.Get(), br_text.Get());
+    };
+    if (y + 32.0f < b.bottom) {
+        act_btn(L"打开", x, 64.0f, HitKind::PreviewOpenBtn);
+        act_btn(L"重命名", x + 70.0f, 68.0f, HitKind::PreviewRenameBtn);
+        act_btn(L"属性", x + 144.0f, 58.0f, HitKind::PreviewPropsBtn);
+        if (preview_data_.kind == PreviewKind::Archive) {
+            y += 34.0f;
+            if (y + 30.0f < b.bottom) {
+                act_btn(L"解压到同名文件夹", x, cw, HitKind::PreviewExtractBtn);
+            }
+        }
+    }
+}
+
+} // namespace blink::app

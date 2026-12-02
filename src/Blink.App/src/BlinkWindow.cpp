@@ -135,9 +135,16 @@ LRESULT CALLBACK BlinkWindow::StaticEditProc(HWND hwnd, UINT msg, WPARAM wp, LPA
     if (self && msg == WM_KILLFOCUS) {
         self->CommitEditOverlay(self->edit_mode_ == EditOverlayMode::FilterBox);
     }
-    return (self && self->orig_edit_proc_)
+    const LRESULT res = (self && self->orig_edit_proc_)
         ? CallWindowProcW(self->orig_edit_proc_, hwnd, msg, wp, lp)
         : DefWindowProcW(hwnd, msg, wp, lp);
+
+    if (self && (msg == WM_CHAR || msg == WM_KEYDOWN || msg == WM_KEYUP ||
+                 msg == WM_PASTE || msg == WM_CUT || msg == WM_LBUTTONUP ||
+                 msg == WM_IME_COMPOSITION || msg == WM_IME_ENDCOMPOSITION)) {
+        PostMessageW(self->hwnd_, kMsgEditRedraw, 0, 0);
+    }
+    return res;
 }
 
 LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
@@ -171,14 +178,18 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             Render();
             return 0;
         case WM_COMMAND:
-            if (HIWORD(wp) == EN_CHANGE && reinterpret_cast<HWND>(lp) == edit_hwnd_ &&
-                edit_mode_ == EditOverlayMode::FilterBox) {
-                wchar_t buf[512]{};
-                GetWindowTextW(edit_hwnd_, buf, static_cast<int>(std::size(buf)));
-                if (global_search_mode_) {
-                    RunGlobalSearch(buf);
-                } else {
-                    tabs_[static_cast<size_t>(active_tab_)].Active().SetFilter(buf);
+            if (HIWORD(wp) == EN_CHANGE && reinterpret_cast<HWND>(lp) == edit_hwnd_) {
+                if (edit_mode_ == EditOverlayMode::FilterBox) {
+                    wchar_t buf[512]{};
+                    GetWindowTextW(edit_hwnd_, buf, static_cast<int>(std::size(buf)));
+                    if (global_search_mode_) {
+                        RunGlobalSearch(buf);
+                    } else {
+                        tabs_[static_cast<size_t>(active_tab_)].Active().SetFilter(buf);
+                        Render();
+                    }
+                } else if (edit_mode_ == EditOverlayMode::AddressBar ||
+                           edit_mode_ == EditOverlayMode::RenameBox) {
                     Render();
                 }
             }
@@ -216,6 +227,11 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             OnLButtonDblClk(GET_X_LPARAM(lp) * sc, GET_Y_LPARAM(lp) * sc);
             return 0;
         }
+        case WM_RBUTTONUP: {
+            const float sc = 96.0f / host_.Dpi();
+            OnRButtonUp(GET_X_LPARAM(lp) * sc, GET_Y_LPARAM(lp) * sc);
+            return 0;
+        }
         case WM_MBUTTONUP: {
             const float sc = 96.0f / host_.Dpi();
             OnMButtonUp(GET_X_LPARAM(lp) * sc, GET_Y_LPARAM(lp) * sc);
@@ -239,6 +255,12 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == VK_LEFT) { GoBack(); return 0; }
             if (wp == VK_RIGHT) { GoForward(); return 0; }
             if (wp == VK_UP) { GoUp(); return 0; }
+            if (wp == VK_RETURN) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                LaunchShellHost(SelectedPathsOfActivePane(), true, pt);
+                return 0;
+            }
             return DefWindowProcW(hwnd_, msg, wp, lp);
         case WM_TIMER:
             OnTimer(wp);
@@ -253,6 +275,9 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             index_building_ = false;
             LoadIndexAsync();
             Render();
+            return 0;
+        case kMsgEditRedraw:
+            if (edit_mode_ != EditOverlayMode::None) Render();
             return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
@@ -410,6 +435,7 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             ws.panes[h.param2].ClickRow(h.param, ctrl, shift);
+            RefreshPreviewForSelection();
             Render();
             return;
         }
@@ -520,6 +546,26 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                 core::SaveSettings(settings_);
                 Render();
                 return;
+            case HitKind::PreviewToggle:
+                show_preview_pane_ = !show_preview_pane_;
+                RefreshPreviewForSelection();
+                Render();
+                return;
+            case HitKind::PreviewOpenBtn:
+                if (ws.Active().focused_row >= 0) ActivateVisibleItem(active_p, ws.Active().focused_row);
+                return;
+            case HitKind::PreviewRenameBtn:
+                BeginRenameSelected();
+                return;
+            case HitKind::PreviewExtractBtn:
+                ExtractSelectedArchive();
+                return;
+            case HitKind::PreviewPropsBtn: {
+                POINT pt{};
+                GetCursorPos(&pt);
+                LaunchShellHost(SelectedPathsOfActivePane(), true, pt);
+                return;
+            }
             case HitKind::HiddenToggle:
                 settings_.show_hidden = !settings_.show_hidden;
                 core::SaveSettings(settings_);
@@ -622,6 +668,27 @@ void BlinkWindow::OnLButtonDblClk(float x, float y) {
     }
 }
 
+void BlinkWindow::OnRButtonUp(float x, float y) {
+    for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
+        const auto& h = hits_[static_cast<size_t>(i)];
+        if (h.rect.Contains(x, y) && h.kind == HitKind::FileItem) {
+            auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+            ws.active_pane = h.param2;
+            auto& pane = ws.panes[h.param2];
+            if (h.param >= 0 && h.param < static_cast<int>(pane.selected.size()) &&
+                pane.selected[static_cast<size_t>(h.param)] == 0) {
+                pane.ClickRow(h.param, false, false);
+                RefreshPreviewForSelection();
+                Render();
+            }
+            POINT pt{};
+            GetCursorPos(&pt);
+            LaunchShellHost(SelectedPathsOfActivePane(), false, pt);
+            return;
+        }
+    }
+}
+
 void BlinkWindow::OnMButtonUp(float x, float y) {
     for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
         const auto& h = hits_[static_cast<size_t>(i)];
@@ -660,6 +727,12 @@ void BlinkWindow::OnKeyDown(WPARAM vk) {
         if (vk == 'F') { global_search_mode_ = false; BeginEditOverlay(EditOverlayMode::FilterBox); return; }
         if (vk == 'K') { global_search_mode_ = true; BeginEditOverlay(EditOverlayMode::FilterBox); return; }
         if (vk == 'A') { pane.SelectAll(); Render(); return; }
+        if (vk == 'C') { CopySelected(false); return; }
+        if (vk == 'X') { CopySelected(true); return; }
+        if (vk == 'V') { PasteIntoActivePane(); return; }
+        if (vk == 'Z') { UndoLastOp(); return; }
+        if (vk == 'Y') { RedoLastOp(); return; }
+        if (vk == 'N' && shift) { CreateNewFolderInActivePane(); return; }
         if (vk == 'T' && tabs_.size() < 10) {
             TabWorkspace nw;
             nw.panes[0].view_mode = settings_.default_view;
@@ -693,6 +766,13 @@ void BlinkWindow::OnKeyDown(WPARAM vk) {
 
     const float row_h = (pane.view_mode == core::ViewMode::Compact) ? 26.0f : 32.0f;
     switch (vk) {
+        case VK_F2: BeginRenameSelected(); break;
+        case VK_DELETE: DeleteSelected(shift); break;
+        case VK_SPACE:
+            show_preview_pane_ = !show_preview_pane_;
+            RefreshPreviewForSelection();
+            Render();
+            break;
         case VK_F5: RefreshActivePane(); break;
         case VK_F3: ws.split_mode = !ws.split_mode; Render(); break;
         case VK_BACK: GoUp(); break;
@@ -706,12 +786,14 @@ void BlinkWindow::OnKeyDown(WPARAM vk) {
         case VK_UP:
             pane.MoveFocus(-1, shift);
             pane.EnsureRowVisible(pane.focused_row, row_h, pane.viewport_rect.Height());
+            RefreshPreviewForSelection();
             KickAnimation();
             Render();
             break;
         case VK_DOWN:
             pane.MoveFocus(1, shift);
             pane.EnsureRowVisible(pane.focused_row, row_h, pane.viewport_rect.Height());
+            RefreshPreviewForSelection();
             KickAnimation();
             Render();
             break;
@@ -775,7 +857,7 @@ void BlinkWindow::BeginEditOverlay(EditOverlayMode mode) {
     if (!edit_hwnd_ || mode == EditOverlayMode::None) return;
     edit_mode_ = mode;
     const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
-    const ui::RectF& r = (mode == EditOverlayMode::AddressBar) ? addr_bar_rect_ : filter_box_rect_;
+    const ui::RectF& r = (mode == EditOverlayMode::FilterBox) ? filter_box_rect_ : addr_bar_rect_;
     const float s = host_.Dpi() / 96.0f;
 
     if (edit_font_) DeleteObject(edit_font_);
@@ -785,8 +867,14 @@ void BlinkWindow::BeginEditOverlay(EditOverlayMode mode) {
         DEFAULT_PITCH | FF_SWISS, L"Segoe UI Variable Text");
     SendMessageW(edit_hwnd_, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE);
 
-    const std::wstring init_text = (mode == EditOverlayMode::AddressBar)
-        ? pane.current_path : pane.filter_text;
+    std::wstring init_text;
+    if (mode == EditOverlayMode::AddressBar) {
+        init_text = pane.current_path;
+    } else if (mode == EditOverlayMode::FilterBox) {
+        init_text = pane.filter_text;
+    } else if (mode == EditOverlayMode::RenameBox && pane.focused_row >= 0) {
+        if (const auto* e = pane.EntryAtVisible(pane.focused_row)) init_text = e->name;
+    }
     SetWindowTextW(edit_hwnd_, init_text.c_str());
 
     MoveWindow(edit_hwnd_,
@@ -798,6 +886,7 @@ void BlinkWindow::BeginEditOverlay(EditOverlayMode mode) {
     ShowWindow(edit_hwnd_, SW_SHOW);
     SetFocus(edit_hwnd_);
     SendMessageW(edit_hwnd_, EM_SETSEL, 0, -1);
+    Render();
 }
 
 void BlinkWindow::CommitEditOverlay(bool apply) {
@@ -818,8 +907,11 @@ void BlinkWindow::CommitEditOverlay(bool apply) {
         } else if (mode == EditOverlayMode::FilterBox) {
             if (global_search_mode_) RunGlobalSearch(buf);
             else { ws.panes[active_p].SetFilter(buf); Render(); }
+        } else if (mode == EditOverlayMode::RenameBox) {
+            CommitRenameText(buf);
         }
     } else {
+        rename_target_path_.clear();
         Render();
     }
 }
@@ -831,7 +923,7 @@ void BlinkWindow::ApplySliderDrag(int slider_id, float x_dip, bool persist) {
     if (slider_id == 1) {
         settings_.theme.glass_intensity = t;
     } else if (slider_id == 2) {
-        settings_.theme.surface_opacity = 0.15f + 0.85f * t;
+        settings_.theme.surface_opacity = 0.10f + 0.90f * t;
     }
     palette_ = core::ResolvePalette(settings_.theme);
     if (persist) {
