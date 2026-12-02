@@ -23,10 +23,23 @@ if ($Clean -and (Test-Path $BuildDir)) {
     Remove-Item -Recurse -Force $BuildDir
 }
 
-# Do not override VSLANG=1033 on Chinese-only MSVC installs: CMake must detect the
-# real localized /showIncludes prefix ("注意: 包含文件:") so Ninja tracks header deps.
+# Defense-in-depth: on Chinese Windows (CP936), Ninja's /showIncludes prefix can fail to match
+# UTF-8 paths/headers and leave stale .obj files with shifted enum/struct offsets!
+# Automatically force a clean rebuild whenever any .h/.hpp under src/ is newer than the oldest .obj.
+if (-not $Clean -and (Test-Path $BuildDir)) {
+    $NewestHeader = Get-ChildItem -Path (Join-Path $Root "src") -Recurse -Include *.h,*.hpp -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+    $OldestObj = Get-ChildItem -Path $BuildDir -Recurse -Filter *.obj -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTimeUtc | Select-Object -First 1
+    if ($NewestHeader -and $OldestObj -and ($NewestHeader.LastWriteTimeUtc -gt $OldestObj.LastWriteTimeUtc)) {
+        Write-Host "[Blink v2] 检测到头文件变更 ($($NewestHeader.Name))，自动触发全量安全重编以防 ABI 错位..." -ForegroundColor Yellow
+        Remove-Item -Recurse -Force $BuildDir
+    }
+}
+
+# Run inside UTF-8 codepage (65001) so MSVC /showIncludes matches Ninja's UTF-8 msvc_deps_prefix.
 $env:PATH = "$CmakeBin;$NinjaBin;$env:PATH"
-$EnvCmd = "call `"$VcVars`" && cmake -S `"$Root`" -B `"$BuildDir`" -G Ninja -DCMAKE_BUILD_TYPE=$Configuration && cmake --build `"$BuildDir`" --parallel"
+$EnvCmd = "chcp 65001 >nul && call `"$VcVars`" && cmake -S `"$Root`" -B `"$BuildDir`" -G Ninja -DCMAKE_BUILD_TYPE=$Configuration && cmake --build `"$BuildDir`" --parallel"
 
 Write-Host "[Blink v2] 正在编译 ($Configuration / x64 / Ninja)..." -ForegroundColor Cyan
 cmd.exe /c $EnvCmd

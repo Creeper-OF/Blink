@@ -110,7 +110,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
         NavigatePane(0, 0, opts_.initial_path, true);
     } else if (!settings_.session_tabs.empty() && !opts_.measure_startup) {
         tabs_.clear();
-        for (const auto& tpath : settings_.session_tabs) {
+        for (size_t i = 0; i < settings_.session_tabs.size(); ++i) {
             TabWorkspace tw;
             tw.split_mode = settings_.split_pane;
             tw.panes[0].view_mode = settings_.default_view;
@@ -363,10 +363,10 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                         L"Blink — 首次启动设置",
                         MB_YESNO | MB_ICONQUESTION);
                     if (ans == IDYES) {
-                        std::wstring msg;
-                        SetBlinkDefaultFileManager(true, true, &msg);
+                        std::wstring fm_msg;
+                        SetBlinkDefaultFileManager(true, true, &fm_msg);
                         is_default_fm_ = IsBlinkDefaultFileManager();
-                        status_toast_ = msg;
+                        status_toast_ = fm_msg;
                         Render();
                     }
                 }
