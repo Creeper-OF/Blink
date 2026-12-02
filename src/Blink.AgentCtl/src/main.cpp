@@ -156,6 +156,22 @@ int RunMcpLoop(const std::wstring& index_path) {
 
 int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
+
+    // Fast, disk-free SSH_ASKPASS responder for Blink's SFTP password authentication
+    wchar_t ask_mode[8]{};
+    if (GetEnvironmentVariableW(L"BLINK_SSH_ASKPASS_MODE", ask_mode, static_cast<DWORD>(std::size(ask_mode))) > 0 &&
+        wcscmp(ask_mode, L"1") == 0) {
+        wchar_t pw[1024]{};
+        const DWORD n = GetEnvironmentVariableW(L"BLINK_SSH_PASS", pw, static_cast<DWORD>(std::size(pw)));
+        if (n > 0 && n < std::size(pw)) {
+            std::cout << WideToUtf8(std::wstring(pw, n)) << "\n";
+            std::cout.flush();
+            SecureZeroMemory(pw, sizeof(pw));
+            return 0;
+        }
+        return 1;
+    }
+
     if (argc < 2) {
         std::cout << "blinkctl v2 - Sub-millisecond Read-Only File Index CLI & MCP Bridge\n"
                   << "Commands:\n"

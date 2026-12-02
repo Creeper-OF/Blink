@@ -67,13 +67,68 @@ ProcOut RunSftpBatch(const RemoteProfile& prof, const std::wstring& batch_comman
     if (!prof.key_path.empty()) {
         cmd += L" -i \"" + prof.key_path + L"\"";
     }
-    // Use accept-new for smooth first-time host trust; never force BatchMode if user relies on interactive agent/askpass
-    cmd += L" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -b -";
-    cmd += L" -- ";
+    // Use accept-new for smooth first-time host trust.
+    // Note: sftp `-b -` implicitly enables BatchMode=yes, which disables password auth!
+    // When a password is provided, explicitly override with BatchMode=no + SSH_ASKPASS.
+    cmd += L" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10";
+    const bool use_askpass = !prof.password.empty();
+    if (use_askpass) {
+        cmd += L" -o BatchMode=no -o NumberOfPasswordPrompts=1";
+    }
+    cmd += L" -b - -- ";
     if (!prof.username.empty()) {
         cmd += prof.username + L"@";
     }
     cmd += prof.endpoint;
+
+    // Build child environment block with memory-only SSH_ASKPASS when password is set
+    std::vector<wchar_t> env_block;
+    LPVOID env_ptr = nullptr;
+    DWORD create_flags = CREATE_NO_WINDOW;
+    if (use_askpass) {
+        wchar_t mod_path[MAX_PATH * 4]{};
+        const DWORD mn = GetModuleFileNameW(nullptr, mod_path, static_cast<DWORD>(std::size(mod_path)));
+        std::wstring askpass_exe;
+        if (mn > 0) {
+            std::wstring dir(mod_path, mn);
+            const size_t sep = dir.find_last_of(L"\\/");
+            if (sep != std::wstring::npos) {
+                askpass_exe = dir.substr(0, sep + 1) + L"blinkctl.exe";
+            }
+        }
+        if (!askpass_exe.empty() && GetFileAttributesW(askpass_exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            LPWCH raw_env = GetEnvironmentStringsW();
+            if (raw_env) {
+                const wchar_t* p = raw_env;
+                while (*p) {
+                    const size_t len = wcslen(p);
+                    const std::wstring entry(p, len);
+                    // Skip any inherited copies of our override vars
+                    if (entry.rfind(L"SSH_ASKPASS=", 0) != 0 &&
+                        entry.rfind(L"SSH_ASKPASS_REQUIRE=", 0) != 0 &&
+                        entry.rfind(L"DISPLAY=", 0) != 0 &&
+                        entry.rfind(L"BLINK_SSH_ASKPASS_MODE=", 0) != 0 &&
+                        entry.rfind(L"BLINK_SSH_PASS=", 0) != 0) {
+                        env_block.insert(env_block.end(), p, p + len + 1);
+                    }
+                    p += len + 1;
+                }
+                FreeEnvironmentStringsW(raw_env);
+            }
+            auto add_var = [&](const std::wstring& kv) {
+                env_block.insert(env_block.end(), kv.begin(), kv.end());
+                env_block.push_back(L'\0');
+            };
+            add_var(L"SSH_ASKPASS=" + askpass_exe);
+            add_var(L"SSH_ASKPASS_REQUIRE=force");
+            add_var(L"DISPLAY=blink:0");
+            add_var(L"BLINK_SSH_ASKPASS_MODE=1");
+            add_var(L"BLINK_SSH_PASS=" + prof.password);
+            env_block.push_back(L'\0');
+            env_ptr = env_block.data();
+            create_flags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+    }
 
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE in_rd = nullptr, in_wr = nullptr;
@@ -100,7 +155,10 @@ ProcOut RunSftpBatch(const RemoteProfile& prof, const std::wstring& batch_comman
     std::wstring cmd_mut = cmd;
     const BOOL started = CreateProcessW(
         nullptr, cmd_mut.data(), nullptr, nullptr, TRUE,
-        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        create_flags, env_ptr, nullptr, &si, &pi);
+    if (!env_block.empty()) {
+        SecureZeroMemory(env_block.data(), env_block.size() * sizeof(wchar_t));
+    }
     CloseHandle(in_rd);
     CloseHandle(out_wr);
 
