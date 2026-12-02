@@ -262,7 +262,17 @@ std::wstring ResolveSftpExecutable(const std::wstring& custom_path) {
 
 RemoteOpResult SftpList(const RemoteProfile& prof, const std::wstring& remote_dir) {
     RemoteOpResult out;
-    const std::wstring target = remote_dir.empty() ? L"." : remote_dir;
+    // Normalize target path: collapse duplicate slashes ("//vol2" -> "/vol2")
+    std::wstring target = remote_dir.empty() ? L"/" : remote_dir;
+    std::wstring norm_target;
+    for (wchar_t ch : target) {
+        if (ch == L'\\') ch = L'/';
+        if (ch == L'/' && !norm_target.empty() && norm_target.back() == L'/') continue;
+        norm_target.push_back(ch);
+    }
+    while (norm_target.size() > 1 && norm_target.back() == L'/') norm_target.pop_back();
+    target = norm_target.empty() ? L"/" : norm_target;
+
     const auto p = RunSftpBatch(prof, L"ls -la " + QuoteSftpBatchArg(target));
     if (!p.ok) {
         out.message = p.output.empty() ? L"SFTP 连接或列表失败" : p.output;
@@ -282,6 +292,17 @@ RemoteOpResult SftpList(const RemoteProfile& prof, const std::wstring& remote_di
         std::wstring name;
         std::getline(ls, name);
         while (!name.empty() && name.front() == L' ') name.erase(name.begin());
+        if (perms[0] == L'l') {
+            const size_t arrow = name.find(L" -> ");
+            if (arrow != std::wstring::npos) name = name.substr(0, arrow);
+        }
+        // OpenSSH `ls -la <dir>` prepends `<dir>/` to every filename (e.g. "/vol2/docker" or "//vol2/.")
+        // Strip to pure leaf basename so slashes never multiply on nested navigation!
+        while (!name.empty() && name.back() == L'/') name.pop_back();
+        const size_t last_slash = name.find_last_of(L'/');
+        if (last_slash != std::wstring::npos) {
+            name = name.substr(last_slash + 1);
+        }
         if (name.empty() || name == L"." || name == L"..") continue;
 
         RemoteEntry e;
@@ -289,9 +310,7 @@ RemoteOpResult SftpList(const RemoteProfile& prof, const std::wstring& remote_di
         e.is_directory = (perms[0] == L'd');
         try { e.size_bytes = std::stoull(size_s); } catch (...) {}
         e.modified_text = mon + L" " + day + L" " + tm;
-        std::wstring base = target;
-        if (!base.empty() && base.back() != L'/') base.push_back(L'/');
-        e.remote_path = base + name;
+        e.remote_path = (target == L"/") ? (L"/" + name) : (target + L"/" + name);
         out.entries.push_back(std::move(e));
     }
     out.ok = true;

@@ -88,6 +88,14 @@ void BlinkWindow::NavigatePane(int tab_idx, int pane_idx, const std::wstring& ra
 }
 
 void BlinkWindow::GoBack() {
+    if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
+        std::wstring d = active_remote_dir_;
+        while (d.size() > 1 && d.back() == L'/') d.pop_back();
+        if (d.size() > 1) {
+            GoUp();
+            return;
+        }
+    }
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     const int p = ws.split_mode ? ws.active_pane : 0;
     auto& pane = ws.panes[p];
@@ -178,7 +186,12 @@ void BlinkWindow::DrainListingResults() {
             if (active_remote_idx_ >= 0 && target_pane.is_search_view) {
                 target_pane.entry_full_paths.clear();
                 target_pane.entry_full_paths.reserve(target_pane.entries.size());
-                std::wstring base = active_remote_dir_;
+                std::wstring base;
+                for (wchar_t ch : active_remote_dir_) {
+                    if (ch == L'\\') ch = L'/';
+                    if (ch == L'/' && !base.empty() && base.back() == L'/') continue;
+                    base.push_back(ch);
+                }
                 if (base.empty() || base.back() != L'/') base.push_back(L'/');
                 for (const auto& e : target_pane.entries) {
                     target_pane.entry_full_paths.push_back(base + e.name);
