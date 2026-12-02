@@ -1,4 +1,5 @@
 #include "BlinkWindow.h"
+#include "BatchRenameDialog.h"
 
 #include "Blink/UI/IconPainter.h"
 
@@ -68,12 +69,48 @@ void BlinkWindow::PasteIntoActivePane() {
         return;
     }
 
-    const auto res = ops::CopyOrMovePaths(hwnd_, payload.paths, pane.current_path, payload.is_cut);
-    status_toast_ = res.ok
-        ? (std::wstring(payload.is_cut ? L"移动完成 (" : L"复制完成 (") +
-           std::to_wstring(payload.paths.size()) + L" 项)")
-        : res.message;
-    RefreshActivePane();
+    StartAsyncTransfer(payload.paths, pane.current_path, payload.is_cut);
+}
+
+void BlinkWindow::StartAsyncTransfer(std::vector<std::wstring> sources, std::wstring dest_dir, bool is_move) {
+    if (sources.empty() || dest_dir.empty()) return;
+    if (transfer_active_) {
+        status_toast_ = L"当前已有文件传输任务正在进行，请稍候…";
+        Render();
+        return;
+    }
+
+    transfer_active_ = true;
+    transfer_phase_ = 0.0f;
+    transfer_label_ = (is_move ? L"正在移动 " : L"正在复制 ") +
+                      std::to_wstring(sources.size()) + L" 项…";
+    status_toast_ = transfer_label_;
+    KickAnimation();
+    Render();
+
+    HWND target = hwnd_;
+    pool_.Post(core::TaskLane::BackgroundUi,
+               [this, target, sources = std::move(sources), dest_dir = std::move(dest_dir), is_move]() {
+                   const auto res = ops::CopyOrMovePaths(nullptr, sources, dest_dir, is_move);
+                   std::wstring toast;
+                   if (res.ok) {
+                       if (is_move && sources.size() == 1) {
+                           const size_t sep = sources[0].find_last_of(L"\\/");
+                           const std::wstring leaf = (sep != std::wstring::npos) ? sources[0].substr(sep + 1) : sources[0];
+                           std::lock_guard<std::mutex> lock(data_mutex_);
+                           undo_mgr_.Push({ops::UndoKind::Move, sources[0], core::JoinPath(dest_dir, leaf)});
+                       }
+                       toast = (is_move ? L"移动完成 (" : L"复制完成 (") +
+                               std::to_wstring(sources.size()) + L" 项)";
+                   } else {
+                       toast = res.message.empty() ? L"文件传输失败" : res.message;
+                   }
+                   {
+                       std::lock_guard<std::mutex> lock(data_mutex_);
+                       transfer_result_toast_ = std::move(toast);
+                   }
+                   PostMessageW(target, kMsgTransferDone, 0, 0);
+               });
 }
 
 void BlinkWindow::DeleteSelected(bool permanent) {
@@ -243,6 +280,18 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
 }
 
 void BlinkWindow::BeginRenameSelected() {
+    const auto selected_paths = SelectedPathsOfActivePane();
+    if (selected_paths.size() >= 2) {
+        std::wstring msg;
+        if (ShowBatchRenameDialog(hwnd_, selected_paths, undo_mgr_, &msg)) {
+            status_toast_ = msg;
+            RefreshActivePane();
+        } else if (!msg.empty()) {
+            status_toast_ = msg;
+            Render();
+        }
+        return;
+    }
     auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
     if (pane.focused_row < 0) return;
     const auto* e = pane.EntryAtVisible(pane.focused_row);

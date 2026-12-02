@@ -163,6 +163,7 @@ private:
     std::vector<std::wstring> SelectedPathsOfActivePane() const;
     void CopySelected(bool is_cut);
     void PasteIntoActivePane();
+    void StartAsyncTransfer(std::vector<std::wstring> sources, std::wstring dest_dir, bool is_move);
     void DeleteSelected(bool permanent);
     void CreateNewFolderInActivePane();
     void CreateNewTextFileInActivePane();
@@ -197,6 +198,7 @@ private:
     static constexpr UINT kMsgEditRedraw = WM_APP + 4;
     static constexpr UINT kMsgFirstRunPrompt = WM_APP + 5;
     static constexpr UINT kMsgDirChanged = WM_APP + 6;
+    static constexpr UINT kMsgTransferDone = WM_APP + 7;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr float kTitleBarHeight = 40.0f;
     static constexpr float kToolbarHeight = 44.0f;
@@ -287,6 +289,12 @@ private:
     ui::RectF drop_hover_rect_{};
     std::wstring drop_hover_label_;
     bool is_default_fm_ = false;
+
+    // Non-blocking background transfer progress state
+    bool transfer_active_ = false;
+    float transfer_phase_ = 0.0f;
+    std::wstring transfer_label_;
+    std::wstring transfer_result_toast_;
 
     ui::RectF max_button_rect_{};
     ui::RectF addr_bar_rect_{};

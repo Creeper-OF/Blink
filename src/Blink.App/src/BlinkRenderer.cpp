@@ -586,6 +586,26 @@ void BlinkWindow::Render() {
         }
     }
 
+    // 6.6 Non-blocking Background Transfer Progress Card (bottom-right above status bar)
+    if (transfer_active_) {
+        const float cw = 270.0f;
+        const float ch = 52.0f;
+        const ui::RectF card{W - cw - 16.0f, H - kStatusBarHeight - ch - 12.0f,
+                             W - 16.0f, H - kStatusBarHeight - 12.0f};
+        auto br_prog_bg = host_.CreateBrush(palette_.is_dark
+            ? core::ColorRgba{0.12f, 0.13f, 0.17f, 0.94f}
+            : core::ColorRgba{0.98f, 0.99f, 1.00f, 0.96f});
+        dc->FillRoundedRectangle(ToRounded(card, 10.0f), br_prog_bg.Get());
+        dc->DrawRoundedRectangle(ToRounded(card, 10.0f), br_border.Get(), 1.0f);
+        draw_text(transfer_label_, {card.left + 12.0f, card.top + 8.0f, card.right - 12.0f, card.top + 28.0f},
+                  fmt_small_.Get(), br_text.Get());
+        const ui::RectF trk{card.left + 12.0f, card.bottom - 14.0f, card.right - 12.0f, card.bottom - 9.0f};
+        dc->FillRoundedRectangle(ToRounded(trk, 2.5f), br_active.Get());
+        const float seg_w = trk.Width() * 0.34f;
+        const float seg_x = trk.left + (trk.Width() - seg_w) * transfer_phase_;
+        dc->FillRoundedRectangle(ToRounded({seg_x, trk.top, seg_x + seg_w, trk.bottom}, 2.5f), br_accent.Get());
+    }
+
     host_.EndDraw(true);
 
     LARGE_INTEGER frame_end{};

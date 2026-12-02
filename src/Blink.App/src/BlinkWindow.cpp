@@ -387,6 +387,22 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case kMsgTransferDone: {
+            transfer_active_ = false;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                status_toast_ = transfer_result_toast_;
+                transfer_result_toast_.clear();
+            }
+            auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+            for (int p = 0; p < (ws.split_mode ? 2 : 1); ++p) {
+                if (!ws.panes[p].current_path.empty() && !ws.panes[p].is_search_view) {
+                    NavigatePane(active_tab_, p, ws.panes[p].current_path, false);
+                }
+            }
+            Render();
+            return 0;
+        }
         case WM_DESTROY:
             pane_watchers_[0].Stop();
             pane_watchers_[1].Stop();
@@ -1163,6 +1179,10 @@ void BlinkWindow::OnTimer(UINT_PTR timer_id) {
     if (ws.split_mode) {
         moving |= ws.panes[1].scroll_y.Step(dt, settings_.theme.animation);
     }
+    if (transfer_active_) {
+        transfer_phase_ = std::fmod(transfer_phase_ + dt * 1.15f, 1.0f);
+        moving = true;
+    }
 
     Render();
     if (!moving) {
@@ -1465,26 +1485,8 @@ void BlinkWindow::RegisterOleDropTarget() {
             return DROPEFFECT_NONE;
         }
         const bool is_move = (eff == DROPEFFECT_MOVE);
-        ops::OpResult r = ops::CopyOrMovePaths(hwnd_, paths, dest, is_move);
-        if (r.ok) {
-            if (is_move && paths.size() == 1) {
-                const size_t sep = paths[0].find_last_of(L"\\/");
-                const std::wstring leaf = (sep != std::wstring::npos) ? paths[0].substr(sep + 1) : paths[0];
-                undo_mgr_.Push({ops::UndoKind::Move, paths[0], core::JoinPath(dest, leaf)});
-            }
-            status_toast_ = (is_move ? L"已移动 " : L"已复制 ") + std::to_wstring(paths.size()) + L" 项";
-        } else {
-            status_toast_ = r.message.empty() ? L"拖拽操作失败" : r.message;
-        }
-        // Refresh both panes if split so source and destination stay in sync
-        auto& ws = tabs_[static_cast<size_t>(active_tab_)];
-        for (int p = 0; p < (ws.split_mode ? 2 : 1); ++p) {
-            if (!ws.panes[p].current_path.empty()) {
-                NavigatePane(active_tab_, p, ws.panes[p].current_path, false);
-            }
-        }
-        Render();
-        return r.ok ? eff : DROPEFFECT_NONE;
+        StartAsyncTransfer(paths, dest, is_move);
+        return eff;
     };
 
     IDropTarget* dt = CreateBlinkDropTarget(std::move(cb));
