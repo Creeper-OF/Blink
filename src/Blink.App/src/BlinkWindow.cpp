@@ -1,6 +1,8 @@
 #include "BlinkWindow.h"
+#include "DragDrop.h"
 
 #include <algorithm>
+#include <cmath>
 #include <windowsx.h>
 
 namespace blink::app {
@@ -26,6 +28,7 @@ BlinkWindow::BlinkWindow(StartupOptions opts)
     settings_ = core::LoadSettings();
     remotes_ = remote::LoadRemoteProfiles();
     palette_ = core::ResolvePalette(settings_.theme);
+    is_default_fm_ = IsBlinkDefaultFileManager();
 
     TabWorkspace initial;
     initial.split_mode = settings_.split_pane;
@@ -35,6 +38,7 @@ BlinkWindow::BlinkWindow(StartupOptions opts)
 }
 
 BlinkWindow::~BlinkWindow() {
+    RevokeOleDropTarget();
     if (hwnd_ && animating_) KillTimer(hwnd_, kAnimTimerId);
     if (edit_font_) DeleteObject(edit_font_);
 }
@@ -81,6 +85,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     const uint32_t h = static_cast<uint32_t>(std::max<LONG>(1, rc.bottom - rc.top));
 
     if (!host_.Initialize(hwnd_, w, h, dpi)) return false;
+    RegisterOleDropTarget();
     InitTextFormats();
     ReloadWallpaperBitmap();
     RefreshTheme(false);
@@ -402,6 +407,54 @@ void BlinkWindow::OnMouseMove(float x, float y) {
         return;
     }
 
+    // Rubber-band marquee selection
+    if (marquee_active_ && (GetKeyState(VK_LBUTTON) & 0x8000)) {
+        marquee_cur_x_ = x;
+        marquee_cur_y_ = y;
+        UpdateMarqueeSelection();
+        Render();
+        return;
+    }
+
+    // Standard Windows OLE drag-out initiation once cursor moves beyond drag threshold
+    if (pending_file_drag_ && (GetKeyState(VK_LBUTTON) & 0x8000)) {
+        const float dx = x - file_drag_start_x_;
+        const float dy = y - file_drag_start_y_;
+        if (dx * dx + dy * dy >= 36.0f) {
+            pending_file_drag_ = false;
+            auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+            const auto& pane = ws.panes[file_drag_pane_];
+            if (active_remote_idx_ < 0) {
+                std::vector<std::wstring> paths;
+                for (size_t v = 0; v < pane.visible_indices.size() && v < pane.selected.size(); ++v) {
+                    if (!pane.selected[v]) continue;
+                    const uint32_t eidx = pane.visible_indices[v];
+                    if (eidx >= pane.entries.size()) continue;
+                    std::wstring full = (eidx < pane.entry_full_paths.size())
+                        ? pane.entry_full_paths[eidx]
+                        : core::JoinPath(pane.current_path, pane.entries[eidx].name);
+                    if (!full.empty()) paths.push_back(std::move(full));
+                }
+                if (!paths.empty()) {
+                    const DWORD eff = StartFileDragDrop(paths);
+                    drop_hover_active_ = false;
+                    if (eff == DROPEFFECT_MOVE || eff == DROPEFFECT_COPY) {
+                        RefreshActivePane();
+                        if (ws.split_mode) {
+                            const int other = (ws.active_pane == 0) ? 1 : 0;
+                            if (!ws.panes[other].current_path.empty()) {
+                                NavigatePane(active_tab_, other, ws.panes[other].current_path, false);
+                            }
+                        }
+                    } else {
+                        Render();
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     if (ctx_menu_.open) {
         if (ctx_menu_.UpdateHover(x, y)) Render();
         return;
@@ -495,15 +548,47 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
         if (h.kind == HitKind::FileItem) {
             auto& ws = tabs_[static_cast<size_t>(active_tab_)];
             ws.active_pane = h.param2;
+            auto& pane = ws.panes[h.param2];
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            ws.panes[h.param2].ClickRow(h.param, ctrl, shift);
+            // Preserve existing multi-selection when pressing on an already-selected item
+            // so the user can drag multiple files at once!
+            bool already_selected = false;
+            if (!ctrl && !shift && h.param >= 0 &&
+                h.param < static_cast<int>(pane.selected.size())) {
+                if (pane.selected[static_cast<size_t>(h.param)] && pane.SelectedCount() > 1) {
+                    already_selected = true;
+                }
+            }
+            if (!already_selected) {
+                pane.ClickRow(h.param, ctrl, shift);
+            }
+            pending_file_drag_ = (active_remote_idx_ < 0);
+            file_drag_pane_ = h.param2;
+            file_drag_start_x_ = x;
+            file_drag_start_y_ = y;
             RefreshPreviewForSelection();
             Render();
             return;
         }
         if (h.kind == HitKind::PaneActivate) {
-            tabs_[static_cast<size_t>(active_tab_)].active_pane = h.param;
+            auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+            ws.active_pane = h.param;
+            auto& pane = ws.panes[h.param];
+            if (!pane.current_path.empty() || pane.is_search_view) {
+                const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (ctrl) {
+                    marquee_base_sel_ = pane.selected;
+                } else {
+                    pane.selected.assign(pane.visible_indices.size(), 0);
+                    marquee_base_sel_.assign(pane.visible_indices.size(), 0);
+                }
+                marquee_active_ = true;
+                marquee_pane_ = h.param;
+                marquee_start_x_ = marquee_cur_x_ = x;
+                marquee_start_y_ = marquee_cur_y_ = y;
+                SetCapture(hwnd_);
+            }
             Render();
             return;
         }
@@ -511,6 +596,14 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
 }
 
 void BlinkWindow::OnLButtonUp(float x, float y) {
+    pending_file_drag_ = false;
+    if (marquee_active_) {
+        marquee_active_ = false;
+        ReleaseCapture();
+        RefreshPreviewForSelection();
+        Render();
+        return;
+    }
     if (resizing_col_ >= 0) {
         resizing_col_ = -1;
         ReleaseCapture();
@@ -734,6 +827,14 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                     ApplyCustomFolderColor(kFolderColorKeys[h.param]);
                 }
                 return;
+            case HitKind::DrawerDefaultFmToggle: {
+                std::wstring msg;
+                SetBlinkDefaultFileManager(!is_default_fm_, &msg);
+                is_default_fm_ = IsBlinkDefaultFileManager();
+                status_toast_ = msg;
+                Render();
+                return;
+            }
             default:
                 break;
         }
@@ -1114,6 +1215,190 @@ void BlinkWindow::KickAnimation() {
     if (!animating_) {
         SetTimer(hwnd_, kAnimTimerId, 8, nullptr);
         animating_ = true;
+    }
+}
+
+void BlinkWindow::UpdateMarqueeSelection() {
+    if (!marquee_active_) return;
+    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    auto& pane = ws.panes[marquee_pane_];
+    if (pane.selected.size() != pane.visible_indices.size()) {
+        pane.selected.assign(pane.visible_indices.size(), 0);
+    }
+    if (marquee_base_sel_.size() == pane.selected.size()) {
+        pane.selected = marquee_base_sel_;
+    } else {
+        std::fill(pane.selected.begin(), pane.selected.end(), 0);
+    }
+
+    const float ml = std::min(marquee_start_x_, marquee_cur_x_);
+    const float mr = std::max(marquee_start_x_, marquee_cur_x_);
+    const float mt = std::min(marquee_start_y_, marquee_cur_y_);
+    const float mb = std::max(marquee_start_y_, marquee_cur_y_);
+    if (mr - ml < 3.0f && mb - mt < 3.0f) return;
+
+    int last_hit = -1;
+    for (const auto& h : hits_) {
+        if (h.kind != HitKind::FileItem || h.param2 != marquee_pane_) continue;
+        const bool overlaps = !(h.rect.right < ml || h.rect.left > mr ||
+                                h.rect.bottom < mt || h.rect.top > mb);
+        if (overlaps && h.param >= 0 && h.param < static_cast<int>(pane.selected.size())) {
+            pane.selected[static_cast<size_t>(h.param)] = 1;
+            last_hit = h.param;
+        }
+    }
+    if (last_hit >= 0) {
+        pane.focused_row = last_hit;
+    }
+}
+
+bool BlinkWindow::ResolveDropTarget(float x_dip, float y_dip, std::wstring& out_dir, ui::RectF& out_rect) const {
+    if (active_remote_idx_ >= 0) return false;
+    if (active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return false;
+    const auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+
+    // 1. Check if hovering directly over a subfolder row/tile in any visible pane
+    for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
+        const auto& h = hits_[static_cast<size_t>(i)];
+        if (!h.rect.Contains(x_dip, y_dip)) continue;
+        if (h.kind == HitKind::FileItem && h.param2 >= 0 && h.param2 < 2) {
+            const auto& pane = ws.panes[h.param2];
+            if (h.param >= 0 && h.param < static_cast<int>(pane.visible_indices.size())) {
+                const uint32_t eidx = pane.visible_indices[static_cast<size_t>(h.param)];
+                if (eidx < pane.entries.size() && pane.entries[eidx].is_directory) {
+                    std::wstring p = (eidx < pane.entry_full_paths.size())
+                        ? pane.entry_full_paths[eidx]
+                        : core::JoinPath(pane.current_path, pane.entries[eidx].name);
+                    if (!p.empty()) {
+                        out_dir = std::move(p);
+                        out_rect = h.rect;
+                        return true;
+                    }
+                }
+            }
+        }
+        if (h.kind == HitKind::PaneActivate && h.param >= 0 && h.param < 2) {
+            const auto& pane = ws.panes[h.param];
+            if (!pane.is_search_view && !pane.current_path.empty()) {
+                out_dir = pane.current_path;
+                out_rect = h.rect;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void BlinkWindow::RegisterOleDropTarget() {
+    if (!hwnd_ || drop_target_) return;
+    DropTargetCallbacks cb;
+
+    auto screen_to_dip = [this](POINT spt) -> std::pair<float, float> {
+        ScreenToClient(hwnd_, &spt);
+        const float dpi = static_cast<float>(GetDpiForWindow(hwnd_));
+        const float scale = (dpi > 0.0f) ? (96.0f / dpi) : 1.0f;
+        return {static_cast<float>(spt.x) * scale, static_cast<float>(spt.y) * scale};
+    };
+
+    auto pick_effect = [](DWORD key_state, DWORD allowed, const std::vector<std::wstring>& paths,
+                          const std::wstring& dest_dir) -> DWORD {
+        const bool ctrl = (key_state & MK_CONTROL) != 0;
+        const bool shift = (key_state & MK_SHIFT) != 0;
+        if (ctrl && (allowed & DROPEFFECT_COPY)) return DROPEFFECT_COPY;
+        if (shift && (allowed & DROPEFFECT_MOVE)) return DROPEFFECT_MOVE;
+        // Explorer convention: same volume => Move, cross-volume => Copy
+        bool same_vol = (!paths.empty() && paths[0].size() >= 2 && dest_dir.size() >= 2 &&
+                         towupper(paths[0][0]) == towupper(dest_dir[0]) &&
+                         paths[0][1] == L':' && dest_dir[1] == L':');
+        if (same_vol && (allowed & DROPEFFECT_MOVE)) return DROPEFFECT_MOVE;
+        if (allowed & DROPEFFECT_COPY) return DROPEFFECT_COPY;
+        return (allowed & DROPEFFECT_MOVE) ? DROPEFFECT_MOVE : DROPEFFECT_NONE;
+    };
+
+    cb.on_over = [this, screen_to_dip, pick_effect](POINT spt, DWORD ks, DWORD allowed,
+                                                    const std::vector<std::wstring>& paths) -> DWORD {
+        const auto [x, y] = screen_to_dip(spt);
+        std::wstring dest;
+        ui::RectF rect{};
+        if (!ResolveDropTarget(x, y, dest, rect)) {
+            if (drop_hover_active_) {
+                drop_hover_active_ = false;
+                Render();
+            }
+            return DROPEFFECT_NONE;
+        }
+        const DWORD eff = pick_effect(ks, allowed, paths, dest);
+        const size_t sep = dest.find_last_of(L"\\/");
+        const std::wstring leaf = (sep != std::wstring::npos && sep + 1 < dest.size()) ? dest.substr(sep + 1) : dest;
+        const std::wstring label = (eff == DROPEFFECT_MOVE ? L"移动到 " : L"复制到 ") + leaf;
+        const bool changed = !drop_hover_active_ || drop_hover_label_ != label ||
+                             std::abs(drop_hover_rect_.left - rect.left) > 0.5f ||
+                             std::abs(drop_hover_rect_.top - rect.top) > 0.5f;
+        drop_hover_active_ = true;
+        drop_hover_rect_ = rect;
+        drop_hover_label_ = label;
+        if (changed) Render();
+        return eff;
+    };
+
+    cb.on_leave = [this]() {
+        if (drop_hover_active_) {
+            drop_hover_active_ = false;
+            Render();
+        }
+    };
+
+    cb.on_drop = [this, screen_to_dip, pick_effect](POINT spt, DWORD ks, DWORD allowed,
+                                                    const std::vector<std::wstring>& paths) -> DWORD {
+        drop_hover_active_ = false;
+        const auto [x, y] = screen_to_dip(spt);
+        std::wstring dest;
+        ui::RectF rect{};
+        if (!ResolveDropTarget(x, y, dest, rect)) {
+            Render();
+            return DROPEFFECT_NONE;
+        }
+        const DWORD eff = pick_effect(ks, allowed, paths, dest);
+        if (eff == DROPEFFECT_NONE) {
+            Render();
+            return DROPEFFECT_NONE;
+        }
+        const bool is_move = (eff == DROPEFFECT_MOVE);
+        ops::OpResult r = ops::CopyOrMovePaths(hwnd_, paths, dest, is_move);
+        if (r.ok) {
+            if (is_move && paths.size() == 1) {
+                const size_t sep = paths[0].find_last_of(L"\\/");
+                const std::wstring leaf = (sep != std::wstring::npos) ? paths[0].substr(sep + 1) : paths[0];
+                undo_mgr_.Push({ops::UndoKind::Move, paths[0], core::JoinPath(dest, leaf)});
+            }
+            status_toast_ = (is_move ? L"已移动 " : L"已复制 ") + std::to_wstring(paths.size()) + L" 项";
+        } else {
+            status_toast_ = r.message.empty() ? L"拖拽操作失败" : r.message;
+        }
+        // Refresh both panes if split so source and destination stay in sync
+        auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+        for (int p = 0; p < (ws.split_mode ? 2 : 1); ++p) {
+            if (!ws.panes[p].current_path.empty()) {
+                NavigatePane(active_tab_, p, ws.panes[p].current_path, false);
+            }
+        }
+        Render();
+        return r.ok ? eff : DROPEFFECT_NONE;
+    };
+
+    IDropTarget* dt = CreateBlinkDropTarget(std::move(cb));
+    if (SUCCEEDED(RegisterDragDrop(hwnd_, dt))) {
+        drop_target_ = dt;
+    } else {
+        dt->Release();
+    }
+}
+
+void BlinkWindow::RevokeOleDropTarget() {
+    if (drop_target_) {
+        if (hwnd_) RevokeDragDrop(hwnd_);
+        static_cast<IDropTarget*>(drop_target_)->Release();
+        drop_target_ = nullptr;
     }
 }
 

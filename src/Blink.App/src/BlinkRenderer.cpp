@@ -521,6 +521,32 @@ void BlinkWindow::Render() {
     draw_text(stat_right, {stat_r.right - 176.0f, stat_r.top, stat_r.right, stat_r.bottom},
               fmt_right_.Get(), br_muted.Get());
 
+    // 6.5 Rubber-band Marquee Selection Box & OLE Drag-Drop Target Halo
+    if (marquee_active_) {
+        const float ml = std::min(marquee_start_x_, marquee_cur_x_);
+        const float mr = std::max(marquee_start_x_, marquee_cur_x_);
+        const float mt = std::min(marquee_start_y_, marquee_cur_y_);
+        const float mb = std::max(marquee_start_y_, marquee_cur_y_);
+        if (mr - ml >= 3.0f || mb - mt >= 3.0f) {
+            const D2D1_ROUNDED_RECT mrr = D2D1::RoundedRect(D2D1::RectF(ml, mt, mr, mb), 4.0f, 4.0f);
+            dc->FillRoundedRectangle(mrr, br_accent_sub.Get());
+            dc->DrawRoundedRectangle(mrr, br_accent.Get(), 1.25f);
+        }
+    }
+    if (drop_hover_active_ && drop_hover_rect_.Width() > 4.0f && drop_hover_rect_.Height() > 4.0f) {
+        const D2D1_ROUNDED_RECT drr = ToRounded(drop_hover_rect_, 8.0f);
+        dc->FillRoundedRectangle(drr, br_accent_sub.Get());
+        dc->DrawRoundedRectangle(drr, br_accent.Get(), 2.0f);
+        if (!drop_hover_label_.empty()) {
+            const float pw = std::min(240.0f, std::max(120.0f, static_cast<float>(drop_hover_label_.size()) * 13.0f + 24.0f));
+            const float px = std::clamp((drop_hover_rect_.left + drop_hover_rect_.right - pw) * 0.5f, 12.0f, W - pw - 12.0f);
+            const float py = std::max(kTitleBarHeight + kToolbarHeight + 8.0f, drop_hover_rect_.top + 8.0f);
+            const ui::RectF pill{px, py, px + pw, py + 26.0f};
+            dc->FillRoundedRectangle(ToRounded(pill, 13.0f), br_accent.Get());
+            draw_text(drop_hover_label_, pill, fmt_center_.Get(), br_white.Get());
+        }
+    }
+
     host_.EndDraw(true);
 
     LARGE_INTEGER frame_end{};
@@ -701,6 +727,23 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
             push_hit(r, HitKind::DrawerFolderColor, f);
             ui::DrawFileIcon(dc, r, core::FileCategory::Folder, false, false, palette_.is_dark, kFolderColorKeys[f]);
         }
+        y += 36.0f;
+    }
+
+    // 7. Zero-Admin HKCU Default File Manager Toggle
+    if (y + 40.0f < dr.bottom) {
+        dc->DrawLine(D2D1::Point2F(x, y), D2D1::Point2F(x + cw, y), br_border.Get(), 1.0f);
+        y += 10.0f;
+        const ui::RectF fm_r{x, y, x + cw, y + 28.0f};
+        const bool hov = push_hit(fm_r, HitKind::DrawerDefaultFmToggle);
+        dc->FillRoundedRectangle(ToRounded(fm_r, 6.0f),
+                                 is_default_fm_ ? br_accent.Get() : (hov ? br_hover.Get() : br_card.Get()));
+        const std::wstring fm_txt = is_default_fm_
+            ? L"已接管默认文件管理器（点此还原）"
+            : L"设为默认文件管理器（免安装）";
+        dc->DrawTextW(fm_txt.c_str(), static_cast<UINT32>(fm_txt.size()),
+                      fmt_center_.Get(), ToD2D(fm_r),
+                      is_default_fm_ ? br_white.Get() : br_text.Get());
     }
 }
 

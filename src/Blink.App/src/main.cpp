@@ -1,6 +1,6 @@
 #include "BlinkWindow.h"
 
-#include <objbase.h>
+#include <ole2.h>
 #include <shellapi.h>
 #include <string>
 
@@ -10,7 +10,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
     QueryPerformanceFrequency(&freq);
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    OleInitialize(nullptr);
 
     blink::app::StartupOptions opts;
     opts.start_qpc = start_qpc.QuadPart;
@@ -29,6 +29,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
                 opts.bench_dir = argv[++i];
             } else if (arg == L"--open" && i + 1 < argc) {
                 opts.initial_path = argv[++i];
+            } else if (!arg.empty() && arg[0] != L'-' && opts.initial_path.empty()) {
+                opts.initial_path = arg;
             }
         }
         LocalFree(argv);
@@ -40,6 +42,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
         exit_code = window.RunMessageLoop();
     }
 
-    CoUninitialize();
+    OleUninitialize();
     return exit_code;
 }

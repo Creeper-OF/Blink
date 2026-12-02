@@ -106,6 +106,7 @@ add_executable(Blink WIN32
     src/Blink.App/src/PreviewPane.cpp
     src/Blink.App/src/ContextMenu.cpp
     src/Blink.App/src/RemoteDialog.cpp
+    src/Blink.App/src/DragDrop.cpp
     src/Blink.App/src/BlinkWindow.cpp
     src/Blink.App/src/BlinkNavigation.cpp
     src/Blink.App/src/BlinkFileActions.cpp
@@ -117,7 +118,7 @@ add_executable(Blink WIN32
 target_include_directories(Blink PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.App/src
 )
-target_link_libraries(Blink PRIVATE Blink.UI Blink.Core Blink.FileOps Blink.Remote psapi comdlg32)
+target_link_libraries(Blink PRIVATE Blink.UI Blink.Core Blink.FileOps Blink.Remote psapi comdlg32 advapi32)
 set_target_properties(Blink PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )

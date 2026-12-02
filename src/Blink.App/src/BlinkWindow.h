@@ -70,7 +70,8 @@ enum class HitKind : uint8_t {
     DrawerWallpaperClear,
     DrawerWallpaperClaritySlider,
     DrawerWallpaperOpacitySlider,
-    DrawerFolderColor
+    DrawerFolderColor,
+    DrawerDefaultFmToggle
 };
 
 struct HitTarget {
@@ -252,6 +253,30 @@ private:
     ui::RectF wp_opacity_slider_rect_{};
 
     void ApplySliderDrag(int slider_id, float x_dip, bool persist);
+    bool ResolveDropTarget(float x_dip, float y_dip, std::wstring& out_dir, ui::RectF& out_rect) const;
+    void UpdateMarqueeSelection();
+    void RegisterOleDropTarget();
+    void RevokeOleDropTarget();
+
+    // Rubber-band marquee selection state
+    bool marquee_active_ = false;
+    int marquee_pane_ = 0;
+    float marquee_start_x_ = 0.0f;
+    float marquee_start_y_ = 0.0f;
+    float marquee_cur_x_ = 0.0f;
+    float marquee_cur_y_ = 0.0f;
+    std::vector<uint8_t> marquee_base_sel_;
+
+    // OLE cross-process & dual-pane drag-drop state
+    bool pending_file_drag_ = false;
+    int file_drag_pane_ = 0;
+    float file_drag_start_x_ = 0.0f;
+    float file_drag_start_y_ = 0.0f;
+    void* drop_target_ = nullptr; // IDropTarget*
+    bool drop_hover_active_ = false;
+    ui::RectF drop_hover_rect_{};
+    std::wstring drop_hover_label_;
+    bool is_default_fm_ = false;
 
     ui::RectF max_button_rect_{};
     ui::RectF addr_bar_rect_{};
