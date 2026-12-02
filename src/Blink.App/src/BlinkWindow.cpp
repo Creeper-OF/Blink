@@ -181,6 +181,15 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             RefreshTheme(false);
             Render();
             return 0;
+        case WM_NCACTIVATE:
+            if (wp == FALSE) {
+                UpdateFocusBackdropState(false, nullptr);
+            } else {
+                UpdateFocusBackdropState(true, nullptr);
+            }
+            // Keep official Win11 Mica / Mica Alt / Acrylic alive when unfocused unless
+            // a maximized or fullscreen window took focus!
+            return DefWindowProcW(hwnd_, msg, inactive_opaque_ ? wp : TRUE, lp);
         case WM_ACTIVATE:
             UpdateFocusBackdropState(LOWORD(wp) != WA_INACTIVE, reinterpret_cast<HWND>(lp));
             if (LOWORD(wp) == WA_INACTIVE && ctx_menu_.open) {
