@@ -36,6 +36,9 @@ add_library(Blink.Core STATIC
     src/Blink.Core/src/Theme.cpp
     src/Blink.Core/src/FileBrowser.cpp
     src/Blink.Core/src/Settings.cpp
+    src/Blink.Core/src/Pinyin.cpp
+    src/Blink.Core/src/BlkIndex.cpp
+    src/Blink.Core/src/BlkBuilder.cpp
 )
 target_include_directories(Blink.Core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.Core/include
@@ -57,6 +60,7 @@ target_link_libraries(Blink.UI PUBLIC
     d3d11
     dxgi
     d2d1
+    dxguid
     dwrite
     dcomp
     dwmapi
@@ -87,5 +91,27 @@ target_include_directories(Blink PRIVATE
 )
 target_link_libraries(Blink PRIVATE Blink.UI Blink.Core psapi comdlg32)
 set_target_properties(Blink PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+# ---------------------------------------------------------------------------
+# BlinkIndexService (Ultra-thin NTFS MFT + USN resident index service)
+# ---------------------------------------------------------------------------
+add_executable(BlinkIndexService
+    src/Blink.IndexService/src/main.cpp
+)
+target_link_libraries(BlinkIndexService PRIVATE Blink.Core advapi32 shell32 ole32)
+set_target_properties(BlinkIndexService PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+# ---------------------------------------------------------------------------
+# blinkctl (Sub-millisecond read-only CLI + MCP bridge for AI Agents)
+# ---------------------------------------------------------------------------
+add_executable(blinkctl
+    src/Blink.AgentCtl/src/main.cpp
+)
+target_link_libraries(blinkctl PRIVATE Blink.Core shell32 ole32)
+set_target_properties(blinkctl PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )

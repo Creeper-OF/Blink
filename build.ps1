@@ -32,17 +32,22 @@ if ($LASTEXITCODE -ne 0) {
     throw "编译失败，退出码：$LASTEXITCODE"
 }
 
-$ExePath = Join-Path $BuildDir "bin\Blink.exe"
-if (-not (Test-Path $ExePath)) {
-    throw "未找到编译产物：$ExePath"
+$BinDir = Join-Path $BuildDir "bin"
+$Exes = @("Blink.exe", "BlinkIndexService.exe", "blinkctl.exe")
+$TotalBytes = 0
+foreach ($Name in $Exes) {
+    $P = Join-Path $BinDir $Name
+    if (Test-Path $P) {
+        $Sz = (Get-Item $P).Length
+        $TotalBytes += $Sz
+        $Kb = [Math]::Round($Sz / 1024.0, 1)
+        Write-Host ("[Blink v2] {0,-22} {1,7} KB" -f $Name, $Kb) -ForegroundColor Green
+    }
 }
+$TotalMb = [Math]::Round($TotalBytes / 1MB, 3)
+Write-Host "[Blink v2] 全套总体积：$TotalMb MB ($BinDir)" -ForegroundColor Cyan
 
-$SizeBytes = (Get-Item $ExePath).Length
-$SizeKb = [Math]::Round($SizeBytes / 1024.0, 1)
-$SizeMb = [Math]::Round($SizeBytes / 1MB, 3)
-Write-Host "[Blink v2] 编译成功：$ExePath" -ForegroundColor Green
-Write-Host "[Blink v2] 单文件体积：$SizeKb KB ($SizeMb MB)" -ForegroundColor Green
-
-if ($Run) {
+$ExePath = Join-Path $BinDir "Blink.exe"
+if ($Run -and (Test-Path $ExePath)) {
     Start-Process -FilePath $ExePath
 }

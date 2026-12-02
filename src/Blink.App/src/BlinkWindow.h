@@ -1,6 +1,7 @@
 #pragma once
 
 #include "FilePane.h"
+#include "Blink/Core/BlkIndex.h"
 #include "Blink/Core/FileBrowser.h"
 #include "Blink/Core/Settings.h"
 #include "Blink/Core/Theme.h"
@@ -33,6 +34,8 @@ enum class HitKind : uint8_t {
     AddressEdit,
     FilterEdit,
     FilterClear,
+    GlobalSearchToggle,
+    IndexRebuildClick,
     ViewModeToggle,
     SplitToggle,
     HiddenToggle,
@@ -46,6 +49,8 @@ enum class HitKind : uint8_t {
     FileItem,
     // Theme drawer controls
     DrawerBackdrop,
+    DrawerGlassSlider,
+    DrawerOpacitySlider,
     DrawerColorMode,
     DrawerAccent,
     DrawerAnim,
@@ -122,6 +127,9 @@ private:
     void RefreshActivePane();
     void ActivateVisibleItem(int pane_idx, int vis_idx);
     void DrainListingResults();
+    void LoadIndexAsync();
+    void RebuildIndexAsync();
+    void RunGlobalSearch(const std::wstring& query);
     void QueryDrivesAsync();
     void PickWallpaperFile();
     void ReloadWallpaperBitmap();
@@ -141,6 +149,7 @@ private:
 
     static constexpr UINT kMsgDrivesReady = WM_APP + 1;
     static constexpr UINT kMsgListingReady = WM_APP + 2;
+    static constexpr UINT kMsgIndexReady = WM_APP + 3;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr float kTitleBarHeight = 40.0f;
     static constexpr float kToolbarHeight = 44.0f;
@@ -170,13 +179,22 @@ private:
     std::vector<TabWorkspace> tabs_;
     int active_tab_ = 0;
     bool show_theme_drawer_ = false;
+    bool global_search_mode_ = false;
+    bool index_building_ = false;
+    core::BlkIndex blk_index_;
+    std::wstring index_status_text_;
     int hovered_hit_ = -1;
 
-    // Tab drag-reorder state
+    // Tab drag-reorder & slider drag state
     int dragging_tab_ = -1;
     float drag_start_x_ = 0.0f;
     float drag_cur_x_ = 0.0f;
     bool tab_drag_moved_ = false;
+    int dragging_slider_ = 0; // 0=none, 1=glass_intensity, 2=surface_opacity
+    ui::RectF glass_slider_rect_{};
+    ui::RectF opacity_slider_rect_{};
+
+    void ApplySliderDrag(int slider_id, float x_dip, bool persist);
 
     ui::RectF max_button_rect_{};
     ui::RectF addr_bar_rect_{};

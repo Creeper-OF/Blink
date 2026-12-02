@@ -94,7 +94,9 @@ void BlinkWindow::Render() {
     dc->Clear(D2D1::ColorF(0, 0.0f));
     dc->FillRectangle(D2D1::RectF(0, 0, W, H), br_tint.Get());
     if (wallpaper_bmp_) {
-        ui::DrawWallpaperCover(dc, wallpaper_bmp_.Get(), W, H, settings_.wallpaper_opacity);
+        ui::DrawWallpaperCover(dc, wallpaper_bmp_.Get(), W, H,
+                               settings_.wallpaper_opacity,
+                               settings_.theme.glass_intensity * 18.0f);
     }
 
     // 2. Top Titlebar (Integrated Tabs + Win11 Caption Buttons)
@@ -191,10 +193,10 @@ void BlinkWindow::Render() {
     nav_btn(L"↻", HitKind::NavRefresh, true);
     bx += 6.0f;
 
-    // Right-aligned compact action buttons: View | Split | Hidden | Appearance
-    const float right_tools_w = 236.0f;
-    const float filter_w = std::clamp((W - bx - right_tools_w) * 0.27f, 150.0f, 240.0f);
-    const float addr_right = std::max(bx + 140.0f, W - right_tools_w - filter_w - 20.0f);
+    // Right-aligned compact action buttons: GlobalSearch | View | Split | Hidden | Appearance
+    const float right_tools_w = 294.0f;
+    const float filter_w = std::clamp((W - bx - right_tools_w) * 0.28f, 156.0f, 248.0f);
+    const float addr_right = std::max(bx + 120.0f, W - right_tools_w - filter_w - 20.0f);
 
     // Interactive Breadcrumb Address Bar
     addr_bar_rect_ = {bx, tb_y + 4.0f, addr_right, tb_y + 34.0f};
@@ -230,8 +232,8 @@ void BlinkWindow::Render() {
 
     if (edit_mode_ != EditOverlayMode::FilterBox) {
         const std::wstring ftxt = active_pane.filter_text.empty()
-            ? L"⌕ 筛选当前目录 (Ctrl+F)"
-            : (L"⌕ " + active_pane.filter_text);
+            ? (global_search_mode_ ? L"⚡ 全盘秒搜/拼音 (Ctrl+K)" : L"⌕ 筛选当前目录 (Ctrl+F)")
+            : ((global_search_mode_ ? L"⚡ " : L"⌕ ") + active_pane.filter_text);
         draw_text(ftxt, {filter_box_rect_.left + 10.0f, filter_box_rect_.top,
                          filter_box_rect_.right - 24.0f, filter_box_rect_.bottom},
                   fmt_small_.Get(),
@@ -258,6 +260,7 @@ void BlinkWindow::Render() {
         draw_text(label, r, fmt_center_.Get(), br_text.Get());
         rx += w + 6.0f;
     };
+    pill_btn(global_search_mode_ ? L"⚡全盘" : L"⚡搜盘", 52.0f, HitKind::GlobalSearchToggle, global_search_mode_);
     pill_btn(ViewModeShortLabel(active_pane.view_mode), 64.0f, HitKind::ViewModeToggle, false);
     pill_btn(L"◫ 分屏", 54.0f, HitKind::SplitToggle, ws.split_mode);
     pill_btn(L"◉ 隐藏", 52.0f, HitKind::HiddenToggle, settings_.show_hidden);
@@ -351,7 +354,10 @@ void BlinkWindow::Render() {
     const ui::RectF stat_r{10.0f, H - kStatusBarHeight - 2.0f, W - 10.0f, H - 4.0f};
     const size_t sel_cnt = active_pane.SelectedCount();
     wchar_t stat_left[256]{};
-    if (active_pane.current_path.empty()) {
+    if (active_pane.is_search_view) {
+        std::swprintf(stat_left, std::size(stat_left), L"⚡ 全盘秒搜命中 %u 项（展示 %zu 项 · %.2f ms）",
+                      active_pane.total_search_matches, active_pane.visible_indices.size(), active_pane.last_load_ms);
+    } else if (active_pane.current_path.empty()) {
         std::swprintf(stat_left, std::size(stat_left), L"主页 · %zu 个驱动器", local_drives.size());
     } else if (sel_cnt > 0) {
         const std::wstring sel_sz = core::FormatFileSize(active_pane.SelectedTotalBytes());
@@ -364,10 +370,16 @@ void BlinkWindow::Render() {
     draw_text(stat_left, {stat_r.left + 6.0f, stat_r.top, stat_r.left + 460.0f, stat_r.bottom},
               fmt_small_.Get(), br_muted.Get());
 
+    const ui::RectF idx_pill{stat_r.right - 390.0f, stat_r.top + 2.0f, stat_r.right - 220.0f, stat_r.bottom - 2.0f};
+    if (push_hit(idx_pill, HitKind::IndexRebuildClick)) {
+        dc->FillRoundedRectangle(ToRounded(idx_pill, 5.0f), br_hover.Get());
+    }
+    draw_text(L"⚡ " + index_status_text_, idx_pill, fmt_center_.Get(), br_accent.Get());
+
     wchar_t stat_right[160]{};
-    std::swprintf(stat_right, std::size(stat_right), L"渲染 %.1f ms · %ls · Blink v2",
+    std::swprintf(stat_right, std::size(stat_right), L"渲染 %.1f ms · %ls",
                   last_frame_ms_, core::BackdropModeLabel(settings_.theme.backdrop));
-    draw_text(stat_right, {stat_r.right - 340.0f, stat_r.top, stat_r.right - 6.0f, stat_r.bottom},
+    draw_text(stat_right, {stat_r.right - 216.0f, stat_r.top, stat_r.right - 6.0f, stat_r.bottom},
               fmt_right_.Get(), br_muted.Get());
 
     host_.EndDraw(true);
@@ -427,7 +439,37 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
                       static_cast<UINT32>(wcslen(core::BackdropModeLabel(static_cast<core::BackdropMode>(m)))),
                       fmt_center_.Get(), ToD2D(r), sel ? br_white.Get() : br_text.Get());
     }
-    y += 68.0f;
+    y += 66.0f;
+
+    // Two draggable sliders directly below Backdrop: Glass Intensity & Opacity
+    auto draw_slider = [&](const wchar_t* title, float norm_val, int pct_display,
+                           HitKind kind, ui::RectF& out_track) {
+        wchar_t val_buf[16]{};
+        std::swprintf(val_buf, std::size(val_buf), L"%d%%", pct_display);
+        label(title, x, y, dw - 84.0f, fmt_small_.Get(), br_muted.Get());
+        dc->DrawTextW(val_buf, static_cast<UINT32>(wcslen(val_buf)), fmt_right_.Get(),
+                      D2D1::RectF(x + dw - 96.0f, y, x + dw - 32.0f, y + 20.0f), br_text.Get());
+        y += 22.0f;
+
+        const float tw = dw - 36.0f;
+        out_track = {x + 2.0f, y - 6.0f, x + 2.0f + tw, y + 14.0f};
+        push_hit(out_track, kind);
+        const ui::RectF bar{out_track.left, y + 2.0f, out_track.right, y + 6.0f};
+        dc->FillRoundedRectangle(ToRounded(bar, 2.0f), br_card.Get());
+        const float fill_x = bar.left + bar.Width() * std::clamp(norm_val, 0.0f, 1.0f);
+        dc->FillRoundedRectangle(ToRounded({bar.left, bar.top, fill_x, bar.bottom}, 2.0f), br_accent.Get());
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(fill_x, y + 4.0f), 7.5f, 7.5f), br_accent.Get());
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(fill_x, y + 4.0f), 3.8f, 3.8f), br_white.Get());
+        y += 22.0f;
+    };
+
+    const float glass_t = std::clamp(settings_.theme.glass_intensity, 0.0f, 1.0f);
+    const float op_t = std::clamp((settings_.theme.surface_opacity - 0.15f) / 0.85f, 0.0f, 1.0f);
+    draw_slider(L"毛玻璃强度", glass_t, static_cast<int>(glass_t * 100.0f + 0.5f),
+                HitKind::DrawerGlassSlider, glass_slider_rect_);
+    draw_slider(L"不透明强度", op_t, static_cast<int>(settings_.theme.surface_opacity * 100.0f + 0.5f),
+                HitKind::DrawerOpacitySlider, opacity_slider_rect_);
+    y += 4.0f;
 
     // Color mode
     label(L"色彩模式", x, y, dw - 32.0f, fmt_small_.Get(), br_muted.Get());

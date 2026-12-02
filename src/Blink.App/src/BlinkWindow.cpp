@@ -87,6 +87,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     UpdateWindow(hwnd_);
 
     QueryDrivesAsync();
+    LoadIndexAsync();
     if (!opts_.bench_dir.empty()) {
         NavigatePane(0, 0, opts_.bench_dir, true);
     } else if (!opts_.initial_path.empty()) {
@@ -174,8 +175,12 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 edit_mode_ == EditOverlayMode::FilterBox) {
                 wchar_t buf[512]{};
                 GetWindowTextW(edit_hwnd_, buf, static_cast<int>(std::size(buf)));
-                tabs_[static_cast<size_t>(active_tab_)].Active().SetFilter(buf);
-                Render();
+                if (global_search_mode_) {
+                    RunGlobalSearch(buf);
+                } else {
+                    tabs_[static_cast<size_t>(active_tab_)].Active().SetFilter(buf);
+                    Render();
+                }
             }
             return 0;
         case WM_CTLCOLOREDIT: {
@@ -243,6 +248,11 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case kMsgListingReady:
             DrainListingResults();
+            return 0;
+        case kMsgIndexReady:
+            index_building_ = false;
+            LoadIndexAsync();
+            Render();
             return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
@@ -322,6 +332,12 @@ void BlinkWindow::OnMouseMove(float x, float y) {
         tracking_mouse_ = true;
     }
 
+    // Smooth draggable slider updates
+    if (dragging_slider_ != 0 && (GetKeyState(VK_LBUTTON) & 0x8000)) {
+        ApplySliderDrag(dragging_slider_, x, false);
+        return;
+    }
+
     // Tab drag-reorder handling
     if (dragging_tab_ >= 0 && (GetKeyState(VK_LBUTTON) & 0x8000)) {
         drag_cur_x_ = x;
@@ -375,6 +391,12 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
     for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
         const auto& h = hits_[static_cast<size_t>(i)];
         if (!h.rect.Contains(x, y)) continue;
+        if (h.kind == HitKind::DrawerGlassSlider || h.kind == HitKind::DrawerOpacitySlider) {
+            dragging_slider_ = (h.kind == HitKind::DrawerGlassSlider) ? 1 : 2;
+            SetCapture(hwnd_);
+            ApplySliderDrag(dragging_slider_, x, false);
+            return;
+        }
         if (h.kind == HitKind::TabSelect) {
             dragging_tab_ = h.param;
             drag_start_x_ = x;
@@ -400,6 +422,14 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
 }
 
 void BlinkWindow::OnLButtonUp(float x, float y) {
+    if (dragging_slider_ != 0) {
+        const int sid = dragging_slider_;
+        dragging_slider_ = 0;
+        ReleaseCapture();
+        ApplySliderDrag(sid, x, true);
+        return;
+    }
+
     const bool was_dragging = tab_drag_moved_;
     dragging_tab_ = -1;
     tab_drag_moved_ = false;
@@ -459,8 +489,19 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                 BeginEditOverlay(EditOverlayMode::FilterBox);
                 return;
             case HitKind::FilterClear:
-                ws.Active().SetFilter(L"");
-                Render();
+                if (global_search_mode_) RunGlobalSearch(L"");
+                else { ws.Active().SetFilter(L""); Render(); }
+                return;
+            case HitKind::GlobalSearchToggle:
+                global_search_mode_ = !global_search_mode_;
+                if (!global_search_mode_ && ws.Active().is_search_view) {
+                    NavigatePane(active_tab_, active_p, ws.Active().current_path, false);
+                } else {
+                    Render();
+                }
+                return;
+            case HitKind::IndexRebuildClick:
+                RebuildIndexAsync();
                 return;
             case HitKind::ViewModeToggle: {
                 auto& p = ws.Active();
@@ -616,7 +657,8 @@ void BlinkWindow::OnKeyDown(WPARAM vk) {
 
     if (ctrl) {
         if (vk == 'L') { BeginEditOverlay(EditOverlayMode::AddressBar); return; }
-        if (vk == 'F') { BeginEditOverlay(EditOverlayMode::FilterBox); return; }
+        if (vk == 'F') { global_search_mode_ = false; BeginEditOverlay(EditOverlayMode::FilterBox); return; }
+        if (vk == 'K') { global_search_mode_ = true; BeginEditOverlay(EditOverlayMode::FilterBox); return; }
         if (vk == 'A') { pane.SelectAll(); Render(); return; }
         if (vk == 'T' && tabs_.size() < 10) {
             TabWorkspace nw;
@@ -774,12 +816,28 @@ void BlinkWindow::CommitEditOverlay(bool apply) {
         if (mode == EditOverlayMode::AddressBar) {
             NavigatePane(active_tab_, active_p, buf, true);
         } else if (mode == EditOverlayMode::FilterBox) {
-            ws.panes[active_p].SetFilter(buf);
-            Render();
+            if (global_search_mode_) RunGlobalSearch(buf);
+            else { ws.panes[active_p].SetFilter(buf); Render(); }
         }
     } else {
         Render();
     }
+}
+
+void BlinkWindow::ApplySliderDrag(int slider_id, float x_dip, bool persist) {
+    const ui::RectF& tr = (slider_id == 1) ? glass_slider_rect_ : opacity_slider_rect_;
+    if (tr.Width() <= 1.0f) return;
+    const float t = std::clamp((x_dip - tr.left) / tr.Width(), 0.0f, 1.0f);
+    if (slider_id == 1) {
+        settings_.theme.glass_intensity = t;
+    } else if (slider_id == 2) {
+        settings_.theme.surface_opacity = 0.15f + 0.85f * t;
+    }
+    palette_ = core::ResolvePalette(settings_.theme);
+    if (persist) {
+        core::SaveSettings(settings_);
+    }
+    Render();
 }
 
 void BlinkWindow::RefreshTheme(bool persist) {

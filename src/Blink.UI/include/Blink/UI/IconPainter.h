@@ -16,8 +16,9 @@ using Microsoft::WRL::ComPtr;
 // Safely returns nullptr if file is missing or unreadable.
 ComPtr<ID2D1Bitmap1> LoadBitmapFromFile(ID2D1DeviceContext* dc, const std::wstring& path);
 
-// Draws a wallpaper bitmap with aspect-fill (cover) scaling and configurable alpha.
-void DrawWallpaperCover(ID2D1DeviceContext* dc, ID2D1Bitmap1* bmp, float width, float height, float opacity);
+// Draws a wallpaper bitmap with aspect-fill (cover) scaling, configurable alpha, and optional GPU Gaussian blur.
+void DrawWallpaperCover(ID2D1DeviceContext* dc, ID2D1Bitmap1* bmp, float width, float height,
+                        float opacity, float blur_sigma = 0.0f);
 
 // Resolves a built-in folder color preset key (e.g. L"blue", L"mint", L"violet", L"rose", L"gold").
 core::ColorRgba ResolveFolderColor(const std::wstring& preset_key);

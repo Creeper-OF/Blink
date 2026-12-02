@@ -37,7 +37,8 @@ struct ThemeConfig {
     ColorMode color_mode = ColorMode::System;
     AnimationPreset animation = AnimationPreset::Smooth;
     ColorRgba accent = {0.29f, 0.62f, 1.00f, 1.0f}; // Fluent Sky Blue
-    float surface_opacity = 0.72f;                  // Adjustable glass translucency (0.25..1.0)
+    float glass_intensity = 0.65f;                  // Frosted blur / glass haze intensity (0.0..1.0)
+    float surface_opacity = 0.72f;                  // Adjustable panel/window opacity (0.15..1.0)
     float corner_radius = 8.0f;
     bool compact_rows = false;
     std::wstring background_image_path;             // Optional custom wallpaper overlay

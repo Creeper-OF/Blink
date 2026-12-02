@@ -151,7 +151,7 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
 
     hits_.push_back({b, HitKind::PaneActivate, pane_idx, 0});
 
-    if (pane.current_path.empty()) {
+    if (pane.current_path.empty() && !pane.is_search_view) {
         pane.viewport_rect = b;
         pane.max_scroll = 0.0f;
         RenderHomeView(dc, pane_idx, b);
@@ -291,18 +291,27 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                       fmt_body_.Get(), e.is_hidden ? br_muted.Get() : br_text.Get());
 
             if (show_cols) {
-                if (col_date_w > 0.0f) {
-                    draw_text(core::FormatFileTimeShort(e.modified_ft),
-                              {col_name_right + 6.0f, rr.top, col_name_right + col_date_w - 6.0f, rr.bottom},
-                              fmt_small_.Get(), br_muted.Get());
+                if (pane.is_search_view) {
+                    const uint32_t raw_i = pane.visible_indices[static_cast<size_t>(vi)];
+                    if (raw_i < pane.entry_full_paths.size()) {
+                        draw_text(core::ParentDirectoryPath(pane.entry_full_paths[raw_i]),
+                                  {col_name_right + 6.0f, rr.top, b.right - 16.0f - col_size_w - 6.0f, rr.bottom},
+                                  fmt_small_.Get(), br_muted.Get());
+                    }
+                } else {
+                    if (col_date_w > 0.0f) {
+                        draw_text(core::FormatFileTimeShort(e.modified_ft),
+                                  {col_name_right + 6.0f, rr.top, col_name_right + col_date_w - 6.0f, rr.bottom},
+                                  fmt_small_.Get(), br_muted.Get());
+                    }
+                    if (col_type_w > 0.0f) {
+                        draw_text(TypeLabelForEntry(e),
+                                  {col_name_right + col_date_w + 6.0f, rr.top,
+                                   col_name_right + col_date_w + col_type_w - 6.0f, rr.bottom},
+                                  fmt_small_.Get(), br_muted.Get());
+                    }
                 }
-                if (col_type_w > 0.0f) {
-                    draw_text(TypeLabelForEntry(e),
-                              {col_name_right + col_date_w + 6.0f, rr.top,
-                               col_name_right + col_date_w + col_type_w - 6.0f, rr.bottom},
-                              fmt_small_.Get(), br_muted.Get());
-                }
-                if (!e.is_directory) {
+                if (!e.is_directory || e.size_bytes > 0) {
                     draw_text(core::FormatFileSize(e.size_bytes),
                               {b.right - 16.0f - col_size_w, rr.top, b.right - 22.0f, rr.bottom},
                               fmt_right_.Get(), br_muted.Get());

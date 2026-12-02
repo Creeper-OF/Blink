@@ -32,6 +32,9 @@ void BlinkWindow::NavigatePane(int tab_idx, int pane_idx, const std::wstring& ra
     const std::wstring norm = core::NormalizeDirectoryPath(raw_path);
     pane.current_path = norm;
     pane.filter_text.clear();
+    pane.is_search_view = false;
+    pane.entry_full_paths.clear();
+    pane.total_search_matches = 0;
     pane.error_message.clear();
     pane.load_generation++;
     if (push_history) {
@@ -157,6 +160,118 @@ void BlinkWindow::DrainListingResults() {
             }
         }
     }
+}
+
+void BlinkWindow::LoadIndexAsync() {
+    const std::wstring idx_path = core::ResolveBestIndexPath();
+    if (blk_index_.Open(idx_path)) {
+        index_status_text_ = L"索引就绪 (" + std::to_wstring(blk_index_.NodeCount()) + L" 项)";
+    } else {
+        index_status_text_ = L"未建索引 (点⚡建立)";
+    }
+}
+
+void BlinkWindow::RebuildIndexAsync() {
+    if (index_building_) return;
+    index_building_ = true;
+    index_status_text_ = L"正在建立全盘索引...";
+    Render();
+
+    HWND target = hwnd_;
+    pool_.Post(core::TaskLane::BackgroundUi, [this, target]() {
+        std::vector<std::wstring> roots;
+        for (const auto& d : core::EnumerateDrives()) {
+            if (d.drive_type == DRIVE_FIXED) roots.push_back(d.root);
+        }
+        // Fallback: if non-admin, index user profile + D:\Work (fast!) if C:\ is huge;
+        // BuildBlkIndex tries NTFS MFT first automatically when elevated!
+        const std::wstring out = core::DefaultUserIndexPath();
+        const auto stats = core::BuildBlkIndex(roots, out, &pool_, true);
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            if (stats.error.empty()) {
+                index_status_text_ = L"索引完成 (" + std::to_wstring(stats.node_count) + L" 项)";
+            } else {
+                index_status_text_ = L"索引失败：" + stats.error;
+            }
+        }
+        PostMessageW(target, kMsgIndexReady, 0, 0);
+    });
+}
+
+void BlinkWindow::RunGlobalSearch(const std::wstring& query) {
+    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    auto& pane = ws.Active();
+    pane.filter_text = query;
+
+    if (query.empty()) {
+        if (pane.is_search_view) {
+            NavigatePane(active_tab_, ws.split_mode ? ws.active_pane : 0, pane.current_path, false);
+        } else {
+            Render();
+        }
+        return;
+    }
+
+    if (!blk_index_.IsOpen()) {
+        blk_index_.Open(core::ResolveBestIndexPath());
+    }
+    if (!blk_index_.IsOpen()) {
+        pane.is_search_view = true;
+        pane.entries.clear();
+        pane.entry_full_paths.clear();
+        pane.visible_indices.clear();
+        pane.selected.clear();
+        pane.error_message = L"尚未生成 BLK6 索引，请点击工具栏 ⚡ 按钮一键建索引（或运行 BlinkIndexService --build-now）";
+        Render();
+        return;
+    }
+
+    core::BlkSearchQuery q;
+    q.text = query;
+    q.max_results = 400;
+    const auto res = blk_index_.Search(q, &pool_);
+
+    pane.is_search_view = true;
+    pane.is_loading = false;
+    pane.error_message.clear();
+    pane.last_load_ms = res.elapsed_ms;
+    pane.total_search_matches = res.total_matches;
+    pane.entries.clear();
+    pane.entry_full_paths.clear();
+    pane.entries.reserve(res.hits.size());
+    pane.entry_full_paths.reserve(res.hits.size());
+
+    for (const auto& h : res.hits) {
+        core::FileEntry e;
+        e.name = h.name;
+        e.name_lower = core::ToLowerFast(h.name);
+        e.is_directory = (h.flags & core::kBlkFlagDir) != 0;
+        e.is_hidden = (h.flags & core::kBlkFlagHidden) != 0;
+        e.is_reparse = (h.flags & core::kBlkFlagReparse) != 0;
+        e.is_cloud_offline = (h.flags & core::kBlkFlagCloudOffline) != 0;
+        e.size_bytes = h.size_bytes;
+        e.modified_ft = h.modified_ft;
+        if (!e.is_directory) {
+            const size_t dot = e.name_lower.find_last_of(L'.');
+            if (dot != std::wstring::npos && dot > 0 && dot + 1 < e.name_lower.size()) {
+                e.extension = e.name_lower.substr(dot + 1);
+            }
+        }
+        e.category = core::ClassifyExtension(e.extension, e.is_directory);
+        pane.entries.push_back(std::move(e));
+        pane.entry_full_paths.push_back(h.full_path);
+    }
+
+    pane.visible_indices.resize(pane.entries.size());
+    for (uint32_t i = 0; i < static_cast<uint32_t>(pane.entries.size()); ++i) {
+        pane.visible_indices[i] = i;
+    }
+    pane.selected.assign(pane.entries.size(), 0);
+    pane.focused_row = pane.entries.empty() ? -1 : 0;
+    pane.anchor_row = pane.focused_row;
+    pane.scroll_y.Snap(0.0f);
+    Render();
 }
 
 void BlinkWindow::QueryDrivesAsync() {

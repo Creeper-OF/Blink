@@ -1,6 +1,7 @@
 #include "Blink/UI/IconPainter.h"
 
 #include <algorithm>
+#include <d2d1effects.h>
 #include <wincodec.h>
 
 namespace blink::ui {
@@ -71,7 +72,7 @@ ComPtr<ID2D1Bitmap1> LoadBitmapFromFile(ID2D1DeviceContext* dc, const std::wstri
 }
 
 void DrawWallpaperCover(ID2D1DeviceContext* dc, ID2D1Bitmap1* bmp,
-                        float width, float height, float opacity) {
+                        float width, float height, float opacity, float blur_sigma) {
     if (!dc || !bmp || width <= 1.0f || height <= 1.0f || opacity <= 0.0f) return;
 
     const D2D1_SIZE_F sz = bmp->GetSize();
@@ -82,10 +83,29 @@ void DrawWallpaperCover(ID2D1DeviceContext* dc, ID2D1Bitmap1* bmp,
     const float draw_h = sz.height * scale;
     const float x = (width - draw_w) * 0.5f;
     const float y = (height - draw_h) * 0.5f;
+    const float clamped_op = std::clamp(opacity, 0.0f, 1.0f);
+
+    if (blur_sigma > 0.5f) {
+        ComPtr<ID2D1Effect> blur;
+        ComPtr<ID2D1Effect> scale_fx;
+        if (SUCCEEDED(dc->CreateEffect(CLSID_D2D1Scale, &scale_fx)) &&
+            SUCCEEDED(dc->CreateEffect(CLSID_D2D1GaussianBlur, &blur))) {
+            scale_fx->SetInput(0, bmp);
+            scale_fx->SetValue(D2D1_SCALE_PROP_SCALE, D2D1::Vector2F(scale, scale));
+            blur->SetInputEffect(0, scale_fx.Get());
+            blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, std::clamp(blur_sigma, 0.0f, 24.0f));
+            blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
+            dc->PushLayer(D2D1::LayerParameters1(
+                D2D1::RectF(0, 0, width, height), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                D2D1::IdentityMatrix(), clamped_op), nullptr);
+            dc->DrawImage(blur.Get(), D2D1::Point2F(x, y));
+            dc->PopLayer();
+            return;
+        }
+    }
 
     dc->DrawBitmap(bmp, D2D1::RectF(x, y, x + draw_w, y + draw_h),
-                   std::clamp(opacity, 0.0f, 1.0f),
-                   D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                   clamped_op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 }
 
 core::ColorRgba ResolveFolderColor(const std::wstring& key) {

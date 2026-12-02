@@ -27,6 +27,9 @@ struct FilePane {
     int history_index = -1;
 
     std::vector<core::FileEntry> entries;
+    std::vector<std::wstring> entry_full_paths; // Non-empty in Global Search view
+    bool is_search_view = false;
+    uint32_t total_search_matches = 0;
     std::vector<uint32_t> visible_indices; // Indices into entries after filter
     std::vector<uint8_t> selected;         // Parallel to visible_indices
 

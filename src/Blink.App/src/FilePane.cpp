@@ -197,9 +197,12 @@ const core::FileEntry* FilePane::EntryAtVisible(int vis_idx) const {
 }
 
 std::wstring FilePane::FullPathAtVisible(int vis_idx) const {
-    const auto* e = EntryAtVisible(vis_idx);
-    if (!e) return {};
-    return core::JoinPath(current_path, e->name);
+    if (vis_idx < 0 || vis_idx >= static_cast<int>(visible_indices.size())) return {};
+    const uint32_t raw_idx = visible_indices[static_cast<size_t>(vis_idx)];
+    if (is_search_view && raw_idx < entry_full_paths.size()) {
+        return entry_full_paths[raw_idx];
+    }
+    return core::JoinPath(current_path, entries[raw_idx].name);
 }
 
 } // namespace blink::app
