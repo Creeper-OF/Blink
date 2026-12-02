@@ -486,15 +486,20 @@ void BlinkWindow::Render() {
         for (int i = 0; i < static_cast<int>(remotes_.size()); ++i) {
             if (sy + 28.0f > side_r.bottom - 6.0f) break;
             const ui::RectF rr{10.0f, sy, kSidebarWidth - 10.0f, sy + 26.0f};
+            const ui::RectF rm_r{rr.right - 22.0f, rr.top + 3.0f, rr.right - 4.0f, rr.bottom - 3.0f};
             const bool sel = (i == active_remote_idx_);
             const bool hov = push_hit(rr, HitKind::SidebarRemoteItem, i);
+            const bool hov_rm = push_hit(rm_r, HitKind::SidebarRemoteRemove, i);
             if (sel) dc->FillRoundedRectangle(ToRounded(rr, 7.0f), br_accent_sub.Get());
-            else if (hov) dc->FillRoundedRectangle(ToRounded(rr, 7.0f), br_hover.Get());
+            else if (hov || hov_rm) dc->FillRoundedRectangle(ToRounded(rr, 7.0f), br_hover.Get());
             ui::DrawFluentGlyph(dc, {rr.left + 10.0f, rr.top + 6.0f, rr.left + 24.0f, rr.top + 20.0f},
                                 ui::FluentGlyph::Cloud, sel ? palette_.accent : palette_.text_secondary, 1.3f);
             draw_text(remotes_[static_cast<size_t>(i)].name,
-                      {rr.left + 32.0f, rr.top, rr.right - 8.0f, rr.bottom},
+                      {rr.left + 32.0f, rr.top, rr.right - 24.0f, rr.bottom},
                       fmt_small_.Get(), br_text.Get());
+            if (hov || hov_rm) {
+                draw_text(L"×", rm_r, fmt_center_.Get(), hov_rm ? br_danger.Get() : br_muted.Get());
+            }
             sy += 28.0f;
         }
     }

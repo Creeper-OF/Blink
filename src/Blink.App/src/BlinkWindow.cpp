@@ -912,6 +912,22 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                     BrowseRemoteProfile(h.param, remotes_[static_cast<size_t>(h.param)].remote_root);
                 }
                 return;
+            case HitKind::SidebarRemoteRemove:
+                if (h.param >= 0 && h.param < static_cast<int>(remotes_.size())) {
+                    const auto prof = remotes_[static_cast<size_t>(h.param)];
+                    remote::DeleteRemoteCredential(L"BlinkV2:Remote:" + prof.endpoint + L"|" + prof.username);
+                    remotes_.erase(remotes_.begin() + h.param);
+                    if (active_remote_idx_ == h.param) {
+                        active_remote_idx_ = -1;
+                        active_remote_dir_.clear();
+                    } else if (active_remote_idx_ > h.param) {
+                        --active_remote_idx_;
+                    }
+                    remote::SaveRemoteProfiles(remotes_);
+                    status_toast_ = L"已删除远端连接：" + prof.name;
+                    Render();
+                }
+                return;
             case HitKind::SortHeader:
                 ws.panes[h.param2].ToggleSort(static_cast<core::SortField>(h.param));
                 Render();
@@ -992,6 +1008,32 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
             return;
         }
         break;
+    }
+
+    // 0. Right-clicked on a sidebar remote connection -> confirm & remove
+    for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
+        const auto& h = hits_[static_cast<size_t>(i)];
+        if (h.rect.Contains(x, y) &&
+            (h.kind == HitKind::SidebarRemoteItem || h.kind == HitKind::SidebarRemoteRemove) &&
+            h.param >= 0 && h.param < static_cast<int>(remotes_.size())) {
+            const auto prof = remotes_[static_cast<size_t>(h.param)];
+            const std::wstring prompt = L"是否删除远端连接「" + prof.name + L"」并清除已保存的凭据？";
+            if (MessageBoxW(hwnd_, prompt.c_str(), L"Blink — 删除远端连接",
+                            MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                remote::DeleteRemoteCredential(L"BlinkV2:Remote:" + prof.endpoint + L"|" + prof.username);
+                remotes_.erase(remotes_.begin() + h.param);
+                if (active_remote_idx_ == h.param) {
+                    active_remote_idx_ = -1;
+                    active_remote_dir_.clear();
+                } else if (active_remote_idx_ > h.param) {
+                    --active_remote_idx_;
+                }
+                remote::SaveRemoteProfiles(remotes_);
+                status_toast_ = L"已删除远端连接：" + prof.name;
+                Render();
+            }
+            return;
+        }
     }
 
     // 1. Right-clicked on a specific file or folder

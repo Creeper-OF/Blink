@@ -57,6 +57,7 @@ enum class HitKind : uint8_t {
     SidebarPinnedRemove,
     SidebarRemoteAdd,
     SidebarRemoteItem,
+    SidebarRemoteRemove,
     HomeDriveCard,
     HomePlaceCard,
     PaneActivate,
