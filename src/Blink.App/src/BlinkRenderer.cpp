@@ -383,6 +383,11 @@ void BlinkWindow::Render() {
         RenderThemeDrawer(dc, W, H);
     }
 
+    // 6b. Instant Win11-Replica Fluent Context Menu (always top-most)
+    if (ctx_menu_.open) {
+        ctx_menu_.Render(dc, host_, palette_, fmt_body_.Get(), fmt_small_.Get(), fmt_center_.Get());
+    }
+
     // 7. Bottom Status Bar
     const ui::RectF stat_r{10.0f, H - kStatusBarHeight - 2.0f, W - 10.0f, H - 4.0f};
     const size_t sel_cnt = active_pane.SelectedCount();

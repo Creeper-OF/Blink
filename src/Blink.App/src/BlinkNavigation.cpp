@@ -30,6 +30,15 @@ void BlinkWindow::NavigatePane(int tab_idx, int pane_idx, const std::wstring& ra
 
     auto& pane = tabs_[static_cast<size_t>(tab_idx)].panes[pane_idx];
     const std::wstring norm = core::NormalizeDirectoryPath(raw_path);
+    const bool same_dir = (!norm.empty() && !pane.is_search_view &&
+                           core::ToLowerFast(pane.current_path) == core::ToLowerFast(norm));
+    if (same_dir) {
+        pane.preserve_scroll_next_load = true;
+        pane.saved_scroll_y = pane.scroll_y.target;
+        pane.saved_focused_row = pane.focused_row;
+    } else {
+        pane.preserve_scroll_next_load = false;
+    }
     pane.current_path = norm;
     pane.filter_text.clear();
     pane.is_search_view = false;

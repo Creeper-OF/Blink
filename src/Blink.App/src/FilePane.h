@@ -42,6 +42,9 @@ struct FilePane {
 
     ui::SpringFloat scroll_y;
     float max_scroll = 0.0f;
+    bool preserve_scroll_next_load = false;
+    float saved_scroll_y = 0.0f;
+    int saved_focused_row = -1;
     ui::RectF viewport_rect{};
 
     // State helpers

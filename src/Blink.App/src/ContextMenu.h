@@ -1,0 +1,80 @@
+#pragma once
+
+#include "Blink/Core/Theme.h"
+#include "Blink/UI/Animation.h"
+#include "Blink/UI/DCompHost.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace blink::app {
+
+enum class CtxAction : uint8_t {
+    None = 0,
+    Open,
+    OpenInNewTab,
+    QuickPreview,
+    Cut,
+    Copy,
+    Paste,
+    Rename,
+    DeleteRecycle,
+    DeletePermanent,
+    CopyPath,
+    ExtractArchive,
+    NewFolder,
+    NewTextFile,
+    Refresh,
+    Undo,
+    ToggleView,
+    ToggleSplit,
+    OpenTerminal,
+    Properties,
+    SystemMoreOptions
+};
+
+struct CtxMenuItem {
+    std::wstring icon;
+    std::wstring label;
+    std::wstring shortcut;
+    CtxAction action = CtxAction::None;
+    bool separator = false;
+    bool danger = false;
+};
+
+struct CtxMenuState {
+    bool open = false;
+    bool for_items = false; // true = file/folder menu (with Win11 top icon bar), false = empty area menu
+    int target_pane = 0;
+    float anchor_x = 0.0f;
+    float anchor_y = 0.0f;
+    ui::RectF popup_rect{};
+    std::vector<CtxMenuItem> quick_bar; // Top 4 Win11 quick action buttons (Cut/Copy/Rename/Delete)
+    std::vector<CtxMenuItem> items;
+    std::vector<ui::RectF> quick_rects;
+    std::vector<ui::RectF> item_rects;
+    int hovered_quick = -1;
+    int hovered_item = -1;
+
+    void Close() noexcept {
+        open = false;
+        hovered_quick = -1;
+        hovered_item = -1;
+    }
+
+    void OpenForItem(int pane_idx, float x, float y, float win_w, float win_h,
+                     bool is_dir, bool is_archive);
+    void OpenForEmpty(int pane_idx, float x, float y, float win_w, float win_h);
+
+    bool UpdateHover(float x, float y);
+    CtxAction HitTestClick(float x, float y) const;
+    void Render(ID2D1DeviceContext* dc, ui::DCompHost& host, const core::ThemePalette& pal,
+                IDWriteTextFormat* fmt_body, IDWriteTextFormat* fmt_small,
+                IDWriteTextFormat* fmt_center) const;
+
+private:
+    void LayoutPopup(float x, float y, float win_w, float win_h);
+};
+
+} // namespace blink::app

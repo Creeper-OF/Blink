@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <shellapi.h>
 
 namespace blink::app {
 
@@ -107,6 +109,136 @@ void BlinkWindow::CreateNewFolderInActivePane() {
     } else {
         status_toast_ = res.message;
         Render();
+    }
+}
+
+void BlinkWindow::CreateNewTextFileInActivePane() {
+    auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (pane.current_path.empty() || pane.is_search_view) return;
+    const auto res = ops::CreateNewTextFile(pane.current_path);
+    status_toast_ = res.ok ? L"已新建文本文档" : res.message;
+    if (res.ok) RefreshActivePane();
+    else Render();
+}
+
+void BlinkWindow::CopySelectedPathText() {
+    const auto paths = SelectedPathsOfActivePane();
+    std::wstring text;
+    if (!paths.empty()) {
+        for (size_t i = 0; i < paths.size(); ++i) {
+            if (i > 0) text += L"\r\n";
+            text += paths[i];
+        }
+    } else {
+        text = tabs_[static_cast<size_t>(active_tab_)].Active().current_path;
+    }
+    if (text.empty()) return;
+
+    if (OpenClipboard(hwnd_)) {
+        EmptyClipboard();
+        const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+        HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (h) {
+            std::memcpy(GlobalLock(h), text.c_str(), bytes);
+            GlobalUnlock(h);
+            SetClipboardData(CF_UNICODETEXT, h);
+        }
+        CloseClipboard();
+        status_toast_ = L"已复制文件路径";
+        Render();
+    }
+}
+
+void BlinkWindow::OpenTerminalInActivePane() {
+    const std::wstring dir = tabs_[static_cast<size_t>(active_tab_)].Active().current_path;
+    if (dir.empty()) return;
+    const std::wstring args = L"-d \"" + dir + L"\"";
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd_, L"open", L"wt.exe", args.c_str(),
+                                                dir.c_str(), SW_SHOWNORMAL)) <= 32) {
+        ShellExecuteW(hwnd_, L"open", L"powershell.exe", nullptr, dir.c_str(), SW_SHOWNORMAL);
+    }
+}
+
+void BlinkWindow::ExecuteContextAction(CtxAction action) {
+    ctx_menu_.Close();
+    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    const int active_p = ws.split_mode ? ws.active_pane : 0;
+    auto& pane = ws.panes[active_p];
+
+    switch (action) {
+        case CtxAction::Open:
+            if (pane.focused_row >= 0) ActivateVisibleItem(active_p, pane.focused_row);
+            break;
+        case CtxAction::OpenInNewTab:
+            if (pane.focused_row >= 0 && tabs_.size() < 10) {
+                const std::wstring full = pane.FullPathAtVisible(pane.focused_row);
+                TabWorkspace nw;
+                nw.panes[0].view_mode = settings_.default_view;
+                tabs_.push_back(std::move(nw));
+                active_tab_ = static_cast<int>(tabs_.size()) - 1;
+                NavigatePane(active_tab_, 0, full, true);
+                KickAnimation();
+            }
+            break;
+        case CtxAction::QuickPreview:
+            show_preview_pane_ = true;
+            RefreshPreviewForSelection();
+            Render();
+            break;
+        case CtxAction::Cut: CopySelected(true); break;
+        case CtxAction::Copy: CopySelected(false); break;
+        case CtxAction::Paste: PasteIntoActivePane(); break;
+        case CtxAction::Rename: BeginRenameSelected(); break;
+        case CtxAction::DeleteRecycle: DeleteSelected(false); break;
+        case CtxAction::DeletePermanent: DeleteSelected(true); break;
+        case CtxAction::CopyPath: CopySelectedPathText(); break;
+        case CtxAction::ExtractArchive:
+            RefreshPreviewForSelection();
+            if (preview_data_.kind != PreviewKind::Archive && pane.focused_row >= 0) {
+                if (const auto* e = pane.EntryAtVisible(pane.focused_row)) {
+                    preview_data_ = BuildPreviewData(host_.Context(), pane.FullPathAtVisible(pane.focused_row), *e);
+                }
+            }
+            ExtractSelectedArchive();
+            break;
+        case CtxAction::NewFolder: CreateNewFolderInActivePane(); break;
+        case CtxAction::NewTextFile: CreateNewTextFileInActivePane(); break;
+        case CtxAction::Refresh: RefreshActivePane(); break;
+        case CtxAction::Undo: UndoLastOp(); break;
+        case CtxAction::ToggleView:
+            pane.view_mode = static_cast<core::ViewMode>((static_cast<int>(pane.view_mode) + 1) % 3);
+            settings_.default_view = pane.view_mode;
+            core::SaveSettings(settings_);
+            Render();
+            break;
+        case CtxAction::ToggleSplit:
+            ws.split_mode = !ws.split_mode;
+            if (ws.split_mode && ws.panes[1].current_path.empty() && !ws.panes[0].current_path.empty()) {
+                NavigatePane(active_tab_, 1, ws.panes[0].current_path, true);
+            }
+            settings_.split_pane = ws.split_mode;
+            core::SaveSettings(settings_);
+            Render();
+            break;
+        case CtxAction::OpenTerminal: OpenTerminalInActivePane(); break;
+        case CtxAction::Properties: {
+            POINT pt{};
+            GetCursorPos(&pt);
+            auto paths = SelectedPathsOfActivePane();
+            if (paths.empty() && !pane.current_path.empty()) paths.push_back(pane.current_path);
+            LaunchShellHost(paths, true, pt);
+            break;
+        }
+        case CtxAction::SystemMoreOptions: {
+            POINT pt{};
+            GetCursorPos(&pt);
+            auto paths = SelectedPathsOfActivePane();
+            if (!paths.empty()) LaunchShellHost(paths, false, pt);
+            break;
+        }
+        default:
+            Render();
+            break;
     }
 }
 

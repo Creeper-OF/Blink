@@ -166,37 +166,48 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
     };
 
     float content_top = b.top + 6.0f;
-    const float w = b.Width();
     const bool show_cols = (pane.view_mode == core::ViewMode::Details);
 
-    // Sticky sortable header bar in Details view
-    const float col_size_w = 96.0f;
-    const float col_type_w = (w > 600.0f) ? 104.0f : 0.0f;
-    const float col_date_w = (w > 460.0f) ? 136.0f : 0.0f;
-    const float col_name_right = b.right - 16.0f - col_size_w - col_type_w - col_date_w;
+    // Resizable columns (Explorer style): leaves clean right-side blank space for right-click!
+    const float col0_l = b.left + 8.0f;
+    const float col0_r = col0_l + col_widths_[0];
+    const float col1_r = col0_r + col_widths_[1];
+    const float col2_r = col1_r + col_widths_[2];
+    const float col3_r = col2_r + col_widths_[3];
+    const float cols_right = std::min(b.right - 14.0f, col3_r);
 
     if (show_cols) {
         const float hdr_h = 30.0f;
         const ui::RectF hr{b.left + 6.0f, content_top, b.right - 6.0f, content_top + hdr_h};
-        auto draw_hdr = [&](const wchar_t* title, core::SortField f, float l, float r, bool right_align) {
-            if (r - l < 24.0f) return;
-            const ui::RectF cr{l, hr.top, r, hr.bottom};
+        dc->PushAxisAlignedClip(ToD2D(hr), D2D1_ANTIALIAS_MODE_ALIASED);
+
+        auto draw_hdr = [&](const wchar_t* title, core::SortField f, int col_idx,
+                            float l, float r, bool right_align) {
+            if (l >= b.right - 16.0f) return;
+            const float cr_r = std::min(r, b.right - 12.0f);
+            const ui::RectF cr{l, hr.top, cr_r, hr.bottom};
             const int idx = static_cast<int>(hits_.size());
             hits_.push_back({cr, HitKind::SortHeader, static_cast<int>(f), pane_idx});
             if (idx == hovered_hit_) dc->FillRoundedRectangle(ToRounded(cr, 5.0f), br_hover.Get());
             std::wstring lbl = title;
             if (pane.sort_field == f) lbl += pane.sort_asc ? L" ▲" : L" ▼";
-            draw_text(lbl, {cr.left + 8.0f, cr.top, cr.right - 8.0f, cr.bottom},
+            draw_text(lbl, {cr.left + (col_idx == 0 ? 28.0f : 8.0f), cr.top, cr.right - 8.0f, cr.bottom},
                       right_align ? fmt_right_.Get() : fmt_small_.Get(),
                       pane.sort_field == f ? br_accent.Get() : br_muted.Get());
-        };
-        draw_hdr(L"名称", core::SortField::Name, hr.left + 26.0f, col_name_right, false);
-        if (col_date_w > 0.0f)
-            draw_hdr(L"修改日期", core::SortField::Modified, col_name_right, col_name_right + col_date_w, false);
-        if (col_type_w > 0.0f)
-            draw_hdr(L"类型", core::SortField::Type, col_name_right + col_date_w, col_name_right + col_date_w + col_type_w, false);
-        draw_hdr(L"大小", core::SortField::Size, b.right - 16.0f - col_size_w, b.right - 16.0f, true);
 
+            // Draggable column divider grip
+            if (r < b.right - 10.0f) {
+                dc->DrawLine(D2D1::Point2F(r, hr.top + 6.0f),
+                             D2D1::Point2F(r, hr.bottom - 6.0f), br_border.Get(), 1.0f);
+                hits_.push_back({{r - 5.0f, hr.top, r + 5.0f, hr.bottom}, HitKind::ColResizeGrip, col_idx, pane_idx});
+            }
+        };
+        draw_hdr(L"名称", core::SortField::Name, 0, col0_l, col0_r, false);
+        draw_hdr(pane.is_search_view ? L"所在路径" : L"修改日期", core::SortField::Modified, 1, col0_r, col1_r, false);
+        draw_hdr(L"类型", core::SortField::Type, 2, col1_r, col2_r, false);
+        draw_hdr(L"大小", core::SortField::Size, 3, col2_r, col3_r, true);
+
+        dc->PopAxisAlignedClip();
         dc->DrawLine(D2D1::Point2F(b.left + 10.0f, hr.bottom),
                      D2D1::Point2F(b.right - 10.0f, hr.bottom), br_border.Get(), 1.0f);
         content_top = hr.bottom + 4.0f;
@@ -264,7 +275,8 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
         }
     } else {
         const float row_h = (pane.view_mode == core::ViewMode::Compact) ? 26.0f : 32.0f;
-        const float content_h = static_cast<float>(total) * row_h;
+        // Add 64px tail blank space at bottom so user can always right-click empty area!
+        const float content_h = static_cast<float>(total) * row_h + 64.0f;
         pane.max_scroll = std::max(0.0f, content_h - vp_h);
         const float sy = std::clamp(pane.scroll_y.value, 0.0f, pane.max_scroll);
 
@@ -273,7 +285,9 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
         for (int vi = i0; vi <= i1; ++vi) {
             const auto& e = pane.entries[pane.visible_indices[static_cast<size_t>(vi)]];
             const float ry = vp.top + static_cast<float>(vi) * row_h - sy;
-            const ui::RectF rr{vp.left + 2.0f, ry + 1.0f, vp.right - 4.0f, ry + row_h - 1.0f};
+            // In Details view, rows end at cols_right leaving genuine blank background on the right!
+            const float row_r = show_cols ? cols_right : (vp.right - 4.0f);
+            const ui::RectF rr{vp.left + 2.0f, ry + 1.0f, row_r, ry + row_h - 1.0f};
             const int hidx = static_cast<int>(hits_.size());
             hits_.push_back({rr, HitKind::FileItem, vi, pane_idx});
 
@@ -288,34 +302,33 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                              e.category, e.is_reparse, e.is_cloud_offline, palette_.is_dark,
                              folder_preset_for(e));
 
-            const float name_r = show_cols ? col_name_right : (rr.right - 90.0f);
+            const float name_r = show_cols ? std::min(col0_r - 6.0f, row_r) : (rr.right - 90.0f);
             draw_text(e.name, {rr.left + icon_s + 16.0f, rr.top, name_r, rr.bottom},
                       fmt_body_.Get(), e.is_hidden ? br_muted.Get() : br_text.Get());
 
             if (show_cols) {
                 if (pane.is_search_view) {
                     const uint32_t raw_i = pane.visible_indices[static_cast<size_t>(vi)];
-                    if (raw_i < pane.entry_full_paths.size()) {
+                    if (raw_i < pane.entry_full_paths.size() && col0_r < row_r) {
                         draw_text(core::ParentDirectoryPath(pane.entry_full_paths[raw_i]),
-                                  {col_name_right + 6.0f, rr.top, b.right - 16.0f - col_size_w - 6.0f, rr.bottom},
+                                  {col0_r + 6.0f, rr.top, std::min(col2_r - 6.0f, row_r), rr.bottom},
                                   fmt_small_.Get(), br_muted.Get());
                     }
                 } else {
-                    if (col_date_w > 0.0f) {
+                    if (col0_r < row_r) {
                         draw_text(core::FormatFileTimeShort(e.modified_ft),
-                                  {col_name_right + 6.0f, rr.top, col_name_right + col_date_w - 6.0f, rr.bottom},
+                                  {col0_r + 6.0f, rr.top, std::min(col1_r - 6.0f, row_r), rr.bottom},
                                   fmt_small_.Get(), br_muted.Get());
                     }
-                    if (col_type_w > 0.0f) {
+                    if (col1_r < row_r) {
                         draw_text(TypeLabelForEntry(e),
-                                  {col_name_right + col_date_w + 6.0f, rr.top,
-                                   col_name_right + col_date_w + col_type_w - 6.0f, rr.bottom},
+                                  {col1_r + 6.0f, rr.top, std::min(col2_r - 6.0f, row_r), rr.bottom},
                                   fmt_small_.Get(), br_muted.Get());
                     }
                 }
-                if (!e.is_directory || e.size_bytes > 0) {
+                if ((!e.is_directory || e.size_bytes > 0) && col2_r < row_r) {
                     draw_text(core::FormatFileSize(e.size_bytes),
-                              {b.right - 16.0f - col_size_w, rr.top, b.right - 22.0f, rr.bottom},
+                              {col2_r + 4.0f, rr.top, std::min(col3_r - 8.0f, row_r), rr.bottom},
                               fmt_right_.Get(), br_muted.Get());
                 }
             } else if (!e.is_directory) {

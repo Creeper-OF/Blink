@@ -92,6 +92,7 @@ add_executable(Blink WIN32
     src/Blink.App/src/main.cpp
     src/Blink.App/src/FilePane.cpp
     src/Blink.App/src/PreviewPane.cpp
+    src/Blink.App/src/ContextMenu.cpp
     src/Blink.App/src/BlinkWindow.cpp
     src/Blink.App/src/BlinkNavigation.cpp
     src/Blink.App/src/BlinkFileActions.cpp

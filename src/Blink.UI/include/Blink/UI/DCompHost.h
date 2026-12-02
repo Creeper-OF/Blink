@@ -26,7 +26,9 @@ public:
 
     bool Initialize(HWND hwnd, uint32_t width_px, uint32_t height_px, float dpi);
     bool Resize(uint32_t width_px, uint32_t height_px, float dpi);
-    void ApplyWindowBackdrop(HWND hwnd, core::BackdropMode mode, bool dark_mode);
+    void ApplyWindowBackdrop(HWND hwnd, core::BackdropMode mode, bool dark_mode,
+                             float glass_intensity = 0.65f, float surface_opacity = 0.72f,
+                             bool force_opaque = false);
 
     ID2D1DeviceContext* BeginDraw();
     bool EndDraw(bool vsync = true);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ContextMenu.h"
 #include "FilePane.h"
 #include "PreviewPane.h"
 #include "Blink/Core/BlkIndex.h"
@@ -53,6 +54,7 @@ enum class HitKind : uint8_t {
     HomePlaceCard,
     PaneActivate,
     SortHeader,
+    ColResizeGrip,
     FileItem,
     // Theme drawer controls
     DrawerBackdrop,
@@ -151,6 +153,10 @@ private:
     void PasteIntoActivePane();
     void DeleteSelected(bool permanent);
     void CreateNewFolderInActivePane();
+    void CreateNewTextFileInActivePane();
+    void CopySelectedPathText();
+    void OpenTerminalInActivePane();
+    void ExecuteContextAction(CtxAction action);
     void BeginRenameSelected();
     void CommitRenameText(const std::wstring& new_name);
     void UndoLastOp();
@@ -162,6 +168,7 @@ private:
 
     // Theme & Animation
     void RefreshTheme(bool persist = false);
+    void UpdateFocusBackdropState(bool window_active, HWND other_hwnd = nullptr);
     void KickAnimation();
 
     // Rendering (BlinkRenderer.cpp + BlinkPaneRenderer.cpp)
@@ -208,9 +215,16 @@ private:
     bool show_preview_pane_ = false;
     bool global_search_mode_ = false;
     bool index_building_ = false;
+    bool inactive_opaque_ = false;
+    bool window_is_active_ = true;
     core::BlkIndex blk_index_;
     ops::UndoManager undo_mgr_;
     PreviewData preview_data_;
+    CtxMenuState ctx_menu_;
+    float col_widths_[4] = {300.0f, 134.0f, 96.0f, 84.0f};
+    int resizing_col_ = -1;
+    float col_drag_start_x_ = 0.0f;
+    float col_drag_start_w_ = 0.0f;
     std::wstring rename_target_path_;
     std::wstring status_toast_;
     std::wstring index_status_text_;

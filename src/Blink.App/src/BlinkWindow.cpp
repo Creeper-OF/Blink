@@ -177,6 +177,24 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             RefreshTheme(false);
             Render();
             return 0;
+        case WM_ACTIVATE:
+            UpdateFocusBackdropState(LOWORD(wp) != WA_INACTIVE, reinterpret_cast<HWND>(lp));
+            if (LOWORD(wp) == WA_INACTIVE && ctx_menu_.open) {
+                ctx_menu_.Close();
+                Render();
+            }
+            return 0;
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT) {
+                const bool on_grip = (resizing_col_ >= 0) ||
+                    (hovered_hit_ >= 0 && hovered_hit_ < static_cast<int>(hits_.size()) &&
+                     hits_[static_cast<size_t>(hovered_hit_)].kind == HitKind::ColResizeGrip);
+                if (on_grip) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
+            }
+            return DefWindowProcW(hwnd_, msg, wp, lp);
         case WM_COMMAND:
             if (HIWORD(wp) == EN_CHANGE && reinterpret_cast<HWND>(lp) == edit_hwnd_) {
                 if (edit_mode_ == EditOverlayMode::FilterBox) {
@@ -357,9 +375,23 @@ void BlinkWindow::OnMouseMove(float x, float y) {
         tracking_mouse_ = true;
     }
 
+    // Column width drag-resizing
+    if (resizing_col_ >= 0 && (GetKeyState(VK_LBUTTON) & 0x8000)) {
+        const float min_w = (resizing_col_ == 0) ? 140.0f : 64.0f;
+        const float max_w = (resizing_col_ == 0) ? 640.0f : 320.0f;
+        col_widths_[resizing_col_] = std::clamp(col_drag_start_w_ + (x - col_drag_start_x_), min_w, max_w);
+        Render();
+        return;
+    }
+
     // Smooth draggable slider updates
     if (dragging_slider_ != 0 && (GetKeyState(VK_LBUTTON) & 0x8000)) {
         ApplySliderDrag(dragging_slider_, x, false);
+        return;
+    }
+
+    if (ctx_menu_.open) {
+        if (ctx_menu_.UpdateHover(x, y)) Render();
         return;
     }
 
@@ -408,6 +440,13 @@ void BlinkWindow::OnMouseLeave() {
 }
 
 void BlinkWindow::OnLButtonDown(float x, float y) {
+    if (ctx_menu_.open) {
+        if (ctx_menu_.popup_rect.Contains(x, y)) {
+            return; // Handled on LButtonUp
+        }
+        ctx_menu_.Close();
+        Render();
+    }
     if (edit_mode_ != EditOverlayMode::None) {
         CommitEditOverlay(edit_mode_ == EditOverlayMode::FilterBox);
     }
@@ -416,6 +455,13 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
     for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
         const auto& h = hits_[static_cast<size_t>(i)];
         if (!h.rect.Contains(x, y)) continue;
+        if (h.kind == HitKind::ColResizeGrip && h.param >= 0 && h.param < 4) {
+            resizing_col_ = h.param;
+            col_drag_start_x_ = x;
+            col_drag_start_w_ = col_widths_[h.param];
+            SetCapture(hwnd_);
+            return;
+        }
         if (h.kind == HitKind::DrawerGlassSlider || h.kind == HitKind::DrawerOpacitySlider) {
             dragging_slider_ = (h.kind == HitKind::DrawerGlassSlider) ? 1 : 2;
             SetCapture(hwnd_);
@@ -448,6 +494,22 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
 }
 
 void BlinkWindow::OnLButtonUp(float x, float y) {
+    if (resizing_col_ >= 0) {
+        resizing_col_ = -1;
+        ReleaseCapture();
+        Render();
+        return;
+    }
+    if (ctx_menu_.open) {
+        const CtxAction act = ctx_menu_.HitTestClick(x, y);
+        if (act != CtxAction::None) {
+            ExecuteContextAction(act);
+        } else {
+            ctx_menu_.Close();
+            Render();
+        }
+        return;
+    }
     if (dragging_slider_ != 0) {
         const int sid = dragging_slider_;
         dragging_slider_ = 0;
@@ -669,6 +731,10 @@ void BlinkWindow::OnLButtonDblClk(float x, float y) {
 }
 
 void BlinkWindow::OnRButtonUp(float x, float y) {
+    const float W = host_.WidthDip();
+    const float H = host_.HeightDip();
+
+    // 1. Right-clicked on a specific file or folder
     for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
         const auto& h = hits_[static_cast<size_t>(i)];
         if (h.rect.Contains(x, y) && h.kind == HitKind::FileItem) {
@@ -679,12 +745,28 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
                 pane.selected[static_cast<size_t>(h.param)] == 0) {
                 pane.ClickRow(h.param, false, false);
                 RefreshPreviewForSelection();
-                Render();
             }
-            POINT pt{};
-            GetCursorPos(&pt);
-            LaunchShellHost(SelectedPathsOfActivePane(), false, pt);
+            const auto* e = pane.EntryAtVisible(h.param);
+            const bool is_dir = e ? e->is_directory : false;
+            const bool is_arch = e ? (!e->is_directory && ops::IsSupportedArchiveExt(e->extension)) : false;
+            ctx_menu_.OpenForItem(h.param2, x, y, W, H, is_dir, is_arch);
+            Render();
             return;
+        }
+    }
+
+    // 2. Right-clicked on empty space inside a directory pane (right of columns or below list!)
+    for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
+        const auto& h = hits_[static_cast<size_t>(i)];
+        if (h.rect.Contains(x, y) && h.kind == HitKind::PaneActivate) {
+            auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+            ws.active_pane = h.param;
+            auto& pane = ws.panes[h.param];
+            if (!pane.current_path.empty()) {
+                ctx_menu_.OpenForEmpty(h.param, x, y, W, H);
+                Render();
+                return;
+            }
         }
     }
 }
@@ -780,7 +862,8 @@ void BlinkWindow::OnKeyDown(WPARAM vk) {
             if (pane.focused_row >= 0) ActivateVisibleItem(active_p, pane.focused_row);
             break;
         case VK_ESCAPE:
-            if (show_theme_drawer_) { show_theme_drawer_ = false; Render(); }
+            if (ctx_menu_.open) { ctx_menu_.Close(); Render(); }
+            else if (show_theme_drawer_) { show_theme_drawer_ = false; Render(); }
             else if (!pane.filter_text.empty()) { pane.SetFilter(L""); Render(); }
             break;
         case VK_UP:
@@ -925,16 +1008,61 @@ void BlinkWindow::ApplySliderDrag(int slider_id, float x_dip, bool persist) {
     } else if (slider_id == 2) {
         settings_.theme.surface_opacity = 0.10f + 0.90f * t;
     }
-    palette_ = core::ResolvePalette(settings_.theme);
-    if (persist) {
-        core::SaveSettings(settings_);
+    RefreshTheme(persist);
+    Render();
+}
+
+void BlinkWindow::UpdateFocusBackdropState(bool window_active, HWND other_hwnd) {
+    window_is_active_ = window_active;
+    bool should_be_opaque = false;
+    if (!window_active) {
+        HWND fg = (other_hwnd && other_hwnd != hwnd_) ? other_hwnd : GetForegroundWindow();
+        if (fg && fg != hwnd_) {
+            wchar_t cls[64]{};
+            GetClassNameW(fg, cls, static_cast<int>(std::size(cls)));
+            const bool is_desktop = (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
+                                     wcscmp(cls, L"Shell_TrayWnd") == 0);
+            if (!is_desktop) {
+                if (IsZoomed(fg)) {
+                    should_be_opaque = true;
+                } else {
+                    RECT fr{};
+                    MONITORINFO mi{sizeof(mi)};
+                    if (GetWindowRect(fg, &fr) &&
+                        GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mi)) {
+                        const RECT& mr = mi.rcMonitor;
+                        if (fr.left <= mr.left && fr.top <= mr.top &&
+                            fr.right >= mr.right && fr.bottom >= mr.bottom) {
+                            should_be_opaque = true; // Fullscreen app covered monitor
+                        }
+                    }
+                }
+            }
+        }
     }
+    inactive_opaque_ = should_be_opaque;
+    RefreshTheme(false);
     Render();
 }
 
 void BlinkWindow::RefreshTheme(bool persist) {
-    palette_ = core::ResolvePalette(settings_.theme);
-    host_.ApplyWindowBackdrop(hwnd_, settings_.theme.backdrop, palette_.is_dark);
+    core::ThemeConfig effective = settings_.theme;
+    core::BackdropMode effective_backdrop = settings_.theme.backdrop;
+    if (inactive_opaque_) {
+        effective.backdrop = core::BackdropMode::Solid;
+        effective.surface_opacity = 1.0f;
+    } else if (!window_is_active_ &&
+               (effective_backdrop == core::BackdropMode::Mica ||
+                effective_backdrop == core::BackdropMode::MicaAlt) &&
+               settings_.theme.glass_intensity > 0.02f) {
+        // Native Win11 Mica forces itself opaque when unfocused; keep Acrylic translucency
+        // when unfocused unless the new foreground window is maximized/fullscreen!
+        effective_backdrop = core::BackdropMode::Acrylic;
+    }
+    palette_ = core::ResolvePalette(effective);
+    host_.ApplyWindowBackdrop(hwnd_, effective_backdrop, palette_.is_dark,
+                              settings_.theme.glass_intensity, settings_.theme.surface_opacity,
+                              inactive_opaque_);
     if (persist) {
         core::SaveSettings(settings_);
     }

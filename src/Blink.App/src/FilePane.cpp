@@ -90,8 +90,18 @@ void FilePane::ApplyListing(core::DirectoryListing listing, uint64_t generation)
     error_message = std::move(listing.error_message);
     entries = std::move(listing.entries);
     core::SortEntries(entries, sort_field, sort_asc);
-    scroll_y.Snap(0.0f);
     RebuildVisible();
+
+    if (preserve_scroll_next_load) {
+        preserve_scroll_next_load = false;
+        scroll_y.Snap(std::max(0.0f, saved_scroll_y));
+        if (saved_focused_row >= 0 && !visible_indices.empty()) {
+            focused_row = std::clamp(saved_focused_row, 0, static_cast<int>(visible_indices.size()) - 1);
+            anchor_row = focused_row;
+        }
+    } else {
+        scroll_y.Snap(0.0f);
+    }
 }
 
 void FilePane::SetFilter(const std::wstring& query) {

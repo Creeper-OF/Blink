@@ -40,13 +40,14 @@ ThemePalette ResolvePalette(const ThemeConfig& cfg) {
                       (cfg.color_mode == ColorMode::System && QuerySystemDarkMode());
     const float op = std::clamp(cfg.surface_opacity, 0.10f, 1.0f);
     const float glass = std::clamp(cfg.glass_intensity, 0.0f, 1.0f);
-    const bool is_solid = (cfg.backdrop == BackdropMode::Solid);
-    // In Solid mode, lowering surface_opacity makes the entire window genuine transparent glass.
-    // In Mica/Acrylic modes, glass_intensity controls frosted haze (0=ultra-clear blur, 1=creamy frost)
-    // and surface_opacity controls card/sidebar opacity.
+    const bool is_solid = (cfg.backdrop == BackdropMode::Solid) || (glass <= 0.02f);
+    // When Solid OR Glass Intensity == 0%: pure transparent glass (no blur), opacity controlled by op.
+    // When Acrylic: ACCENT_ENABLE_ACRYLICBLURBEHIND provides the frosted blur, keep window_tint light!
     const float glass_tint_alpha = is_solid
         ? std::clamp(op * 0.92f, 0.06f, 0.98f)
-        : std::clamp(glass * 0.52f * op, 0.0f, 0.85f);
+        : (cfg.backdrop == BackdropMode::Acrylic
+               ? std::clamp(glass * 0.18f * op, 0.02f, 0.45f)
+               : std::clamp(glass * 0.48f * op, 0.02f, 0.80f));
 
     ThemePalette p{};
     p.is_dark = dark;

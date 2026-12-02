@@ -1,0 +1,221 @@
+#include "ContextMenu.h"
+
+#include <algorithm>
+
+namespace blink::app {
+
+namespace {
+
+D2D1_RECT_F ToD2D(const ui::RectF& r) {
+    return D2D1::RectF(r.left, r.top, r.right, r.bottom);
+}
+
+D2D1_ROUNDED_RECT ToRounded(const ui::RectF& r, float radius) {
+    return D2D1::RoundedRect(ToD2D(r), radius, radius);
+}
+
+} // namespace
+
+void CtxMenuState::OpenForItem(int pane_idx, float x, float y, float win_w, float win_h,
+                               bool is_dir, bool is_archive) {
+    open = true;
+    for_items = true;
+    target_pane = pane_idx;
+    anchor_x = x;
+    anchor_y = y;
+    hovered_quick = -1;
+    hovered_item = -1;
+
+    quick_bar = {
+        {L"✂", L"剪切", L"Ctrl+X", CtxAction::Cut, false, false},
+        {L"❐", L"复制", L"Ctrl+C", CtxAction::Copy, false, false},
+        {L"✎", L"重命名", L"F2", CtxAction::Rename, false, false},
+        {L"✕", L"删除", L"Del", CtxAction::DeleteRecycle, false, true},
+    };
+
+    items.clear();
+    items.push_back({L"▶", L"打开", L"Enter", CtxAction::Open});
+    if (is_dir) {
+        items.push_back({L"⊞", L"在新标签页中打开", L"", CtxAction::OpenInNewTab});
+    }
+    items.push_back({L"◧", L"快速预览", L"Space", CtxAction::QuickPreview});
+    items.push_back({L"⌘", L"复制文件地址", L"", CtxAction::CopyPath});
+    if (is_archive) {
+        items.push_back({L"▤", L"解压到同名文件夹", L"", CtxAction::ExtractArchive});
+    }
+    items.push_back({L"", L"", L"", CtxAction::None, true});
+    items.push_back({L"＋", L"新建文件夹", L"Ctrl+Shift+N", CtxAction::NewFolder});
+    items.push_back({L"▤", L"新建文本文档", L"", CtxAction::NewTextFile});
+    items.push_back({L"", L"", L"", CtxAction::None, true});
+    items.push_back({L"ℹ", L"属性", L"Alt+Enter", CtxAction::Properties});
+    items.push_back({L"⋯", L"显示更多选项（系统原生菜单）", L"", CtxAction::SystemMoreOptions});
+
+    LayoutPopup(x, y, win_w, win_h);
+}
+
+void CtxMenuState::OpenForEmpty(int pane_idx, float x, float y, float win_w, float win_h) {
+    open = true;
+    for_items = false;
+    target_pane = pane_idx;
+    anchor_x = x;
+    anchor_y = y;
+    hovered_quick = -1;
+    hovered_item = -1;
+    quick_bar.clear();
+
+    items = {
+        {L"＋", L"新建文件夹", L"Ctrl+Shift+N", CtxAction::NewFolder},
+        {L"▤", L"新建文本文档", L"", CtxAction::NewTextFile},
+        {L"📋", L"粘贴", L"Ctrl+V", CtxAction::Paste},
+        {L"", L"", L"", CtxAction::None, true},
+        {L"↻", L"刷新", L"F5", CtxAction::Refresh},
+        {L"↩", L"撤销", L"Ctrl+Z", CtxAction::Undo},
+        {L"☰", L"切换视图模式", L"", CtxAction::ToggleView},
+        {L"◫", L"切换左右分屏", L"F3", CtxAction::ToggleSplit},
+        {L"", L"", L"", CtxAction::None, true},
+        {L">_", L"在此处打开终端", L"", CtxAction::OpenTerminal},
+        {L"ℹ", L"目录属性", L"", CtxAction::Properties},
+    };
+
+    LayoutPopup(x, y, win_w, win_h);
+}
+
+void CtxMenuState::LayoutPopup(float x, float y, float win_w, float win_h) {
+    const float w = 258.0f;
+    const float pad = 8.0f;
+    const float quick_h = quick_bar.empty() ? 0.0f : 44.0f;
+
+    float h = pad * 2.0f + quick_h;
+    for (const auto& it : items) {
+        h += it.separator ? 9.0f : 31.0f;
+    }
+
+    const float px = std::clamp(x, 8.0f, std::max(8.0f, win_w - w - 8.0f));
+    const float py = std::clamp(y, 8.0f, std::max(8.0f, win_h - h - 8.0f));
+    popup_rect = {px, py, px + w, py + h};
+
+    quick_rects.clear();
+    float cy = py + pad;
+    if (!quick_bar.empty()) {
+        const float qw = (w - pad * 2.0f - 12.0f) / 4.0f;
+        for (size_t i = 0; i < quick_bar.size(); ++i) {
+            const float qx = px + pad + static_cast<float>(i) * (qw + 4.0f);
+            quick_rects.push_back({qx, cy, qx + qw, cy + 34.0f});
+        }
+        cy += quick_h;
+    }
+
+    item_rects.clear();
+    item_rects.reserve(items.size());
+    for (const auto& it : items) {
+        if (it.separator) {
+            item_rects.push_back({px + pad, cy + 4.0f, px + w - pad, cy + 5.0f});
+            cy += 9.0f;
+        } else {
+            item_rects.push_back({px + 6.0f, cy, px + w - 6.0f, cy + 30.0f});
+            cy += 31.0f;
+        }
+    }
+}
+
+bool CtxMenuState::UpdateHover(float x, float y) {
+    if (!open) return false;
+    int hq = -1;
+    int hi = -1;
+    for (int i = 0; i < static_cast<int>(quick_rects.size()); ++i) {
+        if (quick_rects[static_cast<size_t>(i)].Contains(x, y)) {
+            hq = i;
+            break;
+        }
+    }
+    if (hq == -1) {
+        for (int i = 0; i < static_cast<int>(item_rects.size()); ++i) {
+            if (!items[static_cast<size_t>(i)].separator &&
+                item_rects[static_cast<size_t>(i)].Contains(x, y)) {
+                hi = i;
+                break;
+            }
+        }
+    }
+    if (hq != hovered_quick || hi != hovered_item) {
+        hovered_quick = hq;
+        hovered_item = hi;
+        return true;
+    }
+    return false;
+}
+
+CtxAction CtxMenuState::HitTestClick(float x, float y) const {
+    if (!open) return CtxAction::None;
+    for (size_t i = 0; i < quick_rects.size(); ++i) {
+        if (quick_rects[i].Contains(x, y)) return quick_bar[i].action;
+    }
+    for (size_t i = 0; i < item_rects.size(); ++i) {
+        if (!items[i].separator && item_rects[i].Contains(x, y)) return items[i].action;
+    }
+    return CtxAction::None;
+}
+
+void CtxMenuState::Render(ID2D1DeviceContext* dc, ui::DCompHost& host,
+                          const core::ThemePalette& pal,
+                          IDWriteTextFormat* fmt_body, IDWriteTextFormat* fmt_small,
+                          IDWriteTextFormat* fmt_center) const {
+    if (!open || !dc) return;
+
+    auto br_bg = host.CreateBrush(pal.is_dark
+        ? core::ColorRgba{0.13f, 0.14f, 0.17f, 0.96f}
+        : core::ColorRgba{0.98f, 0.99f, 1.00f, 0.97f});
+    auto br_border = host.CreateBrush(pal.border);
+    auto br_hover = host.CreateBrush(pal.card_hover);
+    auto br_text = host.CreateBrush(pal.text_primary);
+    auto br_muted = host.CreateBrush(pal.text_secondary);
+    auto br_danger = host.CreateBrush(pal.danger);
+
+    // Subtle elevation halo + crisp Win11 rounded menu card
+    dc->FillRoundedRectangle(ToRounded(popup_rect, 10.0f), br_bg.Get());
+    dc->DrawRoundedRectangle(ToRounded(popup_rect, 10.0f), br_border.Get(), 1.2f);
+
+    // Top Win11 quick-action icon row
+    for (size_t i = 0; i < quick_bar.size() && i < quick_rects.size(); ++i) {
+        const auto& r = quick_rects[i];
+        if (static_cast<int>(i) == hovered_quick) {
+            dc->FillRoundedRectangle(ToRounded(r, 6.0f), br_hover.Get());
+        }
+        ID2D1Brush* txt_br = quick_bar[i].danger ? br_danger.Get() : br_text.Get();
+        const std::wstring combined = quick_bar[i].icon + L" " + quick_bar[i].label;
+        dc->DrawTextW(combined.c_str(), static_cast<UINT32>(combined.size()),
+                      fmt_small, ToD2D(r), txt_br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+
+    if (!quick_bar.empty()) {
+        const float sep_y = quick_rects[0].bottom + 5.0f;
+        dc->DrawLine(D2D1::Point2F(popup_rect.left + 10.0f, sep_y),
+                     D2D1::Point2F(popup_rect.right - 10.0f, sep_y), br_border.Get(), 1.0f);
+    }
+
+    for (size_t i = 0; i < items.size() && i < item_rects.size(); ++i) {
+        const auto& it = items[i];
+        const auto& r = item_rects[i];
+        if (it.separator) {
+            dc->DrawLine(D2D1::Point2F(r.left + 4.0f, r.top),
+                         D2D1::Point2F(r.right - 4.0f, r.top), br_border.Get(), 1.0f);
+            continue;
+        }
+        if (static_cast<int>(i) == hovered_item) {
+            dc->FillRoundedRectangle(ToRounded(r, 6.0f), br_hover.Get());
+        }
+        dc->DrawTextW(it.icon.c_str(), static_cast<UINT32>(it.icon.size()),
+                      fmt_center, D2D1::RectF(r.left + 4.0f, r.top, r.left + 28.0f, r.bottom),
+                      br_muted.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        dc->DrawTextW(it.label.c_str(), static_cast<UINT32>(it.label.size()),
+                      fmt_body, D2D1::RectF(r.left + 30.0f, r.top, r.right - 72.0f, r.bottom),
+                      it.danger ? br_danger.Get() : br_text.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (!it.shortcut.empty()) {
+            dc->DrawTextW(it.shortcut.c_str(), static_cast<UINT32>(it.shortcut.size()),
+                          fmt_small, D2D1::RectF(r.right - 84.0f, r.top, r.right - 8.0f, r.bottom),
+                          br_muted.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+}
+
+} // namespace blink::app
