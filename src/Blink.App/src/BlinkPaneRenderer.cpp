@@ -143,6 +143,67 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
         draw_text(cap, {r.left + 12.0f, r.top + 47.0f, r.right - 12.0f, r.bottom - 6.0f},
                   fmt_small_.Get(), br_muted.Get());
     }
+
+    const int drive_rows = drives.empty() ? 0 : (static_cast<int>(drives.size()) + d_cols - 1) / d_cols;
+    y += static_cast<float>(drive_rows) * 90.0f + 16.0f;
+
+    if (y + 84.0f <= b.bottom) {
+        draw_text(L"网络位置 / 远端存储", {x, y, x + cw, y + 24.0f}, fmt_title_.Get(), br_text.Get());
+        y += 34.0f;
+
+        auto br_ok = host_.CreateBrush({0.20f, 0.78f, 0.45f, 1.0f});
+        auto br_warn = host_.CreateBrush({0.95f, 0.70f, 0.20f, 1.0f});
+        auto br_err = host_.CreateBrush({0.90f, 0.30f, 0.30f, 1.0f});
+
+        const int total_rem_cards = static_cast<int>(remotes_.size()) + 1;
+        for (int i = 0; i < total_rem_cards; ++i) {
+            const int col = i % d_cols;
+            const int row = i / d_cols;
+            const ui::RectF r{x + col * (dw + gap), y + row * 78.0f,
+                              x + col * (dw + gap) + dw, y + row * 78.0f + 66.0f};
+            if (r.bottom > b.bottom - 8.0f) break;
+
+            if (i == static_cast<int>(remotes_.size())) {
+                const bool hov = push_hit(r, HitKind::SidebarRemoteAdd, 0);
+                dc->FillRoundedRectangle(ToRounded(r, 10.0f), hov ? br_hover.Get() : br_card.Get());
+                dc->DrawRoundedRectangle(ToRounded(r, 10.0f), br_border.Get(), 0.8f);
+                draw_text(L"+ 添加网络位置（WebDAV / SFTP / SMB）",
+                          {r.left + 12.0f, r.top, r.right - 12.0f, r.bottom},
+                          fmt_center_.Get(), hov ? br_accent.Get() : br_muted.Get());
+                break;
+            }
+
+            const auto& rp = remotes_[static_cast<size_t>(i)];
+            const bool hov = push_hit(r, HitKind::SidebarRemoteItem, i);
+            dc->FillRoundedRectangle(ToRounded(r, 10.0f), hov ? br_hover.Get() : br_card.Get());
+            dc->DrawRoundedRectangle(ToRounded(r, 10.0f), br_border.Get(), 0.8f);
+            dc->DrawLine(D2D1::Point2F(r.left + 12.0f, r.top + 0.5f),
+                         D2D1::Point2F(r.right - 12.0f, r.top + 0.5f), br_rim.Get(), 1.0f);
+
+            ui::DrawFluentGlyph(dc, {r.left + 14.0f, r.top + 12.0f, r.left + 32.0f, r.top + 30.0f},
+                                ui::FluentGlyph::Remote, palette_.accent, 1.45f);
+            draw_text(rp.name, {r.left + 40.0f, r.top + 10.0f, r.right - 26.0f, r.top + 30.0f},
+                      fmt_body_bold_.Get(), br_text.Get());
+
+            remote::RemoteConnState st = remote::RemoteConnState::Idle;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                auto sit = remote_states_.find(i);
+                if (sit != remote_states_.end()) st = sit->second;
+            }
+            ID2D1SolidColorBrush* dot_br = br_muted.Get();
+            if (st == remote::RemoteConnState::Connected) dot_br = br_ok.Get();
+            else if (st == remote::RemoteConnState::Syncing || st == remote::RemoteConnState::OfflineCached) dot_br = br_warn.Get();
+            else if (st == remote::RemoteConnState::Error || st == remote::RemoteConnState::NotFound) dot_br = br_err.Get();
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.right - 16.0f, r.top + 20.0f), 4.0f, 4.0f), dot_br);
+
+            const wchar_t* proto_tag = (rp.protocol == remote::RemoteProtocol::Sftp)
+                ? L"SFTP" : (rp.protocol == remote::RemoteProtocol::Smb ? L"SMB" : L"WebDAV");
+            const std::wstring sub = std::wstring(proto_tag) + L" · " + rp.endpoint;
+            draw_text(sub, {r.left + 14.0f, r.top + 36.0f, r.right - 12.0f, r.bottom - 8.0f},
+                      fmt_small_.Get(), br_muted.Get());
+        }
+    }
 }
 
 void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::RectF& b, bool is_focused_pane) {

@@ -66,7 +66,7 @@ struct ShareDlgState {
     bool accepted = false;
     bool done = false;
     int tab = 0;          // 0=服务与网络, 1=共享文件夹, 2=账号与直链
-    int proto_tab = 1;    // 0=SMB, 1=WebDAV, 2=FTP, 3=SFTP, 4=NFS, 5=DLNA
+    int proto_tab = 1;    // 0=SMB, 1=WebDAV, 2=SFTP, 3=NFS, 4=DLNA
     int active_field = 0; // 0=none, 1=port, 2=domain, 3=user, 4=pass, 5=pasv, 6=idle
     std::wstring port_str;
     std::wstring pasv_str;
@@ -91,9 +91,8 @@ bool& ProtoEnabledRef(remote::ShareConfig& c, int ptab) {
     switch (ptab) {
         case 0: return c.enable_smb;
         case 1: return c.enable_webdav;
-        case 2: return c.enable_ftp;
-        case 3: return c.enable_sftp;
-        case 4: return c.enable_nfs;
+        case 2: return c.enable_sftp;
+        case 3: return c.enable_nfs;
         default: return c.enable_dlna;
     }
 }
@@ -102,9 +101,8 @@ uint16_t& ProtoPortRef(remote::ShareConfig& c, int ptab) {
     switch (ptab) {
         case 0: return c.smb_port;
         case 1: return c.port;
-        case 2: return c.ftp_port;
-        case 3: return c.sftp_port;
-        case 4: return c.nfs_port;
+        case 2: return c.sftp_port;
+        case 3: return c.nfs_port;
         default: return c.dlna_port;
     }
 }
@@ -116,7 +114,8 @@ void LoadProtoStrings(ShareDlgState* st) {
 }
 
 void SyncMasterEnabled(remote::ShareConfig& c) {
-    c.enabled = c.enable_smb || c.enable_webdav || c.enable_ftp || c.enable_sftp || c.enable_nfs || c.enable_dlna;
+    c.enable_ftp = false;
+    c.enabled = c.enable_smb || c.enable_webdav || c.enable_sftp || c.enable_nfs || c.enable_dlna;
 }
 
 void CopyClipText(HWND owner, const std::wstring& text) {
@@ -326,19 +325,18 @@ void RenderShareDlg(ShareDlgState* st) {
     const float cw = W - cx - 22.0f;
 
     if (st->tab == 0) {
-        // fnOS-style top 6-protocol horizontal tab bar: SMB | WebDAV | FTP | SFTP | NFS | DLNA
-        const wchar_t* pnames[] = {L"SMB", L"WebDAV", L"FTP", L"SFTP", L"NFS", L"DLNA"};
-        const wchar_t* ptitles[] = {L"SMB 服务", L"WebDAV 服务", L"FTP 服务", L"SFTP 服务", L"NFS 服务", L"DLNA 服务"};
+        // fnOS-style top 5-protocol horizontal tab bar: SMB | WebDAV | SFTP | NFS | DLNA
+        const wchar_t* pnames[] = {L"SMB", L"WebDAV", L"SFTP", L"NFS", L"DLNA"};
+        const wchar_t* ptitles[] = {L"SMB 服务", L"WebDAV 服务", L"SFTP 服务", L"NFS 服务", L"DLNA 服务"};
         const wchar_t* pdescs[] = {
-            L"提示：Windows 系统独占 445 端口且资源管理器不支持改端口；建议双方都使用 Blink，或使用 WebDAV / FTP（资源管理器可直接访问）",
+            L"提示：Windows 系统独占 445 端口且资源管理器不支持改端口；建议双方都使用 Blink，或直接使用 WebDAV 服务",
             L"【内置服务端已就绪】支持 Blink 局域网互连（左侧一键搜索设备）、资源管理器直连及浏览器下载",
-            L"【内置服务端已就绪】支持读写上传/新建/删除/重命名、UTF-8/GBK 中文路径、自定义端口与被动端口范围",
             L"【配置已预留 · 暂未内置 SFTP 服务端】两台 Blink 电脑互连请直接使用 WebDAV（默认 52440 端口）或左侧「搜索局域网设备」",
-            L"【配置已预留 · 暂未内置 NFS 服务端】当前已保存端口配置，推荐先使用内置 WebDAV 或 FTP 服务",
+            L"【配置已预留 · 暂未内置 NFS 服务端】当前已保存端口配置，推荐先使用内置 WebDAV 服务",
             L"【配置已预留 · 暂未内置 DLNA 服务端】当前已保存端口配置，局域网影音播放推荐先使用 WebDAV"
         };
         float px = cx;
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 5; ++i) {
             const float tw = (i == 1) ? 74.0f : 58.0f;
             const D2D1_RECT_F tr{px, 12.0f, px + tw, 44.0f};
             const bool active = (st->proto_tab == i);
@@ -383,15 +381,8 @@ void RenderShareDlg(ShareDlgState* st) {
         } else {
             txt(L"服务端口", D2D1::RectF(c1.left + 16, c1.top + 80, c1.left + 124, c1.top + 100), st->f_small.Get(), b_mut.Get());
             draw_input({c1.left + 16, c1.top + 102, c1.left + 126, c1.top + 134}, 1, ShareHitKind::FieldPort, st->port_str, L"端口");
-            if (st->proto_tab == 2) {
-                txt(L"被动式端口范围", D2D1::RectF(c1.left + 142, c1.top + 80, c1.left + 320, c1.top + 100), st->f_small.Get(), b_mut.Get());
-                draw_input({c1.left + 142, c1.top + 102, c1.left + 332, c1.top + 134}, 5, ShareHitKind::FieldPasvRange, st->pasv_str, L"55536-55899");
-                txt(L"空闲超时（秒）", D2D1::RectF(c1.left + 348, c1.top + 80, c1.right - 16, c1.top + 100), st->f_small.Get(), b_mut.Get());
-                draw_input({c1.left + 348, c1.top + 102, c1.right - 16, c1.top + 134}, 6, ShareHitKind::FieldIdleSec, st->idle_str, L"900");
-            } else {
-                txt(L"公网 / 内网穿透域名（可选，如 https://nas.me:8443）", D2D1::RectF(c1.left + 142, c1.top + 80, c1.right - 16, c1.top + 100), st->f_small.Get(), b_mut.Get());
-                draw_input({c1.left + 142, c1.top + 102, c1.right - 16, c1.top + 134}, 2, ShareHitKind::FieldDomain, st->work.public_domain, L"点击输入自定义域名或穿透地址…");
-            }
+            txt(L"公网 / 内网穿透域名（可选，如 https://nas.me:8443）", D2D1::RectF(c1.left + 142, c1.top + 80, c1.right - 16, c1.top + 100), st->f_small.Get(), b_mut.Get());
+            draw_input({c1.left + 142, c1.top + 102, c1.right - 16, c1.top + 134}, 2, ShareHitKind::FieldDomain, st->work.public_domain, L"点击输入自定义域名或穿透地址…");
             draw_pill({c1.left + 16, c1.top + 142, c1.left + 168, c1.top + 168}, L"设置可见文件夹范围 ↗", ShareHitKind::ProtoJumpFolders, 0, false);
         }
 
@@ -412,13 +403,8 @@ void RenderShareDlg(ShareDlgState* st) {
             right_title = L"浏览器网页 / 公网穿透"; right_hint = L"打开网页浏览下载或走自定义域名";
             const std::wstring pub = remote::BuildSharePublicUrl(st->work, L"", true);
             st->conn_right_url = pub.empty() ? (L"http://" + ip + L":" + port_s + L"/browse/") : pub;
-        } else if (st->proto_tab == 2) {
-            left_title = L"局域网 FTP"; left_hint = L"FileZilla / 资源管理器 / 浏览器";
-            st->conn_left_url = L"ftp://" + ip + L":" + port_s + L"/";
-            right_title = L"被动模式端口范围"; right_hint = L"路由器 / 防火墙放行此范围";
-            st->conn_right_url = st->pasv_str;
         } else {
-            const wchar_t* sch[] = {L"smb", L"http", L"ftp", L"sftp", L"nfs", L"http"};
+            const wchar_t* sch[] = {L"smb", L"http", L"sftp", L"nfs", L"http"};
             left_title = L"局域网地址"; left_hint = L"同局域网设备直接访问";
             st->conn_left_url = std::wstring(sch[st->proto_tab]) + L"://" + ip + L":" + port_s + L"/";
             right_title = L"公网 / 穿透地址"; right_hint = L"配置公网域名后可直接复制";
