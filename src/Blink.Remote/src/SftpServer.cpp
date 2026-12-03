@@ -215,6 +215,179 @@ bool Sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
     return ok;
 }
 
+bool Sha1(const uint8_t* data, size_t len, uint8_t out[20]) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA1_ALGORITHM, nullptr, 0) != 0) return false;
+    BCRYPT_HASH_HANDLE h = nullptr;
+    bool ok = false;
+    if (BCryptCreateHash(alg, &h, nullptr, 0, nullptr, 0, 0) == 0) {
+        if (BCryptHashData(h, const_cast<PUCHAR>(data), static_cast<ULONG>(len), 0) == 0 &&
+            BCryptFinishHash(h, out, 20, 0) == 0) {
+            ok = true;
+        }
+        BCryptDestroyHash(h);
+    }
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Compact Big-Integer Modular Exponentiation for DH Group 14 (RFC 3526 2048-bit)
+// ---------------------------------------------------------------------------
+struct BigUint {
+    // Little-endian 32-bit limbs
+    std::vector<uint32_t> d;
+
+    void Trim() {
+        while (!d.empty() && d.back() == 0) d.pop_back();
+    }
+    static BigUint FromBigEndian(const uint8_t* bytes, size_t len) {
+        BigUint r;
+        while (len > 0 && *bytes == 0) { ++bytes; --len; }
+        r.d.resize((len + 3) / 4, 0);
+        for (size_t i = 0; i < len; ++i) {
+            const size_t rev = len - 1 - i;
+            r.d[rev / 4] |= static_cast<uint32_t>(bytes[i]) << ((rev % 4) * 8);
+        }
+        r.Trim();
+        return r;
+    }
+    static BigUint FromHex(const char* hex) {
+        std::vector<uint8_t> bytes;
+        int hi = -1;
+        for (const char* p = hex; *p; ++p) {
+            int v = -1;
+            if (*p >= '0' && *p <= '9') v = *p - '0';
+            else if (*p >= 'a' && *p <= 'f') v = *p - 'a' + 10;
+            else if (*p >= 'A' && *p <= 'F') v = *p - 'A' + 10;
+            if (v < 0) continue;
+            if (hi < 0) hi = v;
+            else { bytes.push_back(static_cast<uint8_t>((hi << 4) | v)); hi = -1; }
+        }
+        return FromBigEndian(bytes.data(), bytes.size());
+    }
+    std::vector<uint8_t> ToBigEndian() const {
+        if (d.empty()) return {0};
+        std::vector<uint8_t> out(d.size() * 4, 0);
+        for (size_t i = 0; i < d.size(); ++i) {
+            const size_t base = (d.size() - 1 - i) * 4;
+            out[base] = static_cast<uint8_t>((d[i] >> 24) & 0xFFu);
+            out[base + 1] = static_cast<uint8_t>((d[i] >> 16) & 0xFFu);
+            out[base + 2] = static_cast<uint8_t>((d[i] >> 8) & 0xFFu);
+            out[base + 3] = static_cast<uint8_t>(d[i] & 0xFFu);
+        }
+        size_t s = 0;
+        while (s + 1 < out.size() && out[s] == 0) ++s;
+        if (s > 0) out.erase(out.begin(), out.begin() + static_cast<ptrdiff_t>(s));
+        return out;
+    }
+    size_t BitLen() const {
+        if (d.empty()) return 0;
+        uint32_t top = d.back();
+        size_t b = (d.size() - 1) * 32;
+        while (top) { top >>= 1; ++b; }
+        return b;
+    }
+    bool GetBit(size_t idx) const {
+        const size_t w = idx / 32;
+        if (w >= d.size()) return false;
+        return ((d[w] >> (idx % 32)) & 1u) != 0;
+    }
+};
+
+int CmpBig(const BigUint& a, const BigUint& b) {
+    if (a.d.size() != b.d.size()) return (a.d.size() < b.d.size()) ? -1 : 1;
+    for (size_t i = a.d.size(); i > 0; --i) {
+        if (a.d[i - 1] != b.d[i - 1]) return (a.d[i - 1] < b.d[i - 1]) ? -1 : 1;
+    }
+    return 0;
+}
+
+void SubInPlace(BigUint& a, const BigUint& b) {
+    uint64_t borrow = 0;
+    for (size_t i = 0; i < a.d.size(); ++i) {
+        const uint64_t bv = (i < b.d.size()) ? b.d[i] : 0;
+        const uint64_t av = a.d[i];
+        const uint64_t sub = bv + borrow;
+        if (av >= sub) {
+            a.d[i] = static_cast<uint32_t>(av - sub);
+            borrow = 0;
+        } else {
+            a.d[i] = static_cast<uint32_t>((1ULL << 32) + av - sub);
+            borrow = 1;
+        }
+    }
+    a.Trim();
+}
+
+BigUint MulBig(const BigUint& a, const BigUint& b) {
+    BigUint r;
+    if (a.d.empty() || b.d.empty()) return r;
+    r.d.assign(a.d.size() + b.d.size(), 0);
+    for (size_t i = 0; i < a.d.size(); ++i) {
+        uint64_t carry = 0;
+        for (size_t j = 0; j < b.d.size(); ++j) {
+            const uint64_t cur = static_cast<uint64_t>(a.d[i]) * b.d[j] + r.d[i + j] + carry;
+            r.d[i + j] = static_cast<uint32_t>(cur & 0xFFFFFFFFu);
+            carry = cur >> 32;
+        }
+        r.d[i + b.d.size()] += static_cast<uint32_t>(carry);
+    }
+    r.Trim();
+    return r;
+}
+
+BigUint ModBig(const BigUint& a, const BigUint& m) {
+    if (CmpBig(a, m) < 0) return a;
+    BigUint rem;
+    const size_t bits = a.BitLen();
+    for (size_t i = bits; i > 0; --i) {
+        // rem = (rem << 1) | bit
+        uint32_t carry = a.GetBit(i - 1) ? 1u : 0u;
+        for (size_t k = 0; k < rem.d.size(); ++k) {
+            const uint32_t next_c = rem.d[k] >> 31;
+            rem.d[k] = (rem.d[k] << 1) | carry;
+            carry = next_c;
+        }
+        if (carry) rem.d.push_back(carry);
+        if (CmpBig(rem, m) >= 0) SubInPlace(rem, m);
+    }
+    rem.Trim();
+    return rem;
+}
+
+BigUint ModPow(const BigUint& base, const BigUint& exp, const BigUint& mod) {
+    BigUint res;
+    res.d = {1};
+    BigUint cur = ModBig(base, mod);
+    const size_t bits = exp.BitLen();
+    for (size_t i = 0; i < bits; ++i) {
+        if (exp.GetBit(i)) {
+            res = ModBig(MulBig(res, cur), mod);
+        }
+        if (i + 1 < bits) {
+            cur = ModBig(MulBig(cur, cur), mod);
+        }
+    }
+    return res;
+}
+
+const BigUint& DhGroup14Prime() {
+    static const BigUint p = BigUint::FromHex(
+        "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1"
+        "29024E088A67CC74020BBEA63B139B22514A08798E3404DD"
+        "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245"
+        "E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+        "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3D"
+        "C2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F"
+        "83655D23DCA3AD961C62F356208552BB9ED529077096966D"
+        "670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B"
+        "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9"
+        "DE2BCBF6955817183995497CEA956AE515D2261898FA0510"
+        "15728E5A8AACAA68FFFFFFFFFFFFFFFF");
+    return p;
+}
+
 bool HmacSha256(const uint8_t* key, size_t key_len, const uint8_t* data, size_t data_len, uint8_t out[32]) {
     BCRYPT_ALG_HANDLE alg = nullptr;
     if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG) != 0) {
@@ -296,120 +469,226 @@ private:
 };
 
 struct HostKeyPair {
-    std::vector<uint8_t> priv_blob; // WinCNG BCRYPT_ECCPRIVATE_BLOB
-    std::vector<uint8_t> ssh_pub;   // SSH wire format: str("ecdsa-sha2-nistp256") || str("nistp256") || str(0x04||X||Y)
+    std::vector<uint8_t> ecdsa_priv_blob;
+    std::vector<uint8_t> ecdsa_ssh_pub;
+    std::vector<uint8_t> rsa_priv_blob;
+    std::vector<uint8_t> rsa_ssh_pub; // str("ssh-rsa") || mpint(e) || mpint(n)
 };
 
-std::wstring HostKeyFilePath() {
+std::wstring HostKeyFilePath(const wchar_t* filename) {
     wchar_t buf[MAX_PATH]{};
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, buf))) {
         std::wstring dir = std::wstring(buf) + L"\\BlinkV2";
         CreateDirectoryW(dir.c_str(), nullptr);
-        return dir + L"\\sftp_host_ecdsa_p256.bin";
+        return dir + L"\\" + filename;
     }
-    return L"sftp_host_ecdsa_p256.bin";
+    return filename;
 }
 
 bool LoadOrCreateHostKey(HostKeyPair& out) {
     static std::mutex hk_mu;
     static HostKeyPair cached;
     std::lock_guard<std::mutex> lock(hk_mu);
-    if (!cached.priv_blob.empty() && !cached.ssh_pub.empty()) {
+    if (!cached.rsa_priv_blob.empty() && !cached.rsa_ssh_pub.empty() &&
+        !cached.ecdsa_priv_blob.empty() && !cached.ecdsa_ssh_pub.empty()) {
         out = cached;
         return true;
     }
 
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) != 0) return false;
-    BCRYPT_KEY_HANDLE key = nullptr;
-
-    const std::wstring path = HostKeyFilePath();
-    std::vector<uint8_t> file_blob;
+    // 1. RSA-2048 host key (compatible with libssh2 WinCNG, OpenSSH, FileZilla, WinSCP)
     {
-        std::ifstream in(path, std::ios::binary);
-        if (in) {
-            file_blob.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        BCRYPT_ALG_HANDLE alg = nullptr;
+        if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_RSA_ALGORITHM, nullptr, 0) != 0) return false;
+        BCRYPT_KEY_HANDLE key = nullptr;
+        const std::wstring path = HostKeyFilePath(L"sftp_host_rsa2048.bin");
+        std::vector<uint8_t> file_blob;
+        {
+            std::ifstream in(path, std::ios::binary);
+            if (in) file_blob.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         }
-    }
-
-    bool loaded = false;
-    if (!file_blob.empty()) {
-        if (BCryptImportKeyPair(alg, nullptr, BCRYPT_ECCPRIVATE_BLOB, &key,
+        bool loaded = false;
+        if (!file_blob.empty() &&
+            BCryptImportKeyPair(alg, nullptr, BCRYPT_RSAPRIVATE_BLOB, &key,
                                 file_blob.data(), static_cast<ULONG>(file_blob.size()), 0) == 0) {
             loaded = true;
         }
+        if (!loaded) {
+            if (BCryptGenerateKeyPair(alg, &key, 2048, 0) != 0 || BCryptFinalizeKeyPair(key, 0) != 0) {
+                if (key) BCryptDestroyKey(key);
+                BCryptCloseAlgorithmProvider(alg, 0);
+                return false;
+            }
+            ULONG priv_sz = 0;
+            if (BCryptExportKey(key, nullptr, BCRYPT_RSAPRIVATE_BLOB, nullptr, 0, &priv_sz, 0) != 0 || priv_sz == 0) {
+                BCryptDestroyKey(key);
+                BCryptCloseAlgorithmProvider(alg, 0);
+                return false;
+            }
+            file_blob.resize(priv_sz);
+            if (BCryptExportKey(key, nullptr, BCRYPT_RSAPRIVATE_BLOB, file_blob.data(), priv_sz, &priv_sz, 0) != 0) {
+                BCryptDestroyKey(key);
+                BCryptCloseAlgorithmProvider(alg, 0);
+                return false;
+            }
+            std::ofstream out_f(path, std::ios::binary | std::ios::trunc);
+            if (out_f) {
+                out_f.write(reinterpret_cast<const char*>(file_blob.data()), static_cast<std::streamsize>(file_blob.size()));
+            }
+        }
+        ULONG pub_sz = 0;
+        bool ok = false;
+        if (BCryptExportKey(key, nullptr, BCRYPT_RSAPUBLIC_BLOB, nullptr, 0, &pub_sz, 0) == 0 &&
+            pub_sz > sizeof(BCRYPT_RSAKEY_BLOB)) {
+            std::vector<uint8_t> pub_blob(pub_sz);
+            if (BCryptExportKey(key, nullptr, BCRYPT_RSAPUBLIC_BLOB, pub_blob.data(), pub_sz, &pub_sz, 0) == 0) {
+                const auto* hdr = reinterpret_cast<const BCRYPT_RSAKEY_BLOB*>(pub_blob.data());
+                if (sizeof(BCRYPT_RSAKEY_BLOB) + hdr->cbPublicExp + hdr->cbModulus <= pub_sz) {
+                    const uint8_t* exp_p = pub_blob.data() + sizeof(BCRYPT_RSAKEY_BLOB);
+                    const uint8_t* mod_p = exp_p + hdr->cbPublicExp;
+                    WireWriter ww;
+                    ww.PutStr("ssh-rsa");
+                    ww.PutMpint(exp_p, hdr->cbPublicExp);
+                    ww.PutMpint(mod_p, hdr->cbModulus);
+                    cached.rsa_priv_blob = std::move(file_blob);
+                    cached.rsa_ssh_pub = std::move(ww.buf);
+                    ok = true;
+                }
+            }
+        }
+        BCryptDestroyKey(key);
+        BCryptCloseAlgorithmProvider(alg, 0);
+        if (!ok) return false;
     }
 
-    if (!loaded) {
-        if (BCryptGenerateKeyPair(alg, &key, 256, 0) != 0 || BCryptFinalizeKeyPair(key, 0) != 0) {
-            if (key) BCryptDestroyKey(key);
-            BCryptCloseAlgorithmProvider(alg, 0);
-            return false;
+    // 2. ECDSA P-256 host key (for modern OpenSSH / clients preferring ECDSA)
+    {
+        BCRYPT_ALG_HANDLE alg = nullptr;
+        if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) != 0) return false;
+        BCRYPT_KEY_HANDLE key = nullptr;
+        const std::wstring path = HostKeyFilePath(L"sftp_host_ecdsa_p256.bin");
+        std::vector<uint8_t> file_blob;
+        {
+            std::ifstream in(path, std::ios::binary);
+            if (in) file_blob.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         }
-        ULONG priv_sz = 0;
-        if (BCryptExportKey(key, nullptr, BCRYPT_ECCPRIVATE_BLOB, nullptr, 0, &priv_sz, 0) != 0 || priv_sz == 0) {
-            BCryptDestroyKey(key);
-            BCryptCloseAlgorithmProvider(alg, 0);
-            return false;
+        bool loaded = false;
+        if (!file_blob.empty() &&
+            BCryptImportKeyPair(alg, nullptr, BCRYPT_ECCPRIVATE_BLOB, &key,
+                                file_blob.data(), static_cast<ULONG>(file_blob.size()), 0) == 0) {
+            loaded = true;
         }
-        file_blob.resize(priv_sz);
-        if (BCryptExportKey(key, nullptr, BCRYPT_ECCPRIVATE_BLOB, file_blob.data(), priv_sz, &priv_sz, 0) != 0) {
-            BCryptDestroyKey(key);
-            BCryptCloseAlgorithmProvider(alg, 0);
-            return false;
+        if (!loaded) {
+            if (BCryptGenerateKeyPair(alg, &key, 256, 0) != 0 || BCryptFinalizeKeyPair(key, 0) != 0) {
+                if (key) BCryptDestroyKey(key);
+                BCryptCloseAlgorithmProvider(alg, 0);
+                return false;
+            }
+            ULONG priv_sz = 0;
+            if (BCryptExportKey(key, nullptr, BCRYPT_ECCPRIVATE_BLOB, nullptr, 0, &priv_sz, 0) != 0 || priv_sz == 0) {
+                BCryptDestroyKey(key);
+                BCryptCloseAlgorithmProvider(alg, 0);
+                return false;
+            }
+            file_blob.resize(priv_sz);
+            if (BCryptExportKey(key, nullptr, BCRYPT_ECCPRIVATE_BLOB, file_blob.data(), priv_sz, &priv_sz, 0) != 0) {
+                BCryptDestroyKey(key);
+                BCryptCloseAlgorithmProvider(alg, 0);
+                return false;
+            }
+            std::ofstream out_f(path, std::ios::binary | std::ios::trunc);
+            if (out_f) {
+                out_f.write(reinterpret_cast<const char*>(file_blob.data()), static_cast<std::streamsize>(file_blob.size()));
+            }
         }
-        std::ofstream out_f(path, std::ios::binary | std::ios::trunc);
-        if (out_f) {
-            out_f.write(reinterpret_cast<const char*>(file_blob.data()), static_cast<std::streamsize>(file_blob.size()));
+        ULONG pub_sz = 0;
+        bool ok = false;
+        if (BCryptExportKey(key, nullptr, BCRYPT_ECCPUBLIC_BLOB, nullptr, 0, &pub_sz, 0) == 0 &&
+            pub_sz >= sizeof(BCRYPT_ECCKEY_BLOB) + 64) {
+            std::vector<uint8_t> pub_blob(pub_sz);
+            if (BCryptExportKey(key, nullptr, BCRYPT_ECCPUBLIC_BLOB, pub_blob.data(), pub_sz, &pub_sz, 0) == 0) {
+                std::vector<uint8_t> q(65);
+                q[0] = 0x04;
+                std::memcpy(q.data() + 1, pub_blob.data() + sizeof(BCRYPT_ECCKEY_BLOB), 64);
+                WireWriter ww;
+                ww.PutStr("ecdsa-sha2-nistp256");
+                ww.PutStr("nistp256");
+                ww.PutBlob(q);
+                cached.ecdsa_priv_blob = std::move(file_blob);
+                cached.ecdsa_ssh_pub = std::move(ww.buf);
+                ok = true;
+            }
         }
+        BCryptDestroyKey(key);
+        BCryptCloseAlgorithmProvider(alg, 0);
+        if (!ok) return false;
     }
 
-    ULONG pub_sz = 0;
-    std::vector<uint8_t> pub_blob;
-    bool ok = false;
-    if (BCryptExportKey(key, nullptr, BCRYPT_ECCPUBLIC_BLOB, nullptr, 0, &pub_sz, 0) == 0 &&
-        pub_sz >= sizeof(BCRYPT_ECCKEY_BLOB) + 64) {
-        pub_blob.resize(pub_sz);
-        if (BCryptExportKey(key, nullptr, BCRYPT_ECCPUBLIC_BLOB, pub_blob.data(), pub_sz, &pub_sz, 0) == 0) {
-            std::vector<uint8_t> q(65);
-            q[0] = 0x04;
-            std::memcpy(q.data() + 1, pub_blob.data() + sizeof(BCRYPT_ECCKEY_BLOB), 64);
-            WireWriter ww;
-            ww.PutStr("ecdsa-sha2-nistp256");
-            ww.PutStr("nistp256");
-            ww.PutBlob(q);
-            cached.priv_blob = std::move(file_blob);
-            cached.ssh_pub = std::move(ww.buf);
-            out = cached;
-            ok = true;
-        }
-    }
-
-    BCryptDestroyKey(key);
-    BCryptCloseAlgorithmProvider(alg, 0);
-    return ok;
+    out = cached;
+    return true;
 }
 
-bool SignEcdsaP256Ssh(const HostKeyPair& hk, const uint8_t hash32[32], std::vector<uint8_t>& out_ssh_sig) {
+bool SignHostHashSsh(const HostKeyPair& hk, const std::string& hk_alg,
+                     const uint8_t exchange_hash[32], std::vector<uint8_t>& out_ssh_sig) {
+    if (hk_alg == "ecdsa-sha2-nistp256") {
+        uint8_t digest[32]{};
+        if (!Sha256(exchange_hash, 32, digest)) return false;
+        BCRYPT_ALG_HANDLE alg = nullptr;
+        if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) != 0) return false;
+        BCRYPT_KEY_HANDLE key = nullptr;
+        bool ok = false;
+        if (BCryptImportKeyPair(alg, nullptr, BCRYPT_ECCPRIVATE_BLOB, &key,
+                                const_cast<PUCHAR>(hk.ecdsa_priv_blob.data()),
+                                static_cast<ULONG>(hk.ecdsa_priv_blob.size()), 0) == 0) {
+            uint8_t raw_sig[64]{};
+            ULONG out_len = 0;
+            if (BCryptSignHash(key, nullptr, digest, 32, raw_sig, sizeof(raw_sig), &out_len, 0) == 0 && out_len == 64) {
+                WireWriter rs;
+                rs.PutMpint(raw_sig, 32);
+                rs.PutMpint(raw_sig + 32, 32);
+                WireWriter sig;
+                sig.PutStr("ecdsa-sha2-nistp256");
+                sig.PutBlob(rs.buf);
+                out_ssh_sig = std::move(sig.buf);
+                ok = true;
+            }
+            BCryptDestroyKey(key);
+        }
+        BCryptCloseAlgorithmProvider(alg, 0);
+        return ok;
+    }
+
+    // rsa-sha2-256 or ssh-rsa (SHA-1)
+    const bool use_sha256 = (hk_alg == "rsa-sha2-256");
+    uint8_t digest[32]{};
+    ULONG digest_len = 0;
+    if (use_sha256) {
+        if (!Sha256(exchange_hash, 32, digest)) return false;
+        digest_len = 32;
+    } else {
+        if (!Sha1(exchange_hash, 32, digest)) return false;
+        digest_len = 20;
+    }
+
     BCRYPT_ALG_HANDLE alg = nullptr;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) != 0) return false;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_RSA_ALGORITHM, nullptr, 0) != 0) return false;
     BCRYPT_KEY_HANDLE key = nullptr;
     bool ok = false;
-    if (BCryptImportKeyPair(alg, nullptr, BCRYPT_ECCPRIVATE_BLOB, &key,
-                            const_cast<PUCHAR>(hk.priv_blob.data()),
-                            static_cast<ULONG>(hk.priv_blob.size()), 0) == 0) {
-        uint8_t raw_sig[64]{};
-        ULONG out_len = 0;
-        if (BCryptSignHash(key, nullptr, const_cast<PUCHAR>(hash32), 32, raw_sig, sizeof(raw_sig), &out_len, 0) == 0 &&
-            out_len == 64) {
-            WireWriter rs;
-            rs.PutMpint(raw_sig, 32);
-            rs.PutMpint(raw_sig + 32, 32);
-            WireWriter sig;
-            sig.PutStr("ecdsa-sha2-nistp256");
-            sig.PutBlob(rs.buf);
-            out_ssh_sig = std::move(sig.buf);
-            ok = true;
+    if (BCryptImportKeyPair(alg, nullptr, BCRYPT_RSAPRIVATE_BLOB, &key,
+                            const_cast<PUCHAR>(hk.rsa_priv_blob.data()),
+                            static_cast<ULONG>(hk.rsa_priv_blob.size()), 0) == 0) {
+        BCRYPT_PKCS1_PADDING_INFO pi{};
+        pi.pszAlgId = use_sha256 ? BCRYPT_SHA256_ALGORITHM : BCRYPT_SHA1_ALGORITHM;
+        ULONG sig_len = 0;
+        if (BCryptSignHash(key, &pi, digest, digest_len, nullptr, 0, &sig_len, BCRYPT_PAD_PKCS1) == 0 && sig_len > 0) {
+            std::vector<uint8_t> raw_sig(sig_len);
+            if (BCryptSignHash(key, &pi, digest, digest_len, raw_sig.data(), sig_len, &sig_len, BCRYPT_PAD_PKCS1) == 0) {
+                raw_sig.resize(sig_len);
+                WireWriter sig;
+                sig.PutStr(hk_alg);
+                sig.PutBlob(raw_sig);
+                out_ssh_sig = std::move(sig.buf);
+                ok = true;
+            }
         }
         BCryptDestroyKey(key);
     }
@@ -793,8 +1072,8 @@ private:
         uint8_t cookie[16]{};
         GenRandomBytes(cookie, 16);
         s_kex.PutBytes(cookie, 16);
-        s_kex.PutStr("ecdh-sha2-nistp256");
-        s_kex.PutStr("ecdsa-sha2-nistp256");
+        s_kex.PutStr("ecdh-sha2-nistp256,diffie-hellman-group14-sha256");
+        s_kex.PutStr("rsa-sha2-256,ssh-rsa,ecdsa-sha2-nistp256");
         s_kex.PutStr("aes128-ctr,aes256-ctr");
         s_kex.PutStr("aes128-ctr,aes256-ctr");
         s_kex.PutStr("hmac-sha2-256");
@@ -818,8 +1097,8 @@ private:
             !kr.GetStr(c_mac_c2s) || !kr.GetStr(c_mac_s2c)) {
             return false;
         }
-        const std::string chosen_kex = NegotiateAlg(c_kex_algs, {"ecdh-sha2-nistp256"});
-        const std::string chosen_hk = NegotiateAlg(c_hk_algs, {"ecdsa-sha2-nistp256"});
+        const std::string chosen_kex = NegotiateAlg(c_kex_algs, {"ecdh-sha2-nistp256", "diffie-hellman-group14-sha256"});
+        const std::string chosen_hk = NegotiateAlg(c_hk_algs, {"rsa-sha2-256", "ssh-rsa", "ecdsa-sha2-nistp256"});
         const std::string chosen_c2s = NegotiateAlg(c_enc_c2s, {"aes128-ctr", "aes256-ctr"});
         const std::string chosen_s2c = NegotiateAlg(c_enc_s2c, {"aes128-ctr", "aes256-ctr"});
         const std::string chosen_mc2s = NegotiateAlg(c_mac_c2s, {"hmac-sha2-256"});
@@ -829,28 +1108,56 @@ private:
             return false;
         }
 
-        // Receive client ECDH_INIT
-        std::vector<uint8_t> ecdh_init;
-        if (!RecvPacket(ecdh_init) || ecdh_init.empty() || ecdh_init[0] != kSshMsgKexEcdhInit) return false;
-        WireReader er(ecdh_init.data() + 1, ecdh_init.size() - 1);
-        std::vector<uint8_t> q_c;
-        if (!er.GetBlob(q_c)) return false;
+        const std::vector<uint8_t>& active_pub =
+            (chosen_hk == "ecdsa-sha2-nistp256") ? hk_.ecdsa_ssh_pub : hk_.rsa_ssh_pub;
 
-        std::vector<uint8_t> q_s, shared_be;
-        if (!ComputeEcdhP256(q_c, q_s, shared_be)) return false;
+        // Receive client KEX INIT (30 = KEXDH_INIT / KEX_ECDH_INIT)
+        std::vector<uint8_t> kex_init_msg;
+        if (!RecvPacket(kex_init_msg) || kex_init_msg.empty() || kex_init_msg[0] != kSshMsgKexEcdhInit) return false;
+        WireReader er(kex_init_msg.data() + 1, kex_init_msg.size() - 1);
 
         WireWriter k_mpint;
-        k_mpint.PutMpint(shared_be.data(), shared_be.size());
-
-        // Compute exchange hash H = SHA256(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K)
         WireWriter h_in;
         h_in.PutStr(cli_ver_);
         h_in.PutStr(srv_ver_);
         h_in.PutBlob(c_kex);
         h_in.PutBlob(s_kex.buf);
-        h_in.PutBlob(hk_.ssh_pub);
-        h_in.PutBlob(q_c);
-        h_in.PutBlob(q_s);
+        h_in.PutBlob(active_pub);
+
+        std::vector<uint8_t> srv_ephem_field; // Q_S blob (ECDH) or f mpint bytes (DH)
+        bool is_ecdh = (chosen_kex == "ecdh-sha2-nistp256");
+        if (is_ecdh) {
+            std::vector<uint8_t> q_c, q_s, shared_be;
+            if (!er.GetBlob(q_c)) return false;
+            if (!ComputeEcdhP256(q_c, q_s, shared_be)) return false;
+            k_mpint.PutMpint(shared_be.data(), shared_be.size());
+            h_in.PutBlob(q_c);
+            h_in.PutBlob(q_s);
+            srv_ephem_field = std::move(q_s);
+        } else {
+            // diffie-hellman-group14-sha256 (RFC 3526 2048-bit MODP)
+            std::vector<uint8_t> e_raw;
+            if (!er.GetBlob(e_raw) || e_raw.empty()) return false;
+            const BigUint e_val = BigUint::FromBigEndian(e_raw.data(), e_raw.size());
+            const BigUint& p_mod = DhGroup14Prime();
+            uint8_t y_bytes[32]{};
+            if (!GenRandomBytes(y_bytes, sizeof(y_bytes))) return false;
+            y_bytes[0] |= 0x80u;
+            const BigUint y_exp = BigUint::FromBigEndian(y_bytes, sizeof(y_bytes));
+            BigUint g_val;
+            g_val.d = {2};
+            const BigUint f_val = ModPow(g_val, y_exp, p_mod);
+            const BigUint k_val = ModPow(e_val, y_exp, p_mod);
+
+            const auto f_be = f_val.ToBigEndian();
+            const auto k_be = k_val.ToBigEndian();
+            k_mpint.PutMpint(k_be.data(), k_be.size());
+
+            // Encode e and f as SSH mpint in H
+            h_in.PutMpint(e_raw.data(), e_raw.size());
+            h_in.PutMpint(f_be.data(), f_be.size());
+            srv_ephem_field = f_be;
+        }
         h_in.PutBytes(k_mpint.buf.data(), k_mpint.buf.size());
 
         uint8_t h_hash[32]{};
@@ -861,12 +1168,13 @@ private:
         }
 
         std::vector<uint8_t> sig;
-        if (!SignEcdsaP256Ssh(hk_, h_hash, sig)) return false;
+        if (!SignHostHashSsh(hk_, chosen_hk, h_hash, sig)) return false;
 
         WireWriter reply;
         reply.PutU8(kSshMsgKexEcdhReply);
-        reply.PutBlob(hk_.ssh_pub);
-        reply.PutBlob(q_s);
+        reply.PutBlob(active_pub);
+        if (is_ecdh) reply.PutBlob(srv_ephem_field);
+        else reply.PutMpint(srv_ephem_field.data(), srv_ephem_field.size());
         reply.PutBlob(sig);
         if (!SendPacket(reply.buf)) return false;
 
