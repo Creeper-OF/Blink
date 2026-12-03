@@ -494,10 +494,8 @@ RemoteOpResult WebDavMove(const RemoteProfile& prof, const std::wstring& src_rem
                                 std::to_wstring(base.port);
     const std::wstring src_url = origin + UrlEncodePath(CombineUrlPath(base.path, src_remote_path));
     const std::wstring dst_url = origin + UrlEncodePath(CombineUrlPath(base.path, dst_remote_path));
-    const std::wstring hdrs = L"Destination: " + dst_url + L"
-Overwrite: " +
-                              (allow_overwrite ? L"T" : L"F") + L"
-";
+    const std::wstring hdrs = L"Destination: " + dst_url + L"\r\nOverwrite: " +
+                              (allow_overwrite ? L"T" : L"F") + L"\r\n";
     const auto http = ExecuteWinHttp(prof, L"MOVE", src_url, hdrs, nullptr, 0);
     out.ok = http.ok;
     out.status_code = http.status;
@@ -514,11 +512,8 @@ RemoteOpResult WebDavCopy(const RemoteProfile& prof, const std::wstring& src_rem
                                 std::to_wstring(base.port);
     const std::wstring src_url = origin + UrlEncodePath(CombineUrlPath(base.path, src_remote_path));
     const std::wstring dst_url = origin + UrlEncodePath(CombineUrlPath(base.path, dst_remote_path));
-    const std::wstring hdrs = L"Destination: " + dst_url + L"
-Overwrite: " +
-                              (allow_overwrite ? L"T" : L"F") + L"
-Depth: infinity
-";
+    const std::wstring hdrs = L"Destination: " + dst_url + L"\r\nOverwrite: " +
+                              (allow_overwrite ? L"T" : L"F") + L"\r\nDepth: infinity\r\n";
     const auto http = ExecuteWinHttp(prof, L"COPY", src_url, hdrs, nullptr, 0);
     out.ok = http.ok;
     out.status_code = http.status;

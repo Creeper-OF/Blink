@@ -542,7 +542,7 @@ void BlinkWindow::CommitRenameText(const std::wstring& new_name) {
         const std::wstring src_path = remote::NormalizeRemotePath(rename_target_path_);
         rename_target_remote_idx_ = -1;
         rename_target_path_.clear();
-        if (new_name.find_first_of(L"\/") != std::wstring::npos) {
+        if (new_name.find_first_of(L"\\/") != std::wstring::npos) {
             status_toast_ = L"名称不能包含斜杠";
             Render();
             return;

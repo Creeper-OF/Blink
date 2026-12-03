@@ -588,7 +588,7 @@ RemoteOpResult RemoteCopy(const RemoteProfile& prof, const std::wstring& src_rem
     GetTempPathW(static_cast<DWORD>(std::size(temp_dir)), temp_dir);
     const std::wstring scratch_dir = std::wstring(temp_dir) + L"BlinkRemoteCopy";
     CreateDirectoryW(scratch_dir.c_str(), nullptr);
-    const std::wstring tmp_file = scratch_dir + L"\tmp_" + std::to_wstring(GetTickCount64()) + L".bin";
+    const std::wstring tmp_file = scratch_dir + L"\\tmp_" + std::to_wstring(GetTickCount64()) + L".bin";
 
     auto dl = SftpDownload(prof, src_norm, tmp_file, progress);
     if (!dl.ok) {
