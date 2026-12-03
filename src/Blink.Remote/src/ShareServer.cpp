@@ -19,6 +19,9 @@ void StartOrUpdateLanBeacon(const ShareConfig& cfg);
 void StopLanBeacon();
 void StartOrUpdateFtpServer(const ShareConfig& cfg);
 void StopFtpServer();
+bool StartOrUpdateSftpServer(const ShareConfig& cfg, std::wstring* out_err);
+void StopSftpServer();
+bool IsSftpServerRunning();
 }
 
 namespace {
@@ -580,6 +583,29 @@ bool StartOrUpdateShareServer(const ShareConfig& cfg, std::wstring* out_err) {
         return false;
     }
 
+    // 1. Built-in SFTP & FTP servers (independent of WebDAV toggle)
+    std::wstring sftp_err;
+    const bool sftp_ok = detail::StartOrUpdateSftpServer(cfg, &sftp_err);
+    detail::StartOrUpdateFtpServer(cfg);
+
+    // 2. Built-in HTTP / WebDAV server
+    if (!cfg.enable_webdav) {
+        g_srv_running.store(false);
+        {
+            std::lock_guard<std::mutex> lock(g_srv_mu);
+            if (g_listen_sock != INVALID_SOCKET) {
+                closesocket(g_listen_sock);
+                g_listen_sock = INVALID_SOCKET;
+            }
+            g_active_port = 0;
+            g_srv_cfg = cfg;
+        }
+        if (g_srv_thread.joinable()) g_srv_thread.join();
+        detail::StartOrUpdateLanBeacon(cfg);
+        if (!sftp_ok && out_err) *out_err = sftp_err;
+        return sftp_ok;
+    }
+
     bool need_rebind = false;
     {
         std::lock_guard<std::mutex> lock(g_srv_mu);
@@ -590,10 +616,20 @@ bool StartOrUpdateShareServer(const ShareConfig& cfg, std::wstring* out_err) {
     }
     if (!need_rebind) {
         detail::StartOrUpdateLanBeacon(cfg);
-        return true;
+        if (!sftp_ok && out_err) *out_err = sftp_err;
+        return sftp_ok;
     }
 
-    StopShareServer();
+    g_srv_running.store(false);
+    {
+        std::lock_guard<std::mutex> lock(g_srv_mu);
+        if (g_listen_sock != INVALID_SOCKET) {
+            closesocket(g_listen_sock);
+            g_listen_sock = INVALID_SOCKET;
+        }
+        g_active_port = 0;
+    }
+    if (g_srv_thread.joinable()) g_srv_thread.join();
 
     SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (ls == INVALID_SOCKET) {
@@ -621,11 +657,14 @@ bool StartOrUpdateShareServer(const ShareConfig& cfg, std::wstring* out_err) {
     }
     g_srv_thread = std::thread(AcceptThreadProc);
     detail::StartOrUpdateLanBeacon(cfg);
-    return true;
+    if (!sftp_ok && out_err) *out_err = sftp_err;
+    return sftp_ok;
 }
 
 void StopShareServer() {
     detail::StopLanBeacon();
+    detail::StopSftpServer();
+    detail::StopFtpServer();
     g_srv_running.store(false);
     {
         std::lock_guard<std::mutex> lock(g_srv_mu);

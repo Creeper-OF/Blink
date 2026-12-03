@@ -498,6 +498,25 @@ bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profil
         st.use_https = (out_profile.protocol == remote::RemoteProtocol::WebDav) &&
                        !out_profile.allow_http &&
                        (_wcsnicmp(out_profile.endpoint.c_str(), L"http://", 7) != 0);
+        if (out_profile.protocol == remote::RemoteProtocol::WebDav) {
+            std::wstring raw = StripSchemePrefix(out_profile.endpoint);
+            const size_t sl = raw.find(L'/');
+            std::wstring authority = (sl == std::wstring::npos) ? raw : raw.substr(0, sl);
+            std::wstring url_path = (sl == std::wstring::npos) ? L"" : raw.substr(sl);
+            const size_t colon = authority.rfind(L':');
+            if (colon != std::wstring::npos && authority.find(L']') == std::wstring::npos) {
+                const std::wstring pstr = authority.substr(colon + 1);
+                if (!pstr.empty() && st.port_str.empty()) st.port_str = pstr;
+                authority = authority.substr(0, colon);
+            }
+            st.host = authority;
+            if (!url_path.empty() && url_path != L"/" && _wcsicmp(url_path.c_str(), L"/dav") != 0 &&
+                _wcsicmp(url_path.c_str(), L"/dav/") != 0) {
+                st.path = url_path;
+            } else if (st.path.empty()) {
+                st.path = L"/";
+            }
+        }
     } else {
         st.proto = remote::RemoteProtocol::Sftp;
         st.port_str = L"22";
