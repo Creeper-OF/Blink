@@ -42,7 +42,16 @@ enum class CtxAction : uint8_t {
     ShareItem,
     DriveOpen,
     DriveShare,
-    DriveProperties
+    DriveProperties,
+    ViewDetails,
+    ViewGrid,
+    ViewCompact,
+    ToggleHiddenFiles,
+    PrefAppearance,
+    PrefShareCenter,
+    PrefRebuildIndex,
+    PrefToggleCloseTray,
+    PrefExitApp
 };
 
 struct CtxMenuItem {
@@ -81,6 +90,8 @@ struct CtxMenuState {
     void OpenForRemoteItem(int pane_idx, float x, float y, float win_w, float win_h, bool is_dir);
     void OpenForRemoteEmpty(int pane_idx, float x, float y, float win_w, float win_h);
     void OpenForDrive(int drive_idx, float x, float y, float win_w, float win_h);
+    void OpenForViewDropdown(float x, float y, float win_w, float win_h, int view_mode, bool show_hidden);
+    void OpenForAppPrefs(float x, float y, float win_w, float win_h, int close_action);
 
     bool UpdateHover(float x, float y);
     CtxAction HitTestClick(float x, float y) const;

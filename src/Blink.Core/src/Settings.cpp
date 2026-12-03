@@ -101,6 +101,8 @@ AppSettings LoadSettings() {
                 s.split_pane = (v == "1");
             } else if (k == "default_fm_prompted") {
                 s.default_fm_prompted = (v == "1");
+            } else if (k == "close_action") {
+                s.close_action = std::clamp(std::stoi(v), 0, 2);
             } else if (k == "session_active_tab") {
                 s.session_active_tab = std::max(0, std::stoi(v));
             } else if (k == "session_split_right") {
@@ -149,6 +151,7 @@ bool SaveSettings(const AppSettings& s) {
     out << "show_hidden=" << (s.show_hidden ? 1 : 0) << "\n";
     out << "split_pane=" << (s.split_pane ? 1 : 0) << "\n";
     out << "default_fm_prompted=" << (s.default_fm_prompted ? 1 : 0) << "\n";
+    out << "close_action=" << s.close_action << "\n";
     out << "session_active_tab=" << s.session_active_tab << "\n";
     out << "session_split_right=" << WideToUtf8(s.session_split_right_path) << "\n";
     for (const auto& t : s.session_tabs) {

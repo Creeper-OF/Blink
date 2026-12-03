@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <shellapi.h>
 #include <windowsx.h>
 
 namespace blink::app {
@@ -48,6 +49,7 @@ BlinkWindow::BlinkWindow(StartupOptions opts)
 }
 
 BlinkWindow::~BlinkWindow() {
+    RemoveTrayIcon();
     remote::StopClipboardSync();
     remote::StopShareServer();
     if (hwnd_) RemoveClipboardFormatListener(hwnd_);
@@ -107,6 +109,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
 
     if (!host_.Initialize(hwnd_, w, h, dpi)) return false;
     ui::InitThumbnailCache(hwnd_, kMsgThumbReady);
+    if (!opts_.measure_startup) InitTrayIcon();
     RegisterOleDropTarget();
     AddClipboardFormatListener(hwnd_);
     if (share_cfg_.clipboard_sync_enabled && !opts_.measure_startup) {
@@ -506,7 +509,21 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         case kMsgThumbReady:
             Render();
             return 0;
+        case kMsgTrayIcon:
+            if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
+                ShowWindow(hwnd_, SW_SHOW);
+                if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+                SetForegroundWindow(hwnd_);
+                Render();
+            } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+                ShowTrayContextMenu();
+            }
+            return 0;
+        case WM_CLOSE:
+            HandleCloseRequest();
+            return 0;
         case WM_DESTROY:
+            RemoveTrayIcon();
             pane_watchers_[0].Stop();
             pane_watchers_[1].Stop();
             SaveTabSession();
@@ -896,10 +913,22 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                 RebuildIndexAsync();
                 return;
             case HitKind::ViewModeToggle: {
-                auto& p = ws.Active();
-                p.view_mode = static_cast<core::ViewMode>((static_cast<int>(p.view_mode) + 1) % 3);
-                settings_.default_view = p.view_mode;
-                core::SaveSettings(settings_);
+                ctx_menu_.OpenForViewDropdown(
+                    h.rect.left, h.rect.bottom + 4.0f, host_.WidthDip(), host_.HeightDip(),
+                    static_cast<int>(ws.Active().view_mode), settings_.show_hidden);
+                ctx_anim_.Snap(0.0f);
+                ctx_anim_.target = 1.0f;
+                KickAnimation();
+                Render();
+                return;
+            }
+            case HitKind::BrandLogo: {
+                ctx_menu_.OpenForAppPrefs(
+                    h.rect.left, h.rect.bottom + 4.0f, host_.WidthDip(), host_.HeightDip(),
+                    settings_.close_action);
+                ctx_anim_.Snap(0.0f);
+                ctx_anim_.target = 1.0f;
+                KickAnimation();
                 Render();
                 return;
             }
@@ -1144,7 +1173,20 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
         }
     }
 
-    // 0b. Right-clicked on a sidebar drive or Home drive card -> open drive menu with Share & Properties
+    // 0b. Right-clicked on top-left Blink Brand Logo -> open Preferences menu
+    for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
+        const auto& h = hits_[static_cast<size_t>(i)];
+        if (h.rect.Contains(x, y) && h.kind == HitKind::BrandLogo) {
+            ctx_menu_.OpenForAppPrefs(x, y, W, H, settings_.close_action);
+            ctx_anim_.Snap(0.0f);
+            ctx_anim_.target = 1.0f;
+            KickAnimation();
+            Render();
+            return;
+        }
+    }
+
+    // 0c. Right-clicked on a sidebar drive or Home drive card -> open drive menu with Share & Properties
     for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
         const auto& h = hits_[static_cast<size_t>(i)];
         if (h.rect.Contains(x, y) &&
@@ -1845,6 +1887,129 @@ void BlinkWindow::SaveTabSession() {
             : L"";
     }
     core::SaveSettings(settings_);
+}
+
+void BlinkWindow::InitTrayIcon() {
+    if (tray_added_ || !hwnd_) return;
+    NOTIFYICONDATAW nid{sizeof(nid)};
+    nid.hWnd = hwnd_;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = kMsgTrayIcon;
+    nid.hIcon = static_cast<HICON>(LoadImageW(
+        GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    wcsncpy_s(nid.szTip, L"Blink 文件管理器（右键打开设置与共享中心）", _TRUNCATE);
+    if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+        tray_added_ = true;
+    }
+    if (nid.hIcon) DestroyIcon(nid.hIcon);
+}
+
+void BlinkWindow::RemoveTrayIcon() {
+    if (!tray_added_ || !hwnd_) return;
+    NOTIFYICONDATAW nid{sizeof(nid)};
+    nid.hWnd = hwnd_;
+    nid.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    tray_added_ = false;
+}
+
+void BlinkWindow::ShowTrayContextMenu() {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    constexpr UINT kCmdOpen = 1001;
+    constexpr UINT kCmdAppearance = 1002;
+    constexpr UINT kCmdShare = 1003;
+    constexpr UINT kCmdIndex = 1004;
+    constexpr UINT kCmdToggleTray = 1005;
+    constexpr UINT kCmdExit = 1006;
+
+    AppendMenuW(menu, MF_STRING, kCmdOpen, L"打开 Blink");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCmdAppearance, L"外观与个性化设置…");
+    AppendMenuW(menu, MF_STRING, kCmdShare, L"Blink 共享中心…");
+    AppendMenuW(menu, MF_STRING, kCmdIndex, L"重建全盘索引…");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (settings_.close_action == 2 ? MF_CHECKED : 0),
+                kCmdToggleTray, L"关闭按钮：最小化到系统托盘");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCmdExit, L"退出 Blink");
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd_);
+    const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
+    DestroyMenu(menu);
+
+    auto bring_front = [&]() {
+        ShowWindow(hwnd_, SW_SHOW);
+        if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+        SetForegroundWindow(hwnd_);
+    };
+    switch (cmd) {
+        case kCmdOpen:
+            bring_front();
+            Render();
+            break;
+        case kCmdAppearance:
+            bring_front();
+            show_theme_drawer_ = true;
+            drawer_anim_.target = 1.0f;
+            KickAnimation();
+            Render();
+            break;
+        case kCmdShare:
+            bring_front();
+            OpenShareManager();
+            break;
+        case kCmdIndex:
+            bring_front();
+            RebuildIndexAsync();
+            break;
+        case kCmdToggleTray:
+            settings_.close_action = (settings_.close_action == 2) ? 1 : 2;
+            core::SaveSettings(settings_);
+            status_toast_ = (settings_.close_action == 2)
+                ? L"已开启：点击关闭按钮时最小化到系统托盘"
+                : L"已切换：点击关闭按钮时直接退出 Blink";
+            Render();
+            break;
+        case kCmdExit:
+            force_exit_ = true;
+            DestroyWindow(hwnd_);
+            break;
+        default:
+            break;
+    }
+}
+
+void BlinkWindow::HandleCloseRequest() {
+    if (force_exit_ || opts_.measure_startup || !opts_.bench_dir.empty()) {
+        DestroyWindow(hwnd_);
+        return;
+    }
+    if (settings_.close_action == 0) {
+        const int ans = MessageBoxW(
+            hwnd_,
+            L"按下关闭按钮时，你希望 Blink 执行什么操作？\n\n"
+            L"• 是：最小化到系统托盘后台常驻（保留文件共享 / 剪贴板同步，秒开窗口）\n"
+            L"• 否：直接关闭并退出 Blink\n"
+            L"• 取消：暂不关闭\n\n"
+            L"（后续随时可右键托盘图标或左上角 Blink 图标修改此设置）",
+            L"Blink — 关闭按钮偏好设置",
+            MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (ans == IDCANCEL) return;
+        settings_.close_action = (ans == IDYES) ? 2 : 1;
+        core::SaveSettings(settings_);
+    }
+    if (settings_.close_action == 2) {
+        if (!tray_added_) InitTrayIcon();
+        SaveTabSession();
+        ShowWindow(hwnd_, SW_HIDE);
+    } else {
+        DestroyWindow(hwnd_);
+    }
 }
 
 } // namespace blink::app

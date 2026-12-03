@@ -385,6 +385,47 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
         case CtxAction::RemoteDeleteItem:
             DeleteSelectedRemoteItem();
             break;
+        case CtxAction::ViewDetails:
+        case CtxAction::ViewGrid:
+        case CtxAction::ViewCompact: {
+            const auto mode = (action == CtxAction::ViewDetails)
+                ? core::ViewMode::Details
+                : (action == CtxAction::ViewGrid ? core::ViewMode::Grid : core::ViewMode::Compact);
+            tabs_[static_cast<size_t>(active_tab_)].Active().view_mode = mode;
+            settings_.default_view = mode;
+            core::SaveSettings(settings_);
+            Render();
+            break;
+        }
+        case CtxAction::ToggleHiddenFiles:
+            settings_.show_hidden = !settings_.show_hidden;
+            core::SaveSettings(settings_);
+            RefreshActivePane();
+            break;
+        case CtxAction::PrefAppearance:
+            show_theme_drawer_ = true;
+            drawer_anim_.target = 1.0f;
+            KickAnimation();
+            Render();
+            break;
+        case CtxAction::PrefShareCenter:
+            OpenShareManager();
+            break;
+        case CtxAction::PrefRebuildIndex:
+            RebuildIndexAsync();
+            break;
+        case CtxAction::PrefToggleCloseTray:
+            settings_.close_action = (settings_.close_action == 2) ? 1 : 2;
+            core::SaveSettings(settings_);
+            status_toast_ = (settings_.close_action == 2)
+                ? L"已开启：点击关闭按钮时最小化到系统托盘"
+                : L"已切换：点击关闭按钮时直接退出 Blink";
+            Render();
+            break;
+        case CtxAction::PrefExitApp:
+            force_exit_ = true;
+            DestroyWindow(hwnd_);
+            break;
         default:
             Render();
             break;

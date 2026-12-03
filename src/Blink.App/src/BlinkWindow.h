@@ -84,7 +84,8 @@ enum class HitKind : uint8_t {
     TransferCancelBtn,
     SidebarShareManager,
     SidebarLanScan,
-    SidebarLanPeer
+    SidebarLanPeer,
+    BrandLogo
 };
 
 struct HitTarget {
@@ -226,6 +227,7 @@ private:
     static constexpr UINT kMsgLanPeersReady = WM_APP + 8;
     static constexpr UINT kMsgRemoteClipboard = WM_APP + 9;
     static constexpr UINT kMsgThumbReady = WM_APP + 10;
+    static constexpr UINT kMsgTrayIcon = WM_APP + 11;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr float kTitleBarHeight = 40.0f;
     static constexpr float kToolbarHeight = 44.0f;
@@ -300,6 +302,13 @@ private:
     void RevokeOleDropTarget();
     void SyncPaneWatchers();
     void SaveTabSession();
+    void InitTrayIcon();
+    void RemoveTrayIcon();
+    void ShowTrayContextMenu();
+    void HandleCloseRequest();
+
+    bool tray_added_ = false;
+    bool force_exit_ = false;
 
     core::DirWatcher pane_watchers_[2];
 

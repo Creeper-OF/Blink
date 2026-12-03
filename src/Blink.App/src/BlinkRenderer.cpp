@@ -165,7 +165,10 @@ void BlinkWindow::Render() {
         dc->DrawLine(D2D1::Point2F(cx + 4.5f, cy_c - 4.5f), D2D1::Point2F(cx - 4.5f, cy_c + 4.5f), close_br, 1.25f);
     }
 
-    // Refined Brand Wordmark (embedded sakura silhouette logo + Blink title)
+    // Refined Brand Wordmark (embedded sakura silhouette logo + Blink title; right-click opens Preferences)
+    const ui::RectF brand_r{6.0f, 3.0f, 92.0f, kTitleBarHeight - 3.0f};
+    const bool hov_brand = push_hit(brand_r, HitKind::BrandLogo);
+    if (hov_brand) dc->FillRoundedRectangle(ToRounded(brand_r, 7.0f), br_hover.Get());
     if (app_logo_bmp_) {
         const float logo_s = 24.0f;
         const float ly = (kTitleBarHeight - logo_s) * 0.5f;
@@ -265,7 +268,7 @@ void BlinkWindow::Render() {
     bx += 8.0f;
 
     // Right-anchored quiet action cluster (exact layout from W - 12 going left -> zero clipping!)
-    const float right_cluster_w = 342.0f;
+    const float right_cluster_w = 354.0f;
     const float filter_w = std::clamp((W - bx - right_cluster_w) * 0.30f, 160.0f, 240.0f);
     const float addr_right = std::max(bx + 110.0f, W - right_cluster_w - filter_w - 22.0f);
 
@@ -402,7 +405,8 @@ void BlinkWindow::Render() {
     // Subtle vertical divider
     dc->DrawLine(D2D1::Point2F(rx + 2.0f, tb_y + 10.0f), D2D1::Point2F(rx + 2.0f, tb_y + 30.0f), br_border.Get(), 1.0f);
     rx += 7.0f;
-    quiet_tool(GlyphForViewMode(active_pane.view_mode), ViewModeName(active_pane.view_mode), 54.0f, HitKind::ViewModeToggle, false);
+    const std::wstring view_lbl = std::wstring(ViewModeName(active_pane.view_mode)) + L" ▾";
+    quiet_tool(GlyphForViewMode(active_pane.view_mode), view_lbl.c_str(), 66.0f, HitKind::ViewModeToggle, false);
     quiet_tool(ui::FluentGlyph::SplitPane, L"分屏", 54.0f, HitKind::SplitToggle, ws.split_mode);
     quiet_tool(ui::FluentGlyph::PreviewPane, L"预览", 54.0f, HitKind::PreviewToggle, show_preview_pane_);
     quiet_tool(ui::FluentGlyph::Eye, L"隐藏", 52.0f, HitKind::HiddenToggle, settings_.show_hidden);

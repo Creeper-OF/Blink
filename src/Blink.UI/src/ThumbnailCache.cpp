@@ -40,6 +40,7 @@ struct ThumbEntry {
 struct ThumbJob {
     std::wstring key;
     std::wstring path;
+    core::FileCategory category = core::FileCategory::Generic;
     bool cloud_offline = false;
 };
 
@@ -143,7 +144,8 @@ bool FetchShellThumbnail(const std::wstring& path, bool cloud_offline,
         : static_cast<SIIGBF>(SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK);
 
     HBITMAP hbmp = nullptr;
-    const HRESULT hr = factory->GetImage(SIZE{320, 320}, flags, &hbmp);
+    const SIZE req_sz = cloud_offline ? SIZE{256, 256} : SIZE{320, 320};
+    const HRESULT hr = factory->GetImage(req_sz, flags, &hbmp);
     if (FAILED(hr) || !hbmp) return false;
 
     const bool ok = ExtractBitmapToBgra(hbmp, out_w, out_h, out_bgra);
@@ -169,7 +171,12 @@ void WorkerLoop() {
 
         uint32_t w = 0, h = 0;
         std::vector<uint8_t> bgra;
-        const bool ok = FetchShellThumbnail(job.path, job.cloud_offline, w, h, bgra);
+        bool ok = FetchShellThumbnail(job.path, job.cloud_offline, w, h, bgra);
+        // Fallback to direct WIC decoding for local/pinned OneDrive images where Shell
+        // thumbnail handlers fail due to Cloud Files reparse attributes.
+        if (!ok && job.category == core::FileCategory::Image && !job.cloud_offline) {
+            ok = ExtractImageThumbnailFromFile(job.path, w, h, bgra);
+        }
 
         HWND notify_hwnd = nullptr;
         UINT notify_msg = 0;
@@ -405,7 +412,7 @@ bool TryDrawMediaThumbnail(
                     s.entries.erase(dit);
                 }
             }
-            s.queue.push_back({key, full_path, is_cloud_offline});
+            s.queue.push_back({key, full_path, category, is_cloud_offline});
             s.cv.notify_one();
             return false;
         }

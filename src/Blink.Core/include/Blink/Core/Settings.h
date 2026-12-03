@@ -21,6 +21,7 @@ struct AppSettings {
     float wallpaper_opacity = 0.55f; // 0.10..1.00
     float wallpaper_clarity = 1.00f; // 1.00 = crystal sharp (0 blur), 0.00 = max blur
     bool default_fm_prompted = false;
+    int close_action = 0; // 0 = ask on first close, 1 = exit directly, 2 = minimize to tray
     std::vector<std::wstring> session_tabs;
     int session_active_tab = 0;
     std::wstring session_split_right_path;

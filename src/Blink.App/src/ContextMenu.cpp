@@ -169,6 +169,51 @@ void CtxMenuState::OpenForRemoteEmpty(int pane_idx, float x, float y, float win_
     LayoutPopup(x, y, win_w, win_h);
 }
 
+void CtxMenuState::OpenForViewDropdown(float x, float y, float win_w, float win_h, int view_mode, bool show_hidden) {
+    open = true;
+    for_items = false;
+    target_pane = 0;
+    anchor_x = x;
+    anchor_y = y;
+    hovered_quick = -1;
+    hovered_item = -1;
+    quick_bar.clear();
+
+    items = {
+        {view_mode == 0 ? L"✓" : L" ", L"详细信息", L"", CtxAction::ViewDetails},
+        {view_mode == 1 ? L"✓" : L" ", L"网格 / 缩略图", L"", CtxAction::ViewGrid},
+        {view_mode == 2 ? L"✓" : L" ", L"紧凑列表", L"", CtxAction::ViewCompact},
+        {L"", L"", L"", CtxAction::None, true},
+        {show_hidden ? L"✓" : L" ", L"显示隐藏文件", L"", CtxAction::ToggleHiddenFiles},
+    };
+
+    LayoutPopup(x, y, win_w, win_h);
+}
+
+void CtxMenuState::OpenForAppPrefs(float x, float y, float win_w, float win_h, int close_action) {
+    open = true;
+    for_items = false;
+    target_pane = 0;
+    anchor_x = x;
+    anchor_y = y;
+    hovered_quick = -1;
+    hovered_item = -1;
+    quick_bar.clear();
+
+    const bool stay_tray = (close_action == 2);
+    items = {
+        {L"◐", L"外观与个性化设置…", L"", CtxAction::PrefAppearance},
+        {L"⇄", L"Blink 共享中心…", L"", CtxAction::PrefShareCenter},
+        {L"⚡", L"重建全盘索引…", L"", CtxAction::PrefRebuildIndex},
+        {L"", L"", L"", CtxAction::None, true},
+        {stay_tray ? L"✓" : L" ", L"关闭时后台常驻托盘", L"", CtxAction::PrefToggleCloseTray},
+        {L"", L"", L"", CtxAction::None, true},
+        {L"✕", L"退出 Blink", L"", CtxAction::PrefExitApp, false, true},
+    };
+
+    LayoutPopup(x, y, win_w, win_h);
+}
+
 void CtxMenuState::LayoutPopup(float x, float y, float win_w, float win_h) {
     const float w = 258.0f;
     const float pad = 8.0f;
