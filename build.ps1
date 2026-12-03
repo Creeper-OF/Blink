@@ -37,12 +37,36 @@ if (-not $Clean -and (Test-Path $BuildDir)) {
     }
 }
 
-# Run inside UTF-8 codepage (65001) so MSVC /showIncludes matches Ninja's UTF-8 msvc_deps_prefix.
+# Run inside UTF-8 codepage (65001) via a temporary pure-ASCII subst drive when the project root
+# contains non-ASCII characters (works around CMake 3.31-msvc6 0xC0000409 on CJK paths).
 $env:PATH = "$CmakeBin;$NinjaBin;$env:PATH"
-$EnvCmd = "chcp 65001 >nul && call `"$VcVars`" && cmake -S `"$Root`" -B `"$BuildDir`" -G Ninja -DCMAKE_BUILD_TYPE=$Configuration && cmake --build `"$BuildDir`" --parallel"
+$RelBuildDir = ".build/v2/$Configuration"
+$UseSubst = ($Root -match '[^\x00-\x7F]')
+$SubstDrive = $null
+if ($UseSubst) {
+    foreach ($L in @('B','Y','Z','X','W','V')) {
+        if (-not (Test-Path "${L}:\")) { $SubstDrive = "${L}:"; break }
+    }
+}
 
 Write-Host "[Blink v2] 正在编译 ($Configuration / x64 / Ninja)..." -ForegroundColor Cyan
-cmd.exe /c $EnvCmd
+if ($SubstDrive) {
+    subst $SubstDrive $Root
+    try {
+        $EnvCmd = "call `"$VcVars`" >nul && chcp 65001 >nul && cmake -S $SubstDrive/ -B $SubstDrive/$RelBuildDir -G Ninja -DCMAKE_BUILD_TYPE=$Configuration && cmake --build $SubstDrive/$RelBuildDir --parallel"
+        cmd.exe /c $EnvCmd
+    } finally {
+        subst $SubstDrive /D 2>$null
+    }
+} else {
+    Push-Location $Root
+    try {
+        $EnvCmd = "call `"$VcVars`" >nul && chcp 65001 >nul && cmake -S . -B `"$RelBuildDir`" -G Ninja -DCMAKE_BUILD_TYPE=$Configuration && cmake --build `"$RelBuildDir`" --parallel"
+        cmd.exe /c $EnvCmd
+    } finally {
+        Pop-Location
+    }
+}
 if ($LASTEXITCODE -ne 0) {
     throw "编译失败，退出码：$LASTEXITCODE"
 }
