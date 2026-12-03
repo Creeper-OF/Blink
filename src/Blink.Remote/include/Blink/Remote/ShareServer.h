@@ -42,8 +42,17 @@ struct ShareConfig {
     std::wstring password;          // Independent Blink account stored in Windows Credential Manager
     std::wstring public_domain;     // Optional custom domain/URL for NAT traversal (e.g. https://nas.me:8443)
     std::wstring device_name;       // Shown in LAN discovery & browser header
+    std::wstring bind_ip;           // Empty = auto-select best physical LAN NIC; non-empty = pinned NIC IPv4
     std::vector<ShareItem> shares;
     std::vector<TempFileLink> temp_links;
+};
+
+struct LanAdapterInfo {
+    std::wstring name;        // Friendly adapter name (e.g. "WLAN", "以太网", "VMware Network Adapter VMnet8")
+    std::wstring description; // Hardware/driver description
+    std::wstring ip;          // IPv4 address
+    bool has_gateway = false;
+    bool is_virtual = false;
 };
 
 struct LanPeerInfo {
@@ -62,8 +71,9 @@ std::wstring GenerateShareToken();
 std::wstring SanitizeShareAlias(const std::wstring& raw_name);
 
 // Network & URL helpers
+std::vector<LanAdapterInfo> EnumerateLanAdapters();
 std::vector<std::wstring> GetLocalLanIpv4Addresses();
-std::wstring PickPrimaryLanIp();
+std::wstring PickPrimaryLanIp(const std::wstring& preferred_ip = L"");
 std::wstring BuildShareLanUrl(const ShareConfig& cfg, const std::wstring& sub_path, bool webdav_endpoint);
 std::wstring BuildSharePublicUrl(const ShareConfig& cfg, const std::wstring& sub_path, bool webdav_endpoint);
 std::wstring BuildTempLinkLanUrl(const ShareConfig& cfg, const TempFileLink& link);

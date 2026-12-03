@@ -127,6 +127,7 @@ ShareConfig LoadShareConfig() {
         else if (k == L"username" && !v.empty()) cfg.username = v;
         else if (k == L"public_domain") cfg.public_domain = v;
         else if (k == L"device_name" && !v.empty()) cfg.device_name = v;
+        else if (k == L"bind_ip") cfg.bind_ip = v;
         else if (k == L"share") {
             // format: alias|ro|enabled|local_path
             std::vector<std::wstring> parts;
@@ -207,6 +208,7 @@ bool SaveShareConfig(const ShareConfig& cfg) {
     wl(L"username=" + (cfg.username.empty() ? L"blink" : cfg.username));
     wl(L"public_domain=" + cfg.public_domain);
     wl(L"device_name=" + (cfg.device_name.empty() ? DefaultDeviceName() : cfg.device_name));
+    wl(L"bind_ip=" + cfg.bind_ip);
 
     for (const auto& s : cfg.shares) {
         wl(L"share=" + s.alias + L"|" + (s.read_only ? L"1" : L"0") + L"|" +
@@ -219,24 +221,42 @@ bool SaveShareConfig(const ShareConfig& cfg) {
     return out.good();
 }
 
-std::vector<std::wstring> GetLocalLanIpv4Addresses() {
-    std::vector<std::wstring> result;
-    ULONG buflen = 16384;
+static bool IsVirtualAdapterName(const std::wstring& friendly, const std::wstring& desc) {
+    std::wstring low = friendly + L" " + desc;
+    for (auto& ch : low) ch = static_cast<wchar_t>(towlower(ch));
+    static constexpr const wchar_t* kVirtTokens[] = {
+        L"vmware", L"vmnet", L"virtualbox", L"vbox", L"hyper-v", L"vethernet",
+        L"wsl", L"loopback", L"virtual", L"tap-", L"wintun", L"tun", L"wireguard",
+        L"zerotier", L"tailscale", L"radmin", L"clash", L"mihomo", L"sing-box",
+        L"npcap", L"bluetooth", L"docker", L"vpn"
+    };
+    for (const auto* tok : kVirtTokens) {
+        if (low.find(tok) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+std::vector<LanAdapterInfo> EnumerateLanAdapters() {
+    std::vector<LanAdapterInfo> result;
+    ULONG buflen = 32768;
     std::vector<uint8_t> buf(buflen);
     auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-    ULONG rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-                                    nullptr, addrs, &buflen);
+    const ULONG flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG rc = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &buflen);
     if (rc == ERROR_BUFFER_OVERFLOW) {
         buf.resize(buflen);
         addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-        rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-                                  nullptr, addrs, &buflen);
+        rc = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &buflen);
     }
     if (rc != NO_ERROR) return result;
 
     for (auto* a = addrs; a; a = a->Next) {
         if (a->OperStatus != IfOperStatusUp) continue;
-        if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_TUNNEL) continue;
+        const std::wstring fname = a->FriendlyName ? a->FriendlyName : L"";
+        const std::wstring desc = a->Description ? a->Description : L"";
+        const bool has_gw = (a->FirstGatewayAddress != nullptr);
+        const bool is_virt = IsVirtualAdapterName(fname, desc);
         for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
             if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
             auto* sin = reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr);
@@ -244,27 +264,44 @@ std::vector<std::wstring> GetLocalLanIpv4Addresses() {
             if (InetNtopW(AF_INET, &sin->sin_addr, ipbuf, 64)) {
                 std::wstring ip(ipbuf);
                 if (!ip.starts_with(L"127.") && !ip.starts_with(L"169.254.")) {
-                    result.push_back(std::move(ip));
+                    result.push_back({fname.empty() ? desc : fname, desc, std::move(ip), has_gw, is_virt});
                 }
             }
         }
     }
+    // Sort: physical + gateway first -> physical -> virtual + gateway -> virtual
+    std::stable_sort(result.begin(), result.end(), [](const LanAdapterInfo& a, const LanAdapterInfo& b) {
+        auto score = [](const LanAdapterInfo& x) {
+            int s = 0;
+            if (!x.is_virtual) s += 100;
+            if (x.has_gateway) s += 50;
+            if (x.ip.starts_with(L"192.168.") || x.ip.starts_with(L"10.")) s += 10;
+            return s;
+        };
+        return score(a) > score(b);
+    });
     return result;
 }
 
-std::wstring PickPrimaryLanIp() {
-    const auto ips = GetLocalLanIpv4Addresses();
-    for (const auto& ip : ips) {
-        if (ip.starts_with(L"192.168.")) return ip;
+std::vector<std::wstring> GetLocalLanIpv4Addresses() {
+    std::vector<std::wstring> result;
+    for (const auto& a : EnumerateLanAdapters()) result.push_back(a.ip);
+    return result;
+}
+
+std::wstring PickPrimaryLanIp(const std::wstring& preferred_ip) {
+    const auto adapters = EnumerateLanAdapters();
+    if (!preferred_ip.empty()) {
+        for (const auto& a : adapters) {
+            if (a.ip == preferred_ip) return a.ip;
+        }
+        return preferred_ip;
     }
-    for (const auto& ip : ips) {
-        if (ip.starts_with(L"10.")) return ip;
-    }
-    return ips.empty() ? L"127.0.0.1" : ips.front();
+    return adapters.empty() ? L"127.0.0.1" : adapters.front().ip;
 }
 
 std::wstring BuildShareLanUrl(const ShareConfig& cfg, const std::wstring& sub_path, bool webdav_endpoint) {
-    const std::wstring base = L"http://" + PickPrimaryLanIp() + L":" + std::to_wstring(cfg.port);
+    const std::wstring base = L"http://" + PickPrimaryLanIp(cfg.bind_ip) + L":" + std::to_wstring(cfg.port);
     const std::wstring prefix = webdav_endpoint ? L"/dav" : L"/browse";
     if (sub_path.empty() || sub_path == L"/") return base + prefix + L"/";
     std::wstring enc = detail::UrlEncodePath(sub_path.front() == L'/' ? sub_path : (L"/" + sub_path));
@@ -285,7 +322,7 @@ std::wstring BuildSharePublicUrl(const ShareConfig& cfg, const std::wstring& sub
 }
 
 std::wstring BuildTempLinkLanUrl(const ShareConfig& cfg, const TempFileLink& link) {
-    return L"http://" + PickPrimaryLanIp() + L":" + std::to_wstring(cfg.port) +
+    return L"http://" + PickPrimaryLanIp(cfg.bind_ip) + L":" + std::to_wstring(cfg.port) +
            L"/t/" + link.token + L"/" + detail::UrlEncodePath(link.file_name);
 }
 

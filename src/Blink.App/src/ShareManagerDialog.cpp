@@ -37,6 +37,9 @@ enum class ShareHitKind : uint8_t {
     TempCopyLan,
     TempCopyPub,
     TempRevoke,
+    SelectNicAuto,
+    SelectNicItem,
+    RefreshNicBtn,
     BtnSave,
     BtnCancel
 };
@@ -64,6 +67,7 @@ struct ShareDlgState {
     std::wstring conn_right_url;
     int hover_idx = -1;
     std::wstring toast;
+    std::vector<remote::LanAdapterInfo> adapters;
     std::vector<ShareHit> hits;
 
     HWND hwnd = nullptr;
@@ -290,8 +294,8 @@ void RenderShareDlg(ShareDlgState* st) {
     txt(st->work.enabled ? (L"运行中 · :" + std::to_wstring(st->work.port)) : L"服务未开启",
         D2D1::RectF(40, 48, st_pill.right - 8, 72), st->f_small.Get(), st->work.enabled ? b_txt.Get() : b_mut.Get());
 
-    const wchar_t* nav_labels[] = {L"服务与网络", L"共享文件夹", L"账号与直链"};
-    for (int i = 0; i < 3; ++i) {
+    const wchar_t* nav_labels[] = {L"服务与网络", L"共享文件夹", L"账号与直链", L"网卡选择"};
+    for (int i = 0; i < 4; ++i) {
         const float ny = 94.0f + i * 42.0f;
         const D2D1_RECT_F nr{12, ny, rail_w - 12, ny + 36.0f};
         const bool sel = (st->tab == i);
@@ -367,7 +371,7 @@ void RenderShareDlg(ShareDlgState* st) {
 
         // 2. 「连接方式」双卡片 (fnOS style)
         txt(L"连接方式", D2D1::RectF(cx, 234, cx + 140, 256), st->f_h2.Get(), b_txt.Get());
-        const std::wstring ip = remote::PickPrimaryLanIp();
+        const std::wstring ip = remote::PickPrimaryLanIp(st->work.bind_ip);
         const std::wstring port_s = std::to_wstring(p_port);
         std::wstring left_title, left_hint, right_title, right_hint;
         if (st->proto_tab == 0) {
@@ -433,7 +437,7 @@ void RenderShareDlg(ShareDlgState* st) {
             draw_pill({row.right - 38, row.top + 17, row.right - 10, row.top + 45}, L"×", ShareHitKind::ShareRemove, i, false, true);
             y += 70.0f;
         }
-    } else {
+    } else if (st->tab == 2) {
         txt(L"独立账号与单文件临时直链", D2D1::RectF(cx, 16, cx + cw - 48, 42), st->f_title.Get(), b_txt.Get());
         const D2D1_RECT_F ac{cx, 54, cx + cw, st->work.require_auth ? 210.0f : 122.0f};
         glass_card(ac);
@@ -464,6 +468,40 @@ void RenderShareDlg(ShareDlgState* st) {
             draw_pill({row.right - 110, row.top + 10, row.right - 46, row.top + 38}, L"公网", ShareHitKind::TempCopyPub, i, false);
             draw_pill({row.right - 38, row.top + 10, row.right - 10, row.top + 38}, L"×", ShareHitKind::TempRevoke, i, false, true);
             ty += 56.0f;
+        }
+    } else {
+        // Tab 3: 网卡选择（指定局域网共享与链接生成的首选网卡）
+        txt(L"网卡与局域网 IP 选择", D2D1::RectF(cx, 16, cx + cw - 150, 42), st->f_title.Get(), b_txt.Get());
+        draw_pill({cx + cw - 144, 14, cx + cw - 44, 42}, L"刷新网卡", ShareHitKind::RefreshNicBtn, 0, false);
+
+        float ny = 56.0f;
+        const bool is_auto = st->work.bind_ip.empty();
+        const D2D1_RECT_F auto_r{cx, ny, cx + cw, ny + 56.0f};
+        const bool hov_auto = hit(auto_r, ShareHitKind::SelectNicAuto);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(auto_r, 10, 10), is_auto ? b_asub.Get() : (hov_auto ? b_hov.Get() : b_card.Get()));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(auto_r, 10, 10), is_auto ? b_acc.Get() : b_bdr.Get(), is_auto ? 1.5f : 1.0f);
+        txt(L"自动选择（优先含默认网关的物理网卡）", D2D1::RectF(auto_r.left + 14, auto_r.top + 8, auto_r.right - 90, auto_r.top + 28),
+            st->f_h2.Get(), is_auto ? b_acc.Get() : b_txt.Get());
+        txt(L"当前自动识别：" + remote::PickPrimaryLanIp(L""), D2D1::RectF(auto_r.left + 14, auto_r.top + 30, auto_r.right - 90, auto_r.bottom - 6),
+            st->f_small.Get(), b_mut.Get());
+        if (is_auto) txt(L"✓ 已选用", D2D1::RectF(auto_r.right - 84, auto_r.top, auto_r.right - 12, auto_r.bottom), st->f_center.Get(), b_acc.Get());
+        ny += 64.0f;
+
+        for (int i = 0; i < static_cast<int>(st->adapters.size()) && ny + 58.0f < foot_y; ++i) {
+            const auto& ad = st->adapters[static_cast<size_t>(i)];
+            const bool sel = (!is_auto && st->work.bind_ip == ad.ip);
+            const D2D1_RECT_F ar{cx, ny, cx + cw, ny + 56.0f};
+            const bool hov = hit(ar, ShareHitKind::SelectNicItem, i);
+            dc->FillRoundedRectangle(D2D1::RoundedRect(ar, 10, 10), sel ? b_asub.Get() : (hov ? b_hov.Get() : b_card.Get()));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(ar, 10, 10), sel ? b_acc.Get() : b_bdr.Get(), sel ? 1.5f : 1.0f);
+            const std::wstring tag = ad.is_virtual ? L" [虚拟网卡]" : (ad.has_gateway ? L" [物理网卡 · 网关]" : L" [物理网卡]");
+            txt(ad.name + tag, D2D1::RectF(ar.left + 14, ar.top + 8, ar.right - 150, ar.top + 28),
+                st->f_h2.Get(), sel ? b_acc.Get() : b_txt.Get());
+            txt(ad.description, D2D1::RectF(ar.left + 14, ar.top + 30, ar.right - 150, ar.bottom - 6),
+                st->f_small.Get(), b_mut.Get());
+            txt(ad.ip, D2D1::RectF(ar.right - 144, ar.top, ar.right - 14, ar.bottom),
+                st->f_center.Get(), sel ? b_acc.Get() : b_txt.Get());
+            ny += 64.0f;
         }
     }
 
@@ -559,6 +597,21 @@ void HandleShareClick(HWND hwnd, ShareDlgState* st, float x, float y) {
                     st->work.temp_links.erase(st->work.temp_links.begin() + h.param);
                     st->toast = L"已撤销临时直链";
                 }
+                break;
+            case ShareHitKind::SelectNicAuto:
+                st->work.bind_ip.clear();
+                st->toast = L"已切换为自动选择物理网卡 (" + remote::PickPrimaryLanIp(L"") + L")";
+                break;
+            case ShareHitKind::SelectNicItem:
+                if (h.param >= 0 && h.param < static_cast<int>(st->adapters.size())) {
+                    const auto& ad = st->adapters[static_cast<size_t>(h.param)];
+                    st->work.bind_ip = ad.ip;
+                    st->toast = L"已指定网卡：" + ad.name + L" (" + ad.ip + L")";
+                }
+                break;
+            case ShareHitKind::RefreshNicBtn:
+                st->adapters = remote::EnumerateLanAdapters();
+                st->toast = L"已刷新本机网卡列表（共 " + std::to_wstring(st->adapters.size()) + L" 项）";
                 break;
             case ShareHitKind::BtnSave:
                 if (st->work.enabled && st->work.require_auth && st->work.password.empty()) {
@@ -680,6 +733,7 @@ bool ShowShareManagerDialog(HWND owner, remote::ShareConfig& cfg,
     st.pal = palette;
     st.proto_tab = 0; // Default to SMB tab (fnOS layout: SMB | WebDAV | FTP | SFTP | NFS | DLNA)
     LoadProtoStrings(&st);
+    st.adapters = remote::EnumerateLanAdapters();
     if (!initial_add_path.empty()) {
         st.tab = 1;
         bool dup = false;
