@@ -407,19 +407,19 @@ int wmain(int argc, wchar_t** argv) {
             TouchFile(blink::core::JoinPath(sftp_rw_dir, L"hello.txt"), "blink-sftp-ok-12345");
             TouchFile(blink::core::JoinPath(sftp_ro_dir, L"locked.txt"), "readonly-content");
 
-            blink::remote::ShareConfig scfg;
-            scfg.enabled = true;
-            scfg.enable_webdav = false;
-            scfg.enable_sftp = true;
-            scfg.sftp_port = 22229;
-            scfg.require_auth = true;
-            scfg.username = L"blink_sftp";
-            scfg.password = L"SftpPass!2026";
-            scfg.shares.push_back({L"RWShare", sftp_rw_dir, false, true});
-            scfg.shares.push_back({L"ROShare", sftp_ro_dir, true, true});
+            blink::remote::ShareConfig sftp_cfg;
+            sftp_cfg.enabled = true;
+            sftp_cfg.enable_webdav = false;
+            sftp_cfg.enable_sftp = true;
+            sftp_cfg.sftp_port = 22229;
+            sftp_cfg.require_auth = true;
+            sftp_cfg.username = L"blink_sftp";
+            sftp_cfg.password = L"SftpPass!2026";
+            sftp_cfg.shares.push_back({L"RWShare", sftp_rw_dir, false, true});
+            sftp_cfg.shares.push_back({L"ROShare", sftp_ro_dir, true, true});
 
             std::wstring serr;
-            Check(blink::remote::StartOrUpdateShareServer(scfg, &serr), "StartOrUpdateShareServer starts built-in SFTP server");
+            Check(blink::remote::StartOrUpdateShareServer(sftp_cfg, &serr), "StartOrUpdateShareServer starts built-in SFTP server");
 
             blink::remote::RemoteProfile sp;
             sp.protocol = blink::remote::RemoteProtocol::Sftp;
