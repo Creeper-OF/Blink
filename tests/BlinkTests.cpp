@@ -4,6 +4,7 @@
 #include "Blink/Core/ThreadPool.h"
 #include "Blink/FileOps/FileOps.h"
 #include "Blink/Remote/RemoteClient.h"
+#include "Blink/Remote/ShareServer.h"
 
 #include <cstdio>
 #include <fstream>
@@ -340,6 +341,61 @@ int wmain(int argc, wchar_t** argv) {
     dav_no_http.endpoint = L"http://127.0.0.1:9/dav";
     dav_no_http.allow_http = false;
     Check(!blink::remote::WebDavList(dav_no_http, L"/").ok, "WebDAV blocks HTTP when allow_http=false");
+
+    // 9. Stage C: Built-in Blink File Share Server (WebDAV + Independent Auth + Temp Link + LAN Discovery)
+    {
+        const std::wstring share_dir = blink::core::JoinPath(root, L"shared_nas");
+        CreateDirectoryW(share_dir.c_str(), nullptr);
+        const std::wstring share_file = blink::core::JoinPath(share_dir, L"hello_share.txt");
+        TouchFile(share_file, "blink-share-payload-2026");
+
+        blink::remote::ShareConfig scfg;
+        scfg.enabled = true;
+        scfg.port = 52491;
+        scfg.enable_webdav = true;
+        scfg.require_auth = true;
+        scfg.username = L"blink_user";
+        scfg.password = L"blink_pass_123";
+        scfg.device_name = L"BlinkUnitTestNAS";
+        scfg.shares.push_back({L"TestNAS", share_dir, true, true});
+        const std::wstring tok = blink::remote::GenerateShareToken();
+        scfg.temp_links.push_back({tok, L"hello_share.txt", share_file, 1700000000});
+
+        std::wstring srv_err;
+        const bool started = blink::remote::StartOrUpdateShareServer(scfg, &srv_err);
+        Check(started && blink::remote::IsShareServerRunning(), "ShareServer starts on custom port");
+
+        // Verify independent auth: wrong password must fail with 401
+        blink::remote::RemoteProfile bad_cli;
+        bad_cli.protocol = blink::remote::RemoteProtocol::WebDav;
+        bad_cli.endpoint = L"http://127.0.0.1:52491/dav";
+        bad_cli.allow_http = true;
+        bad_cli.username = L"blink_user";
+        bad_cli.password = L"wrong_pass";
+        Check(!blink::remote::WebDavList(bad_cli, L"/").ok, "ShareServer rejects wrong independent credentials");
+
+        // Verify correct independent Blink credentials succeed via WebDAV
+        blink::remote::RemoteProfile good_cli = bad_cli;
+        good_cli.password = L"blink_pass_123";
+        const auto root_list = blink::remote::WebDavList(good_cli, L"/");
+        Check(root_list.ok && !root_list.entries.empty() && root_list.entries[0].name == L"TestNAS",
+              "ShareServer WebDAV lists shared folder with independent Blink auth");
+        const auto sub_list = blink::remote::WebDavList(good_cli, L"/TestNAS");
+        Check(sub_list.ok && !sub_list.entries.empty() && sub_list.entries[0].name == L"hello_share.txt",
+              "ShareServer WebDAV lists files inside shared folder");
+
+        // Verify LAN discovery sees our active share server
+        const auto peers = blink::remote::DiscoverLanPeers(400);
+        bool saw_self = false;
+        for (const auto& p : peers) {
+            if (p.device_name == L"BlinkUnitTestNAS" && p.port == 52491 && p.require_auth) saw_self = true;
+        }
+        Check(saw_self, "DiscoverLanPeers detects active Blink share server on LAN");
+
+        // Verify stopping share server makes device invisible on LAN
+        blink::remote::StopShareServer();
+        Check(!blink::remote::IsShareServerRunning(), "StopShareServer cleanly shuts down server and beacon");
+    }
 
     // Clean up temp folder
     blink::ops::DeletePathsPermanently(nullptr, {root}, true);

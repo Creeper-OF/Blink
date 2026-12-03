@@ -1,6 +1,8 @@
 #include "BlinkWindow.h"
 #include "BatchRenameDialog.h"
+#include "PropertiesDialog.h"
 #include "RemoteDialog.h"
+#include "ShareManagerDialog.h"
 
 #include "Blink/UI/IconPainter.h"
 
@@ -276,11 +278,44 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
             break;
         case CtxAction::OpenTerminal: OpenTerminalInActivePane(); break;
         case CtxAction::Properties: {
-            POINT pt{};
-            GetCursorPos(&pt);
             auto paths = SelectedPathsOfActivePane();
-            if (paths.empty() && !pane.current_path.empty()) paths.push_back(pane.current_path);
-            LaunchShellHost(paths, true, pt);
+            if (paths.size() > 1) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                LaunchShellHost(paths, true, pt);
+            } else {
+                const std::wstring target = !paths.empty() ? paths[0] : pane.current_path;
+                if (!target.empty()) OpenBlinkPropertiesForPath(target);
+            }
+            break;
+        }
+        case CtxAction::ShareItem: {
+            auto paths = SelectedPathsOfActivePane();
+            const std::wstring target = !paths.empty() ? paths[0] : pane.current_path;
+            if (!target.empty()) {
+                const DWORD attr = GetFileAttributesW(target.c_str());
+                const bool is_dir = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+                if (is_dir) OpenShareManager(target);
+                else OpenBlinkPropertiesForPath(target);
+            }
+            break;
+        }
+        case CtxAction::DriveOpen:
+        case CtxAction::DriveShare:
+        case CtxAction::DriveProperties: {
+            std::wstring root;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                const int didx = ctx_menu_.target_pane;
+                if (didx >= 0 && didx < static_cast<int>(drives_.size())) {
+                    root = drives_[static_cast<size_t>(didx)].root;
+                }
+            }
+            if (!root.empty()) {
+                if (action == CtxAction::DriveOpen) NavigatePane(active_tab_, active_p, root, true);
+                else if (action == CtxAction::DriveShare) OpenShareManager(root);
+                else OpenBlinkPropertiesForPath(root);
+            }
             break;
         }
         case CtxAction::SystemMoreOptions: {
@@ -451,6 +486,91 @@ void BlinkWindow::LaunchShellHost(const std::vector<std::wstring>& paths, bool p
         CloseHandle(rd);
         CloseHandle(wr);
     }
+}
+
+void BlinkWindow::OpenShareManager(const std::wstring& add_path) {
+    if (ShowShareManagerDialog(hwnd_, share_cfg_, palette_.is_dark, add_path)) {
+        remote::SaveShareConfig(share_cfg_);
+        std::wstring err;
+        if (remote::StartOrUpdateShareServer(share_cfg_, &err)) {
+            status_toast_ = share_cfg_.enabled
+                ? (L"Blink 文件共享已开启（端口 " + std::to_wstring(share_cfg_.port) + L"）")
+                : L"Blink 文件共享已关闭";
+        } else {
+            status_toast_ = err.empty() ? L"启动共享服务失败" : err;
+        }
+        Render();
+    }
+}
+
+void BlinkWindow::OpenBlinkPropertiesForPath(const std::wstring& path) {
+    if (path.empty()) return;
+    auto open_sys = [this, path]() {
+        POINT pt{};
+        GetCursorPos(&pt);
+        LaunchShellHost({path}, true, pt);
+    };
+    auto open_mgr = [this]() {
+        OpenShareManager();
+    };
+    if (ShowBlinkPropertiesDialog(hwnd_, path, share_cfg_, palette_.is_dark, open_sys, open_mgr)) {
+        remote::SaveShareConfig(share_cfg_);
+        std::wstring err;
+        if (!remote::StartOrUpdateShareServer(share_cfg_, &err) && !err.empty()) {
+            status_toast_ = err;
+        } else {
+            status_toast_ = L"已更新共享配置";
+        }
+        Render();
+    }
+}
+
+void BlinkWindow::ScanLanPeersAsync() {
+    if (lan_scanning_) return;
+    lan_scanning_ = true;
+    status_toast_ = L"正在搜索同一局域网内已开启共享的 Blink 设备…";
+    Render();
+    HWND target = hwnd_;
+    pool_.Post(core::TaskLane::BackgroundUi, [this, target]() {
+        auto found = remote::DiscoverLanPeers(850);
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            lan_peers_ = std::move(found);
+        }
+        PostMessageW(target, kMsgLanPeersReady, 0, 0);
+    });
+}
+
+void BlinkWindow::ConnectToLanPeer(int peer_idx) {
+    remote::LanPeerInfo peer;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        if (peer_idx < 0 || peer_idx >= static_cast<int>(lan_peers_.size())) return;
+        peer = lan_peers_[static_cast<size_t>(peer_idx)];
+    }
+    const std::wstring endpoint = L"http://" + peer.ip + L":" + std::to_wstring(peer.port) + L"/dav";
+    for (int i = 0; i < static_cast<int>(remotes_.size()); ++i) {
+        if (remotes_[static_cast<size_t>(i)].endpoint == endpoint) {
+            BrowseRemoteProfile(i, L"/");
+            return;
+        }
+    }
+    remote::RemoteProfile prof;
+    prof.name = peer.device_name.empty() ? peer.ip : peer.device_name;
+    prof.protocol = remote::RemoteProtocol::WebDav;
+    prof.endpoint = endpoint;
+    prof.port = peer.port;
+    prof.remote_root = L"/";
+    prof.allow_http = true;
+    prof.username = L"blink";
+    if (peer.require_auth) {
+        if (!ShowAddRemoteConnectionDialog(hwnd_, prof, false, palette_.is_dark)) {
+            return;
+        }
+    }
+    remotes_.push_back(prof);
+    remote::SaveRemoteProfiles(remotes_);
+    BrowseRemoteProfile(static_cast<int>(remotes_.size()) - 1, L"/");
 }
 
 void BlinkWindow::RefreshPreviewForSelection() {

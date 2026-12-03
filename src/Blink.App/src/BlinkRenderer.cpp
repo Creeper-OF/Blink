@@ -579,6 +579,63 @@ void BlinkWindow::Render() {
         sy += 28.0f;
     }
 
+    // LAN File Sharing & Discovery section
+    sy += 8.0f;
+    if (in_side(sy - 4.0f, sy + 22.0f)) {
+        dc->DrawLine(D2D1::Point2F(16.0f, sy - 4.0f), D2D1::Point2F(kSidebarWidth - 16.0f, sy - 4.0f), br_border.Get(), 1.0f);
+        draw_text(L"局域网共享与发现", {18.0f, sy + 2.0f, kSidebarWidth - 12.0f, sy + 20.0f},
+                  fmt_small_.Get(), br_muted.Get());
+    }
+    sy += 24.0f;
+
+    const ui::RectF share_btn{10.0f, sy, kSidebarWidth - 10.0f, sy + 26.0f};
+    if (in_side(share_btn.top, share_btn.bottom)) {
+        if (push_hit(share_btn, HitKind::SidebarShareManager)) {
+            dc->FillRoundedRectangle(ToRounded(share_btn, 7.0f), br_hover.Get());
+        }
+        const bool srv_on = remote::IsShareServerRunning();
+        auto br_sdot = host_.CreateBrush(srv_on ? core::ColorRgba{0.25f, 0.78f, 0.45f, 1.0f} : palette_.text_secondary);
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(share_btn.left + 16.0f, share_btn.top + 13.0f), 3.8f, 3.8f),
+                        br_sdot.Get());
+        draw_text(srv_on ? (L"共享中心 · :" + std::to_wstring(remote::ActiveShareServerPort())) : L"共享管理中心（未开启）",
+                  {share_btn.left + 30.0f, share_btn.top, share_btn.right - 6.0f, share_btn.bottom},
+                  fmt_small_.Get(), srv_on ? br_text.Get() : br_muted.Get());
+    }
+    sy += 28.0f;
+
+    const ui::RectF scan_btn{10.0f, sy, kSidebarWidth - 10.0f, sy + 26.0f};
+    if (in_side(scan_btn.top, scan_btn.bottom)) {
+        if (push_hit(scan_btn, HitKind::SidebarLanScan)) {
+            dc->FillRoundedRectangle(ToRounded(scan_btn, 7.0f), br_hover.Get());
+        }
+        ui::DrawFluentGlyph(dc, {scan_btn.left + 10.0f, scan_btn.top + 6.0f, scan_btn.left + 24.0f, scan_btn.top + 20.0f},
+                            ui::FluentGlyph::Search, palette_.accent, 1.3f);
+        draw_text(lan_scanning_ ? L"正在搜索局域网设备…" : L"搜索局域网 Blink 设备",
+                  {scan_btn.left + 30.0f, scan_btn.top, scan_btn.right - 6.0f, scan_btn.bottom},
+                  fmt_small_.Get(), br_accent.Get());
+    }
+    sy += 28.0f;
+
+    std::vector<remote::LanPeerInfo> local_peers;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        local_peers = lan_peers_;
+    }
+    for (int i = 0; i < static_cast<int>(local_peers.size()); ++i) {
+        const ui::RectF pr{10.0f, sy, kSidebarWidth - 10.0f, sy + 26.0f};
+        if (in_side(pr.top, pr.bottom)) {
+            if (push_hit(pr, HitKind::SidebarLanPeer, i)) {
+                dc->FillRoundedRectangle(ToRounded(pr, 7.0f), br_hover.Get());
+            }
+            ui::DrawFluentGlyph(dc, {pr.left + 10.0f, pr.top + 6.0f, pr.left + 24.0f, pr.top + 20.0f},
+                                ui::FluentGlyph::Remote, palette_.accent, 1.25f);
+            const std::wstring lbl = local_peers[static_cast<size_t>(i)].device_name + L" (" +
+                                     local_peers[static_cast<size_t>(i)].ip + L")";
+            draw_text(lbl, {pr.left + 30.0f, pr.top, pr.right - 6.0f, pr.bottom}, fmt_small_.Get(), br_text.Get());
+        }
+        sy += 28.0f;
+    }
+
     const float side_content_h = (sy + sidebar_scroll_y_) - side_r.top + 10.0f;
     sidebar_max_scroll_ = std::max(0.0f, side_content_h - side_r.Height());
     if (sidebar_scroll_y_ > sidebar_max_scroll_) sidebar_scroll_y_ = sidebar_max_scroll_;

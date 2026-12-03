@@ -38,7 +38,11 @@ enum class CtxAction : uint8_t {
     RemoteUploadFiles,
     RemoteDownloadTo,
     RemoteNewFolder,
-    RemoteDeleteItem
+    RemoteDeleteItem,
+    ShareItem,
+    DriveOpen,
+    DriveShare,
+    DriveProperties
 };
 
 struct CtxMenuItem {
@@ -76,6 +80,7 @@ struct CtxMenuState {
     void OpenForRemote(int remote_idx, float x, float y, float win_w, float win_h);
     void OpenForRemoteItem(int pane_idx, float x, float y, float win_w, float win_h, bool is_dir);
     void OpenForRemoteEmpty(int pane_idx, float x, float y, float win_w, float win_h);
+    void OpenForDrive(int drive_idx, float x, float y, float win_w, float win_h);
 
     bool UpdateHover(float x, float y);
     CtxAction HitTestClick(float x, float y) const;

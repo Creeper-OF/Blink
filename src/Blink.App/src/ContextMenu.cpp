@@ -47,6 +47,7 @@ void CtxMenuState::OpenForItem(int pane_idx, float x, float y, float win_w, floa
     items.push_back({L"＋", L"新建文件夹", L"Ctrl+Shift+N", CtxAction::NewFolder});
     items.push_back({L"▤", L"新建文本文档", L"", CtxAction::NewTextFile});
     items.push_back({L"", L"", L"", CtxAction::None, true});
+    items.push_back({L"⇄", is_dir ? L"共享此文件夹（局域网 / 穿透）" : L"生成临时下载直链", L"", CtxAction::ShareItem});
     items.push_back({L"ℹ", L"属性", L"Alt+Enter", CtxAction::Properties});
     items.push_back({L"⋯", L"显示更多选项（Win10 原生菜单）", L"", CtxAction::SystemMoreOptions});
 
@@ -74,8 +75,29 @@ void CtxMenuState::OpenForEmpty(int pane_idx, float x, float y, float win_w, flo
         {L"◫", L"切换左右分屏", L"F3", CtxAction::ToggleSplit},
         {L"", L"", L"", CtxAction::None, true},
         {L">_", L"在此处打开终端", L"", CtxAction::OpenTerminal},
+        {L"⇄", L"共享此文件夹（局域网 / 穿透）", L"", CtxAction::ShareItem},
         {L"ℹ", L"目录属性", L"", CtxAction::Properties},
         {L"⋯", L"显示更多选项（Win10 原生菜单）", L"", CtxAction::SystemMoreOptions},
+    };
+
+    LayoutPopup(x, y, win_w, win_h);
+}
+
+void CtxMenuState::OpenForDrive(int drive_idx, float x, float y, float win_w, float win_h) {
+    open = true;
+    for_items = false;
+    target_pane = drive_idx;
+    anchor_x = x;
+    anchor_y = y;
+    hovered_quick = -1;
+    hovered_item = -1;
+    quick_bar.clear();
+
+    items = {
+        {L"▶", L"打开磁盘", L"", CtxAction::DriveOpen},
+        {L"⇄", L"共享此磁盘（局域网 / 穿透）", L"", CtxAction::DriveShare},
+        {L"", L"", L"", CtxAction::None, true},
+        {L"ℹ", L"磁盘属性", L"", CtxAction::DriveProperties},
     };
 
     LayoutPopup(x, y, win_w, win_h);

@@ -11,6 +11,7 @@
 #include "Blink/Core/ThreadPool.h"
 #include "Blink/FileOps/FileOps.h"
 #include "Blink/Remote/RemoteClient.h"
+#include "Blink/Remote/ShareServer.h"
 #include "Blink/UI/Animation.h"
 #include "Blink/UI/DCompHost.h"
 
@@ -79,7 +80,10 @@ enum class HitKind : uint8_t {
     DrawerWallpaperOpacitySlider,
     DrawerFolderColor,
     DrawerDefaultFmToggle,
-    TransferCancelBtn
+    TransferCancelBtn,
+    SidebarShareManager,
+    SidebarLanScan,
+    SidebarLanPeer
 };
 
 struct HitTarget {
@@ -185,6 +189,10 @@ private:
     void UndoLastOp();
     void RedoLastOp();
     void LaunchShellHost(const std::vector<std::wstring>& paths, bool properties, POINT screen_pt, bool bg_mode = false);
+    void OpenShareManager(const std::wstring& add_path = L"");
+    void OpenBlinkPropertiesForPath(const std::wstring& path);
+    void ScanLanPeersAsync();
+    void ConnectToLanPeer(int peer_idx);
     void RefreshPreviewForSelection();
     void ExtractSelectedArchive();
     void RenderPreviewPane(ID2D1DeviceContext* dc, const ui::RectF& bounds);
@@ -209,6 +217,7 @@ private:
     static constexpr UINT kMsgFirstRunPrompt = WM_APP + 5;
     static constexpr UINT kMsgDirChanged = WM_APP + 6;
     static constexpr UINT kMsgTransferDone = WM_APP + 7;
+    static constexpr UINT kMsgLanPeersReady = WM_APP + 8;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr float kTitleBarHeight = 40.0f;
     static constexpr float kToolbarHeight = 44.0f;
@@ -253,6 +262,9 @@ private:
     std::wstring rename_target_path_;
     std::vector<remote::RemoteProfile> remotes_;
     std::unordered_map<int, remote::RemoteConnState> remote_states_;
+    remote::ShareConfig share_cfg_;
+    std::vector<remote::LanPeerInfo> lan_peers_;
+    bool lan_scanning_ = false;
     int active_remote_idx_ = -1;
     std::wstring active_remote_dir_;
     std::wstring status_toast_;

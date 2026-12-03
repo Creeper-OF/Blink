@@ -1,0 +1,197 @@
+#include "Blink/Remote/ShareServer.h"
+#include "RemoteInternal.h"
+
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace blink::remote {
+
+namespace {
+
+constexpr uint16_t kDiscoveryPort = 52441;
+constexpr const char* kProbeMsg = "BLINK_DISCOVER_V1";
+constexpr const char* kReplyPrefix = "BLINK_PEER_V1|";
+
+std::mutex g_beacon_mu;
+std::atomic<bool> g_beacon_running{false};
+std::thread g_beacon_thread;
+SOCKET g_beacon_sock = INVALID_SOCKET;
+ShareConfig g_beacon_cfg;
+
+std::string BuildAnnouncePayload(const ShareConfig& cfg) {
+    int active_shares = 0;
+    for (const auto& s : cfg.shares) {
+        if (s.enabled) ++active_shares;
+    }
+    std::string dev = detail::WideToUtf8(cfg.device_name.empty() ? L"Blink-PC" : cfg.device_name);
+    for (char& c : dev) if (c == '|' || c == '\r' || c == '\n') c = '_';
+    return std::string(kReplyPrefix) +
+           std::to_string(cfg.port) + "|" +
+           (cfg.require_auth ? "1" : "0") + "|" +
+           (cfg.enable_webdav ? "1" : "0") + "|" +
+           std::to_string(active_shares) + "|" +
+           dev;
+}
+
+void BeaconThreadProc() {
+    while (g_beacon_running.load()) {
+        SOCKET s = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> lock(g_beacon_mu);
+            s = g_beacon_sock;
+        }
+        if (s == INVALID_SOCKET) break;
+
+        fd_set rfds{};
+        FD_ZERO(&rfds);
+        FD_SET(s, &rfds);
+        timeval tv{};
+        tv.tv_sec = 0;
+        tv.tv_usec = 250000;
+        const int ready = select(0, &rfds, nullptr, nullptr, &tv);
+        if (ready <= 0) continue;
+
+        char buf[512]{};
+        sockaddr_in from{};
+        int fromlen = sizeof(from);
+        const int n = recvfrom(s, buf, static_cast<int>(sizeof(buf) - 1), 0,
+                               reinterpret_cast<sockaddr*>(&from), &fromlen);
+        if (n <= 0) continue;
+        buf[n] = '\0';
+        if (std::strncmp(buf, kProbeMsg, std::strlen(kProbeMsg)) != 0) continue;
+
+        std::string reply;
+        {
+            std::lock_guard<std::mutex> lock(g_beacon_mu);
+            if (!g_beacon_cfg.enabled) continue;
+            reply = BuildAnnouncePayload(g_beacon_cfg);
+        }
+        sendto(s, reply.data(), static_cast<int>(reply.size()), 0,
+               reinterpret_cast<const sockaddr*>(&from), fromlen);
+    }
+}
+
+} // namespace
+
+namespace detail {
+
+void StartOrUpdateLanBeacon(const ShareConfig& cfg) {
+    if (!EnsureNetStackInit()) return;
+    std::lock_guard<std::mutex> lock(g_beacon_mu);
+    g_beacon_cfg = cfg;
+    if (!cfg.enabled) return;
+    if (g_beacon_running.load()) return;
+
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return;
+    BOOL reuse = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(kDiscoveryPort);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        closesocket(s);
+        return;
+    }
+    g_beacon_sock = s;
+    g_beacon_running.store(true);
+    g_beacon_thread = std::thread(BeaconThreadProc);
+}
+
+void StopLanBeacon() {
+    g_beacon_running.store(false);
+    {
+        std::lock_guard<std::mutex> lock(g_beacon_mu);
+        if (g_beacon_sock != INVALID_SOCKET) {
+            closesocket(g_beacon_sock);
+            g_beacon_sock = INVALID_SOCKET;
+        }
+    }
+    if (g_beacon_thread.joinable()) g_beacon_thread.join();
+}
+
+} // namespace detail
+
+std::vector<LanPeerInfo> DiscoverLanPeers(int timeout_ms) {
+    std::vector<LanPeerInfo> peers;
+    if (!detail::EnsureNetStackInit()) return peers;
+
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return peers;
+    BOOL bcast = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bcast), sizeof(bcast));
+
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(kDiscoveryPort);
+    dst.sin_addr.s_addr = INADDR_BROADCAST;
+    sendto(s, kProbeMsg, static_cast<int>(std::strlen(kProbeMsg)), 0,
+           reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+
+    // Also probe loopback so single-machine verification & self-test work cleanly
+    sockaddr_in lo{};
+    lo.sin_family = AF_INET;
+    lo.sin_port = htons(kDiscoveryPort);
+    InetPtonA(AF_INET, "127.0.0.1", &lo.sin_addr);
+    sendto(s, kProbeMsg, static_cast<int>(std::strlen(kProbeMsg)), 0,
+           reinterpret_cast<const sockaddr*>(&lo), sizeof(lo));
+
+    std::set<std::wstring> seen;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(150, timeout_ms));
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (rem <= 0) break;
+        fd_set rfds{};
+        FD_ZERO(&rfds);
+        FD_SET(s, &rfds);
+        timeval tv{};
+        tv.tv_sec = static_cast<long>(rem / 1000);
+        tv.tv_usec = static_cast<long>((rem % 1000) * 1000);
+        if (select(0, &rfds, nullptr, nullptr, &tv) <= 0) break;
+
+        char buf[512]{};
+        sockaddr_in from{};
+        int fromlen = sizeof(from);
+        const int n = recvfrom(s, buf, static_cast<int>(sizeof(buf) - 1), 0,
+                               reinterpret_cast<sockaddr*>(&from), &fromlen);
+        if (n <= 0) continue;
+        buf[n] = '\0';
+        std::string msg(buf, static_cast<size_t>(n));
+        if (!msg.starts_with(kReplyPrefix)) continue;
+
+        wchar_t ipbuf[64]{};
+        if (!InetNtopW(AF_INET, &from.sin_addr, ipbuf, 64)) continue;
+        std::wstring ip(ipbuf);
+
+        std::vector<std::string> parts;
+        std::stringstream ss(msg.substr(std::strlen(kReplyPrefix)));
+        std::string tok;
+        while (std::getline(ss, tok, '|')) parts.push_back(tok);
+        if (parts.size() < 5) continue;
+
+        LanPeerInfo p;
+        p.ip = ip;
+        p.port = static_cast<uint16_t>(std::atoi(parts[0].c_str()));
+        p.require_auth = (parts[1] != "0");
+        p.webdav_enabled = (parts[2] != "0");
+        p.share_count = std::atoi(parts[3].c_str());
+        p.device_name = detail::Utf8ToWide(parts[4]);
+
+        const std::wstring dedup = p.ip + L":" + std::to_wstring(p.port);
+        if (seen.insert(dedup).second) {
+            peers.push_back(std::move(p));
+        }
+    }
+    closesocket(s);
+    return peers;
+}
+
+} // namespace blink::remote

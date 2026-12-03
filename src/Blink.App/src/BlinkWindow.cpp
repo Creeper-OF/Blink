@@ -28,6 +28,10 @@ BlinkWindow::BlinkWindow(StartupOptions opts)
     : opts_(std::move(opts)) {
     settings_ = core::LoadSettings();
     remotes_ = remote::LoadRemoteProfiles();
+    share_cfg_ = remote::LoadShareConfig();
+    if (share_cfg_.enabled && !opts_.measure_startup) {
+        remote::StartOrUpdateShareServer(share_cfg_);
+    }
     palette_ = core::ResolvePalette(settings_.theme);
     is_default_fm_ = IsBlinkDefaultFileManager();
     drawer_anim_.Snap(0.0f);
@@ -44,6 +48,7 @@ BlinkWindow::BlinkWindow(StartupOptions opts)
 }
 
 BlinkWindow::~BlinkWindow() {
+    remote::StopShareServer();
     pane_watchers_[0].Stop();
     pane_watchers_[1].Stop();
     RevokeOleDropTarget();
@@ -327,9 +332,16 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == VK_RIGHT) { GoForward(); return 0; }
             if (wp == VK_UP) { GoUp(); return 0; }
             if (wp == VK_RETURN) {
-                POINT pt{};
-                GetCursorPos(&pt);
-                LaunchShellHost(SelectedPathsOfActivePane(), true, pt);
+                auto paths = SelectedPathsOfActivePane();
+                if (paths.size() > 1) {
+                    POINT pt{};
+                    GetCursorPos(&pt);
+                    LaunchShellHost(paths, true, pt);
+                } else {
+                    const auto& ap = tabs_[static_cast<size_t>(active_tab_)].Active();
+                    const std::wstring target = !paths.empty() ? paths[0] : ap.current_path;
+                    if (!target.empty()) OpenBlinkPropertiesForPath(target);
+                }
                 return 0;
             }
             return DefWindowProcW(hwnd_, msg, wp, lp);
@@ -418,6 +430,19 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                     }
                 }
             }
+            Render();
+            return 0;
+        }
+        case kMsgLanPeersReady: {
+            lan_scanning_ = false;
+            size_t cnt = 0;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                cnt = lan_peers_.size();
+            }
+            status_toast_ = (cnt > 0)
+                ? (L"局域网发现 " + std::to_wstring(cnt) + L" 台已开启共享的 Blink 设备")
+                : L"未在局域网内发现开启共享的 Blink 设备";
             Render();
             return 0;
         }
@@ -844,9 +869,8 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                 ExtractSelectedArchive();
                 return;
             case HitKind::PreviewPropsBtn: {
-                POINT pt{};
-                GetCursorPos(&pt);
-                LaunchShellHost(SelectedPathsOfActivePane(), true, pt);
+                auto paths = SelectedPathsOfActivePane();
+                if (!paths.empty()) OpenBlinkPropertiesForPath(paths[0]);
                 return;
             }
             case HitKind::HiddenToggle:
@@ -1003,6 +1027,15 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                     Render();
                 }
                 return;
+            case HitKind::SidebarShareManager:
+                OpenShareManager();
+                return;
+            case HitKind::SidebarLanScan:
+                ScanLanPeersAsync();
+                return;
+            case HitKind::SidebarLanPeer:
+                ConnectToLanPeer(h.param);
+                return;
             default:
                 break;
         }
@@ -1043,6 +1076,21 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
             (h.kind == HitKind::SidebarRemoteItem || h.kind == HitKind::SidebarRemoteRemove) &&
             h.param >= 0 && h.param < static_cast<int>(remotes_.size())) {
             ctx_menu_.OpenForRemote(h.param, x, y, W, H);
+            ctx_anim_.Snap(0.0f);
+            ctx_anim_.target = 1.0f;
+            KickAnimation();
+            Render();
+            return;
+        }
+    }
+
+    // 0b. Right-clicked on a sidebar drive or Home drive card -> open drive menu with Share & Properties
+    for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
+        const auto& h = hits_[static_cast<size_t>(i)];
+        if (h.rect.Contains(x, y) &&
+            (h.kind == HitKind::SidebarDrive || h.kind == HitKind::HomeDriveCard) &&
+            h.param >= 0) {
+            ctx_menu_.OpenForDrive(h.param, x, y, W, H);
             ctx_anim_.Snap(0.0f);
             ctx_anim_.target = 1.0f;
             KickAnimation();

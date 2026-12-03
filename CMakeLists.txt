@@ -120,6 +120,9 @@ add_library(Blink.Remote STATIC
     src/Blink.Remote/src/RemoteCache.cpp
     src/Blink.Remote/src/RemoteStreamProxy.cpp
     src/Blink.Remote/src/WinFspMount.cpp
+    src/Blink.Remote/src/ShareConfig.cpp
+    src/Blink.Remote/src/ShareServer.cpp
+    src/Blink.Remote/src/LanDiscovery.cpp
 )
 target_include_directories(Blink.Remote PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.Remote/include
@@ -132,6 +135,7 @@ target_link_libraries(Blink.Remote PUBLIC
     libssh2_static
     winhttp
     ws2_32
+    iphlpapi
     bcrypt
     crypt32
     shell32
@@ -149,6 +153,8 @@ add_executable(Blink WIN32
     src/Blink.App/src/PreviewPane.cpp
     src/Blink.App/src/ContextMenu.cpp
     src/Blink.App/src/RemoteDialog.cpp
+    src/Blink.App/src/ShareManagerDialog.cpp
+    src/Blink.App/src/PropertiesDialog.cpp
     src/Blink.App/src/BatchRenameDialog.cpp
     src/Blink.App/src/DragDrop.cpp
     src/Blink.App/src/BlinkWindow.cpp
