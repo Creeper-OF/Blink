@@ -408,6 +408,9 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
             KickAnimation();
             Render();
             break;
+        case CtxAction::PrefSettingsCenter:
+            OpenSettingsCenter();
+            break;
         case CtxAction::PrefShareCenter:
             OpenShareManager();
             break;

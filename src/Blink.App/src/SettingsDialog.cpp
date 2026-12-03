@@ -1,0 +1,443 @@
+#include "SettingsDialog.h"
+#include "Blink/UI/DCompHost.h"
+#include "Blink/UI/IconPainter.h"
+
+#include <shlobj.h>
+#include <windowsx.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace blink::app {
+
+namespace {
+
+enum class SetHitKind : uint8_t {
+    None = 0,
+    CaptionClose,
+    TabNav,
+    CloseAction,
+    DefaultView,
+    ToggleHidden,
+    ToggleDefaultFm,
+    BtnRebuildIndex,
+    BtnClearThumbCache,
+    BtnOpenAppearance,
+    BtnOpenShare,
+    BtnSave,
+    BtnCancel
+};
+
+struct SetHit {
+    D2D1_RECT_F r{};
+    SetHitKind kind = SetHitKind::None;
+    int param = 0;
+};
+
+struct ThumbCacheStats {
+    uint32_t files = 0;
+    uint64_t bytes = 0;
+};
+
+std::wstring GetThumbCacheDir() {
+    wchar_t* appdata = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &appdata)) || !appdata) return {};
+    std::wstring dir = std::wstring(appdata) + L"\\BlinkV2\\thumb_cache";
+    CoTaskMemFree(appdata);
+    return dir;
+}
+
+ThumbCacheStats MeasureThumbCache() {
+    ThumbCacheStats st;
+    const std::wstring dir = GetThumbCacheDir();
+    if (dir.empty()) return st;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return st;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        st.files++;
+        st.bytes += (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return st;
+}
+
+void ClearDiskThumbCache() {
+    const std::wstring dir = GetThumbCacheDir();
+    if (dir.empty()) return;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        DeleteFileW((dir + L"\\" + fd.cFileName).c_str());
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    ui::ClearThumbnailCache();
+}
+
+struct SettingsDlgState {
+    core::AppSettings work;
+    core::AppSettings* out = nullptr;
+    core::ThemePalette pal;
+    SettingsDialogCallbacks cbs;
+    bool is_default_fm = false;
+    bool accepted = false;
+    bool done = false;
+    int tab = 0; // 0=常规与托盘, 1=索引与缓存
+    int hover_idx = -1;
+    std::wstring toast;
+    ThumbCacheStats thumb_stats;
+    std::vector<SetHit> hits;
+
+    HWND hwnd = nullptr;
+    ui::DCompHost host;
+    ui::ComPtr<IDWriteTextFormat> f_title, f_h2, f_body, f_small, f_center;
+};
+
+void RenderSettingsDlg(SettingsDlgState* st) {
+    auto* dc = st->host.BeginDraw();
+    if (!dc) return;
+    const float W = st->host.WidthDip();
+    const float H = st->host.HeightDip();
+    st->hits.clear();
+
+    const auto& p = st->pal;
+    auto b_tint = st->host.CreateBrush(p.window_tint);
+    auto b_rail = st->host.CreateBrush(p.sidebar_bg);
+    auto b_card = st->host.CreateBrush(p.card_bg);
+    auto b_hov = st->host.CreateBrush(p.card_hover);
+    auto b_bdr = st->host.CreateBrush(p.border);
+    auto b_txt = st->host.CreateBrush(p.text_primary);
+    auto b_mut = st->host.CreateBrush(p.text_secondary);
+    auto b_acc = st->host.CreateBrush(p.accent);
+    auto b_asub = st->host.CreateBrush(p.accent_subtle);
+    auto b_wht = st->host.CreateBrush({1.0f, 1.0f, 1.0f, 1.0f});
+    auto b_red = st->host.CreateBrush(p.danger);
+
+    dc->Clear(D2D1::ColorF(0, 0.0f));
+    dc->FillRectangle(D2D1::RectF(0, 0, W, H), b_tint.Get());
+
+    auto hit = [&](const D2D1_RECT_F& r, SetHitKind k, int param = 0) -> bool {
+        const int idx = static_cast<int>(st->hits.size());
+        st->hits.push_back({r, k, param});
+        return idx == st->hover_idx;
+    };
+    auto txt = [&](const std::wstring& s, const D2D1_RECT_F& r, IDWriteTextFormat* f, ID2D1Brush* br) {
+        dc->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), f, r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    };
+    auto card = [&](const D2D1_RECT_F& r) {
+        dc->FillRoundedRectangle(D2D1::RoundedRect(r, 10, 10), b_card.Get());
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 10, 10), b_bdr.Get(), 0.9f);
+    };
+    auto pill = [&](const D2D1_RECT_F& r, const std::wstring& lbl, SetHitKind k, int param, bool primary) {
+        const bool hov = hit(r, k, param);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(r, 7, 7),
+                                 primary ? b_acc.Get() : (hov ? b_hov.Get() : b_card.Get()));
+        if (!primary) dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 7, 7), b_bdr.Get(), 0.9f);
+        txt(lbl, r, st->f_center.Get(), primary ? b_wht.Get() : b_txt.Get());
+    };
+    auto toggle = [&](float x, float y, bool on, SetHitKind k) {
+        const D2D1_RECT_F r{x, y, x + 42.0f, y + 22.0f};
+        hit(r, k);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(r, 11, 11), on ? b_acc.Get() : b_hov.Get());
+        if (!on) dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 11, 11), b_bdr.Get(), 1.0f);
+        const float kx = on ? (x + 31.0f) : (x + 11.0f);
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, y + 11.0f), 7.5f, 7.5f), b_wht.Get());
+    };
+
+    const float rail_w = 176.0f;
+    const float foot_y = H - 56.0f;
+    dc->FillRectangle(D2D1::RectF(0, 0, rail_w, H), b_rail.Get());
+    dc->DrawLine(D2D1::Point2F(rail_w, 0), D2D1::Point2F(rail_w, H), b_bdr.Get(), 1.0f);
+
+    txt(L"Blink 设置中心", D2D1::RectF(18, 16, rail_w - 10, 42), st->f_title.Get(), b_txt.Get());
+    const wchar_t* navs[] = {L"常规与托盘", L"索引与缓存"};
+    for (int i = 0; i < 2; ++i) {
+        const float ny = 64.0f + i * 42.0f;
+        const D2D1_RECT_F nr{12, ny, rail_w - 12, ny + 36.0f};
+        const bool sel = (st->tab == i);
+        const bool hov = hit(nr, SetHitKind::TabNav, i);
+        if (sel) {
+            dc->FillRoundedRectangle(D2D1::RoundedRect(nr, 8, 8), b_asub.Get());
+            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(nr.left, nr.top + 8, nr.left + 3.5f, nr.bottom - 8), 2, 2), b_acc.Get());
+        } else if (hov) {
+            dc->FillRoundedRectangle(D2D1::RoundedRect(nr, 8, 8), b_hov.Get());
+        }
+        txt(navs[i], D2D1::RectF(nr.left + 16, nr.top, nr.right - 8, nr.bottom), st->f_body.Get(), sel ? b_acc.Get() : b_txt.Get());
+    }
+
+    // Quick jump buttons on bottom of left rail
+    pill({14, foot_y - 84, rail_w - 14, foot_y - 52}, L"◐ 外观与毛玻璃 ↗", SetHitKind::BtnOpenAppearance, 0, false);
+    pill({14, foot_y - 44, rail_w - 14, foot_y - 12}, L"⇄ Blink 共享中心 ↗", SetHitKind::BtnOpenShare, 0, false);
+
+    // Frameless Close button
+    const D2D1_RECT_F close_r{W - 44.0f, 8.0f, W - 10.0f, 36.0f};
+    const bool hov_close = hit(close_r, SetHitKind::CaptionClose);
+    if (hov_close) dc->FillRoundedRectangle(D2D1::RoundedRect(close_r, 6, 6), b_red.Get());
+    txt(L"✕", close_r, st->f_center.Get(), hov_close ? b_wht.Get() : b_mut.Get());
+
+    const float cx = rail_w + 20.0f;
+    const float cw = W - cx - 22.0f;
+
+    if (st->tab == 0) {
+        txt(L"常规与系统托盘", D2D1::RectF(cx, 16, cx + cw - 40, 42), st->f_title.Get(), b_txt.Get());
+
+        // Card 1: Close button behavior
+        const D2D1_RECT_F c1{cx, 54, cx + cw, 152};
+        card(c1);
+        txt(L"按下窗口关闭按钮 (×) 时的行为", D2D1::RectF(c1.left + 16, c1.top + 12, c1.right - 16, c1.top + 34), st->f_h2.Get(), b_txt.Get());
+        txt(L"后台常驻可保持局域网文件共享与剪贴板同步在线，并支持从任务栏托盘秒开",
+            D2D1::RectF(c1.left + 16, c1.top + 35, c1.right - 16, c1.top + 54), st->f_small.Get(), b_mut.Get());
+        const float bw = (cw - 48.0f) / 3.0f;
+        const wchar_t* clbls[] = {L"每次询问", L"直接退出", L"后台常驻托盘"};
+        for (int i = 0; i < 3; ++i) {
+            const float bx = c1.left + 16.0f + i * (bw + 8.0f);
+            pill({bx, c1.top + 60, bx + bw, c1.top + 88}, clbls[i], SetHitKind::CloseAction, i, st->work.close_action == i);
+        }
+
+        // Card 2: Default View & Hidden files
+        const D2D1_RECT_F c2{cx, 164, cx + cw, 292};
+        card(c2);
+        txt(L"默认视图与浏览偏好", D2D1::RectF(c2.left + 16, c2.top + 12, c2.right - 16, c2.top + 34), st->f_h2.Get(), b_txt.Get());
+        const wchar_t* vlbls[] = {L"详细信息", L"网格 / 缩略图", L"紧凑列表"};
+        for (int i = 0; i < 3; ++i) {
+            const float bx = c2.left + 16.0f + i * (bw + 8.0f);
+            pill({bx, c2.top + 42, bx + bw, c2.top + 70}, vlbls[i], SetHitKind::DefaultView, i,
+                 static_cast<int>(st->work.default_view) == i);
+        }
+        dc->DrawLine(D2D1::Point2F(c2.left + 16, c2.top + 82), D2D1::Point2F(c2.right - 16, c2.top + 82), b_bdr.Get(), 0.8f);
+        txt(L"显示隐藏文件与系统隐藏文件夹", D2D1::RectF(c2.left + 16, c2.top + 92, c2.right - 74, c2.top + 116), st->f_body.Get(), b_txt.Get());
+        toggle(c2.right - 58, c2.top + 93, st->work.show_hidden, SetHitKind::ToggleHidden);
+
+        // Card 3: Default File Manager
+        const D2D1_RECT_F c3{cx, 304, cx + cw, 378};
+        card(c3);
+        txt(L"设为 Windows 默认文件管理器", D2D1::RectF(c3.left + 16, c3.top + 12, c3.right - 74, c3.top + 34), st->f_h2.Get(), b_txt.Get());
+        txt(L"采用内存易失性注册表（REG_OPTION_VOLATILE），删掉程序重启即自动无痕还原系统资源管理器",
+            D2D1::RectF(c3.left + 16, c3.top + 38, c3.right - 74, c3.top + 64), st->f_small.Get(), b_mut.Get());
+        toggle(c3.right - 58, c3.top + 24, st->is_default_fm, SetHitKind::ToggleDefaultFm);
+    } else {
+        txt(L"全盘索引与缓存管理", D2D1::RectF(cx, 16, cx + cw - 40, 42), st->f_title.Get(), b_txt.Get());
+
+        const D2D1_RECT_F c1{cx, 54, cx + cw, 174};
+        card(c1);
+        txt(L"BLK6 全盘极速索引", D2D1::RectF(c1.left + 16, c1.top + 14, c1.right - 16, c1.top + 36), st->f_h2.Get(), b_txt.Get());
+        const std::wstring idx_txt = st->cbs.index_status_text.empty() ? L"状态未知" : st->cbs.index_status_text;
+        txt(L"当前状态：" + idx_txt, D2D1::RectF(c1.left + 16, c1.top + 42, c1.right - 16, c1.top + 62), st->f_body.Get(), b_mut.Get());
+        pill({c1.left + 16, c1.top + 74, c1.left + 188, c1.top + 104}, L"⚡ 立即重建全盘索引", SetHitKind::BtnRebuildIndex, 0, true);
+
+        const D2D1_RECT_F c2{cx, 188, cx + cw, 314};
+        card(c2);
+        txt(L"远端视频 / 图片缩略图磁盘缓存", D2D1::RectF(c2.left + 16, c2.top + 14, c2.right - 16, c2.top + 36), st->f_h2.Get(), b_txt.Get());
+        wchar_t cbuf[128]{};
+        swprintf_s(cbuf, L"已缓存 %u 个缩略图 · 占用 %.2f MB（%%LOCALAPPDATA%%\\BlinkV2\\thumb_cache）",
+                   st->thumb_stats.files, static_cast<double>(st->thumb_stats.bytes) / (1024.0 * 1024.0));
+        txt(cbuf, D2D1::RectF(c2.left + 16, c2.top + 42, c2.right - 16, c2.top + 64), st->f_small.Get(), b_mut.Get());
+        pill({c2.left + 16, c2.top + 76, c2.left + 172, c2.top + 106}, L"清理全部缩略图缓存", SetHitKind::BtnClearThumbCache, 0, false);
+    }
+
+    // Bottom footer
+    dc->DrawLine(D2D1::Point2F(rail_w, foot_y), D2D1::Point2F(W, foot_y), b_bdr.Get(), 1.0f);
+    if (!st->toast.empty()) {
+        txt(st->toast, D2D1::RectF(cx, foot_y + 14, W - 210, H - 10), st->f_small.Get(), b_acc.Get());
+    }
+    pill({W - 202, foot_y + 12, W - 114, foot_y + 44}, L"取消", SetHitKind::BtnCancel, 0, false);
+    pill({W - 104, foot_y + 12, W - 18, foot_y + 44}, L"保存", SetHitKind::BtnSave, 0, true);
+    st->host.EndDraw(true);
+}
+
+LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<SettingsDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_NCCALCSIZE:
+            return wp ? 0 : DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_NCACTIVATE:
+            return DefWindowProcW(hwnd, msg, TRUE, lp);
+        case WM_NCHITTEST: {
+            if (!st) return HTCLIENT;
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &pt);
+            const float sc = 96.0f / st->host.Dpi();
+            const float x = pt.x * sc, y = pt.y * sc;
+            if (y < 44.0f) {
+                for (const auto& h : st->hits) {
+                    if (x >= h.r.left && x <= h.r.right && y >= h.r.top && y <= h.r.bottom) return HTCLIENT;
+                }
+                return HTCAPTION;
+            }
+            return HTCLIENT;
+        }
+        case WM_MOUSEMOVE:
+            if (st) {
+                const float sc = 96.0f / st->host.Dpi();
+                const float x = GET_X_LPARAM(lp) * sc, y = GET_Y_LPARAM(lp) * sc;
+                int hov = -1;
+                for (int i = static_cast<int>(st->hits.size()) - 1; i >= 0; --i) {
+                    const auto& r = st->hits[static_cast<size_t>(i)].r;
+                    if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) { hov = i; break; }
+                }
+                if (hov != st->hover_idx) { st->hover_idx = hov; RenderSettingsDlg(st); }
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (st) {
+                const float sc = 96.0f / st->host.Dpi();
+                const float x = GET_X_LPARAM(lp) * sc, y = GET_Y_LPARAM(lp) * sc;
+                for (int i = static_cast<int>(st->hits.size()) - 1; i >= 0; --i) {
+                    const auto h = st->hits[static_cast<size_t>(i)];
+                    if (x < h.r.left || x > h.r.right || y < h.r.top || y > h.r.bottom) continue;
+                    switch (h.kind) {
+                        case SetHitKind::CaptionClose:
+                        case SetHitKind::BtnCancel:
+                            st->done = true; DestroyWindow(hwnd); return 0;
+                        case SetHitKind::BtnSave:
+                            st->accepted = true;
+                            if (st->out) *st->out = st->work;
+                            st->done = true; DestroyWindow(hwnd); return 0;
+                        case SetHitKind::TabNav:
+                            st->tab = h.param; RenderSettingsDlg(st); return 0;
+                        case SetHitKind::CloseAction:
+                            st->work.close_action = h.param; RenderSettingsDlg(st); return 0;
+                        case SetHitKind::DefaultView:
+                            st->work.default_view = static_cast<core::ViewMode>(h.param); RenderSettingsDlg(st); return 0;
+                        case SetHitKind::ToggleHidden:
+                            st->work.show_hidden = !st->work.show_hidden; RenderSettingsDlg(st); return 0;
+                        case SetHitKind::ToggleDefaultFm:
+                            if (st->cbs.on_toggle_default_fm) {
+                                std::wstring msg_out;
+                                st->is_default_fm = st->cbs.on_toggle_default_fm(!st->is_default_fm, &msg_out);
+                                st->toast = msg_out;
+                            }
+                            RenderSettingsDlg(st);
+                            return 0;
+                        case SetHitKind::BtnClearThumbCache:
+                            ClearDiskThumbCache();
+                            st->thumb_stats = MeasureThumbCache();
+                            st->toast = L"已清空全部远端与内存缩略图缓存";
+                            RenderSettingsDlg(st);
+                            return 0;
+                        case SetHitKind::BtnRebuildIndex:
+                            st->accepted = true;
+                            if (st->out) *st->out = st->work;
+                            st->done = true; DestroyWindow(hwnd);
+                            if (st->cbs.on_rebuild_index) st->cbs.on_rebuild_index();
+                            return 0;
+                        case SetHitKind::BtnOpenAppearance:
+                            st->accepted = true;
+                            if (st->out) *st->out = st->work;
+                            st->done = true; DestroyWindow(hwnd);
+                            if (st->cbs.on_open_appearance) st->cbs.on_open_appearance();
+                            return 0;
+                        case SetHitKind::BtnOpenShare:
+                            st->accepted = true;
+                            if (st->out) *st->out = st->work;
+                            st->done = true; DestroyWindow(hwnd);
+                            if (st->cbs.on_open_share_center) st->cbs.on_open_share_center();
+                            return 0;
+                        default: break;
+                    }
+                }
+            }
+            return 0;
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE && st) { st->done = true; DestroyWindow(hwnd); return 0; }
+            break;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{}; BeginPaint(hwnd, &ps);
+            if (st) RenderSettingsDlg(st);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_ERASEBKGND: return 1;
+        case WM_CLOSE:
+            if (st) st->done = true;
+            DestroyWindow(hwnd);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+bool ShowSettingsDialog(
+    HWND owner,
+    core::AppSettings& settings,
+    const core::ThemePalette& palette,
+    const SettingsDialogCallbacks& cbs) {
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSEXW wc{sizeof(wc)};
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = SettingsDlgProc;
+        wc.hInstance = inst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"BlinkV2SettingsGlassDlg";
+        RegisterClassExW(&wc);
+        reg = true;
+    }
+
+    SettingsDlgState st;
+    st.work = settings;
+    st.out = &settings;
+    st.pal = palette;
+    st.cbs = cbs;
+    st.is_default_fm = cbs.is_default_fm;
+    st.thumb_stats = MeasureThumbCache();
+
+    const UINT dpi_u = owner ? GetDpiForWindow(owner) : 96u;
+    const float sc = static_cast<float>(dpi_u) / 96.0f;
+    const int w = static_cast<int>(680.0f * sc);
+    const int h = static_cast<int>(456.0f * sc);
+    RECT orc{};
+    if (owner && GetWindowRect(owner, &orc)) {
+        // center on owner
+    } else {
+        orc = {100, 100, 1100, 760};
+    }
+    const int x = orc.left + ((orc.right - orc.left) - w) / 2;
+    const int y = orc.top + ((orc.bottom - orc.top) - h) / 2;
+
+    HWND hwnd = CreateWindowExW(
+        WS_EX_NOREDIRECTIONBITMAP | WS_EX_DLGMODALFRAME,
+        L"BlinkV2SettingsGlassDlg", L"Blink 设置中心",
+        WS_POPUP | WS_CLIPCHILDREN,
+        x, y, w, h, owner, nullptr, inst, nullptr);
+    if (!hwnd) return false;
+    st.hwnd = hwnd;
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+
+    if (!st.host.Initialize(hwnd, static_cast<uint32_t>(w), static_cast<uint32_t>(h), static_cast<float>(dpi_u))) {
+        DestroyWindow(hwnd);
+        return false;
+    }
+    st.host.ApplyWindowBackdrop(hwnd, settings.theme.backdrop, palette.is_dark,
+                                settings.theme.glass_intensity, settings.theme.surface_opacity, false);
+    st.f_title = st.host.CreateTextFormat(L"Segoe UI Variable Display", 16.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    st.f_h2 = st.host.CreateTextFormat(L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    st.f_body = st.host.CreateTextFormat(L"Segoe UI Variable Text", 12.5f, DWRITE_FONT_WEIGHT_NORMAL);
+    st.f_small = st.host.CreateTextFormat(L"Segoe UI Variable Text", 11.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    st.f_center = st.host.CreateTextFormat(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    if (owner) EnableWindow(owner, FALSE);
+    ShowWindow(hwnd, SW_SHOW);
+    RenderSettingsDlg(&st);
+
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if (owner) {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
+    return st.accepted;
+}
+
+} // namespace blink::app

@@ -48,6 +48,7 @@ enum class CtxAction : uint8_t {
     ViewCompact,
     ToggleHiddenFiles,
     PrefAppearance,
+    PrefSettingsCenter,
     PrefShareCenter,
     PrefRebuildIndex,
     PrefToggleCloseTray,

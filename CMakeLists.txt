@@ -163,6 +163,7 @@ add_executable(Blink WIN32
     src/Blink.App/src/RemoteDialog.cpp
     src/Blink.App/src/FolderPickerDialog.cpp
     src/Blink.App/src/ShareManagerDialog.cpp
+    src/Blink.App/src/SettingsDialog.cpp
     src/Blink.App/src/PropertiesDialog.cpp
     src/Blink.App/src/BatchRenameDialog.cpp
     src/Blink.App/src/DragDrop.cpp

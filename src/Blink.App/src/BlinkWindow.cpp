@@ -1,5 +1,6 @@
 #include "BlinkWindow.h"
 #include "DragDrop.h"
+#include "SettingsDialog.h"
 #include "Blink/UI/IconPainter.h"
 
 #include <algorithm>
@@ -258,6 +259,13 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 Render();
             }
             return 0;
+        case WM_NCLBUTTONDOWN:
+        case WM_NCRBUTTONDOWN:
+            if (ctx_menu_.open) {
+                ctx_menu_.Close();
+                Render();
+            }
+            return DefWindowProcW(hwnd_, msg, wp, lp);
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {
                 const bool on_grip = (resizing_col_ >= 0) ||
@@ -1919,6 +1927,7 @@ void BlinkWindow::ShowTrayContextMenu() {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     constexpr UINT kCmdOpen = 1001;
+    constexpr UINT kCmdSettings = 1007;
     constexpr UINT kCmdAppearance = 1002;
     constexpr UINT kCmdShare = 1003;
     constexpr UINT kCmdIndex = 1004;
@@ -1927,6 +1936,7 @@ void BlinkWindow::ShowTrayContextMenu() {
 
     AppendMenuW(menu, MF_STRING, kCmdOpen, L"打开 Blink");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCmdSettings, L"Blink 设置中心…");
     AppendMenuW(menu, MF_STRING, kCmdAppearance, L"外观与个性化设置…");
     AppendMenuW(menu, MF_STRING, kCmdShare, L"Blink 共享中心…");
     AppendMenuW(menu, MF_STRING, kCmdIndex, L"重建全盘索引…");
@@ -1951,6 +1961,10 @@ void BlinkWindow::ShowTrayContextMenu() {
         case kCmdOpen:
             bring_front();
             Render();
+            break;
+        case kCmdSettings:
+            bring_front();
+            OpenSettingsCenter();
             break;
         case kCmdAppearance:
             bring_front();
@@ -2009,6 +2023,47 @@ void BlinkWindow::HandleCloseRequest() {
         ShowWindow(hwnd_, SW_HIDE);
     } else {
         DestroyWindow(hwnd_);
+    }
+}
+
+void BlinkWindow::OpenSettingsCenter() {
+    SettingsDialogCallbacks cbs;
+    cbs.is_default_fm = is_default_fm_;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        cbs.index_status_text = index_status_text_;
+    }
+    cbs.on_open_appearance = [this]() {
+        show_theme_drawer_ = true;
+        drawer_anim_.target = 1.0f;
+        KickAnimation();
+        Render();
+    };
+    cbs.on_open_share_center = [this]() {
+        OpenShareManager();
+    };
+    cbs.on_rebuild_index = [this]() {
+        RebuildIndexAsync();
+    };
+    cbs.on_toggle_default_fm = [this](bool enable, std::wstring* out_msg) -> bool {
+        SetBlinkDefaultFileManager(enable, enable, out_msg);
+        is_default_fm_ = IsBlinkDefaultFileManager();
+        return is_default_fm_;
+    };
+
+    const bool old_hidden = settings_.show_hidden;
+    const auto old_view = settings_.default_view;
+    if (ShowSettingsDialog(hwnd_, settings_, palette_, cbs)) {
+        core::SaveSettings(settings_);
+        if (settings_.default_view != old_view) {
+            tabs_[static_cast<size_t>(active_tab_)].Active().view_mode = settings_.default_view;
+        }
+        status_toast_ = L"已保存设置";
+        if (settings_.show_hidden != old_hidden) {
+            RefreshActivePane();
+        } else {
+            Render();
+        }
     }
 }
 

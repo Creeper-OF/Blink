@@ -68,15 +68,30 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
         ? core::ColorRgba{1.0f, 1.0f, 1.0f, 0.12f}
         : core::ColorRgba{1.0f, 1.0f, 1.0f, 0.78f});
 
-    float y = b.top + 18.0f;
+    auto& pane = tabs_[static_cast<size_t>(active_tab_)].panes[pane_idx];
+    pane.viewport_rect = b;
+
     const float x = b.left + 20.0f;
     const float cw = b.Width() - 40.0f;
     const float gap = 12.0f;
+    const int p_cols = std::max(2, static_cast<int>(cw / 176.0f));
+    const int d_cols = std::max(1, static_cast<int>(cw / 256.0f));
+    const int place_cnt = std::max(0, static_cast<int>(places.size()) - 1);
+    const int place_rows_est = (place_cnt + p_cols - 1) / p_cols;
+    const int drive_rows_est = drives.empty() ? 0 : (static_cast<int>(drives.size()) + d_cols - 1) / d_cols;
+    const int rem_rows_est = (static_cast<int>(remotes_.size()) + 1 + d_cols - 1) / d_cols;
+    const float total_content_h = 18.0f + 34.0f + place_rows_est * 58.0f + 22.0f +
+                                  34.0f + drive_rows_est * 90.0f + 16.0f +
+                                  34.0f + rem_rows_est * 78.0f + 24.0f;
+    pane.max_scroll = std::max(0.0f, total_content_h - b.Height());
+    const float sy = std::clamp(pane.scroll_y.value, 0.0f, pane.max_scroll);
+
+    dc->PushAxisAlignedClip(ToD2D(b), D2D1_ANTIALIAS_MODE_ALIASED);
+    float y = b.top + 18.0f - sy;
 
     draw_text(L"常用位置", {x, y, x + cw, y + 24.0f}, fmt_title_.Get(), br_text.Get());
     y += 34.0f;
 
-    const int p_cols = std::max(2, static_cast<int>(cw / 176.0f));
     const float pw = (cw - gap * static_cast<float>(p_cols - 1)) / static_cast<float>(p_cols);
     int placed = 0;
     for (int i = 1; i < static_cast<int>(places.size()); ++i) {
@@ -84,7 +99,7 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
         const int row = placed / p_cols;
         const ui::RectF r{x + col * (pw + gap), y + row * 58.0f,
                           x + col * (pw + gap) + pw, y + row * 58.0f + 46.0f};
-        if (r.bottom > b.bottom - 120.0f) break;
+        if (r.bottom < b.top || r.top > b.bottom) { placed++; continue; }
         const bool hov = push_hit(r, HitKind::HomePlaceCard, i);
         dc->FillRoundedRectangle(ToRounded(r, 9.0f), hov ? br_hover.Get() : br_card.Get());
         dc->DrawRoundedRectangle(ToRounded(r, 9.0f), br_border.Get(), 0.8f);
@@ -103,14 +118,13 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
     draw_text(L"设备和驱动器", {x, y, x + cw, y + 24.0f}, fmt_title_.Get(), br_text.Get());
     y += 34.0f;
 
-    const int d_cols = std::max(1, static_cast<int>(cw / 256.0f));
     const float dw = (cw - gap * static_cast<float>(d_cols - 1)) / static_cast<float>(d_cols);
     for (int i = 0; i < static_cast<int>(drives.size()); ++i) {
         const int col = i % d_cols;
         const int row = i / d_cols;
         const ui::RectF r{x + col * (dw + gap), y + row * 90.0f,
                           x + col * (dw + gap) + dw, y + row * 90.0f + 78.0f};
-        if (r.bottom > b.bottom - 8.0f) break;
+        if (r.bottom < b.top || r.top > b.bottom) continue;
 
         const auto& d = drives[static_cast<size_t>(i)];
         const bool hov = push_hit(r, HitKind::HomeDriveCard, i);
@@ -147,7 +161,7 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
     const int drive_rows = drives.empty() ? 0 : (static_cast<int>(drives.size()) + d_cols - 1) / d_cols;
     y += static_cast<float>(drive_rows) * 90.0f + 16.0f;
 
-    if (y + 84.0f <= b.bottom) {
+    {
         draw_text(L"网络位置 / 远端存储", {x, y, x + cw, y + 24.0f}, fmt_title_.Get(), br_text.Get());
         y += 34.0f;
 
@@ -161,7 +175,7 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
             const int row = i / d_cols;
             const ui::RectF r{x + col * (dw + gap), y + row * 78.0f,
                               x + col * (dw + gap) + dw, y + row * 78.0f + 66.0f};
-            if (r.bottom > b.bottom - 8.0f) break;
+            if (r.bottom < b.top || r.top > b.bottom) continue;
 
             if (i == static_cast<int>(remotes_.size())) {
                 const bool hov = push_hit(r, HitKind::SidebarRemoteAdd, 0);
@@ -204,6 +218,7 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
                       fmt_small_.Get(), br_muted.Get());
         }
     }
+    dc->PopAxisAlignedClip();
 }
 
 void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::RectF& b, bool is_focused_pane) {

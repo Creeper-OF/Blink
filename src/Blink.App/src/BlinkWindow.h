@@ -192,6 +192,7 @@ private:
     void RedoLastOp();
     void LaunchShellHost(const std::vector<std::wstring>& paths, bool properties, POINT screen_pt, bool bg_mode = false);
     void OpenShareManager(const std::wstring& add_path = L"");
+    void OpenSettingsCenter();
     void OpenBlinkPropertiesForPath(const std::wstring& path);
     void ScanLanPeersAsync();
     void ConnectToLanPeer(int peer_idx);
