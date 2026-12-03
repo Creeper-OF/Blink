@@ -441,21 +441,16 @@ void BlinkWindow::RedoLastOp() {
 
 void BlinkWindow::LaunchShellHost(const std::vector<std::wstring>& paths, bool properties, POINT screen_pt, bool bg_mode) {
     if (paths.empty()) return;
-    wchar_t exe_dir[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, exe_dir, MAX_PATH);
-    const std::wstring host_exe = core::JoinPath(core::ParentDirectoryPath(exe_dir), L"BlinkShellHost.exe");
-    if (GetFileAttributesW(host_exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        status_toast_ = L"未找到 BlinkShellHost.exe";
-        Render();
-        return;
-    }
+    wchar_t self_exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, self_exe, MAX_PATH);
 
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
     if (!CreatePipe(&rd, &wr, &sa, 0)) return;
     SetHandleInformation(wr, HANDLE_FLAG_INHERIT, 0);
 
-    std::wstring cmd = L"\"" + host_exe + L"\"";
+    // Spawn Blink.exe itself in isolated --shell-host sub-mode (zero external BlinkShellHost.exe needed!)
+    std::wstring cmd = L"\"" + std::wstring(self_exe) + L"\" --shell-host";
     if (properties) {
         cmd += L" --properties";
     } else {

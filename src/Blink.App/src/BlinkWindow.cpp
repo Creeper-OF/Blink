@@ -113,6 +113,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
         SyncClipboardService();
     }
     InitTextFormats();
+    app_logo_bmp_ = ui::LoadBitmapFromResource(host_.Context(), instance, 101);
     ReloadWallpaperBitmap();
     RefreshTheme(false);
 

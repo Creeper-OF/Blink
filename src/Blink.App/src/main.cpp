@@ -1,20 +1,32 @@
 #include "BlinkWindow.h"
 #include "DragDrop.h"
+#include "EmbeddedModes.h"
 
 #include <ole2.h>
 #include <shellapi.h>
 #include <string>
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
-    // Ultra-fast (<3ms, zero-UI, HIGH_PRIORITY_CLASS) logon self-registration path
-    // for REG_OPTION_VOLATILE default file manager association.
+    // Fast built-in sub-modes so a single standalone Blink.exe provides 100% full functionality
+    // without needing separate BlinkShellHost.exe or BlinkIndexService.exe binaries!
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
         for (int i = 1; i < argc; ++i) {
-            if (std::wstring(argv[i]) == L"--register-volatile") {
+            const std::wstring a = argv[i];
+            if (a == L"--register-volatile") {
                 LocalFree(argv);
                 return blink::app::RegisterVolatileAssocSilently() ? 0 : 1;
+            }
+            if (a == L"--shell-host") {
+                const int rc = blink::app::RunEmbeddedShellHost(argc, argv);
+                LocalFree(argv);
+                return rc;
+            }
+            if (a == L"--index-build") {
+                const int rc = blink::app::RunEmbeddedIndexBuild(argc, argv);
+                LocalFree(argv);
+                return rc;
             }
         }
     }

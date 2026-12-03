@@ -18,6 +18,9 @@ using Microsoft::WRL::ComPtr;
 // Safely returns nullptr if file is missing or unreadable.
 ComPtr<ID2D1Bitmap1> LoadBitmapFromFile(ID2D1DeviceContext* dc, const std::wstring& path);
 
+// Loads an embedded PNG/JPEG RCDATA resource directly from the module into a Direct2D bitmap.
+ComPtr<ID2D1Bitmap1> LoadBitmapFromResource(ID2D1DeviceContext* dc, HMODULE module, int res_id);
+
 // Draws a wallpaper bitmap with aspect-fill (cover) scaling, configurable alpha, and optional GPU Gaussian blur.
 void DrawWallpaperCover(ID2D1DeviceContext* dc, ID2D1Bitmap1* bmp, float width, float height,
                         float opacity, float blur_sigma = 0.0f);

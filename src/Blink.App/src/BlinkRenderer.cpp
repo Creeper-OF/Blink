@@ -165,15 +165,29 @@ void BlinkWindow::Render() {
         dc->DrawLine(D2D1::Point2F(cx + 4.5f, cy_c - 4.5f), D2D1::Point2F(cx - 4.5f, cy_c + 4.5f), close_br, 1.25f);
     }
 
-    // Refined Brand Wordmark (stronger presence than tabs)
-    dc->FillRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(14.0f, kTitleBarHeight * 0.5f - 7.0f, 28.0f, kTitleBarHeight * 0.5f + 7.0f),
-                          4.0f, 4.0f),
-        br_accent.Get());
-    draw_text(L"Blink", {35.0f, 0.0f, 88.0f, kTitleBarHeight}, fmt_title_.Get(), br_text.Get());
+    // Refined Brand Wordmark (embedded sakura silhouette logo + Blink title)
+    if (app_logo_bmp_) {
+        const float logo_s = 24.0f;
+        const float ly = (kTitleBarHeight - logo_s) * 0.5f;
+        if (!palette_.is_dark) {
+            auto br_badge = host_.CreateBrush({0.09f, 0.11f, 0.16f, 0.90f});
+            dc->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(11.0f, ly - 1.0f, 13.0f + logo_s, ly + logo_s + 1.0f), 6.0f, 6.0f),
+                br_badge.Get());
+        }
+        dc->DrawBitmap(app_logo_bmp_.Get(),
+                       D2D1::RectF(12.0f, ly, 12.0f + logo_s, ly + logo_s),
+                       1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+    } else {
+        dc->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(14.0f, kTitleBarHeight * 0.5f - 7.0f, 28.0f, kTitleBarHeight * 0.5f + 7.0f),
+                              4.0f, 4.0f),
+            br_accent.Get());
+    }
+    draw_text(L"Blink", {39.0f, 0.0f, 92.0f, kTitleBarHeight}, fmt_title_.Get(), br_text.Get());
 
     // Tabs strip
-    float tx = 92.0f;
+    float tx = 96.0f;
     const float tabs_avail = std::max(120.0f, r_min.left - tx - 44.0f);
     const float tab_w = std::clamp(tabs_avail / static_cast<float>(std::max<size_t>(1, tabs_.size())),
                                    112.0f, 196.0f);

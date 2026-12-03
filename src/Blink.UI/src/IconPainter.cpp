@@ -73,6 +73,51 @@ ComPtr<ID2D1Bitmap1> LoadBitmapFromFile(ID2D1DeviceContext* dc, const std::wstri
     return bmp;
 }
 
+ComPtr<ID2D1Bitmap1> LoadBitmapFromResource(ID2D1DeviceContext* dc, HMODULE module, int res_id) {
+    if (!dc) return nullptr;
+    HRSRC hrsrc = FindResourceW(module, MAKEINTRESOURCEW(res_id), RT_RCDATA);
+    if (!hrsrc) return nullptr;
+    const DWORD sz = SizeofResource(module, hrsrc);
+    HGLOBAL hglob = LoadResource(module, hrsrc);
+    if (!hglob || sz == 0) return nullptr;
+    void* data = LockResource(hglob);
+    if (!data) return nullptr;
+
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&wic)))) {
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&wic)))) {
+            return nullptr;
+        }
+    }
+    ComPtr<IWICStream> stream;
+    if (FAILED(wic->CreateStream(&stream)) || !stream) return nullptr;
+    if (FAILED(stream->InitializeFromMemory(static_cast<WICInProcPointer>(data), sz))) return nullptr;
+
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(wic->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &decoder)) || !decoder) {
+        return nullptr;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame)) || !frame) return nullptr;
+
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(wic->CreateFormatConverter(&converter)) || !converter) return nullptr;
+    if (FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                     WICBitmapDitherTypeNone, nullptr, 0.0,
+                                     WICBitmapPaletteTypeMedianCut))) {
+        return nullptr;
+    }
+
+    ComPtr<ID2D1Bitmap1> bmp;
+    D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (FAILED(dc->CreateBitmapFromWicBitmap(converter.Get(), &props, &bmp))) return nullptr;
+    return bmp;
+}
+
 void DrawWallpaperCover(ID2D1DeviceContext* dc, ID2D1Bitmap1* bmp,
                         float width, float height, float opacity, float blur_sigma) {
     if (!dc || !bmp || width <= 1.0f || height <= 1.0f || opacity <= 0.0f) return;

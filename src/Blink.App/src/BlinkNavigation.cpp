@@ -357,17 +357,16 @@ void BlinkWindow::RebuildIndexAsync() {
 
     wchar_t exe_buf[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
-    const std::wstring svc_exe = core::JoinPath(core::ParentDirectoryPath(exe_buf), L"BlinkIndexService.exe");
-    const bool has_svc_exe = (GetFileAttributesW(svc_exe.c_str()) != INVALID_FILE_ATTRIBUTES);
+    const std::wstring self_exe = exe_buf;
     const std::wstring out_path = core::DefaultUserIndexPath();
 
     bool use_uac_mft = false;
-    if (!is_elevated() && has_svc_exe) {
+    if (!is_elevated()) {
         const int ans = MessageBoxW(
             hwnd_,
             L"是否使用管理员权限启动 NTFS MFT 极速建索引？\n\n"
             L"• 是（推荐）：直接读取 NTFS 主文件表，全盘通常仅需 2～5 秒\n"
-            L"• 否：普通权限极速遍历（跳过 WinSxS 等系统冗余目录，约 10～30 秒）\n"
+            L"• 否：普通权限极速遍历（跳过 WinSxS 等系统冗余目录，约 5～15 秒）\n"
             L"• 取消：暂不重建",
             L"Blink — 全盘索引构建方式",
             MB_YESNOCANCEL | MB_ICONQUESTION);
@@ -383,12 +382,12 @@ void BlinkWindow::RebuildIndexAsync() {
 
     HWND target = hwnd_;
     if (use_uac_mft) {
-        const std::wstring params = L"--build-now --out \"" + out_path + L"\"";
+        const std::wstring params = L"--index-build --out \"" + out_path + L"\"";
         SHELLEXECUTEINFOW sei{sizeof(sei)};
         sei.fMask = SEE_MASK_NOCLOSEPROCESS;
         sei.hwnd = hwnd_;
         sei.lpVerb = L"runas";
-        sei.lpFile = svc_exe.c_str();
+        sei.lpFile = self_exe.c_str();
         sei.lpParameters = params.c_str();
         sei.nShow = SW_HIDE;
         if (ShellExecuteExW(&sei) && sei.hProcess) {

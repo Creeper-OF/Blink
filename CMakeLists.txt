@@ -156,6 +156,7 @@ target_link_libraries(Blink.Remote PUBLIC
 # ---------------------------------------------------------------------------
 add_executable(Blink WIN32
     src/Blink.App/src/main.cpp
+    src/Blink.App/src/EmbeddedModes.cpp
     src/Blink.App/src/FilePane.cpp
     src/Blink.App/src/PreviewPane.cpp
     src/Blink.App/src/ContextMenu.cpp

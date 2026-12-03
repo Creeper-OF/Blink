@@ -250,6 +250,7 @@ private:
     core::ThemePalette palette_;
     ui::DCompHost host_;
     ui::ComPtr<ID2D1Bitmap1> wallpaper_bmp_;
+    ui::ComPtr<ID2D1Bitmap1> app_logo_bmp_;
 
     std::vector<TabWorkspace> tabs_;
     int active_tab_ = 0;
