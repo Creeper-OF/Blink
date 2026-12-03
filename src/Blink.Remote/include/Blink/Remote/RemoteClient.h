@@ -65,6 +65,10 @@ RemoteOpResult WebDavUpload(const RemoteProfile& prof, const std::wstring& local
                             const std::wstring& remote_path, bool allow_overwrite = true);
 RemoteOpResult WebDavMakeDir(const RemoteProfile& prof, const std::wstring& remote_dir);
 RemoteOpResult WebDavDelete(const RemoteProfile& prof, const std::wstring& remote_path);
+RemoteOpResult WebDavMove(const RemoteProfile& prof, const std::wstring& src_remote_path,
+                          const std::wstring& dst_remote_path, bool allow_overwrite = true);
+RemoteOpResult WebDavCopy(const RemoteProfile& prof, const std::wstring& src_remote_path,
+                          const std::wstring& dst_remote_path, bool allow_overwrite = true);
 
 // Native Persistent libssh2 (WinCNG) SFTP Engine (zero subprocesses, 15-40ms readdir, streaming progress)
 bool IsSafeSshToken(const std::wstring& token);
@@ -76,6 +80,8 @@ RemoteOpResult SftpUpload(const RemoteProfile& prof, const std::wstring& local_f
                           const std::wstring& remote_path, RemoteProgressCallback progress = nullptr);
 RemoteOpResult SftpMakeDir(const RemoteProfile& prof, const std::wstring& remote_dir);
 RemoteOpResult SftpDelete(const RemoteProfile& prof, const std::wstring& remote_path, bool is_dir);
+RemoteOpResult SftpRename(const RemoteProfile& prof, const std::wstring& src_remote_path,
+                          const std::wstring& dst_remote_path);
 void ShutdownRemoteSessions();
 
 // Optional WinFsp on-demand chunk-streaming virtual mount (zero 127.0.0.1 port, 100% UWP + Win32 compatible!)
@@ -112,6 +118,12 @@ RemoteOpResult RemoteUpload(const RemoteProfile& prof, const std::wstring& local
                             const std::wstring& remote_path, RemoteProgressCallback progress = nullptr);
 RemoteOpResult RemoteMakeDir(const RemoteProfile& prof, const std::wstring& remote_dir);
 RemoteOpResult RemoteDelete(const RemoteProfile& prof, const std::wstring& remote_path, bool is_dir);
+RemoteOpResult RemoteDeleteRecursive(const RemoteProfile& prof, const std::wstring& remote_path, bool is_dir);
+RemoteOpResult RemoteMove(const RemoteProfile& prof, const std::wstring& src_remote_path,
+                          const std::wstring& dst_remote_path, bool allow_overwrite = true);
+RemoteOpResult RemoteCopy(const RemoteProfile& prof, const std::wstring& src_remote_path,
+                          const std::wstring& dst_remote_path, bool is_dir = false,
+                          bool allow_overwrite = true, RemoteProgressCallback progress = nullptr);
 
 // Saved remote profiles persistence (%LOCALAPPDATA%\BlinkV2\remotes.ini + Windows Credential Manager)
 std::vector<RemoteProfile> LoadRemoteProfiles();

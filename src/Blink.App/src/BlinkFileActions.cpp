@@ -54,6 +54,22 @@ std::vector<std::wstring> BlinkWindow::SelectedPathsOfActivePane() const {
 }
 
 void BlinkWindow::CopySelected(bool is_cut) {
+    const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (IsPaneRemote(pane)) {
+        auto items = SelectedRemoteItemsOfPane(pane);
+        if (items.empty()) return;
+        remote_clipboard_.active = true;
+        remote_clipboard_.is_cut = is_cut;
+        remote_clipboard_.remote_idx = pane.remote_idx;
+        remote_clipboard_.profile = remotes_[static_cast<size_t>(pane.remote_idx)];
+        remote_clipboard_.items = std::move(items);
+        remote_clipboard_.clipboard_seq = GetClipboardSequenceNumber();
+        status_toast_ = (is_cut ? L"已剪切 " : L"已复制 ") +
+                        std::to_wstring(remote_clipboard_.items.size()) + L" 个远端项";
+        Render();
+        return;
+    }
+    remote_clipboard_.active = false;
     const auto paths = SelectedPathsOfActivePane();
     if (paths.empty()) return;
     if (ops::SetClipboardFiles(hwnd_, paths, is_cut)) {
@@ -64,8 +80,31 @@ void BlinkWindow::CopySelected(bool is_cut) {
 
 void BlinkWindow::PasteIntoActivePane() {
     auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
-    if (pane.current_path.empty() || pane.is_search_view) return;
+    const bool remote_clip_valid =
+        remote_clipboard_.active &&
+        !remote_clipboard_.items.empty() &&
+        (GetClipboardSequenceNumber() == remote_clipboard_.clipboard_seq);
 
+    if (remote_clip_valid) {
+        auto items = remote_clipboard_.items;
+        const auto src_prof = remote_clipboard_.profile;
+        const bool is_cut = remote_clipboard_.is_cut;
+        if (IsPaneRemote(pane)) {
+            if (is_cut) remote_clipboard_.active = false;
+            StartRemoteToRemoteTransfer(src_prof, std::move(items),
+                                        remotes_[static_cast<size_t>(pane.remote_idx)],
+                                        pane.remote_dir, is_cut);
+            return;
+        }
+        if (!pane.current_path.empty() && !pane.is_search_view) {
+            if (is_cut) remote_clipboard_.active = false;
+            StartRemoteToLocalTransfer(src_prof, std::move(items), pane.current_path, is_cut);
+            return;
+        }
+        return;
+    }
+
+    remote_clipboard_.active = false;
     const auto payload = ops::ReadClipboardFiles(hwnd_);
     if (payload.paths.empty()) {
         status_toast_ = L"剪贴板中没有可粘贴的文件";
@@ -73,6 +112,12 @@ void BlinkWindow::PasteIntoActivePane() {
         return;
     }
 
+    if (IsPaneRemote(pane)) {
+        UploadLocalFilesToRemote(payload.paths, pane.remote_dir, pane.remote_idx, payload.is_cut);
+        return;
+    }
+
+    if (pane.current_path.empty() || pane.is_search_view) return;
     StartAsyncTransfer(payload.paths, pane.current_path, payload.is_cut);
 }
 
@@ -126,6 +171,10 @@ void BlinkWindow::StartAsyncTransfer(std::vector<std::wstring> sources, std::wst
 }
 
 void BlinkWindow::DeleteSelected(bool permanent) {
+    if (IsActivePaneRemote()) {
+        DeleteSelectedRemoteItem();
+        return;
+    }
     const auto paths = SelectedPathsOfActivePane();
     if (paths.empty()) return;
 
@@ -149,6 +198,10 @@ void BlinkWindow::DeleteSelected(bool permanent) {
 
 void BlinkWindow::CreateNewFolderInActivePane() {
     auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (IsPaneRemote(pane)) {
+        BeginEditOverlay(EditOverlayMode::RemoteNewFolderBox);
+        return;
+    }
     if (pane.current_path.empty() || pane.is_search_view) return;
     const auto res = ops::CreateNewFolder(pane.current_path);
     if (res.ok) {
@@ -227,11 +280,18 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
         case CtxAction::OpenInNewTab:
             if (pane.focused_row >= 0 && tabs_.size() < 10) {
                 const std::wstring full = pane.FullPathAtVisible(pane.focused_row);
+                const bool from_remote = IsPaneRemote(pane);
+                const int from_ridx = pane.remote_idx;
                 TabWorkspace nw;
                 nw.panes[0].view_mode = settings_.default_view;
+                nw.panes[1].view_mode = settings_.default_view;
                 tabs_.push_back(std::move(nw));
                 active_tab_ = static_cast<int>(tabs_.size()) - 1;
-                NavigatePane(active_tab_, 0, full, true);
+                if (from_remote) {
+                    BrowseRemoteProfileInPane(active_tab_, 0, from_ridx, full);
+                } else {
+                    NavigatePane(active_tab_, 0, full, true);
+                }
                 KickAnimation();
             }
             break;
@@ -362,12 +422,7 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
                 const auto prof = remotes_[static_cast<size_t>(ridx)];
                 remote::DeleteRemoteCredential(remote::CredentialKeyForProfile(prof));
                 remotes_.erase(remotes_.begin() + ridx);
-                if (active_remote_idx_ == ridx) {
-                    active_remote_idx_ = -1;
-                    active_remote_dir_.clear();
-                } else if (active_remote_idx_ > ridx) {
-                    --active_remote_idx_;
-                }
+                ClearRemoteProfileReferences(ridx);
                 remote::SaveRemoteProfiles(remotes_);
                 status_toast_ = L"已删除远端连接：" + prof.name;
                 Render();
@@ -445,6 +500,18 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
 }
 
 void BlinkWindow::BeginRenameSelected() {
+    auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (IsPaneRemote(pane)) {
+        if (pane.focused_row < 0) return;
+        const auto* e = pane.EntryAtVisible(pane.focused_row);
+        if (!e) return;
+        rename_target_path_ = pane.FullPathAtVisible(pane.focused_row);
+        rename_target_remote_idx_ = pane.remote_idx;
+        if (rename_target_path_.empty()) return;
+        BeginEditOverlay(EditOverlayMode::RenameBox);
+        return;
+    }
+    rename_target_remote_idx_ = -1;
     const auto selected_paths = SelectedPathsOfActivePane();
     if (selected_paths.size() >= 2) {
         std::wstring msg;
@@ -457,7 +524,6 @@ void BlinkWindow::BeginRenameSelected() {
         }
         return;
     }
-    auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
     if (pane.focused_row < 0) return;
     const auto* e = pane.EntryAtVisible(pane.focused_row);
     if (!e) return;
@@ -467,7 +533,40 @@ void BlinkWindow::BeginRenameSelected() {
 }
 
 void BlinkWindow::CommitRenameText(const std::wstring& new_name) {
-    if (rename_target_path_.empty() || new_name.empty()) return;
+    if (rename_target_path_.empty() || new_name.empty()) {
+        rename_target_remote_idx_ = -1;
+        return;
+    }
+    if (rename_target_remote_idx_ >= 0 && rename_target_remote_idx_ < static_cast<int>(remotes_.size())) {
+        const int ridx = rename_target_remote_idx_;
+        const std::wstring src_path = remote::NormalizeRemotePath(rename_target_path_);
+        rename_target_remote_idx_ = -1;
+        rename_target_path_.clear();
+        if (new_name.find_first_of(L"\/") != std::wstring::npos) {
+            status_toast_ = L"名称不能包含斜杠";
+            Render();
+            return;
+        }
+        const size_t slash = src_path.find_last_of(L'/');
+        const std::wstring parent = (slash == std::wstring::npos || slash == 0) ? L"/" : src_path.substr(0, slash);
+        const std::wstring dst_path = (parent == L"/") ? (L"/" + new_name) : (parent + L"/" + new_name);
+        if (dst_path == src_path) return;
+        const auto prof = remotes_[static_cast<size_t>(ridx)];
+        HWND target = hwnd_;
+        pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, src_path, dst_path, new_name]() {
+            const auto r = remote::RemoteMove(prof, src_path, dst_path, false);
+            remote::ClearRemoteListCache();
+            std::wstring toast = r.ok ? (L"已重命名为 " + new_name)
+                                      : (r.message.empty() ? L"远端重命名失败" : r.message);
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                transfer_result_toast_ = std::move(toast);
+            }
+            PostMessageW(target, kMsgTransferDone, 0, 0);
+        });
+        return;
+    }
+    rename_target_remote_idx_ = -1;
     const auto res = ops::RenamePath(rename_target_path_, new_name);
     if (res.ok) {
         undo_mgr_.Push({ops::UndoKind::Rename, rename_target_path_, res.created_or_target_path});
@@ -731,17 +830,19 @@ void BlinkWindow::RenderPreviewPane(ID2D1DeviceContext* dc, const ui::RectF& b) 
             ay += 18.0f;
         }
     } else {
+        const int active_ridx = (active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size()))
+            ? tabs_[static_cast<size_t>(active_tab_)].Active().remote_idx : -1;
         const ui::RectF thumb_rc{pbox.left + 8.0f, pbox.top + 8.0f, pbox.right - 8.0f, pbox.bottom - 8.0f};
         if (!TryDrawEntryThumbnail(dc, thumb_rc, preview_data_.full_path, preview_data_.name,
                                    preview_data_.category, preview_data_.size_bytes,
-                                   preview_data_.is_cloud_offline, 6.0f)) {
+                                   preview_data_.is_cloud_offline, 6.0f, active_ridx)) {
             ui::DrawSystemFileIcon(
                 dc,
                 {pbox.left + cw * 0.5f - 36.0f, pbox.top + box_h * 0.5f - 36.0f,
                  pbox.left + cw * 0.5f + 36.0f, pbox.top + box_h * 0.5f + 36.0f},
                 preview_data_.full_path, preview_data_.extension, preview_data_.category,
                 preview_data_.is_directory, preview_data_.is_reparse, preview_data_.is_cloud_offline,
-                active_remote_idx_ >= 0, palette_.is_dark);
+                active_ridx >= 0, palette_.is_dark);
         }
     }
     y += box_h + 14.0f;
@@ -789,13 +890,14 @@ void BlinkWindow::RenderPreviewPane(ID2D1DeviceContext* dc, const ui::RectF& b) 
 bool BlinkWindow::TryDrawEntryThumbnail(ID2D1DeviceContext* dc, const ui::RectF& bounds,
                                         const std::wstring& full_path, const std::wstring& file_name,
                                         core::FileCategory category, uint64_t size_bytes,
-                                        bool is_cloud_offline, float corner_radius) {
+                                        bool is_cloud_offline, float corner_radius,
+                                        int pane_remote_idx) {
     if (category != core::FileCategory::Video && category != core::FileCategory::Image) return false;
-    if (active_remote_idx_ < 0 || active_remote_idx_ >= static_cast<int>(remotes_.size())) {
+    if (pane_remote_idx < 0 || pane_remote_idx >= static_cast<int>(remotes_.size())) {
         return ui::TryDrawMediaThumbnail(dc, bounds, full_path, category, is_cloud_offline, false, corner_radius);
     }
 
-    const remote::RemoteProfile prof = remotes_[static_cast<size_t>(active_remote_idx_)];
+    const remote::RemoteProfile prof = remotes_[static_cast<size_t>(pane_remote_idx)];
     const std::wstring cache_key = remote::RemoteCacheKey(prof, full_path) + L"|" + std::to_wstring(size_bytes);
     return ui::TryDrawRemoteThumbnail(
         dc, bounds, cache_key, category, corner_radius,
