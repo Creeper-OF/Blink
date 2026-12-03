@@ -868,17 +868,18 @@ bool StatLocalPath(const std::wstring& local_path, bool& is_dir, uint64_t& size_
 }
 
 std::string NegotiateAlg(const std::string& client_list, const std::vector<std::string>& server_algs) {
-    for (const auto& sa : server_algs) {
-        size_t pos = 0;
-        while (pos < client_list.size()) {
-            const size_t comma = client_list.find(',', pos);
-            const std::string tok = (comma == std::string::npos)
-                ? client_list.substr(pos)
-                : client_list.substr(pos, comma - pos);
+    // RFC 4253 §7.1: MUST choose the first algorithm on the CLIENT's list that is also on the server's list!
+    size_t pos = 0;
+    while (pos < client_list.size()) {
+        const size_t comma = client_list.find(',', pos);
+        const std::string tok = (comma == std::string::npos)
+            ? client_list.substr(pos)
+            : client_list.substr(pos, comma - pos);
+        for (const auto& sa : server_algs) {
             if (tok == sa) return sa;
-            if (comma == std::string::npos) break;
-            pos = comma + 1;
         }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
     }
     return {};
 }
