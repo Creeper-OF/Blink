@@ -27,6 +27,36 @@ void FtpSend(SOCKET s, const std::string& line) {
     send(s, msg.data(), static_cast<int>(msg.size()), 0);
 }
 
+std::wstring DecodeFtpArg(const std::string& raw, bool* was_acp = nullptr) {
+    if (was_acp) *was_acp = false;
+    if (raw.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    std::wstring out;
+    if (n > 0) {
+        out.resize(static_cast<size_t>(n));
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), static_cast<int>(raw.size()), out.data(), n);
+    } else {
+        if (was_acp) *was_acp = true;
+        n = MultiByteToWideChar(CP_ACP, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+        if (n > 0) {
+            out.resize(static_cast<size_t>(n));
+            MultiByteToWideChar(CP_ACP, 0, raw.data(), static_cast<int>(raw.size()), out.data(), n);
+        }
+    }
+    for (wchar_t& ch : out) if (ch == L'\\') ch = L'/';
+    return out;
+}
+
+std::string EncodeFtpName(const std::wstring& w, bool use_utf8) {
+    if (use_utf8) return WideToUtf8(w);
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_ACP, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return WideToUtf8(w);
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_ACP, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
 bool FtpResolvePath(const ShareConfig& cfg, const std::wstring& vpath, std::wstring& out_local) {
     std::wstring p = vpath;
     while (!p.empty() && p.front() == L'/') p.erase(p.begin());
@@ -123,6 +153,7 @@ void HandleFtpClient(SOCKET cli) {
 
     FtpSend(cli, "220 Blink FTP Server Ready");
     bool authed = !cfg.require_auth;
+    bool use_utf8 = true;
     std::string pending_user;
     std::wstring cwd = L"/";
     SOCKET pasv_listen = INVALID_SOCKET;
@@ -149,7 +180,15 @@ void HandleFtpClient(SOCKET cli) {
         for (char& ch : cmd) ch = static_cast<char>(toupper(static_cast<unsigned char>(ch)));
 
         if (cmd == "QUIT") { FtpSend(cli, "221 Goodbye"); break; }
-        if (cmd == "OPTS" || cmd == "NOOP") { FtpSend(cli, "200 OK"); continue; }
+        if (cmd == "OPTS") {
+            std::string up = arg;
+            for (char& ch : up) ch = static_cast<char>(toupper(static_cast<unsigned char>(ch)));
+            if (up.find("UTF8 OFF") != std::string::npos) use_utf8 = false;
+            else if (up.find("UTF8 ON") != std::string::npos) use_utf8 = true;
+            FtpSend(cli, "200 OK");
+            continue;
+        }
+        if (cmd == "NOOP") { FtpSend(cli, "200 OK"); continue; }
         if (cmd == "SYST") { FtpSend(cli, "215 UNIX Type: L8"); continue; }
         if (cmd == "FEAT") { FtpSend(cli, "211-Features:\r\n UTF8\r\n SIZE\r\n PASV\r\n211 End"); continue; }
         if (cmd == "USER") {
@@ -169,10 +208,16 @@ void HandleFtpClient(SOCKET cli) {
         }
         if (!authed) { FtpSend(cli, "530 Please login"); continue; }
         if (cmd == "TYPE") { FtpSend(cli, "200 Type set"); continue; }
-        if (cmd == "PWD") { FtpSend(cli, "257 \"" + WideToUtf8(cwd) + "\""); continue; }
-        if (cmd == "CDUP") { cwd = JoinVPath(cwd, L".."); FtpSend(cli, "250 OK"); continue; }
-        if (cmd == "CWD") {
-            const std::wstring target = JoinVPath(cwd, Utf8ToWide(arg));
+        if (cmd == "PWD" || cmd == "XPWD") {
+            FtpSend(cli, "257 \"" + EncodeFtpName(cwd, use_utf8) + "\" is current directory.");
+            continue;
+        }
+        if (cmd == "CDUP" || cmd == "XCUP") { cwd = JoinVPath(cwd, L".."); FtpSend(cli, "250 OK"); continue; }
+        if (cmd == "CWD" || cmd == "XCWD") {
+            bool acp = false;
+            const std::wstring decoded = DecodeFtpArg(arg, &acp);
+            if (acp) use_utf8 = false;
+            const std::wstring target = decoded.empty() ? L"/" : JoinVPath(cwd, decoded);
             if (target == L"/") { cwd = L"/"; FtpSend(cli, "250 OK"); continue; }
             std::wstring local;
             if (FtpResolvePath(cfg, target, local)) {
@@ -184,6 +229,20 @@ void HandleFtpClient(SOCKET cli) {
                 }
             }
             FtpSend(cli, "550 Directory not found");
+            continue;
+        }
+        if (cmd == "SIZE") {
+            std::wstring local;
+            if (FtpResolvePath(cfg, JoinVPath(cwd, DecodeFtpArg(arg)), local)) {
+                WIN32_FILE_ATTRIBUTE_DATA fad{};
+                if (GetFileAttributesExW(local.c_str(), GetFileExInfoStandard, &fad) &&
+                    (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    const uint64_t sz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+                    FtpSend(cli, "213 " + std::to_string(sz));
+                    continue;
+                }
+            }
+            FtpSend(cli, "550 File not found");
             continue;
         }
         if (cmd == "PASV") {
@@ -202,18 +261,32 @@ void HandleFtpClient(SOCKET cli) {
             FtpSend(cli, pbuf);
             continue;
         }
-        if (cmd == "LIST") {
+        if (cmd == "LIST" || cmd == "NLST") {
+            const bool names_only = (cmd == "NLST");
+            // Strip optional flags like "-a", "-l", "-la" from LIST arg
+            std::string list_arg = arg;
+            while (list_arg.starts_with("-")) {
+                const size_t sp2 = list_arg.find(' ');
+                if (sp2 == std::string::npos) { list_arg.clear(); break; }
+                list_arg = list_arg.substr(sp2 + 1);
+                while (!list_arg.empty() && list_arg.front() == ' ') list_arg.erase(list_arg.begin());
+            }
+            const std::wstring list_dir = list_arg.empty() ? cwd : JoinVPath(cwd, DecodeFtpArg(list_arg));
+
             FtpSend(cli, "150 Opening data connection");
             SOCKET data = AcceptDataConn(pasv_listen);
             if (data == INVALID_SOCKET) { FtpSend(cli, "425 Can't open data connection"); continue; }
             std::ostringstream out;
-            if (cwd == L"/") {
+            if (list_dir == L"/") {
                 for (const auto& s : cfg.shares) {
-                    if (s.enabled) out << "drwxr-xr-x 1 blink blink 0 Jan 01 00:00 " << WideToUtf8(s.alias) << "\r\n";
+                    if (!s.enabled) continue;
+                    const std::string nm = EncodeFtpName(s.alias, use_utf8);
+                    if (names_only) out << nm << "\r\n";
+                    else out << "drwxr-xr-x 1 blink blink 0 Jan 01 12:00 " << nm << "\r\n";
                 }
             } else {
                 std::wstring local;
-                if (FtpResolvePath(cfg, cwd, local)) {
+                if (FtpResolvePath(cfg, list_dir, local)) {
                     std::wstring pat = local.ends_with(L"\\") ? (local + L"*") : (local + L"\\*");
                     WIN32_FIND_DATAW fd{};
                     HANDLE hf = FindFirstFileW(pat.c_str(), &fd);
@@ -222,8 +295,10 @@ void HandleFtpClient(SOCKET cli) {
                             if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
                             const bool is_d = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                             const uint64_t sz = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
-                            out << (is_d ? "drwxr-xr-x 1 blink blink " : "-rw-r--r-- 1 blink blink ")
-                                << sz << " Jan 01 00:00 " << WideToUtf8(fd.cFileName) << "\r\n";
+                            const std::string nm = EncodeFtpName(fd.cFileName, use_utf8);
+                            if (names_only) out << nm << "\r\n";
+                            else out << (is_d ? "drwxr-xr-x 1 blink blink " : "-rw-r--r-- 1 blink blink ")
+                                     << sz << " Jan 01 12:00 " << nm << "\r\n";
                         } while (FindNextFileW(hf, &fd));
                         FindClose(hf);
                     }
@@ -237,7 +312,7 @@ void HandleFtpClient(SOCKET cli) {
         }
         if (cmd == "RETR") {
             std::wstring local;
-            if (!FtpResolvePath(cfg, JoinVPath(cwd, Utf8ToWide(arg)), local)) { FtpSend(cli, "550 Not found"); continue; }
+            if (!FtpResolvePath(cfg, JoinVPath(cwd, DecodeFtpArg(arg)), local)) { FtpSend(cli, "550 Not found"); continue; }
             HANDLE hf = CreateFileW(local.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (hf == INVALID_HANDLE_VALUE) { FtpSend(cli, "550 Cannot open file"); continue; }
             FtpSend(cli, "150 Opening data connection");
