@@ -1,7 +1,7 @@
 #include "ShareManagerDialog.h"
+#include "FolderPickerDialog.h"
 #include "Blink/UI/DCompHost.h"
 
-#include <shlobj.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -182,35 +182,20 @@ void BeginFieldEdit(ShareDlgState* st, int field) {
 }
 
 void PickAndAddFolder(HWND hwnd, ShareDlgState* st) {
-    IFileDialog* fd = nullptr;
-    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fd)))) {
-        DWORD opts = 0;
-        fd->GetOptions(&opts);
-        fd->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-        fd->SetTitle(L"选择要加入共享中心的文件夹或磁盘");
-        if (SUCCEEDED(fd->Show(hwnd))) {
-            IShellItem* item = nullptr;
-            if (SUCCEEDED(fd->GetResult(&item)) && item) {
-                PWSTR path = nullptr;
-                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                    remote::ShareItem si{remote::SanitizeShareAlias(path), path, true, true};
-                    int suf = 2;
-                    std::wstring base = si.alias;
-                    auto exists = [&](const std::wstring& a) {
-                        for (const auto& x : st->work.shares) {
-                            if (_wcsicmp(x.alias.c_str(), a.c_str()) == 0) return true;
-                        }
-                        return false;
-                    };
-                    while (exists(si.alias)) si.alias = base + L"_" + std::to_wstring(suf++);
-                    st->work.shares.push_back(std::move(si));
-                    st->toast = L"已添加共享目录";
-                    CoTaskMemFree(path);
-                }
-                item->Release();
+    std::wstring path;
+    if (ShowBlinkFolderPicker(hwnd, st->theme, st->pal, path, L"选择共享目录")) {
+        remote::ShareItem si{remote::SanitizeShareAlias(path), path, true, true};
+        int suf = 2;
+        std::wstring base = si.alias;
+        auto exists = [&](const std::wstring& a) {
+            for (const auto& x : st->work.shares) {
+                if (_wcsicmp(x.alias.c_str(), a.c_str()) == 0) return true;
             }
-        }
-        fd->Release();
+            return false;
+        };
+        while (exists(si.alias)) si.alias = base + L"_" + std::to_wstring(suf++);
+        st->work.shares.push_back(std::move(si));
+        st->toast = L"已添加共享目录：" + path;
     }
 }
 
@@ -324,9 +309,9 @@ void RenderShareDlg(ShareDlgState* st) {
         const wchar_t* pnames[] = {L"SMB", L"WebDAV", L"FTP", L"SFTP", L"NFS", L"DLNA"};
         const wchar_t* ptitles[] = {L"SMB 服务", L"WebDAV 服务", L"FTP 服务", L"SFTP 服务", L"NFS 服务", L"DLNA 服务"};
         const wchar_t* pdescs[] = {
-            L"开启后局域网 Windows / Mac 可通过原生 SMB 或 Blink 互连访问共享文件",
-            L"开启后支持 Blink 局域网互连、Windows 资源管理器原生直连及浏览器下载",
-            L"开启内置 FTP 服务端（支持自定义端口、被动端口范围及空闲超时）",
+            L"提示：Windows 系统 LanmanServer 独占 445 端口（仅支持系统账号）；独立账号请优先使用 WebDAV/FTP",
+            L"开启后支持 Blink 局域网互连、Windows 资源管理器原生直连及浏览器下载（支持 Blink 独立账号）",
+            L"开启内置 FTP 服务端（支持自定义端口、被动端口范围、空闲超时与 Blink 独立账号）",
             L"开启 SFTP 安全文件传输服务配置（自定义端口与公网穿透映射）",
             L"开启 NFS 网络文件系统共享配置（适用于 Linux / 媒体播放器挂载）",
             L"开启 DLNA 局域网影音投屏与媒体库共享配置（电视 / 盒子播放）"
