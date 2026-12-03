@@ -129,7 +129,7 @@ bool FetchShellThumbnail(const std::wstring& path, bool cloud_offline,
         : static_cast<SIIGBF>(SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK);
 
     HBITMAP hbmp = nullptr;
-    const HRESULT hr = factory->GetImage(SIZE{256, 256}, flags, &hbmp);
+    const HRESULT hr = factory->GetImage(SIZE{320, 320}, flags, &hbmp);
     if (FAILED(hr) || !hbmp) return false;
 
     const bool ok = ExtractBitmapToBgra(hbmp, out_w, out_h, out_bgra);

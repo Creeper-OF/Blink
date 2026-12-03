@@ -683,10 +683,17 @@ void BlinkWindow::RenderPreviewPane(ID2D1DeviceContext* dc, const ui::RectF& b) 
             ay += 18.0f;
         }
     } else {
-        ui::DrawFileIcon(dc, {pbox.left + cw * 0.5f - 36.0f, pbox.top + box_h * 0.5f - 36.0f,
-                              pbox.left + cw * 0.5f + 36.0f, pbox.top + box_h * 0.5f + 36.0f},
-                         preview_data_.kind == PreviewKind::Folder ? core::FileCategory::Folder : core::FileCategory::Generic,
-                         false, false, palette_.is_dark);
+        const ui::RectF thumb_rc{pbox.left + 8.0f, pbox.top + 8.0f, pbox.right - 8.0f, pbox.bottom - 8.0f};
+        if (!ui::TryDrawMediaThumbnail(dc, thumb_rc, preview_data_.full_path, preview_data_.category,
+                                       preview_data_.is_cloud_offline, active_remote_idx_ >= 0, 6.0f)) {
+            ui::DrawSystemFileIcon(
+                dc,
+                {pbox.left + cw * 0.5f - 36.0f, pbox.top + box_h * 0.5f - 36.0f,
+                 pbox.left + cw * 0.5f + 36.0f, pbox.top + box_h * 0.5f + 36.0f},
+                preview_data_.full_path, preview_data_.extension, preview_data_.category,
+                preview_data_.is_directory, preview_data_.is_reparse, preview_data_.is_cloud_offline,
+                active_remote_idx_ >= 0, palette_.is_dark);
+        }
     }
     y += box_h + 14.0f;
 

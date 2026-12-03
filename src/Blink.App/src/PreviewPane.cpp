@@ -70,6 +70,11 @@ PreviewData BuildPreviewData(ID2D1DeviceContext* dc, const std::wstring& full_pa
     PreviewData data;
     data.full_path = full_path;
     data.name = entry.name;
+    data.extension = entry.extension;
+    data.category = entry.category;
+    data.is_directory = entry.is_directory;
+    data.is_reparse = entry.is_reparse;
+    data.is_cloud_offline = entry.is_cloud_offline;
     data.size_bytes = entry.size_bytes;
     data.modified_ft = entry.modified_ft;
     data.type_label = entry.is_directory

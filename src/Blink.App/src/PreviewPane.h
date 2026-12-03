@@ -26,7 +26,12 @@ struct PreviewData {
     PreviewKind kind = PreviewKind::Empty;
     std::wstring full_path;
     std::wstring name;
+    std::wstring extension;
     std::wstring type_label;
+    core::FileCategory category = core::FileCategory::Generic;
+    bool is_directory = false;
+    bool is_reparse = false;
+    bool is_cloud_offline = false;
     uint64_t size_bytes = 0;
     uint64_t modified_ft = 0;
     uint32_t image_w = 0;
