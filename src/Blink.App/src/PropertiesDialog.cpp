@@ -2,9 +2,6 @@
 #include "Blink/Core/FileBrowser.h"
 #include "Blink/UI/DCompHost.h"
 
-#include <d2d1.h>
-#include <dwrite.h>
-#include <dwmapi.h>
 #include <shellapi.h>
 #include <windowsx.h>
 
@@ -25,10 +22,12 @@ constexpr UINT kMsgSizeReady = WM_APP + 61;
 
 enum class PropHitKind : uint8_t {
     None = 0,
+    CaptionClose,
     ToggleAttrRo,
     ToggleAttrHidden,
     ToggleShare,
     ToggleShareRo,
+    FieldAlias,
     GenTempLink,
     RevokeTempLink,
     CopyLan,
@@ -44,67 +43,27 @@ struct PropHit {
     PropHitKind kind = PropHitKind::None;
 };
 
-struct PropCols {
-    D2D1_COLOR_F bg, card, card_hover, input_bg, border, text, muted, accent, accent_sub, green, danger, white;
-    COLORREF caption_rgb, edit_bg_rgb, edit_fg_rgb;
-};
-
-D2D1_COLOR_F ToD2DColP(const core::ColorRgba& c) {
-    return D2D1::ColorF(c.r, c.g, c.b, c.a);
-}
-
-D2D1_COLOR_F BlendBaseP(const core::ColorRgba& fg, const D2D1_COLOR_F& base) {
-    const float a = std::clamp(fg.a, 0.0f, 1.0f);
-    return D2D1::ColorF(fg.r * a + base.r * (1.0f - a),
-                        fg.g * a + base.g * (1.0f - a),
-                        fg.b * a + base.b * (1.0f - a), 1.0f);
-}
-
-COLORREF ToColorRefP(const D2D1_COLOR_F& c) {
-    return RGB(static_cast<BYTE>(std::clamp(c.r * 255.0f, 0.0f, 255.0f)),
-               static_cast<BYTE>(std::clamp(c.g * 255.0f, 0.0f, 255.0f)),
-               static_cast<BYTE>(std::clamp(c.b * 255.0f, 0.0f, 255.0f)));
-}
-
-PropCols MakePropCols(const core::ThemePalette& pal) {
-    const D2D1_COLOR_F base = pal.is_dark ? D2D1::ColorF(0x111319) : D2D1::ColorF(0xF3F5FA);
-    const D2D1_COLOR_F bg = BlendBaseP(pal.window_tint, base);
-    const D2D1_COLOR_F card = BlendBaseP(pal.card_bg, bg);
-    const D2D1_COLOR_F hov = BlendBaseP(pal.card_hover, bg);
-    const D2D1_COLOR_F in_bg = pal.is_dark ? D2D1::ColorF(0x0E1016) : D2D1::ColorF(0xF8FAFC);
-    return {
-        bg, card, hov, in_bg, ToD2DColP(pal.border),
-        ToD2DColP(pal.text_primary), ToD2DColP(pal.text_secondary),
-        ToD2DColP(pal.accent), ToD2DColP(pal.accent_subtle),
-        pal.is_dark ? D2D1::ColorF(0x22C55E) : D2D1::ColorF(0x16A34A),
-        ToD2DColP(pal.danger), D2D1::ColorF(0xFFFFFF),
-        ToColorRefP(bg), ToColorRefP(in_bg), ToColorRefP(ToD2DColP(pal.text_primary))
-    };
-}
-
 struct PropsDlgState {
-    std::wstring path, name, type_str, size_text, created_str, modified_str, toast;
+    std::wstring path, name, type_str, size_text, created_str, modified_str, toast, alias_str;
     bool is_dir = false, is_drive = false;
-    core::ThemePalette palette;
+    core::ThemeConfig theme;
+    core::ThemePalette pal;
     DWORD orig_attr = 0;
     bool attr_ro = false, attr_hidden = false;
     bool folder_shared = false, folder_ro = true;
+    bool editing_alias = false;
     remote::ShareConfig* share_cfg = nullptr;
     bool share_dirty = false, done = false;
     std::function<void()> on_sys_props, on_open_mgr;
     std::atomic<bool> cancel_scan{false};
     std::thread scan_thread;
 
-    float dpi_scale = 1.0f, w_dip = 520.0f, h_dip = 460.0f;
+    HWND hwnd = nullptr, edit_hwnd = nullptr;
+    WNDPROC orig_edit_proc = nullptr;
     int hover_idx = -1;
     std::vector<PropHit> hits;
-    ui::ComPtr<ID2D1Factory> d2d;
-    ui::ComPtr<ID2D1HwndRenderTarget> rt;
-    ui::ComPtr<IDWriteFactory> dw;
+    ui::DCompHost host;
     ui::ComPtr<IDWriteTextFormat> f_title, f_h2, f_body, f_small, f_center;
-    HWND ed_alias = nullptr;
-    HFONT edit_font = nullptr;
-    HBRUSH br_edit = nullptr;
 };
 
 void CopyClip(HWND owner, const std::wstring& text) {
@@ -147,25 +106,35 @@ int FindTempLinkIndex(const remote::ShareConfig& cfg, const std::wstring& path) 
     return -1;
 }
 
-std::wstring ReadAlias(PropsDlgState* st) {
-    if (!st->ed_alias) return remote::SanitizeShareAlias(st->path);
+void SyncAliasFromEdit(PropsDlgState* st) {
+    if (!st || !st->edit_hwnd || !st->editing_alias) return;
     wchar_t buf[256]{};
-    GetWindowTextW(st->ed_alias, buf, 256);
-    return remote::SanitizeShareAlias(buf[0] ? std::wstring(buf) : st->path);
+    GetWindowTextW(st->edit_hwnd, buf, 256);
+    st->alias_str = buf;
 }
 
-void SyncAliasEdit(PropsDlgState* st) {
-    if (!st->ed_alias) return;
-    const bool show = (st->is_dir || st->is_drive) && st->folder_shared;
-    const float s = st->dpi_scale;
-    MoveWindow(st->ed_alias, static_cast<int>(108 * s), static_cast<int>(314 * s),
-               static_cast<int>(220 * s), static_cast<int>(22 * s), TRUE);
-    ShowWindow(st->ed_alias, show ? SW_SHOW : SW_HIDE);
+void CommitAliasEdit(PropsDlgState* st) {
+    if (!st || !st->editing_alias) return;
+    SyncAliasFromEdit(st);
+    st->editing_alias = false;
+    if (st->edit_hwnd) ShowWindow(st->edit_hwnd, SW_HIDE);
+    if (st->hwnd) SetFocus(st->hwnd);
+}
+
+void BeginAliasEdit(PropsDlgState* st) {
+    if (!st || !st->edit_hwnd || st->editing_alias) return;
+    st->editing_alias = true;
+    SetWindowTextW(st->edit_hwnd, st->alias_str.c_str());
+    MoveWindow(st->edit_hwnd, -2000, -2000, 200, 24, FALSE);
+    ShowWindow(st->edit_hwnd, SW_SHOW);
+    SetFocus(st->edit_hwnd);
+    const int len = static_cast<int>(st->alias_str.size());
+    SendMessageW(st->edit_hwnd, EM_SETSEL, len, len);
 }
 
 void CommitFolderShareState(PropsDlgState* st) {
     if (!st || !st->share_cfg || (!st->is_dir && !st->is_drive)) return;
-    const std::wstring alias = ReadAlias(st);
+    const std::wstring alias = remote::SanitizeShareAlias(st->alias_str.empty() ? st->path : st->alias_str);
     const int idx = FindShareIndex(*st->share_cfg, st->path);
     if (st->folder_shared) {
         if (idx >= 0) {
@@ -183,32 +152,30 @@ void CommitFolderShareState(PropsDlgState* st) {
     }
 }
 
-void RenderPropsDlg(HWND hwnd, PropsDlgState* st) {
-    if (!st || !st->d2d || !st->dw) return;
-    RECT cr{};
-    GetClientRect(hwnd, &cr);
-    const UINT pw = static_cast<UINT>(std::max<LONG>(1, cr.right - cr.left));
-    const UINT ph = static_cast<UINT>(std::max<LONG>(1, cr.bottom - cr.top));
-    if (!st->rt) {
-        auto props = D2D1::RenderTargetProperties();
-        props.dpiX = 96.0f * st->dpi_scale;
-        props.dpiY = 96.0f * st->dpi_scale;
-        st->d2d->CreateHwndRenderTarget(props, D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(pw, ph)), &st->rt);
-    }
-    if (!st->rt) return;
-    st->w_dip = static_cast<float>(pw) / st->dpi_scale;
-    st->h_dip = static_cast<float>(ph) / st->dpi_scale;
+void RenderPropsDlg(PropsDlgState* st) {
+    if (!st) return;
+    ID2D1DeviceContext* dc = st->host.BeginDraw();
+    if (!dc) return;
 
-    const PropCols c = MakePropCols(st->palette);
-    auto* rt = st->rt.Get();
-    auto br = [&](const D2D1_COLOR_F& col) {
-        ui::ComPtr<ID2D1SolidColorBrush> b;
-        rt->CreateSolidColorBrush(col, &b);
-        return b;
-    };
-    auto b_card = br(c.card), b_hov = br(c.card_hover), b_in = br(c.input_bg), b_bdr = br(c.border);
-    auto b_txt = br(c.text), b_mut = br(c.muted), b_acc = br(c.accent), b_asub = br(c.accent_sub);
-    auto b_red = br(c.danger), b_wht = br(c.white);
+    const float W = st->host.WidthDip();
+    const float H = st->host.HeightDip();
+    const auto& p = st->pal;
+
+    dc->Clear(D2D1::ColorF(p.window_tint.r, p.window_tint.g, p.window_tint.b, p.window_tint.a));
+
+    auto b_card = st->host.CreateBrush(p.card_bg);
+    auto b_hov = st->host.CreateBrush(p.card_hover);
+    auto b_in = st->host.CreateBrush(p.is_dark ? core::ColorRgba{0.05f, 0.06f, 0.09f, 0.58f}
+                                               : core::ColorRgba{1.0f, 1.0f, 1.0f, 0.78f});
+    auto b_bdr = st->host.CreateBrush(p.border);
+    auto b_rim = st->host.CreateBrush(p.is_dark ? core::ColorRgba{1.0f, 1.0f, 1.0f, 0.12f}
+                                                : core::ColorRgba{1.0f, 1.0f, 1.0f, 0.82f});
+    auto b_txt = st->host.CreateBrush(p.text_primary);
+    auto b_mut = st->host.CreateBrush(p.text_secondary);
+    auto b_acc = st->host.CreateBrush(p.accent);
+    auto b_asub = st->host.CreateBrush(p.accent_subtle);
+    auto b_red = st->host.CreateBrush(p.danger);
+    auto b_wht = st->host.CreateBrush({1.0f, 1.0f, 1.0f, 1.0f});
 
     st->hits.clear();
     auto hit = [&](D2D1_RECT_F r, PropHitKind k) -> bool {
@@ -217,53 +184,58 @@ void RenderPropsDlg(HWND hwnd, PropsDlgState* st) {
         return idx == st->hover_idx;
     };
     auto txt = [&](const std::wstring& s, D2D1_RECT_F r, IDWriteTextFormat* f, ID2D1Brush* b) {
-        rt->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), f, r, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        dc->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), f, r, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    };
+    auto glass_card = [&](D2D1_RECT_F r) {
+        dc->FillRoundedRectangle(D2D1::RoundedRect(r, 10, 10), b_card.Get());
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 10, 10), b_bdr.Get(), 1.0f);
+        dc->DrawLine(D2D1::Point2F(r.left + 10, r.top + 0.5f), D2D1::Point2F(r.right - 10, r.top + 0.5f), b_rim.Get(), 1.0f);
     };
     auto pill = [&](D2D1_RECT_F r, const std::wstring& lbl, PropHitKind k, bool primary, bool active = false, bool danger = false) {
         const bool h = hit(r, k);
         ID2D1Brush* fill = primary ? b_acc.Get() : (active ? b_asub.Get() : (h ? b_hov.Get() : b_card.Get()));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(r, 7, 7), fill);
-        if (!primary) rt->DrawRoundedRectangle(D2D1::RoundedRect(r, 7, 7), active ? b_acc.Get() : (danger && h ? b_red.Get() : b_bdr.Get()), 1.0f);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(r, 7, 7), fill);
+        if (!primary) dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 7, 7), active ? b_acc.Get() : (danger && h ? b_red.Get() : b_bdr.Get()), 1.0f);
         txt(lbl, r, st->f_center.Get(), primary ? b_wht.Get() : (active ? b_acc.Get() : (danger ? b_red.Get() : b_txt.Get())));
     };
     auto toggle = [&](float x, float y, bool on, PropHitKind k) {
         D2D1_RECT_F tr{x, y, x + 40.0f, y + 22.0f};
         hit(tr, k);
-        rt->FillRoundedRectangle(D2D1::RoundedRect(tr, 11, 11), on ? b_acc.Get() : b_bdr.Get());
-        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(on ? x + 29.0f : x + 11.0f, y + 11.0f), 8, 8), b_wht.Get());
+        dc->FillRoundedRectangle(D2D1::RoundedRect(tr, 11, 11), on ? b_acc.Get() : b_bdr.Get());
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(on ? x + 29.0f : x + 11.0f, y + 11.0f), 8, 8), b_wht.Get());
     };
 
-    rt->BeginDraw();
-    rt->Clear(c.bg);
-
     const float pad = 18.0f;
-    const float cw = st->w_dip - pad * 2.0f;
+    const float cw = W - pad * 2.0f;
 
-    // 1. General Metadata Card
-    const D2D1_RECT_F gcard{pad, 16, pad + cw, 224};
-    rt->FillRoundedRectangle(D2D1::RoundedRect(gcard, 10, 10), b_card.Get());
-    rt->DrawRoundedRectangle(D2D1::RoundedRect(gcard, 10, 10), b_bdr.Get(), 1.0f);
-    txt(st->name, D2D1::RectF(gcard.left + 16, gcard.top + 12, gcard.right - 16, gcard.top + 38), st->f_title.Get(), b_txt.Get());
+    // Frameless Title Bar
+    txt(st->name + L" — 属性", D2D1::RectF(pad, 10, W - 54, 38), st->f_title.Get(), b_txt.Get());
+    const D2D1_RECT_F close_r{W - 44.0f, 8.0f, W - 10.0f, 36.0f};
+    const bool hov_close = hit(close_r, PropHitKind::CaptionClose);
+    if (hov_close) dc->FillRoundedRectangle(D2D1::RoundedRect(close_r, 6, 6), b_red.Get());
+    txt(L"✕", close_r, st->f_center.Get(), hov_close ? b_wht.Get() : b_mut.Get());
 
+    // 1. General Metadata Glass Card
+    const D2D1_RECT_F gcard{pad, 46, pad + cw, 236};
+    glass_card(gcard);
     auto row = [&](float y, const wchar_t* k, const std::wstring& v) {
         txt(k, D2D1::RectF(gcard.left + 16, y, gcard.left + 84, y + 22), st->f_small.Get(), b_mut.Get());
         txt(v, D2D1::RectF(gcard.left + 88, y, gcard.right - 16, y + 22), st->f_body.Get(), b_txt.Get());
     };
     row(60, L"类型", st->type_str);
-    row(86, L"位置", st->path);
-    row(112, L"大小", st->size_text);
-    row(138, L"创建时间", st->created_str + L"   ·   修改：" + st->modified_str);
+    row(88, L"位置", st->path);
+    row(116, L"大小", st->size_text);
+    row(144, L"创建时间", st->created_str + L"   ·   修改：" + st->modified_str);
 
     if (!st->is_drive) {
-        txt(L"属性", D2D1::RectF(gcard.left + 16, 174, gcard.left + 84, 202), st->f_small.Get(), b_mut.Get());
-        pill({gcard.left + 88, 174, gcard.left + 158, 202}, st->attr_ro ? L"✓ 只读" : L"只读", PropHitKind::ToggleAttrRo, false, st->attr_ro);
-        pill({gcard.left + 168, 174, gcard.left + 238, 202}, st->attr_hidden ? L"✓ 隐藏" : L"隐藏", PropHitKind::ToggleAttrHidden, false, st->attr_hidden);
+        txt(L"属性", D2D1::RectF(gcard.left + 16, 184, gcard.left + 84, 212), st->f_small.Get(), b_mut.Get());
+        pill({gcard.left + 88, 184, gcard.left + 158, 212}, st->attr_ro ? L"✓ 只读" : L"只读", PropHitKind::ToggleAttrRo, false, st->attr_ro);
+        pill({gcard.left + 168, 184, gcard.left + 238, 212}, st->attr_hidden ? L"✓ 隐藏" : L"隐藏", PropHitKind::ToggleAttrHidden, false, st->attr_hidden);
     }
 
-    // 2. Integrated Blink Sharing Card (fnOS Style)
-    const D2D1_RECT_F scard{pad, 236, pad + cw, 392};
-    rt->FillRoundedRectangle(D2D1::RoundedRect(scard, 10, 10), b_card.Get());
-    rt->DrawRoundedRectangle(D2D1::RoundedRect(scard, 10, 10), b_bdr.Get(), 1.0f);
+    // 2. Integrated Blink Sharing Glass Card
+    const D2D1_RECT_F scard{pad, 248, pad + cw, 404};
+    glass_card(scard);
     txt(L"Blink 文件共享（局域网 / 内网穿透）", D2D1::RectF(scard.left + 16, scard.top + 12, scard.right - 130, scard.top + 36), st->f_h2.Get(), b_txt.Get());
     pill({scard.right - 122, scard.top + 10, scard.right - 14, scard.top + 36}, L"共享中心…", PropHitKind::OpenMgr, false);
 
@@ -273,12 +245,15 @@ void RenderPropsDlg(HWND hwnd, PropsDlgState* st) {
         if (st->folder_shared) {
             pill({scard.left + 206, scard.top + 43, scard.left + 296, scard.top + 69},
                  st->folder_ro ? L"只读共享" : L"读写共享", PropHitKind::ToggleShareRo, false, !st->folder_ro);
-            txt(L"共享别名", D2D1::RectF(scard.left + 16, 312, scard.left + 90, 338), st->f_small.Get(), b_mut.Get());
-            const D2D1_RECT_F air{102, 308, 334, 342};
-            rt->FillRoundedRectangle(D2D1::RoundedRect(air, 7, 7), b_in.Get());
-            rt->DrawRoundedRectangle(D2D1::RoundedRect(air, 7, 7), b_bdr.Get(), 1.0f);
-            pill({344, 310, 418, 340}, L"局域网", PropHitKind::CopyLan, false);
-            pill({426, 310, scard.right - 14, 340}, L"公网", PropHitKind::CopyPub, false);
+            txt(L"共享别名", D2D1::RectF(scard.left + 16, 322, scard.left + 90, 348), st->f_small.Get(), b_mut.Get());
+            const D2D1_RECT_F air{102, 318, 334, 352};
+            const bool ahov = hit(air, PropHitKind::FieldAlias);
+            dc->FillRoundedRectangle(D2D1::RoundedRect(air, 7, 7), ahov && !st->editing_alias ? b_hov.Get() : b_in.Get());
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(air, 7, 7), st->editing_alias ? b_acc.Get() : b_bdr.Get(), st->editing_alias ? 1.5f : 1.0f);
+            std::wstring shown = st->alias_str + (st->editing_alias ? L"|" : L"");
+            txt(shown, D2D1::RectF(air.left + 10, air.top, air.right - 10, air.bottom), st->f_body.Get(), b_txt.Get());
+            pill({344, 320, 418, 350}, L"局域网", PropHitKind::CopyLan, false);
+            pill({426, 320, scard.right - 14, 350}, L"公网", PropHitKind::CopyPub, false);
         }
     } else {
         const bool has_tl = (FindTempLinkIndex(*st->share_cfg, st->path) >= 0);
@@ -297,33 +272,36 @@ void RenderPropsDlg(HWND hwnd, PropsDlgState* st) {
     txt(hint, D2D1::RectF(scard.left + 16, scard.bottom - 34, scard.right - 16, scard.bottom - 8),
         st->f_small.Get(), st->toast.empty() ? b_mut.Get() : b_acc.Get());
 
-    // 3. Bottom Action Bar
-    const float fy = st->h_dip - 52.0f;
-    pill({pad, fy + 8, pad + 124, fy + 40}, L"系统高级属性…", PropHitKind::SysProps, false);
-    pill({st->w_dip - 196, fy + 8, st->w_dip - 114, fy + 40}, L"取消", PropHitKind::BtnCancel, false);
-    pill({st->w_dip - 104, fy + 8, st->w_dip - pad, fy + 40}, L"确定", PropHitKind::BtnOk, true);
+    // 3. Bottom Glass Action Bar
+    const float fy = H - 56.0f;
+    pill({pad, fy + 10, pad + 124, fy + 42}, L"系统高级属性…", PropHitKind::SysProps, false);
+    pill({W - 196, fy + 10, W - 114, fy + 42}, L"取消", PropHitKind::BtnCancel, false);
+    pill({W - 104, fy + 10, W - pad, fy + 42}, L"确定", PropHitKind::BtnOk, true);
 
-    if (rt->EndDraw() == D2DERR_RECREATE_TARGET) st->rt.Reset();
+    st->host.EndDraw(true);
 }
 
 void HandlePropClick(HWND hwnd, PropsDlgState* st, float x, float y) {
+    bool hit_alias = false;
     for (int i = static_cast<int>(st->hits.size()) - 1; i >= 0; --i) {
         const auto& h = st->hits[static_cast<size_t>(i)];
         if (x < h.r.left || x > h.r.right || y < h.r.top || y > h.r.bottom) continue;
+        if (h.kind == PropHitKind::FieldAlias) { BeginAliasEdit(st); hit_alias = true; break; }
+        CommitAliasEdit(st);
         switch (h.kind) {
-            case PropHitKind::ToggleAttrRo: st->attr_ro = !st->attr_ro; InvalidateRect(hwnd, nullptr, FALSE); return;
-            case PropHitKind::ToggleAttrHidden: st->attr_hidden = !st->attr_hidden; InvalidateRect(hwnd, nullptr, FALSE); return;
+            case PropHitKind::CaptionClose:
+            case PropHitKind::BtnCancel:
+                st->done = true; DestroyWindow(hwnd); return;
+            case PropHitKind::ToggleAttrRo: st->attr_ro = !st->attr_ro; break;
+            case PropHitKind::ToggleAttrHidden: st->attr_hidden = !st->attr_hidden; break;
             case PropHitKind::ToggleShare:
                 st->folder_shared = !st->folder_shared;
                 CommitFolderShareState(st);
-                SyncAliasEdit(st);
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return;
+                break;
             case PropHitKind::ToggleShareRo:
                 st->folder_ro = !st->folder_ro;
                 CommitFolderShareState(st);
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return;
+                break;
             case PropHitKind::GenTempLink:
                 if (FindTempLinkIndex(*st->share_cfg, st->path) < 0) {
                     st->share_cfg->temp_links.push_back({
@@ -335,8 +313,7 @@ void HandlePropClick(HWND hwnd, PropsDlgState* st, float x, float y) {
                 remote::SaveShareConfig(*st->share_cfg);
                 remote::StartOrUpdateShareServer(*st->share_cfg);
                 st->toast = L"临时直链已生成，可一键复制给浏览器下载";
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return;
+                break;
             case PropHitKind::RevokeTempLink: {
                 const int idx = FindTempLinkIndex(*st->share_cfg, st->path);
                 if (idx >= 0) {
@@ -345,9 +322,8 @@ void HandlePropClick(HWND hwnd, PropsDlgState* st, float x, float y) {
                     remote::SaveShareConfig(*st->share_cfg);
                     remote::StartOrUpdateShareServer(*st->share_cfg);
                     st->toast = L"已撤销临时下载直链";
-                    InvalidateRect(hwnd, nullptr, FALSE);
                 }
-                return;
+                break;
             }
             case PropHitKind::CopyLan:
             case PropHitKind::CopyPub: {
@@ -372,13 +348,11 @@ void HandlePropClick(HWND hwnd, PropsDlgState* st, float x, float y) {
                 }
                 if (u.empty()) st->toast = L"请先在「共享中心」填写公网 / 内网穿透域名";
                 else { CopyClip(hwnd, u); st->toast = L"已复制：" + u; }
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return;
+                break;
             }
             case PropHitKind::OpenMgr:
                 if (st->on_open_mgr) st->on_open_mgr();
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return;
+                break;
             case PropHitKind::SysProps:
                 if (st->on_sys_props) st->on_sys_props();
                 return;
@@ -390,16 +364,29 @@ void HandlePropClick(HWND hwnd, PropsDlgState* st, float x, float y) {
                     if (na != st->orig_attr) SetFileAttributesW(st->path.c_str(), na);
                 }
                 if (st->is_dir || st->is_drive) CommitFolderShareState(st);
-                st->done = true;
-                DestroyWindow(hwnd);
-                return;
-            case PropHitKind::BtnCancel:
-                st->done = true;
-                DestroyWindow(hwnd);
-                return;
+                st->done = true; DestroyWindow(hwnd); return;
             default: break;
         }
+        RenderPropsDlg(st);
+        return;
     }
+    if (!hit_alias) CommitAliasEdit(st);
+    RenderPropsDlg(st);
+}
+
+LRESULT CALLBACK PropEditProc(HWND ed, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<PropsDlgState*>(GetWindowLongPtrW(ed, GWLP_USERDATA));
+    if (msg == WM_KEYDOWN && (wp == VK_RETURN || wp == VK_ESCAPE)) {
+        if (st) { CommitAliasEdit(st); RenderPropsDlg(st); }
+        return 0;
+    }
+    const LRESULT r = (st && st->orig_edit_proc) ? CallWindowProcW(st->orig_edit_proc, ed, msg, wp, lp)
+                                                 : DefWindowProcW(ed, msg, wp, lp);
+    if (st && (msg == WM_CHAR || msg == WM_KEYUP || msg == WM_PASTE || msg == WM_CUT || msg == WM_IME_COMPOSITION)) {
+        SyncAliasFromEdit(st);
+        RenderPropsDlg(st);
+    }
+    return r;
 }
 
 LRESULT CALLBACK PropsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -410,42 +397,51 @@ LRESULT CALLBACK PropsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
             return TRUE;
         }
-        case kMsgSizeReady:
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
+        case WM_NCCALCSIZE: return wp ? 0 : DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_NCHITTEST: {
+            if (!st) break;
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &pt);
+            const float sc = 96.0f / st->host.Dpi();
+            const float x = pt.x * sc, y = pt.y * sc;
+            if (y < 42.0f) {
+                for (const auto& h : st->hits) {
+                    if (x >= h.r.left && x <= h.r.right && y >= h.r.top && y <= h.r.bottom) return HTCLIENT;
+                }
+                return HTCAPTION;
+            }
+            return HTCLIENT;
+        }
+        case kMsgSizeReady: if (st) RenderPropsDlg(st); return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             BeginPaint(hwnd, &ps);
-            RenderPropsDlg(hwnd, st);
+            RenderPropsDlg(st);
             EndPaint(hwnd, &ps);
             return 0;
         }
-        case WM_CTLCOLOREDIT:
-            if (st) {
-                const PropCols c = MakePropCols(st->palette);
-                HDC hdc = reinterpret_cast<HDC>(wp);
-                SetTextColor(hdc, c.edit_fg_rgb);
-                SetBkColor(hdc, c.edit_bg_rgb);
-                return reinterpret_cast<LRESULT>(st->br_edit);
-            }
-            break;
         case WM_MOUSEMOVE:
             if (st) {
-                const float x = static_cast<float>(GET_X_LPARAM(lp)) / st->dpi_scale;
-                const float y = static_cast<float>(GET_Y_LPARAM(lp)) / st->dpi_scale;
+                const float sc = 96.0f / st->host.Dpi();
+                const float x = GET_X_LPARAM(lp) * sc, y = GET_Y_LPARAM(lp) * sc;
                 int nh = -1;
                 for (int i = static_cast<int>(st->hits.size()) - 1; i >= 0; --i) {
                     const auto& r = st->hits[static_cast<size_t>(i)].r;
                     if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) { nh = i; break; }
                 }
-                if (nh != st->hover_idx) { st->hover_idx = nh; InvalidateRect(hwnd, nullptr, FALSE); }
+                if (nh != st->hover_idx) { st->hover_idx = nh; RenderPropsDlg(st); }
             }
             return 0;
         case WM_LBUTTONUP:
-            if (st) HandlePropClick(hwnd, st, static_cast<float>(GET_X_LPARAM(lp)) / st->dpi_scale,
-                                    static_cast<float>(GET_Y_LPARAM(lp)) / st->dpi_scale);
+            if (st) {
+                const float sc = 96.0f / st->host.Dpi();
+                HandlePropClick(hwnd, st, GET_X_LPARAM(lp) * sc, GET_Y_LPARAM(lp) * sc);
+            }
             return 0;
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE && st) { st->done = true; DestroyWindow(hwnd); return 0; }
+            break;
         case WM_CLOSE:
             if (st) st->done = true;
             DestroyWindow(hwnd);
@@ -458,7 +454,8 @@ LRESULT CALLBACK PropsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 bool ShowBlinkPropertiesDialog(
-    HWND owner, const std::wstring& path, remote::ShareConfig& share_cfg, const core::ThemePalette& palette,
+    HWND owner, const std::wstring& path, remote::ShareConfig& share_cfg,
+    const core::ThemeConfig& theme, const core::ThemePalette& palette,
     const std::function<void()>& on_open_system_props, const std::function<void()>& on_open_share_manager) {
     if (path.empty()) return false;
     static bool reg = false;
@@ -467,14 +464,15 @@ bool ShowBlinkPropertiesDialog(
         wc.lpfnWndProc = PropsDlgProc;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.lpszClassName = L"BlinkPropertiesD2D";
+        wc.lpszClassName = L"BlinkPropertiesGlassDlg";
         RegisterClassExW(&wc);
         reg = true;
     }
 
     PropsDlgState st;
     st.path = path;
-    st.palette = palette;
+    st.theme = theme;
+    st.pal = palette;
     st.share_cfg = &share_cfg;
     st.on_sys_props = on_open_system_props;
     st.on_open_mgr = on_open_share_manager;
@@ -497,8 +495,7 @@ bool ShowBlinkPropertiesDialog(
     if (st.is_drive) {
         ULARGE_INTEGER avail{}, tot{}, fre{};
         if (GetDiskFreeSpaceExW(path.c_str(), &avail, &tot, &fre)) {
-            st.size_text = L"已用 " + core::FormatFileSize(tot.QuadPart - fre.QuadPart) +
-                           L" / 共 " + core::FormatFileSize(tot.QuadPart);
+            st.size_text = L"已用 " + core::FormatFileSize(tot.QuadPart - fre.QuadPart) + L" / 共 " + core::FormatFileSize(tot.QuadPart);
         }
     } else if (!st.is_dir && has_attr) {
         const uint64_t fsz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
@@ -508,52 +505,40 @@ bool ShowBlinkPropertiesDialog(
     const int sidx = FindShareIndex(share_cfg, path);
     st.folder_shared = (sidx >= 0 && share_cfg.shares[static_cast<size_t>(sidx)].enabled);
     st.folder_ro = (sidx >= 0) ? share_cfg.shares[static_cast<size_t>(sidx)].read_only : true;
+    st.alias_str = (sidx >= 0) ? share_cfg.shares[static_cast<size_t>(sidx)].alias : remote::SanitizeShareAlias(path);
 
-    const UINT dpi = owner ? GetDpiForWindow(owner) : 96;
-    st.dpi_scale = static_cast<float>(dpi) / 96.0f;
-    RECT wr{0, 0, static_cast<LONG>(st.w_dip * st.dpi_scale), static_cast<LONG>(st.h_dip * st.dpi_scale)};
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-    AdjustWindowRectExForDpi(&wr, style, FALSE, 0, dpi);
+    const float dpi = static_cast<float>(owner ? GetDpiForWindow(owner) : 96);
+    const int win_w = static_cast<int>(520.0f * dpi / 96.0f);
+    const int win_h = static_cast<int>(470.0f * dpi / 96.0f);
     RECT orc{};
     if (owner) GetWindowRect(owner, &orc);
-    const int win_w = wr.right - wr.left, win_h = wr.bottom - wr.top;
     const int wx = owner ? (orc.left + (orc.right - orc.left - win_w) / 2) : CW_USEDEFAULT;
     const int wy = owner ? (orc.top + (orc.bottom - orc.top - win_h) / 2) : CW_USEDEFAULT;
 
-    HWND dlg = CreateWindowExW(0, L"BlinkPropertiesD2D", (st.name + L" — 属性").c_str(), style,
+    const DWORD style = (WS_OVERLAPPEDWINDOW & ~WS_SYSMENU & ~WS_MAXIMIZEBOX & ~WS_MINIMIZEBOX & ~WS_THICKFRAME) | WS_CLIPCHILDREN;
+    HWND dlg = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, L"BlinkPropertiesGlassDlg", (st.name + L" — 属性").c_str(), style,
                                wx, wy, win_w, win_h, owner, nullptr, GetModuleHandleW(nullptr), &st);
     if (!dlg) return false;
-    const PropCols c = MakePropCols(palette);
-    BOOL dark_attr = palette.is_dark ? TRUE : FALSE;
-    DwmSetWindowAttribute(dlg, 20, &dark_attr, sizeof(dark_attr));
-    DWORD corner_pref = 2; // DWMWCP_ROUND
-    DwmSetWindowAttribute(dlg, 33, &corner_pref, sizeof(corner_pref));
-    DwmSetWindowAttribute(dlg, 35, &c.caption_rgb, sizeof(c.caption_rgb));
-    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, st.d2d.GetAddressOf());
-    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(st.dw.GetAddressOf()));
-    auto mk_fmt = [&](float sz, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT ta, ui::ComPtr<IDWriteTextFormat>& out) {
-        if (st.dw && SUCCEEDED(st.dw->CreateTextFormat(L"Segoe UI Variable Text", nullptr, w, DWRITE_FONT_STYLE_NORMAL,
-                                                       DWRITE_FONT_STRETCH_NORMAL, sz, L"zh-CN", &out))) {
-            out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            out->SetTextAlignment(ta);
-            out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        }
-    };
-    mk_fmt(16.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, st.f_title);
-    mk_fmt(13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, st.f_h2);
-    mk_fmt(13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, st.f_body);
-    mk_fmt(12.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, st.f_small);
-    mk_fmt(12.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, st.f_center);
+    st.hwnd = dlg;
 
-    st.br_edit = CreateSolidBrush(c.edit_bg_rgb);
-    st.edit_font = CreateFontW(-static_cast<int>(13.0f * st.dpi_scale), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                               DEFAULT_PITCH | FF_SWISS, L"Segoe UI Variable Text");
-    const std::wstring init_alias = (sidx >= 0) ? share_cfg.shares[static_cast<size_t>(sidx)].alias : remote::SanitizeShareAlias(path);
-    st.ed_alias = CreateWindowExW(0, L"EDIT", init_alias.c_str(), WS_CHILD | ES_AUTOHSCROLL | WS_TABSTOP,
-                                  0, 0, 200, 22, dlg, nullptr, GetModuleHandleW(nullptr), nullptr);
-    if (st.ed_alias) SendMessageW(st.ed_alias, WM_SETFONT, reinterpret_cast<WPARAM>(st.edit_font), TRUE);
-    SyncAliasEdit(&st);
+    st.edit_hwnd = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, -2000, -2000, 200, 24,
+                                   dlg, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (st.edit_hwnd) {
+        SetWindowLongPtrW(st.edit_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+        st.orig_edit_proc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(st.edit_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&PropEditProc)));
+    }
+
+    if (!st.host.Initialize(dlg, static_cast<uint32_t>(win_w), static_cast<uint32_t>(win_h), dpi)) {
+        DestroyWindow(dlg);
+        return false;
+    }
+    st.host.ApplyWindowBackdrop(dlg, theme.backdrop, palette.is_dark, theme.glass_intensity, theme.surface_opacity, false);
+    st.f_title = st.host.CreateTextFormat(L"Segoe UI Variable Text", 16.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    st.f_h2 = st.host.CreateTextFormat(L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    st.f_body = st.host.CreateTextFormat(L"Segoe UI Variable Text", 13.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    st.f_small = st.host.CreateTextFormat(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    st.f_center = st.host.CreateTextFormat(L"Segoe UI Variable Text", 12.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
 
     if (st.is_dir && !st.is_drive) {
         st.scan_thread = std::thread([dlg, &st]() {
@@ -586,18 +571,19 @@ bool ShowBlinkPropertiesDialog(
         });
     }
 
+    SetWindowPos(dlg, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
     if (owner) EnableWindow(owner, FALSE);
     ShowWindow(dlg, SW_SHOW);
-    UpdateWindow(dlg);
+    RenderPropsDlg(&st);
+
     MSG m{};
     while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
-        if (!IsDialogMessageW(dlg, &m)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        TranslateMessage(&m);
+        DispatchMessage(&m);
     }
     st.cancel_scan.store(true);
     if (st.scan_thread.joinable()) st.scan_thread.join();
     if (owner) { EnableWindow(owner, TRUE); SetForegroundWindow(owner); }
-    if (st.edit_font) DeleteObject(st.edit_font);
-    if (st.br_edit) DeleteObject(st.br_edit);
     return st.share_dirty;
 }
 
