@@ -189,7 +189,7 @@ private:
     void ClearRemoteProfileReferences(int removed_idx);
     void AddRemoteConnection();
     void BrowseRemoteProfile(int remote_idx, const std::wstring& remote_dir);
-    void BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remote_idx, const std::wstring& remote_dir);
+    void BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remote_idx, const std::wstring& remote_dir, bool push_history = true);
     std::vector<RemoteTransferItem> SelectedRemoteItemsOfPane(const FilePane& pane) const;
     void DownloadRemoteItem(int remote_idx, const std::wstring& remote_path, const std::wstring& file_name, uint64_t known_size = 0);
     void DownloadSelectedRemoteItemTo();

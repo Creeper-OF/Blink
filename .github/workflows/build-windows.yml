@@ -47,4 +47,3 @@ jobs:
             .build/v2/Release/bin/BlinkIndexService.exe
             .build/v2/Release/bin/blinkctl.exe
             .build/v2/Release/bin/BlinkShellHost.exe
-            .build/v2/Release/bin/BlinkTests.exe
