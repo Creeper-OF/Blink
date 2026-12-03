@@ -400,7 +400,7 @@ public:
             GetTempPathW(static_cast<DWORD>(std::size(temp_buf)), temp_buf);
             const std::wstring dir = std::wstring(temp_buf) + L"BlinkDragOut";
             CreateDirectoryW(dir.c_str(), nullptr);
-            const std::wstring temp_file = dir + L"\d_" + std::to_wstring(GetTickCount64()) +
+            const std::wstring temp_file = dir + L"\\d_" + std::to_wstring(GetTickCount64()) +
                                            L"_" + std::to_wstring(idx) + L".tmp";
             if (!fetch_fn_ || !fetch_fn_(it, temp_file)) {
                 DeleteFileW(temp_file.c_str());
