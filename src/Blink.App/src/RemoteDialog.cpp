@@ -275,25 +275,21 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 } else if (st->proto == remote::RemoteProtocol::WebDav) {
                     const bool https = (IsDlgButtonChecked(hwnd, kIdUseHttps) == BST_CHECKED);
                     st->out->allow_http = !https;
-                    // Allow either bare host/IP (RaiDrive style) OR full pasted URL, always honoring HTTPS checkbox!
-                    if (host.rfind(L"http://", 0) == 0 || host.rfind(L"https://", 0) == 0) {
-                        std::wstring rest = (host.rfind(L"https://", 0) == 0) ? host.substr(8) : host.substr(7);
-                        st->out->endpoint = (https ? L"https://" : L"http://") + rest;
-                    } else {
-                        std::wstring clean_host = StripSchemePrefix(host);
-                        while (!clean_host.empty() && clean_host.back() == L'/') clean_host.pop_back();
-                        std::wstring url = (https ? L"https://" : L"http://") + clean_host;
-                        const bool non_default_port =
-                            (port > 0) && !((https && port == 443) || (!https && port == 80));
-                        if (non_default_port && clean_host.find(L':') == std::wstring::npos) {
-                            url += L":" + std::to_wstring(port);
-                        }
-                        if (!path.empty() && path != L"/") {
-                            if (path.front() != L'/') url.push_back(L'/');
-                            url += path;
-                        }
-                        st->out->endpoint = url;
+                    // Allow either bare host/IP (RaiDrive style) OR full pasted URL, always honoring HTTPS checkbox + Port box!
+                    std::wstring clean_host = StripSchemePrefix(host);
+                    const size_t first_slash = clean_host.find(L'/');
+                    std::wstring authority = (first_slash == std::wstring::npos) ? clean_host : clean_host.substr(0, first_slash);
+                    std::wstring url_path = (first_slash == std::wstring::npos) ? L"" : clean_host.substr(first_slash);
+                    while (!authority.empty() && authority.back() == L'/') authority.pop_back();
+                    const bool non_default_port =
+                        (port > 0) && !((https && port == 443) || (!https && port == 80));
+                    if (non_default_port && authority.find(L':') == std::wstring::npos) {
+                        authority += L":" + std::to_wstring(port);
                     }
+                    if (url_path.empty() && !path.empty() && path != L"/") {
+                        url_path = (path.front() == L'/') ? path : (L"/" + path);
+                    }
+                    st->out->endpoint = (https ? L"https://" : L"http://") + authority + url_path;
                     st->out->port = port;
                     st->out->remote_root = L"/";
                 } else {

@@ -458,14 +458,16 @@ void HandleClientConnection(SOCKET s) {
         return;
     }
 
-    // 3. WebDAV endpoint (/dav/...) — compatible with Blink <-> Blink and Windows Explorer WebDAV
-    if (uri_path == L"/dav" || uri_path.starts_with(L"/dav/")) {
+    // 3. WebDAV endpoint (/dav/... OR root PROPFIND/OPTIONS so http://ip:port/ works directly!)
+    const bool is_dav_method = (method == "PROPFIND" || method == "OPTIONS" || method == "MKCOL" || method == "PUT" || method == "DELETE");
+    if (uri_path == L"/dav" || uri_path.starts_with(L"/dav/") || (cfg.enable_webdav && is_dav_method)) {
         if (!cfg.enable_webdav) {
             SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "WebDAV 文件共享未启用（当前为仅浏览器下载模式）");
             closesocket(s);
             return;
         }
-        const std::wstring sub = (uri_path.size() > 4) ? uri_path.substr(4) : L"/";
+        const std::wstring sub = (uri_path == L"/dav") ? L"/"
+                               : (uri_path.starts_with(L"/dav/") ? uri_path.substr(4) : uri_path);
         if (method == "OPTIONS") {
             SendHttpText(s, 200, "OK", "text/plain", "",
                          "DAV: 1, 2\r\nAllow: OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, DELETE\r\nMS-Author-Via: DAV\r\n");

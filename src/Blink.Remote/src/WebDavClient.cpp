@@ -180,8 +180,20 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
     WinHttpSetTimeouts(hSession, 8000, 10000, 30000, 60000);
 
     for (int hop = 0; hop < 5; ++hop) {
-        const ParsedUrl u = ParseEndpointUrl(cur_url);
+        ParsedUrl u = ParseEndpointUrl(cur_url);
         if (!u.ok) { res.error = L"重定向地址无效"; break; }
+        // If user specified port in the Port box without embedding :port in endpoint URL, honor prof.port!
+        if (hop == 0 && prof.port > 0) {
+            const size_t scheme_end = cur_url.find(L"://");
+            const size_t auth_start = (scheme_end == std::wstring::npos) ? 0 : (scheme_end + 3);
+            const size_t slash_pos = cur_url.find(L'/', auth_start);
+            const std::wstring authority = (slash_pos == std::wstring::npos)
+                ? cur_url.substr(auth_start)
+                : cur_url.substr(auth_start, slash_pos - auth_start);
+            if (authority.find(L':') == std::wstring::npos) {
+                u.port = prof.port;
+            }
+        }
         if (orig.is_https && !u.is_https) {
             res.error = L"已阻止不安全的 HTTPS -> HTTP 降级重定向";
             break;
