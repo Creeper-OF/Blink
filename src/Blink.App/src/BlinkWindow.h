@@ -221,6 +221,7 @@ private:
     static constexpr UINT kMsgTransferDone = WM_APP + 7;
     static constexpr UINT kMsgLanPeersReady = WM_APP + 8;
     static constexpr UINT kMsgRemoteClipboard = WM_APP + 9;
+    static constexpr UINT kMsgThumbReady = WM_APP + 10;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr float kTitleBarHeight = 40.0f;
     static constexpr float kToolbarHeight = 44.0f;

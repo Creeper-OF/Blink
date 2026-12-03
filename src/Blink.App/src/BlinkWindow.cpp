@@ -54,6 +54,7 @@ BlinkWindow::~BlinkWindow() {
     pane_watchers_[0].Stop();
     pane_watchers_[1].Stop();
     RevokeOleDropTarget();
+    ui::ShutdownThumbnailCache();
     ui::ClearSystemIconCache();
     if (hwnd_ && animating_) KillTimer(hwnd_, kAnimTimerId);
     if (edit_font_) DeleteObject(edit_font_);
@@ -101,6 +102,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     const uint32_t h = static_cast<uint32_t>(std::max<LONG>(1, rc.bottom - rc.top));
 
     if (!host_.Initialize(hwnd_, w, h, dpi)) return false;
+    ui::InitThumbnailCache(hwnd_, kMsgThumbReady);
     RegisterOleDropTarget();
     AddClipboardFormatListener(hwnd_);
     if (share_cfg_.clipboard_sync_enabled && !opts_.measure_startup) {
@@ -492,6 +494,9 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case kMsgThumbReady:
+            Render();
+            return 0;
         case WM_DESTROY:
             pane_watchers_[0].Stop();
             pane_watchers_[1].Stop();

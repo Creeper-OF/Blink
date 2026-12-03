@@ -80,4 +80,22 @@ void DrawSystemFileIcon(
 
 void ClearSystemIconCache();
 
+// Initializes and shuts down the background STA worker thread for native Windows Shell
+// video/image thumbnails (IShellItemImageFactory + Explorer thumbcache).
+void InitThumbnailCache(HWND notify_hwnd, UINT notify_msg);
+void ShutdownThumbnailCache();
+void ClearThumbnailCache();
+
+// Attempts to draw a native Windows video/image thumbnail (cached asynchronously on a
+// background STA thread). Returns true if the thumbnail was drawn, or false if pending /
+// unavailable (caller should fall back to DrawSystemFileIcon). Never hydrates cloud-offline files.
+bool TryDrawMediaThumbnail(
+    ID2D1DeviceContext* dc,
+    const RectF& bounds,
+    const std::wstring& full_path,
+    core::FileCategory category,
+    bool is_cloud_offline,
+    bool is_remote,
+    float corner_radius = 6.0f);
+
 } // namespace blink::ui

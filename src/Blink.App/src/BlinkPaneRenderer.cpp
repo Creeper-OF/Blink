@@ -280,10 +280,15 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                 else if (hidx == hovered_hit_) dc->FillRoundedRectangle(ToRounded(cr, 8.0f), br_hover.Get());
                 if (vi == pane.focused_row) dc->DrawRoundedRectangle(ToRounded(cr, 8.0f), br_accent.Get(), 1.0f);
 
-                ui::DrawSystemFileIcon(dc, {cr.left + 26.0f, cr.top + 8.0f, cr.right - 26.0f, cr.top + 54.0f},
-                                       pane.FullPathAtVisible(vi), e.extension, e.category,
-                                       e.is_directory, e.is_reparse, e.is_cloud_offline,
-                                       active_remote_idx_ >= 0, palette_.is_dark, folder_preset_for(e));
+                const std::wstring full_path = pane.FullPathAtVisible(vi);
+                const ui::RectF thumb_rc{cr.left + 8.0f, cr.top + 6.0f, cr.right - 8.0f, cr.top + 56.0f};
+                if (!ui::TryDrawMediaThumbnail(dc, thumb_rc, full_path, e.category,
+                                               e.is_cloud_offline, active_remote_idx_ >= 0, 6.0f)) {
+                    ui::DrawSystemFileIcon(dc, {cr.left + 26.0f, cr.top + 8.0f, cr.right - 26.0f, cr.top + 54.0f},
+                                           full_path, e.extension, e.category,
+                                           e.is_directory, e.is_reparse, e.is_cloud_offline,
+                                           active_remote_idx_ >= 0, palette_.is_dark, folder_preset_for(e));
+                }
                 draw_text(e.name, {cr.left + 4.0f, cr.top + 56.0f, cr.right - 4.0f, cr.bottom - 4.0f},
                           fmt_center_.Get(), br_text.Get());
             }
