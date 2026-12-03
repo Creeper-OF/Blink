@@ -46,31 +46,46 @@ struct PropHit {
 
 struct PropCols {
     D2D1_COLOR_F bg, card, card_hover, input_bg, border, text, muted, accent, accent_sub, green, danger, white;
-    COLORREF edit_bg_rgb, edit_fg_rgb;
+    COLORREF caption_rgb, edit_bg_rgb, edit_fg_rgb;
 };
 
-PropCols MakePropCols(bool dark) {
-    if (dark) {
-        return {
-            D2D1::ColorF(0x14171E), D2D1::ColorF(0x1C2029), D2D1::ColorF(0x252B37),
-            D2D1::ColorF(0x13161D), D2D1::ColorF(0x2C3342), D2D1::ColorF(0xF0F3F8),
-            D2D1::ColorF(0x8D97A8), D2D1::ColorF(0x3B82F6), D2D1::ColorF(0x3B82F6, 0.16f),
-            D2D1::ColorF(0x22C55E), D2D1::ColorF(0xEF4444), D2D1::ColorF(0xFFFFFF),
-            RGB(19, 22, 29), RGB(240, 243, 248)
-        };
-    }
+D2D1_COLOR_F ToD2DColP(const core::ColorRgba& c) {
+    return D2D1::ColorF(c.r, c.g, c.b, c.a);
+}
+
+D2D1_COLOR_F BlendBaseP(const core::ColorRgba& fg, const D2D1_COLOR_F& base) {
+    const float a = std::clamp(fg.a, 0.0f, 1.0f);
+    return D2D1::ColorF(fg.r * a + base.r * (1.0f - a),
+                        fg.g * a + base.g * (1.0f - a),
+                        fg.b * a + base.b * (1.0f - a), 1.0f);
+}
+
+COLORREF ToColorRefP(const D2D1_COLOR_F& c) {
+    return RGB(static_cast<BYTE>(std::clamp(c.r * 255.0f, 0.0f, 255.0f)),
+               static_cast<BYTE>(std::clamp(c.g * 255.0f, 0.0f, 255.0f)),
+               static_cast<BYTE>(std::clamp(c.b * 255.0f, 0.0f, 255.0f)));
+}
+
+PropCols MakePropCols(const core::ThemePalette& pal) {
+    const D2D1_COLOR_F base = pal.is_dark ? D2D1::ColorF(0x111319) : D2D1::ColorF(0xF3F5FA);
+    const D2D1_COLOR_F bg = BlendBaseP(pal.window_tint, base);
+    const D2D1_COLOR_F card = BlendBaseP(pal.card_bg, bg);
+    const D2D1_COLOR_F hov = BlendBaseP(pal.card_hover, bg);
+    const D2D1_COLOR_F in_bg = pal.is_dark ? D2D1::ColorF(0x0E1016) : D2D1::ColorF(0xF8FAFC);
     return {
-        D2D1::ColorF(0xF4F6FA), D2D1::ColorF(0xFFFFFF), D2D1::ColorF(0xF0F4FC),
-        D2D1::ColorF(0xF8FAFC), D2D1::ColorF(0xD8DFEB), D2D1::ColorF(0x161B26),
-        D2D1::ColorF(0x636E80), D2D1::ColorF(0x2563EB), D2D1::ColorF(0x2563EB, 0.12f),
-        D2D1::ColorF(0x16A34A), D2D1::ColorF(0xDC2626), D2D1::ColorF(0xFFFFFF),
-        RGB(248, 250, 252), RGB(22, 27, 38)
+        bg, card, hov, in_bg, ToD2DColP(pal.border),
+        ToD2DColP(pal.text_primary), ToD2DColP(pal.text_secondary),
+        ToD2DColP(pal.accent), ToD2DColP(pal.accent_subtle),
+        pal.is_dark ? D2D1::ColorF(0x22C55E) : D2D1::ColorF(0x16A34A),
+        ToD2DColP(pal.danger), D2D1::ColorF(0xFFFFFF),
+        ToColorRefP(bg), ToColorRefP(in_bg), ToColorRefP(ToD2DColP(pal.text_primary))
     };
 }
 
 struct PropsDlgState {
     std::wstring path, name, type_str, size_text, created_str, modified_str, toast;
-    bool is_dir = false, is_drive = false, is_dark = true;
+    bool is_dir = false, is_drive = false;
+    core::ThemePalette palette;
     DWORD orig_attr = 0;
     bool attr_ro = false, attr_hidden = false;
     bool folder_shared = false, folder_ro = true;
@@ -184,7 +199,7 @@ void RenderPropsDlg(HWND hwnd, PropsDlgState* st) {
     st->w_dip = static_cast<float>(pw) / st->dpi_scale;
     st->h_dip = static_cast<float>(ph) / st->dpi_scale;
 
-    const PropCols c = MakePropCols(st->is_dark);
+    const PropCols c = MakePropCols(st->palette);
     auto* rt = st->rt.Get();
     auto br = [&](const D2D1_COLOR_F& col) {
         ui::ComPtr<ID2D1SolidColorBrush> b;
@@ -408,7 +423,7 @@ LRESULT CALLBACK PropsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_CTLCOLOREDIT:
             if (st) {
-                const PropCols c = MakePropCols(st->is_dark);
+                const PropCols c = MakePropCols(st->palette);
                 HDC hdc = reinterpret_cast<HDC>(wp);
                 SetTextColor(hdc, c.edit_fg_rgb);
                 SetBkColor(hdc, c.edit_bg_rgb);
@@ -443,7 +458,7 @@ LRESULT CALLBACK PropsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 bool ShowBlinkPropertiesDialog(
-    HWND owner, const std::wstring& path, remote::ShareConfig& share_cfg, bool is_dark,
+    HWND owner, const std::wstring& path, remote::ShareConfig& share_cfg, const core::ThemePalette& palette,
     const std::function<void()>& on_open_system_props, const std::function<void()>& on_open_share_manager) {
     if (path.empty()) return false;
     static bool reg = false;
@@ -459,7 +474,7 @@ bool ShowBlinkPropertiesDialog(
 
     PropsDlgState st;
     st.path = path;
-    st.is_dark = is_dark;
+    st.palette = palette;
     st.share_cfg = &share_cfg;
     st.on_sys_props = on_open_system_props;
     st.on_open_mgr = on_open_share_manager;
@@ -508,8 +523,12 @@ bool ShowBlinkPropertiesDialog(
     HWND dlg = CreateWindowExW(0, L"BlinkPropertiesD2D", (st.name + L" — 属性").c_str(), style,
                                wx, wy, win_w, win_h, owner, nullptr, GetModuleHandleW(nullptr), &st);
     if (!dlg) return false;
-    BOOL dark_attr = is_dark ? TRUE : FALSE;
+    const PropCols c = MakePropCols(palette);
+    BOOL dark_attr = palette.is_dark ? TRUE : FALSE;
     DwmSetWindowAttribute(dlg, 20, &dark_attr, sizeof(dark_attr));
+    DWORD corner_pref = 2; // DWMWCP_ROUND
+    DwmSetWindowAttribute(dlg, 33, &corner_pref, sizeof(corner_pref));
+    DwmSetWindowAttribute(dlg, 35, &c.caption_rgb, sizeof(c.caption_rgb));
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, st.d2d.GetAddressOf());
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(st.dw.GetAddressOf()));
     auto mk_fmt = [&](float sz, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT ta, ui::ComPtr<IDWriteTextFormat>& out) {
@@ -526,7 +545,6 @@ bool ShowBlinkPropertiesDialog(
     mk_fmt(12.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, st.f_small);
     mk_fmt(12.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, st.f_center);
 
-    const PropCols c = MakePropCols(is_dark);
     st.br_edit = CreateSolidBrush(c.edit_bg_rgb);
     st.edit_font = CreateFontW(-static_cast<int>(13.0f * st.dpi_scale), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,

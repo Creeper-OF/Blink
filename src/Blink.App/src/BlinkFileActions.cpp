@@ -489,7 +489,7 @@ void BlinkWindow::LaunchShellHost(const std::vector<std::wstring>& paths, bool p
 }
 
 void BlinkWindow::OpenShareManager(const std::wstring& add_path) {
-    if (ShowShareManagerDialog(hwnd_, share_cfg_, palette_.is_dark, add_path)) {
+    if (ShowShareManagerDialog(hwnd_, share_cfg_, palette_, add_path)) {
         remote::SaveShareConfig(share_cfg_);
         std::wstring err;
         if (remote::StartOrUpdateShareServer(share_cfg_, &err)) {
@@ -513,7 +513,7 @@ void BlinkWindow::OpenBlinkPropertiesForPath(const std::wstring& path) {
     auto open_mgr = [this]() {
         OpenShareManager();
     };
-    if (ShowBlinkPropertiesDialog(hwnd_, path, share_cfg_, palette_.is_dark, open_sys, open_mgr)) {
+    if (ShowBlinkPropertiesDialog(hwnd_, path, share_cfg_, palette_, open_sys, open_mgr)) {
         remote::SaveShareConfig(share_cfg_);
         std::wstring err;
         if (!remote::StartOrUpdateShareServer(share_cfg_, &err) && !err.empty()) {

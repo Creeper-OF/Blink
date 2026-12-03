@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Blink/Core/Theme.h"
 #include "Blink/Remote/ShareServer.h"
 
 #include <windows.h>
@@ -8,10 +9,9 @@
 
 namespace blink::app {
 
-// Opens the NAS-style centralized Blink File Sharing Manager modal dialog.
-// If initial_add_path is non-empty, offers/pre-adds that folder or drive into the share list.
-// Returns true if configuration was saved/applied.
-bool ShowShareManagerDialog(HWND owner, remote::ShareConfig& cfg, bool is_dark,
+// Opens the NAS-style centralized Blink File Sharing Manager modal dialog,
+// styled to match Blink's active ThemePalette (accent, surfaces, dark/light mode).
+bool ShowShareManagerDialog(HWND owner, remote::ShareConfig& cfg, const core::ThemePalette& palette,
                             const std::wstring& initial_add_path = L"");
 
 } // namespace blink::app
