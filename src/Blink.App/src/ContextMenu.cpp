@@ -298,9 +298,12 @@ void CtxMenuState::Render(ID2D1DeviceContext* dc, ui::DCompHost& host,
                           IDWriteTextFormat* fmt_center) const {
     if (!open || !dc) return;
 
+    // Sync popup opacity dynamically with the user's Appearance glass/opacity/solid settings
+    const float menu_alpha = std::clamp(pal.sidebar_bg.a * 1.15f, 0.58f, 0.94f);
     auto br_bg = host.CreateBrush(pal.is_dark
-        ? core::ColorRgba{0.11f, 0.12f, 0.15f, 0.97f}
-        : core::ColorRgba{0.98f, 0.99f, 1.00f, 0.98f});
+        ? core::ColorRgba{0.11f, 0.12f, 0.16f, menu_alpha}
+        : core::ColorRgba{0.97f, 0.98f, 1.00f, menu_alpha});
+    auto br_accent = host.CreateBrush(pal.accent);
     auto br_shadow = host.CreateBrush({0.0f, 0.0f, 0.0f, pal.is_dark ? 0.34f : 0.14f});
     auto br_rim = host.CreateBrush(pal.is_dark
         ? core::ColorRgba{1.0f, 1.0f, 1.0f, 0.18f}
@@ -351,7 +354,7 @@ void CtxMenuState::Render(ID2D1DeviceContext* dc, ui::DCompHost& host,
         }
         dc->DrawTextW(it.icon.c_str(), static_cast<UINT32>(it.icon.size()),
                       fmt_center, D2D1::RectF(r.left + 4.0f, r.top, r.left + 28.0f, r.bottom),
-                      br_muted.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                      (it.icon == L"✓") ? br_accent.Get() : br_muted.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         dc->DrawTextW(it.label.c_str(), static_cast<UINT32>(it.label.size()),
                       fmt_body, D2D1::RectF(r.left + 30.0f, r.top, r.right - 72.0f, r.bottom),
                       it.danger ? br_danger.Get() : br_text.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
