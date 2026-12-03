@@ -14,10 +14,12 @@
 #include "Blink/UI/Animation.h"
 #include "Blink/UI/DCompHost.h"
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <queue>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <windows.h>
 
@@ -76,7 +78,8 @@ enum class HitKind : uint8_t {
     DrawerWallpaperClaritySlider,
     DrawerWallpaperOpacitySlider,
     DrawerFolderColor,
-    DrawerDefaultFmToggle
+    DrawerDefaultFmToggle,
+    TransferCancelBtn
 };
 
 struct HitTarget {
@@ -90,7 +93,8 @@ enum class EditOverlayMode : uint8_t {
     None = 0,
     AddressBar,
     FilterBox,
-    RenameBox
+    RenameBox,
+    RemoteNewFolderBox
 };
 
 struct StartupOptions {
@@ -154,6 +158,11 @@ private:
     void AddRemoteConnection();
     void BrowseRemoteProfile(int remote_idx, const std::wstring& remote_dir);
     void DownloadRemoteItem(const std::wstring& remote_path, const std::wstring& file_name, uint64_t known_size = 0);
+    void DownloadSelectedRemoteItemTo();
+    void PickAndUploadRemoteFiles();
+    void UploadLocalFilesToRemote(std::vector<std::wstring> local_files, std::wstring target_remote_dir);
+    void CommitRemoteNewFolder(const std::wstring& folder_name);
+    void DeleteSelectedRemoteItem();
     void QueryDrivesAsync();
     void PickWallpaperFile();
     void ReloadWallpaperBitmap();
@@ -175,7 +184,7 @@ private:
     void CommitRenameText(const std::wstring& new_name);
     void UndoLastOp();
     void RedoLastOp();
-    void LaunchShellHost(const std::vector<std::wstring>& paths, bool properties, POINT screen_pt);
+    void LaunchShellHost(const std::vector<std::wstring>& paths, bool properties, POINT screen_pt, bool bg_mode = false);
     void RefreshPreviewForSelection();
     void ExtractSelectedArchive();
     void RenderPreviewPane(ID2D1DeviceContext* dc, const ui::RectF& bounds);
@@ -243,6 +252,7 @@ private:
     float col_drag_start_w_ = 0.0f;
     std::wstring rename_target_path_;
     std::vector<remote::RemoteProfile> remotes_;
+    std::unordered_map<int, remote::RemoteConnState> remote_states_;
     int active_remote_idx_ = -1;
     std::wstring active_remote_dir_;
     std::wstring status_toast_;
@@ -290,11 +300,15 @@ private:
     std::wstring drop_hover_label_;
     bool is_default_fm_ = false;
 
-    // Non-blocking background transfer progress state
+    // Non-blocking background transfer progress state (with live %, MB/s & cancel)
     bool transfer_active_ = false;
     float transfer_phase_ = 0.0f;
     std::wstring transfer_label_;
     std::wstring transfer_result_toast_;
+    std::atomic<bool> transfer_cancel_{false};
+    std::atomic<uint64_t> transfer_done_bytes_{0};
+    std::atomic<uint64_t> transfer_total_bytes_{0};
+    int64_t transfer_start_qpc_ = 0;
 
     ui::RectF max_button_rect_{};
     ui::RectF addr_bar_rect_{};

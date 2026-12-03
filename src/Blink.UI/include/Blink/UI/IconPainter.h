@@ -62,4 +62,22 @@ void DrawFileIcon(
     bool is_dark,
     const std::wstring& custom_folder_preset = {});
 
+// Draws the real Windows Explorer associated icon for files (by extension via SHGFI_USEFILEATTRIBUTES)
+// and per-file real icons for .lnk / .exe / .ico / .url shortcuts, cached as Direct2D bitmaps.
+// Folders continue to use DrawFileIcon (preserving custom folder color presets).
+void DrawSystemFileIcon(
+    ID2D1DeviceContext* dc,
+    const RectF& bounds,
+    const std::wstring& full_path,
+    const std::wstring& extension_lower,
+    core::FileCategory category,
+    bool is_directory,
+    bool is_reparse,
+    bool is_cloud_offline,
+    bool is_remote,
+    bool is_dark,
+    const std::wstring& custom_folder_preset = {});
+
+void ClearSystemIconCache();
+
 } // namespace blink::ui

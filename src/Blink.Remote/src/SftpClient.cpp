@@ -121,6 +121,14 @@ bool EnsureSftpSessionLocked(const RemoteProfile& prof, std::wstring& err_out, b
         return false;
     }
 
+    if (!detail::VerifySshHostKey(sess, prof, err_out)) {
+        libssh2_session_disconnect(sess, "Host key rejected");
+        libssh2_session_free(sess);
+        closesocket(sock);
+        out_disconnected = false;
+        return false;
+    }
+
     if (!AuthenticateSshSession(sess, prof)) {
         err_out = L"SFTP 身份认证失败（请检查用户名、密码或 SSH 私钥）";
         libssh2_session_disconnect(sess, "Auth failed");

@@ -83,6 +83,12 @@ void BlinkWindow::StartAsyncTransfer(std::vector<std::wstring> sources, std::wst
 
     transfer_active_ = true;
     transfer_phase_ = 0.0f;
+    transfer_cancel_.store(false);
+    transfer_done_bytes_.store(0);
+    transfer_total_bytes_.store(0);
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    transfer_start_qpc_ = qpc.QuadPart;
     transfer_label_ = (is_move ? L"正在移动 " : L"正在复制 ") +
                       std::to_wstring(sources.size()) + L" 项…";
     status_toast_ = transfer_label_;
@@ -281,7 +287,11 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
             POINT pt{};
             GetCursorPos(&pt);
             auto paths = SelectedPathsOfActivePane();
-            if (!paths.empty()) LaunchShellHost(paths, false, pt);
+            if (!paths.empty()) {
+                LaunchShellHost(paths, false, pt, false);
+            } else if (!pane.current_path.empty()) {
+                LaunchShellHost({pane.current_path}, false, pt, true);
+            }
             break;
         }
         case CtxAction::RemoteConnect: {
@@ -328,6 +338,18 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
             }
             break;
         }
+        case CtxAction::RemoteUploadFiles:
+            PickAndUploadRemoteFiles();
+            break;
+        case CtxAction::RemoteDownloadTo:
+            DownloadSelectedRemoteItemTo();
+            break;
+        case CtxAction::RemoteNewFolder:
+            BeginEditOverlay(EditOverlayMode::RemoteNewFolderBox);
+            break;
+        case CtxAction::RemoteDeleteItem:
+            DeleteSelectedRemoteItem();
+            break;
         default:
             Render();
             break;
@@ -382,7 +404,7 @@ void BlinkWindow::RedoLastOp() {
     RefreshActivePane();
 }
 
-void BlinkWindow::LaunchShellHost(const std::vector<std::wstring>& paths, bool properties, POINT screen_pt) {
+void BlinkWindow::LaunchShellHost(const std::vector<std::wstring>& paths, bool properties, POINT screen_pt, bool bg_mode) {
     if (paths.empty()) return;
     wchar_t exe_dir[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe_dir, MAX_PATH);
@@ -403,6 +425,7 @@ void BlinkWindow::LaunchShellHost(const std::vector<std::wstring>& paths, bool p
         cmd += L" --properties";
     } else {
         cmd += L" --x " + std::to_wstring(screen_pt.x) + L" --y " + std::to_wstring(screen_pt.y);
+        if (bg_mode) cmd += L" --bg";
     }
 
     STARTUPINFOW si{sizeof(si)};

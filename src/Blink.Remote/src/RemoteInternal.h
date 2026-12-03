@@ -5,12 +5,15 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <shlobj.h>
 
 #include <libssh2.h>
 #include <libssh2_sftp.h>
 
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <map>
 #include <mutex>
 #include <string>
 
@@ -172,6 +175,87 @@ inline bool AuthenticateSshSession(LIBSSH2_SESSION* sess, const RemoteProfile& p
         if (kbd_ok) return true;
     }
     return libssh2_userauth_authenticated(sess) != 0;
+}
+
+inline std::wstring KnownHostsFilePath() {
+    wchar_t buf[MAX_PATH]{};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, buf))) {
+        std::wstring dir = std::wstring(buf) + L"\\BlinkV2";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        return dir + L"\\known_hosts.txt";
+    }
+    return {};
+}
+
+inline bool VerifySshHostKey(LIBSSH2_SESSION* sess, const RemoteProfile& prof, std::wstring& err_out) {
+    const char* raw_hash = libssh2_hostkey_hash(sess, LIBSSH2_HOSTKEY_HASH_SHA256);
+    if (!raw_hash) {
+        err_out = L"无法获取 SFTP 服务器主机密钥指纹";
+        return false;
+    }
+    std::string b64 = Base64Encode(std::string(raw_hash, 32));
+    while (!b64.empty() && b64.back() == '=') b64.pop_back();
+    const std::string fp = "SHA256:" + b64;
+
+    const uint16_t port = prof.port == 0 ? 22 : prof.port;
+    const std::string host_key = WideToUtf8(prof.endpoint) + ":" + std::to_string(port);
+
+    static std::mutex kh_mu;
+    std::lock_guard<std::mutex> lock(kh_mu);
+
+    const std::wstring kh_path = KnownHostsFilePath();
+    std::map<std::string, std::string> entries;
+    if (!kh_path.empty()) {
+        std::ifstream in(kh_path);
+        std::string line;
+        while (std::getline(in, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            const size_t sp = line.find(' ');
+            if (sp != std::string::npos && sp > 0) {
+                entries[line.substr(0, sp)] = line.substr(sp + 1);
+            }
+        }
+    }
+
+    auto it = entries.find(host_key);
+    if (it != entries.end() && it->second == fp) {
+        return true;
+    }
+
+    // Allow non-interactive automated tests to bypass modal confirmation
+    wchar_t skip_env[8]{};
+    if (GetEnvironmentVariableW(L"BLINK_SKIP_HOSTKEY_PROMPT", skip_env, 8) > 0 && skip_env[0] == L'1') {
+        entries[host_key] = fp;
+    } else {
+        const bool changed = (it != entries.end());
+        std::wstring msg;
+        if (changed) {
+            msg = L"警告：SFTP 服务器主机密钥已变更！这可能表示中间人攻击或服务器已重装系统。\n\n"
+                  L"服务器：" + prof.endpoint + L":" + std::to_wstring(port) + L"\n"
+                  L"原指纹：" + Utf8ToWide(it->second) + L"\n"
+                  L"新指纹：" + Utf8ToWide(fp) + L"\n\n"
+                  L"是否信任新指纹并继续连接？";
+        } else {
+            msg = L"首次连接到此 SFTP 服务器，请确认主机密钥指纹：\n\n"
+                  L"服务器：" + prof.endpoint + L":" + std::to_wstring(port) + L"\n"
+                  L"指纹：" + Utf8ToWide(fp) + L"\n\n"
+                  L"确认信任并保存到 known_hosts 吗？";
+        }
+        const UINT flags = MB_YESNO | MB_TOPMOST | (changed ? (MB_ICONWARNING | MB_DEFBUTTON2) : MB_ICONQUESTION);
+        if (MessageBoxW(nullptr, msg.c_str(), L"Blink — SSH 主机密钥验证", flags) != IDYES) {
+            err_out = changed ? L"已拒绝变更的 SSH 主机密钥" : L"用户取消了 SSH 主机密钥信任";
+            return false;
+        }
+        entries[host_key] = fp;
+    }
+
+    if (!kh_path.empty()) {
+        std::ofstream out(kh_path, std::ios::trunc);
+        for (const auto& kv : entries) {
+            out << kv.first << ' ' << kv.second << '\n';
+        }
+    }
+    return true;
 }
 
 } // namespace blink::remote::detail

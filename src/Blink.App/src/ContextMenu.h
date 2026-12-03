@@ -34,7 +34,11 @@ enum class CtxAction : uint8_t {
     SystemMoreOptions,
     RemoteConnect,
     RemoteEdit,
-    RemoteDelete
+    RemoteDelete,
+    RemoteUploadFiles,
+    RemoteDownloadTo,
+    RemoteNewFolder,
+    RemoteDeleteItem
 };
 
 struct CtxMenuItem {
@@ -70,6 +74,8 @@ struct CtxMenuState {
                      bool is_dir, bool is_archive);
     void OpenForEmpty(int pane_idx, float x, float y, float win_w, float win_h);
     void OpenForRemote(int remote_idx, float x, float y, float win_w, float win_h);
+    void OpenForRemoteItem(int pane_idx, float x, float y, float win_w, float win_h, bool is_dir);
+    void OpenForRemoteEmpty(int pane_idx, float x, float y, float win_w, float win_h);
 
     bool UpdateHover(float x, float y);
     CtxAction HitTestClick(float x, float y) const;

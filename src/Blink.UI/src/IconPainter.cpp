@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <d2d1effects.h>
+#include <shellapi.h>
+#include <unordered_map>
 #include <wincodec.h>
 
 namespace blink::ui {
@@ -334,6 +336,118 @@ void DrawFluentGlyph(ID2D1DeviceContext* dc, const RectF& b, FluentGlyph g,
             line(0.16f, 0.60f, 0.84f, 0.60f);
             line(0.16f, 0.78f, 0.84f, 0.78f);
             break;
+    }
+}
+
+namespace {
+
+ID2D1DeviceContext* g_icon_cache_dc = nullptr;
+std::unordered_map<std::wstring, ComPtr<ID2D1Bitmap1>> g_sys_icon_cache;
+ComPtr<IWICImagingFactory> g_icon_wic;
+
+ComPtr<ID2D1Bitmap1> HIconToD2DBitmap(ID2D1DeviceContext* dc, HICON hicon) {
+    if (!dc || !hicon) return nullptr;
+    if (!g_icon_wic) {
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&g_icon_wic)))) {
+            return nullptr;
+        }
+    }
+    ComPtr<IWICBitmap> wic_bmp;
+    if (FAILED(g_icon_wic->CreateBitmapFromHICON(hicon, &wic_bmp))) return nullptr;
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(g_icon_wic->CreateFormatConverter(&conv))) return nullptr;
+    if (FAILED(conv->Initialize(wic_bmp.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        return nullptr;
+    }
+    ComPtr<ID2D1Bitmap1> out;
+    dc->CreateBitmapFromWicBitmap(conv.Get(), nullptr, &out);
+    return out;
+}
+
+} // namespace
+
+void ClearSystemIconCache() {
+    g_sys_icon_cache.clear();
+    g_icon_cache_dc = nullptr;
+    g_icon_wic.Reset();
+}
+
+void DrawSystemFileIcon(
+    ID2D1DeviceContext* dc,
+    const RectF& bounds,
+    const std::wstring& full_path,
+    const std::wstring& extension_lower,
+    core::FileCategory category,
+    bool is_directory,
+    bool is_reparse,
+    bool is_cloud_offline,
+    bool is_remote,
+    bool is_dark,
+    const std::wstring& custom_folder_preset) {
+    if (!dc) return;
+
+    // Folders keep Blink's Fluent vector icon (supports custom folder colors!)
+    if (is_directory) {
+        DrawFileIcon(dc, bounds, category, is_reparse, is_cloud_offline, is_dark, custom_folder_preset);
+        return;
+    }
+
+    if (g_icon_cache_dc != dc) {
+        g_sys_icon_cache.clear();
+        g_icon_cache_dc = dc;
+    }
+
+    const bool large = (bounds.Width() >= 30.0f);
+    const bool per_file_icon = !is_remote && !is_cloud_offline && !full_path.empty() &&
+                               (extension_lower == L"lnk" || extension_lower == L"exe" ||
+                                extension_lower == L"ico" || extension_lower == L"url");
+
+    std::wstring key = large ? L"L|" : L"S|";
+    if (per_file_icon) {
+        key += L"P|" + core::ToLowerFast(full_path);
+    } else {
+        key += L"E|" + extension_lower;
+    }
+
+    ID2D1Bitmap1* bmp = nullptr;
+    auto it = g_sys_icon_cache.find(key);
+    if (it != g_sys_icon_cache.end()) {
+        bmp = it->second.Get();
+    } else {
+        SHFILEINFOW sfi{};
+        UINT flags = SHGFI_ICON | (large ? SHGFI_LARGEICON : SHGFI_SMALLICON);
+        DWORD_PTR ok = 0;
+        if (per_file_icon) {
+            if (extension_lower == L"lnk") flags |= SHGFI_LINKOVERLAY;
+            ok = SHGetFileInfoW(full_path.c_str(), 0, &sfi, sizeof(sfi), flags);
+        } else {
+            const std::wstring probe = extension_lower.empty() ? L"file" : (L"file." + extension_lower);
+            ok = SHGetFileInfoW(probe.c_str(), FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
+                                flags | SHGFI_USEFILEATTRIBUTES);
+        }
+
+        ComPtr<ID2D1Bitmap1> loaded;
+        if (ok && sfi.hIcon) {
+            loaded = HIconToD2DBitmap(dc, sfi.hIcon);
+            DestroyIcon(sfi.hIcon);
+        }
+        if (g_sys_icon_cache.size() > 512) {
+            g_sys_icon_cache.clear();
+        }
+        bmp = loaded.Get();
+        g_sys_icon_cache[key] = std::move(loaded);
+    }
+
+    if (bmp) {
+        const float s = std::min(bounds.Width(), bounds.Height());
+        const float dx = bounds.left + (bounds.Width() - s) * 0.5f;
+        const float dy = bounds.top + (bounds.Height() - s) * 0.5f;
+        dc->DrawBitmap(bmp, D2D1::RectF(dx, dy, dx + s, dy + s), 1.0f,
+                       D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+    } else {
+        DrawFileIcon(dc, bounds, category, is_reparse, is_cloud_offline, is_dark, custom_folder_preset);
     }
 }
 

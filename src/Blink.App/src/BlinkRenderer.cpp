@@ -257,7 +257,9 @@ void BlinkWindow::Render() {
 
     // Interactive Breadcrumb Address Bar
     addr_bar_rect_ = {bx, tb_y + 5.0f, addr_right, tb_y + 35.0f};
-    const bool addr_editing = (edit_mode_ == EditOverlayMode::AddressBar || edit_mode_ == EditOverlayMode::RenameBox);
+    const bool addr_editing = (edit_mode_ == EditOverlayMode::AddressBar ||
+                               edit_mode_ == EditOverlayMode::RenameBox ||
+                               edit_mode_ == EditOverlayMode::RemoteNewFolderBox);
     dc->FillRoundedRectangle(ToRounded(addr_bar_rect_, 8.0f), br_card.Get());
     dc->DrawRoundedRectangle(ToRounded(addr_bar_rect_, 8.0f),
                              addr_editing ? br_accent.Get() : br_border.Get(),
@@ -551,6 +553,22 @@ void BlinkWindow::Render() {
             else if (hov || hov_rm) dc->FillRoundedRectangle(ToRounded(rr, 7.0f), br_hover.Get());
             ui::DrawFluentGlyph(dc, {rr.left + 10.0f, rr.top + 6.0f, rr.left + 24.0f, rr.top + 20.0f},
                                 ui::FluentGlyph::Cloud, sel ? palette_.accent : palette_.text_secondary, 1.3f);
+            // Connection status indicator dot (Connected / Syncing / OfflineCached / Error)
+            auto st_it = remote_states_.find(i);
+            if (st_it != remote_states_.end() && st_it->second != remote::RemoteConnState::Idle) {
+                core::ColorRgba dot_col{0.25f, 0.78f, 0.45f, 1.0f}; // Connected green
+                if (st_it->second == remote::RemoteConnState::Syncing) {
+                    dot_col = palette_.accent;
+                } else if (st_it->second == remote::RemoteConnState::OfflineCached) {
+                    dot_col = {0.95f, 0.70f, 0.20f, 1.0f}; // Amber cached
+                } else if (st_it->second == remote::RemoteConnState::Error ||
+                           st_it->second == remote::RemoteConnState::NotFound) {
+                    dot_col = {0.92f, 0.30f, 0.30f, 1.0f}; // Red error
+                }
+                auto br_dot = host_.CreateBrush(dot_col);
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rr.left + 22.5f, rr.bottom - 6.0f), 3.0f, 3.0f),
+                                br_dot.Get());
+            }
             draw_text(remotes_[static_cast<size_t>(i)].name,
                       {rr.left + 32.0f, rr.top, rr.right - 24.0f, rr.bottom},
                       fmt_small_.Get(), br_text.Get());
@@ -687,8 +705,8 @@ void BlinkWindow::Render() {
 
     // 6.6 Non-blocking Background Transfer Progress Card (bottom-right above status bar)
     if (transfer_active_) {
-        const float cw = 270.0f;
-        const float ch = 52.0f;
+        const float cw = 312.0f;
+        const float ch = 64.0f;
         const ui::RectF card{W - cw - 16.0f, H - kStatusBarHeight - ch - 12.0f,
                              W - 16.0f, H - kStatusBarHeight - 12.0f};
         auto br_prog_bg = host_.CreateBrush(palette_.is_dark
@@ -696,13 +714,47 @@ void BlinkWindow::Render() {
             : core::ColorRgba{0.98f, 0.99f, 1.00f, 0.96f});
         dc->FillRoundedRectangle(ToRounded(card, 10.0f), br_prog_bg.Get());
         dc->DrawRoundedRectangle(ToRounded(card, 10.0f), br_border.Get(), 1.0f);
-        draw_text(transfer_label_, {card.left + 12.0f, card.top + 8.0f, card.right - 12.0f, card.top + 28.0f},
+
+        // Cancel button (top-right inside transfer card)
+        const ui::RectF cancel_r{card.right - 28.0f, card.top + 6.0f, card.right - 6.0f, card.top + 28.0f};
+        const bool hov_cancel = push_hit(cancel_r, HitKind::TransferCancelBtn);
+        if (hov_cancel) {
+            dc->FillRoundedRectangle(ToRounded(cancel_r, 5.0f), br_hover.Get());
+        }
+        draw_text(L"×", cancel_r, fmt_center_.Get(), hov_cancel ? br_danger.Get() : br_muted.Get());
+
+        draw_text(transfer_label_, {card.left + 12.0f, card.top + 7.0f, cancel_r.left - 4.0f, card.top + 25.0f},
                   fmt_small_.Get(), br_text.Get());
+
+        const uint64_t done_b = transfer_done_bytes_.load();
+        const uint64_t total_b = transfer_total_bytes_.load();
         const ui::RectF trk{card.left + 12.0f, card.bottom - 14.0f, card.right - 12.0f, card.bottom - 9.0f};
         dc->FillRoundedRectangle(ToRounded(trk, 2.5f), br_active.Get());
-        const float seg_w = trk.Width() * 0.34f;
-        const float seg_x = trk.left + (trk.Width() - seg_w) * transfer_phase_;
-        dc->FillRoundedRectangle(ToRounded({seg_x, trk.top, seg_x + seg_w, trk.bottom}, 2.5f), br_accent.Get());
+
+        if (total_b > 0) {
+            const float ratio = std::clamp(static_cast<float>(done_b) / static_cast<float>(total_b), 0.0f, 1.0f);
+            const int pct = static_cast<int>(ratio * 100.0f + 0.5f);
+            LARGE_INTEGER now_qpc{};
+            QueryPerformanceCounter(&now_qpc);
+            const double sec = std::max(0.05, static_cast<double>(now_qpc.QuadPart - transfer_start_qpc_) /
+                                              static_cast<double>(std::max<int64_t>(1, opts_.qpc_freq)));
+            const double mb_s = (static_cast<double>(done_b) / (1024.0 * 1024.0)) / sec;
+            wchar_t sub[128]{};
+            std::swprintf(sub, std::size(sub), L"%d%% · %.1f MB/s · %ls / %ls",
+                          pct, mb_s, core::FormatFileSize(done_b).c_str(), core::FormatFileSize(total_b).c_str());
+            draw_text(sub, {card.left + 12.0f, card.top + 26.0f, card.right - 12.0f, card.top + 44.0f},
+                      fmt_small_.Get(), br_muted.Get());
+            dc->FillRoundedRectangle(
+                ToRounded({trk.left, trk.top, trk.left + std::max(4.0f, trk.Width() * ratio), trk.bottom}, 2.5f),
+                br_accent.Get());
+        } else {
+            draw_text(L"后台安全传输中…（可点击右上角 × 取消）",
+                      {card.left + 12.0f, card.top + 26.0f, card.right - 12.0f, card.top + 44.0f},
+                      fmt_small_.Get(), br_muted.Get());
+            const float seg_w = trk.Width() * 0.34f;
+            const float seg_x = trk.left + (trk.Width() - seg_w) * transfer_phase_;
+            dc->FillRoundedRectangle(ToRounded({seg_x, trk.top, seg_x + seg_w, trk.bottom}, 2.5f), br_accent.Get());
+        }
     }
 
     host_.EndDraw(true);

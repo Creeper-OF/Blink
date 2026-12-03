@@ -474,6 +474,7 @@ void BlinkWindow::BrowseRemoteProfile(int remote_idx, const std::wstring& remote
 
     active_remote_idx_ = remote_idx;
     active_remote_dir_ = remote::NormalizeRemotePath(remote_dir);
+    remote_states_[remote_idx] = remote::RemoteConnState::Syncing;
     SyncPaneWatchers();
 
     pane.current_path = (prof.protocol == remote::RemoteProtocol::Sftp ? L"sftp://" : L"webdav://") +
@@ -523,16 +524,22 @@ void BlinkWindow::BrowseRemoteProfile(int remote_idx, const std::wstring& remote
     }
     Render();
 
-    pool_.Post(core::TaskLane::HeavyIo, [this, target, t, p, gen, prof, dir_copy, had_cache]() {
+    pool_.Post(core::TaskLane::HeavyIo, [this, target, t, p, gen, prof, dir_copy, had_cache, remote_idx]() {
         const auto res = remote::RemoteList(prof, dir_copy);
         if (!res.ok && res.disconnected && had_cache) {
-            // Offline graceful degradation: keep showing the disk-cached directory!
             {
                 std::lock_guard<std::mutex> lock(data_mutex_);
+                remote_states_[remote_idx] = remote::RemoteConnState::OfflineCached;
                 transfer_result_toast_ = L"远端连接已断开，当前显示离线缓存";
             }
             PostMessageW(target, kMsgTransferDone, 1, 0);
             return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            remote_states_[remote_idx] = res.ok
+                ? remote::RemoteConnState::Connected
+                : (res.not_found ? remote::RemoteConnState::NotFound : remote::RemoteConnState::Error);
         }
         core::DirectoryListing listing;
         listing.path = dir_copy;
@@ -609,6 +616,12 @@ void BlinkWindow::DownloadRemoteItem(const std::wstring& remote_path, const std:
 
     transfer_active_ = true;
     transfer_phase_ = 0.0f;
+    transfer_cancel_.store(false, std::memory_order_relaxed);
+    transfer_done_bytes_.store(0, std::memory_order_relaxed);
+    transfer_total_bytes_.store(known_size, std::memory_order_relaxed);
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    transfer_start_qpc_ = qpc.QuadPart;
     transfer_label_ = L"正在缓存并打开 " + file_name + L"…";
     status_toast_ = transfer_label_;
     KickAnimation();
@@ -617,7 +630,12 @@ void BlinkWindow::DownloadRemoteItem(const std::wstring& remote_path, const std:
     HWND target = hwnd_;
     pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, remote_path, local_path, file_name]() {
         const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        const auto r = remote::RemoteDownload(prof, remote_path, local_path);
+        auto prog = [this](uint64_t done, uint64_t total) -> bool {
+            transfer_done_bytes_.store(done, std::memory_order_relaxed);
+            if (total > 0) transfer_total_bytes_.store(total, std::memory_order_relaxed);
+            return !transfer_cancel_.load(std::memory_order_relaxed);
+        };
+        const auto r = remote::RemoteDownload(prof, remote_path, local_path, prog);
         std::wstring toast;
         if (r.ok) {
             ShellExecuteW(nullptr, nullptr, local_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -626,6 +644,213 @@ void BlinkWindow::DownloadRemoteItem(const std::wstring& remote_path, const std:
             toast = r.message.empty() ? L"远端文件下载失败" : r.message;
         }
         if (SUCCEEDED(hr_com)) CoUninitialize();
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            transfer_result_toast_ = std::move(toast);
+        }
+        PostMessageW(target, kMsgTransferDone, 0, 0);
+    });
+}
+
+void BlinkWindow::DownloadSelectedRemoteItemTo() {
+    if (active_remote_idx_ < 0 || active_remote_idx_ >= static_cast<int>(remotes_.size())) return;
+    if (transfer_active_) { status_toast_ = L"当前已有传输任务正在进行，请稍候…"; Render(); return; }
+    const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (pane.focused_row < 0) return;
+    const auto* e = pane.EntryAtVisible(pane.focused_row);
+    if (!e || e->is_directory) return;
+    const std::wstring remote_path = pane.FullPathAtVisible(pane.focused_row);
+
+    wchar_t save_buf[MAX_PATH * 2]{};
+    wcsncpy_s(save_buf, e->name.c_str(), _TRUNCATE);
+    OPENFILENAMEW ofn{sizeof(ofn)};
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter = L"所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFile = save_buf;
+    ofn.nMaxFile = static_cast<DWORD>(std::size(save_buf));
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn)) return;
+
+    const auto prof = remotes_[static_cast<size_t>(active_remote_idx_)];
+    const std::wstring local_path(save_buf);
+    const std::wstring fname = e->name;
+    transfer_active_ = true;
+    transfer_phase_ = 0.0f;
+    transfer_cancel_.store(false, std::memory_order_relaxed);
+    transfer_done_bytes_.store(0, std::memory_order_relaxed);
+    transfer_total_bytes_.store(e->size_bytes, std::memory_order_relaxed);
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    transfer_start_qpc_ = qpc.QuadPart;
+    transfer_label_ = L"正在下载 " + fname;
+    status_toast_ = transfer_label_;
+    KickAnimation();
+    Render();
+
+    HWND target = hwnd_;
+    pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, remote_path, local_path, fname]() {
+        auto prog = [this](uint64_t done, uint64_t total) -> bool {
+            transfer_done_bytes_.store(done, std::memory_order_relaxed);
+            if (total > 0) transfer_total_bytes_.store(total, std::memory_order_relaxed);
+            return !transfer_cancel_.load(std::memory_order_relaxed);
+        };
+        const auto r = remote::RemoteDownload(prof, remote_path, local_path, prog);
+        std::wstring toast = r.ok ? (L"下载完成：" + fname)
+                                  : (r.message.empty() ? L"远端下载失败" : r.message);
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            transfer_result_toast_ = std::move(toast);
+        }
+        PostMessageW(target, kMsgTransferDone, 0, 0);
+    });
+}
+
+void BlinkWindow::PickAndUploadRemoteFiles() {
+    if (active_remote_idx_ < 0 || active_remote_idx_ >= static_cast<int>(remotes_.size())) return;
+    std::vector<wchar_t> buf(32768, L'\0');
+    OPENFILENAMEW ofn{sizeof(ofn)};
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter = L"所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFile = buf.data();
+    ofn.nMaxFile = static_cast<DWORD>(buf.size());
+    ofn.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    std::vector<std::wstring> files;
+    const wchar_t* p = buf.data();
+    const std::wstring dir(p);
+    p += dir.size() + 1;
+    if (*p == L'\0') {
+        files.push_back(dir);
+    } else {
+        while (*p) {
+            const std::wstring name(p);
+            files.push_back(core::JoinPath(dir, name));
+            p += name.size() + 1;
+        }
+    }
+    UploadLocalFilesToRemote(std::move(files), active_remote_dir_);
+}
+
+void BlinkWindow::UploadLocalFilesToRemote(std::vector<std::wstring> local_files, std::wstring target_remote_dir) {
+    if (local_files.empty() || active_remote_idx_ < 0 || active_remote_idx_ >= static_cast<int>(remotes_.size())) return;
+    if (transfer_active_) { status_toast_ = L"当前已有传输任务正在进行，请稍候…"; Render(); return; }
+
+    // Filter out directories for single-level file upload and sum total bytes
+    std::vector<std::wstring> valid_files;
+    uint64_t total_bytes = 0;
+    for (const auto& f : local_files) {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(f.c_str(), GetFileExInfoStandard, &fad) &&
+            !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            valid_files.push_back(f);
+            total_bytes += (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        }
+    }
+    if (valid_files.empty()) {
+        status_toast_ = L"当前仅支持直接上传文件到远端目录";
+        Render();
+        return;
+    }
+
+    const auto prof = remotes_[static_cast<size_t>(active_remote_idx_)];
+    const std::wstring base_dir = remote::NormalizeRemotePath(target_remote_dir);
+    transfer_active_ = true;
+    transfer_phase_ = 0.0f;
+    transfer_cancel_.store(false, std::memory_order_relaxed);
+    transfer_done_bytes_.store(0, std::memory_order_relaxed);
+    transfer_total_bytes_.store(total_bytes, std::memory_order_relaxed);
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    transfer_start_qpc_ = qpc.QuadPart;
+    transfer_label_ = L"正在上传 " + std::to_wstring(valid_files.size()) + L" 个文件";
+    status_toast_ = transfer_label_;
+    KickAnimation();
+    Render();
+
+    HWND target = hwnd_;
+    pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, valid_files = std::move(valid_files), base_dir]() {
+        uint64_t done_prev = 0;
+        size_t ok_cnt = 0;
+        std::wstring last_err;
+        for (const auto& lf : valid_files) {
+            if (transfer_cancel_.load(std::memory_order_relaxed)) { last_err = L"上传已取消"; break; }
+            const size_t sep = lf.find_last_of(L"\\/");
+            const std::wstring leaf = (sep != std::wstring::npos) ? lf.substr(sep + 1) : lf;
+            const std::wstring rdst = (base_dir == L"/") ? (L"/" + leaf) : (base_dir + L"/" + leaf);
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            uint64_t fsz = 0;
+            if (GetFileAttributesExW(lf.c_str(), GetFileExInfoStandard, &fad)) {
+                fsz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+            }
+            auto prog = [this, done_prev](uint64_t done, uint64_t) -> bool {
+                transfer_done_bytes_.store(done_prev + done, std::memory_order_relaxed);
+                return !transfer_cancel_.load(std::memory_order_relaxed);
+            };
+            const auto r = remote::RemoteUpload(prof, lf, rdst, prog);
+            if (r.ok) {
+                ++ok_cnt;
+                done_prev += fsz;
+                transfer_done_bytes_.store(done_prev, std::memory_order_relaxed);
+            } else {
+                last_err = r.message;
+                break;
+            }
+        }
+        std::wstring toast = (ok_cnt == valid_files.size())
+            ? (L"上传完成 (" + std::to_wstring(ok_cnt) + L" 个文件)")
+            : (last_err.empty() ? L"远端上传未全部完成" : last_err);
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            transfer_result_toast_ = std::move(toast);
+        }
+        PostMessageW(target, kMsgTransferDone, 0, 0);
+    });
+}
+
+void BlinkWindow::CommitRemoteNewFolder(const std::wstring& folder_name) {
+    if (folder_name.empty() || active_remote_idx_ < 0 || active_remote_idx_ >= static_cast<int>(remotes_.size())) return;
+    if (folder_name.find_first_of(L"\\/") != std::wstring::npos) {
+        status_toast_ = L"文件夹名称不能包含斜杠";
+        Render();
+        return;
+    }
+    const auto prof = remotes_[static_cast<size_t>(active_remote_idx_)];
+    const std::wstring base = remote::NormalizeRemotePath(active_remote_dir_);
+    const std::wstring target_dir = (base == L"/") ? (L"/" + folder_name) : (base + L"/" + folder_name);
+    HWND target = hwnd_;
+    pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, target_dir, folder_name]() {
+        const auto r = remote::RemoteMakeDir(prof, target_dir);
+        std::wstring toast = r.ok ? (L"已新建远端文件夹：" + folder_name)
+                                  : (r.message.empty() ? L"新建远端文件夹失败" : r.message);
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            transfer_result_toast_ = std::move(toast);
+        }
+        PostMessageW(target, kMsgTransferDone, 0, 0);
+    });
+}
+
+void BlinkWindow::DeleteSelectedRemoteItem() {
+    if (active_remote_idx_ < 0 || active_remote_idx_ >= static_cast<int>(remotes_.size())) return;
+    const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (pane.focused_row < 0) return;
+    const auto* e = pane.EntryAtVisible(pane.focused_row);
+    if (!e) return;
+    const std::wstring rpath = pane.FullPathAtVisible(pane.focused_row);
+    const std::wstring prompt = L"确定要从远端服务器永久删除「" + e->name + L"」吗？\n\n远端删除不可恢复。";
+    if (MessageBoxW(hwnd_, prompt.c_str(), L"Blink - 确认删除远端项",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+        return;
+    }
+    const auto prof = remotes_[static_cast<size_t>(active_remote_idx_)];
+    const bool is_dir = e->is_directory;
+    const std::wstring name = e->name;
+    HWND target = hwnd_;
+    pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, rpath, is_dir, name]() {
+        const auto r = remote::RemoteDelete(prof, rpath, is_dir);
+        std::wstring toast = r.ok ? (L"已删除远端项：" + name)
+                                  : (r.message.empty() ? L"删除远端项失败" : r.message);
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             transfer_result_toast_ = std::move(toast);

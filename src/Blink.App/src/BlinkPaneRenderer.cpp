@@ -280,9 +280,10 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                 else if (hidx == hovered_hit_) dc->FillRoundedRectangle(ToRounded(cr, 8.0f), br_hover.Get());
                 if (vi == pane.focused_row) dc->DrawRoundedRectangle(ToRounded(cr, 8.0f), br_accent.Get(), 1.0f);
 
-                ui::DrawFileIcon(dc, {cr.left + 26.0f, cr.top + 8.0f, cr.right - 26.0f, cr.top + 54.0f},
-                                 e.category, e.is_reparse, e.is_cloud_offline, palette_.is_dark,
-                                 folder_preset_for(e));
+                ui::DrawSystemFileIcon(dc, {cr.left + 26.0f, cr.top + 8.0f, cr.right - 26.0f, cr.top + 54.0f},
+                                       pane.FullPathAtVisible(vi), e.extension, e.category,
+                                       e.is_directory, e.is_reparse, e.is_cloud_offline,
+                                       active_remote_idx_ >= 0, palette_.is_dark, folder_preset_for(e));
                 draw_text(e.name, {cr.left + 4.0f, cr.top + 56.0f, cr.right - 4.0f, cr.bottom - 4.0f},
                           fmt_center_.Get(), br_text.Get());
             }
@@ -312,9 +313,10 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
 
             const float icon_s = (pane.view_mode == core::ViewMode::Compact) ? 16.0f : 20.0f;
             const float iy = ry + (row_h - icon_s) * 0.5f;
-            ui::DrawFileIcon(dc, {rr.left + 8.0f, iy, rr.left + 8.0f + icon_s, iy + icon_s},
-                             e.category, e.is_reparse, e.is_cloud_offline, palette_.is_dark,
-                             folder_preset_for(e));
+            ui::DrawSystemFileIcon(dc, {rr.left + 8.0f, iy, rr.left + 8.0f + icon_s, iy + icon_s},
+                                   pane.FullPathAtVisible(vi), e.extension, e.category,
+                                   e.is_directory, e.is_reparse, e.is_cloud_offline,
+                                   active_remote_idx_ >= 0, palette_.is_dark, folder_preset_for(e));
 
             const float name_r = show_cols ? std::min(col0_r - 6.0f, row_r) : (rr.right - 90.0f);
             draw_text(e.name, {rr.left + icon_s + 16.0f, rr.top, name_r, rr.bottom},
