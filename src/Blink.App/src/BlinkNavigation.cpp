@@ -210,21 +210,55 @@ void BlinkWindow::ClearRemoteProfileReferences(int removed_idx) {
     }
 }
 
+namespace {
+
+constexpr const wchar_t* kHistRemotePrefix = L"__BLINK_HIST_REMOTE__:";
+
+std::wstring EncodeRemoteHistory(int remote_idx, const std::wstring& remote_dir) {
+    return std::wstring(kHistRemotePrefix) + std::to_wstring(remote_idx) + L":" +
+           remote::NormalizeRemotePath(remote_dir);
+}
+
+bool DecodeRemoteHistory(const std::wstring& entry, int& out_ridx, std::wstring& out_rdir) {
+    if (!entry.starts_with(kHistRemotePrefix)) return false;
+    const std::wstring rest = entry.substr(std::wcslen(kHistRemotePrefix));
+    const size_t colon = rest.find(L':');
+    if (colon == std::wstring::npos) return false;
+    try {
+        out_ridx = std::stoi(rest.substr(0, colon));
+    } catch (...) {
+        return false;
+    }
+    out_rdir = rest.substr(colon + 1);
+    return true;
+}
+
+} // namespace
+
 void BlinkWindow::GoBack() {
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     const int p = ws.split_mode ? ws.active_pane : 0;
     auto& pane = ws.panes[p];
-    if (IsPaneRemote(pane)) {
-        std::wstring d = pane.remote_dir;
-        while (d.size() > 1 && d.back() == L'/') d.pop_back();
-        if (d.size() > 1) {
-            GoUp();
-            return;
+    if (!pane.CanGoBack()) {
+        if (IsPaneRemote(pane)) {
+            std::wstring d = pane.remote_dir;
+            while (d.size() > 1 && d.back() == L'/') d.pop_back();
+            if (d.size() > 1) {
+                GoUp();
+                return;
+            }
         }
+        return;
     }
-    if (!pane.CanGoBack()) return;
     pane.history_index--;
-    NavigatePane(active_tab_, p, pane.history[static_cast<size_t>(pane.history_index)], false);
+    const std::wstring target = pane.history[static_cast<size_t>(pane.history_index)];
+    int ridx = -1;
+    std::wstring rdir;
+    if (DecodeRemoteHistory(target, ridx, rdir) && ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
+        BrowseRemoteProfileInPane(active_tab_, p, ridx, rdir, false);
+    } else {
+        NavigatePane(active_tab_, p, target, false);
+    }
 }
 
 void BlinkWindow::GoForward() {
@@ -233,7 +267,14 @@ void BlinkWindow::GoForward() {
     auto& pane = ws.panes[p];
     if (!pane.CanGoForward()) return;
     pane.history_index++;
-    NavigatePane(active_tab_, p, pane.history[static_cast<size_t>(pane.history_index)], false);
+    const std::wstring target = pane.history[static_cast<size_t>(pane.history_index)];
+    int ridx = -1;
+    std::wstring rdir;
+    if (DecodeRemoteHistory(target, ridx, rdir) && ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
+        BrowseRemoteProfileInPane(active_tab_, p, ridx, rdir, false);
+    } else {
+        NavigatePane(active_tab_, p, target, false);
+    }
 }
 
 void BlinkWindow::GoUp() {
@@ -258,7 +299,7 @@ void BlinkWindow::RefreshActivePane() {
     auto& pane = ws.panes[p];
     if (IsPaneRemote(pane)) {
         remote::ClearRemoteListCache();
-        BrowseRemoteProfileInPane(active_tab_, p, pane.remote_idx, pane.remote_dir);
+        BrowseRemoteProfileInPane(active_tab_, p, pane.remote_idx, pane.remote_dir, false);
         return;
     }
     if (pane.current_path.empty()) {
@@ -565,7 +606,7 @@ void BlinkWindow::BrowseRemoteProfile(int remote_idx, const std::wstring& remote
     BrowseRemoteProfileInPane(active_tab_, p, remote_idx, remote_dir);
 }
 
-void BlinkWindow::BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remote_idx, const std::wstring& remote_dir) {
+void BlinkWindow::BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remote_idx, const std::wstring& remote_dir, bool push_history) {
     if (tab_idx < 0 || tab_idx >= static_cast<int>(tabs_.size())) return;
     if (pane_idx < 0 || pane_idx > 1) return;
     if (remote_idx < 0 || remote_idx >= static_cast<int>(remotes_.size())) return;
@@ -576,7 +617,7 @@ void BlinkWindow::BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remot
     if (prof.protocol == remote::RemoteProtocol::Smb) {
         std::wstring unc, err;
         if (remote::SmbConnectShare(prof, unc, &err)) {
-            NavigatePane(tab_idx, p, unc, true);
+            NavigatePane(tab_idx, p, unc, push_history);
         } else {
             status_toast_ = err.empty() ? L"SMB 连接失败" : err;
             Render();
@@ -586,6 +627,9 @@ void BlinkWindow::BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remot
 
     pane.remote_idx = remote_idx;
     pane.remote_dir = remote::NormalizeRemotePath(remote_dir);
+    if (push_history) {
+        pane.PushHistory(EncodeRemoteHistory(remote_idx, pane.remote_dir));
+    }
     remote_states_[remote_idx] = remote::RemoteConnState::Syncing;
     if (tab_idx == active_tab_) SyncPaneWatchers();
 

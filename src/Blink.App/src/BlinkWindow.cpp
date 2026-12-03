@@ -435,7 +435,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 auto& ws = tabs_[static_cast<size_t>(active_tab_)];
                 for (int p = 0; p < (ws.split_mode ? 2 : 1); ++p) {
                     if (IsPaneRemote(ws.panes[p])) {
-                        BrowseRemoteProfileInPane(active_tab_, p, ws.panes[p].remote_idx, ws.panes[p].remote_dir);
+                        BrowseRemoteProfileInPane(active_tab_, p, ws.panes[p].remote_idx, ws.panes[p].remote_dir, false);
                     } else if (!ws.panes[p].current_path.empty() && !ws.panes[p].is_search_view) {
                         NavigatePane(active_tab_, p, ws.panes[p].current_path, false);
                     }
@@ -696,7 +696,7 @@ void BlinkWindow::OnMouseMove(float x, float y) {
                         if (ws.split_mode) {
                             const int other = (ws.active_pane == 0) ? 1 : 0;
                             if (IsPaneRemote(ws.panes[other])) {
-                                BrowseRemoteProfileInPane(active_tab_, other, ws.panes[other].remote_idx, ws.panes[other].remote_dir);
+                                BrowseRemoteProfileInPane(active_tab_, other, ws.panes[other].remote_idx, ws.panes[other].remote_dir, false);
                             } else if (!ws.panes[other].current_path.empty()) {
                                 NavigatePane(active_tab_, other, ws.panes[other].current_path, false);
                             }

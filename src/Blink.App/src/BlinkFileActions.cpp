@@ -735,7 +735,7 @@ void BlinkWindow::ConnectToLanPeer(int peer_idx) {
     prof.allow_http = !use_sftp;
     prof.username = L"blink";
     if (peer.require_auth) {
-        if (!ShowAddRemoteConnectionDialog(hwnd_, prof, false, settings_.theme, palette_)) {
+        if (!ShowAddRemoteConnectionDialog(hwnd_, prof, false, settings_.theme, palette_, &peer)) {
             return;
         }
     }
