@@ -27,20 +27,45 @@ void FtpSend(SOCKET s, const std::string& line) {
     send(s, msg.data(), static_cast<int>(msg.size()), 0);
 }
 
+std::string UrlDecodePercent(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '%' && i + 2 < in.size()) {
+            const int hi = hex(in[i + 1]);
+            const int lo = hex(in[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(in[i]);
+    }
+    return out;
+}
+
 std::wstring DecodeFtpArg(const std::string& raw, bool* was_acp = nullptr) {
     if (was_acp) *was_acp = false;
     if (raw.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    const std::string src = (raw.find('%') != std::string::npos) ? UrlDecodePercent(raw) : raw;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src.data(), static_cast<int>(src.size()), nullptr, 0);
     std::wstring out;
     if (n > 0) {
         out.resize(static_cast<size_t>(n));
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), static_cast<int>(raw.size()), out.data(), n);
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src.data(), static_cast<int>(src.size()), out.data(), n);
     } else {
         if (was_acp) *was_acp = true;
-        n = MultiByteToWideChar(CP_ACP, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+        n = MultiByteToWideChar(CP_ACP, 0, src.data(), static_cast<int>(src.size()), nullptr, 0);
         if (n > 0) {
             out.resize(static_cast<size_t>(n));
-            MultiByteToWideChar(CP_ACP, 0, raw.data(), static_cast<int>(raw.size()), out.data(), n);
+            MultiByteToWideChar(CP_ACP, 0, src.data(), static_cast<int>(src.size()), out.data(), n);
         }
     }
     for (wchar_t& ch : out) if (ch == L'\\') ch = L'/';
@@ -150,6 +175,8 @@ void HandleFtpClient(SOCKET cli) {
     DWORD idle_ms = std::clamp<DWORD>(cfg.ftp_idle_sec * 1000u, 30000u, 3600000u);
     setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&idle_ms), sizeof(idle_ms));
     setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&idle_ms), sizeof(idle_ms));
+    BOOL nodelay = TRUE;
+    setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
 
     FtpSend(cli, "220 Blink FTP Server Ready");
     bool authed = !cfg.require_auth;
@@ -245,20 +272,24 @@ void HandleFtpClient(SOCKET cli) {
             FtpSend(cli, "550 File not found");
             continue;
         }
-        if (cmd == "PASV") {
+        if (cmd == "PASV" || cmd == "EPSV") {
             if (pasv_listen != INVALID_SOCKET) { closesocket(pasv_listen); pasv_listen = INVALID_SOCKET; }
             uint16_t dport = 0;
             pasv_listen = OpenPassiveListener(cfg, dport);
             if (pasv_listen == INVALID_SOCKET) { FtpSend(cli, "425 Cannot open passive socket"); continue; }
-            sockaddr_in local_addr{};
-            int alen = sizeof(local_addr);
-            getsockname(cli, reinterpret_cast<sockaddr*>(&local_addr), &alen);
-            const uint32_t ip = ntohl(local_addr.sin_addr.s_addr);
-            char pbuf[128]{};
-            std::snprintf(pbuf, sizeof(pbuf), "227 Entering Passive Mode (%u,%u,%u,%u,%u,%u)",
-                          (ip >> 24) & 255, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255,
-                          (dport >> 8) & 255, dport & 255);
-            FtpSend(cli, pbuf);
+            if (cmd == "EPSV") {
+                FtpSend(cli, "229 Entering Extended Passive Mode (|||" + std::to_string(dport) + "|)");
+            } else {
+                sockaddr_in local_addr{};
+                int alen = sizeof(local_addr);
+                getsockname(cli, reinterpret_cast<sockaddr*>(&local_addr), &alen);
+                const uint32_t ip = ntohl(local_addr.sin_addr.s_addr);
+                char pbuf[128]{};
+                std::snprintf(pbuf, sizeof(pbuf), "227 Entering Passive Mode (%u,%u,%u,%u,%u,%u)",
+                              (ip >> 24) & 255, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255,
+                              (dport >> 8) & 255, dport & 255);
+                FtpSend(cli, pbuf);
+            }
             continue;
         }
         if (cmd == "LIST" || cmd == "NLST") {
