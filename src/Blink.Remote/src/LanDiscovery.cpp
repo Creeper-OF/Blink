@@ -38,7 +38,9 @@ std::string BuildAnnouncePayload(const ShareConfig& cfg) {
            (cfg.enable_webdav ? "1" : "0") + "|" +
            std::to_string(active_shares) + "|" +
            dev + "|" +
-           pref_ip;
+           pref_ip + "|" +
+           (cfg.enable_sftp ? "1" : "0") + "|" +
+           std::to_string(cfg.sftp_port == 0 ? 2222 : cfg.sftp_port);
 }
 
 void BeaconThreadProc() {
@@ -235,6 +237,11 @@ std::vector<LanPeerInfo> DiscoverLanPeers(int timeout_ms, bool include_self) {
             p.webdav_enabled = (parts[2] != "0");
             p.share_count = std::atoi(parts[3].c_str());
             p.device_name = detail::Utf8ToWide(parts[4]);
+            if (parts.size() >= 8) {
+                p.sftp_enabled = (parts[6] != "0");
+                const int sp = std::atoi(parts[7].c_str());
+                if (sp >= 1 && sp <= 65535) p.sftp_port = static_cast<uint16_t>(sp);
+            }
 
             const std::wstring dedup = p.ip + L":" + std::to_wstring(p.port);
             if (seen.insert(dedup).second) {

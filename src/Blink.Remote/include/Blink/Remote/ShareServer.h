@@ -69,6 +69,8 @@ struct LanPeerInfo {
     uint16_t port = 52440;
     bool require_auth = true;
     bool webdav_enabled = true;
+    bool sftp_enabled = false;
+    uint16_t sftp_port = 2222;
     int share_count = 0;
 };
 

@@ -708,20 +708,31 @@ void BlinkWindow::ConnectToLanPeer(int peer_idx) {
         if (peer_idx < 0 || peer_idx >= static_cast<int>(lan_peers_.size())) return;
         peer = lan_peers_[static_cast<size_t>(peer_idx)];
     }
-    const std::wstring endpoint = L"http://" + peer.ip + L":" + std::to_wstring(peer.port) + L"/dav";
+    const bool use_sftp = (!peer.webdav_enabled && peer.sftp_enabled);
+    const std::wstring endpoint = use_sftp
+        ? peer.ip
+        : (L"http://" + peer.ip + L":" + std::to_wstring(peer.port));
+    const std::wstring legacy_dav = L"http://" + peer.ip + L":" + std::to_wstring(peer.port) + L"/dav";
     for (int i = 0; i < static_cast<int>(remotes_.size()); ++i) {
-        if (remotes_[static_cast<size_t>(i)].endpoint == endpoint) {
+        const auto& existing = remotes_[static_cast<size_t>(i)];
+        if (use_sftp && existing.protocol == remote::RemoteProtocol::Sftp &&
+            existing.endpoint == peer.ip && existing.port == peer.sftp_port) {
+            BrowseRemoteProfile(i, L"/");
+            return;
+        }
+        if (!use_sftp && existing.protocol == remote::RemoteProtocol::WebDav &&
+            (existing.endpoint == endpoint || existing.endpoint == legacy_dav)) {
             BrowseRemoteProfile(i, L"/");
             return;
         }
     }
     remote::RemoteProfile prof;
     prof.name = peer.device_name.empty() ? peer.ip : peer.device_name;
-    prof.protocol = remote::RemoteProtocol::WebDav;
+    prof.protocol = use_sftp ? remote::RemoteProtocol::Sftp : remote::RemoteProtocol::WebDav;
     prof.endpoint = endpoint;
-    prof.port = peer.port;
+    prof.port = use_sftp ? peer.sftp_port : peer.port;
     prof.remote_root = L"/";
-    prof.allow_http = true;
+    prof.allow_http = !use_sftp;
     prof.username = L"blink";
     if (peer.require_auth) {
         if (!ShowAddRemoteConnectionDialog(hwnd_, prof, false, settings_.theme, palette_)) {

@@ -331,7 +331,7 @@ void RenderShareDlg(ShareDlgState* st) {
         const wchar_t* pdescs[] = {
             L"提示：Windows 系统独占 445 端口且资源管理器不支持改端口；建议双方都使用 Blink，或直接使用 WebDAV 服务",
             L"【内置服务端已就绪】支持 Blink 局域网互连（左侧一键搜索设备）、资源管理器直连及浏览器下载",
-            L"【配置已预留 · 暂未内置 SFTP 服务端】两台 Blink 电脑互连请直接使用 WebDAV（默认 52440 端口）或左侧「搜索局域网设备」",
+            L"【内置 SFTP 服务端已就绪】支持同局域网 Blink 或任意 SFTP 客户端（WinSCP / FileZilla）加密直连",
             L"【配置已预留 · 暂未内置 NFS 服务端】当前已保存端口配置，推荐先使用内置 WebDAV 服务",
             L"【配置已预留 · 暂未内置 DLNA 服务端】当前已保存端口配置，局域网影音播放推荐先使用 WebDAV"
         };

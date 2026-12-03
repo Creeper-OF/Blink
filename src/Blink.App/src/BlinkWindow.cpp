@@ -776,6 +776,7 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
         const auto& h = hits_[static_cast<size_t>(i)];
         if (!h.rect.Contains(x, y)) continue;
         if (h.kind == HitKind::None) return; // Swallow clicks on overlay drawer background!
+        if (h.kind == HitKind::TransferCancelBtn) return; // Prevent PaneActivate marquee from swallowing single-click cancel!
         if (h.kind == HitKind::ColResizeGrip && h.param >= 0 && h.param < 4) {
             resizing_col_ = h.param;
             col_drag_start_x_ = x;
