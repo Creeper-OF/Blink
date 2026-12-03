@@ -148,10 +148,14 @@ void DrawWallpaperCover(ID2D1DeviceContext* dc, ID2D1Bitmap1* bmp,
 
         D2D1_MATRIX_3X2_F old_tx{};
         dc->GetTransform(&old_tx);
+        float dc_dpi_x = 96.0f, dc_dpi_y = 96.0f;
+        dc->GetDpi(&dc_dpi_x, &dc_dpi_y);
+        const float eff_sx = scale * (dc_dpi_x > 0.0f ? (dc_dpi_x / 96.0f) : 1.0f);
+        const float eff_sy = scale * (dc_dpi_y > 0.0f ? (dc_dpi_y / 96.0f) : 1.0f);
         dc->PushLayer(D2D1::LayerParameters1(
             D2D1::RectF(0, 0, width, height), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             D2D1::IdentityMatrix(), clamped_op), nullptr);
-        dc->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) *
+        dc->SetTransform(D2D1::Matrix3x2F::Scale(eff_sx, eff_sy) *
                          D2D1::Matrix3x2F::Translation(x, y) * old_tx);
         dc->DrawImage(blur.Get(), D2D1::Point2F(0.0f, 0.0f),
                       D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
