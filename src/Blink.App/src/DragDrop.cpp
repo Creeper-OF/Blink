@@ -1,9 +1,11 @@
 #include "DragDrop.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 
 namespace blink::app {
 
@@ -38,9 +40,35 @@ HGLOBAL BuildHdropGlobal(const std::vector<std::wstring>& paths) {
     return hg;
 }
 
+UINT GetBlinkRemoteDragFormat() {
+    static const UINT cf = RegisterClipboardFormatW(L"BlinkInternalRemoteDragV1");
+    return cf;
+}
+
+UINT GetFileDescriptorFormat() {
+    static const UINT cf = RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW);
+    return cf;
+}
+
+UINT GetFileContentsFormat() {
+    static const UINT cf = RegisterClipboardFormatW(CFSTR_FILECONTENTS);
+    return cf;
+}
+
 std::vector<std::wstring> ExtractPathsFromDataObject(IDataObject* obj) {
     std::vector<std::wstring> out;
     if (!obj) return out;
+
+    // Fast path: recognize internal Blink remote drag without triggering CFSTR_FILECONTENTS
+    FORMATETC rfmt{};
+    rfmt.cfFormat = static_cast<CLIPFORMAT>(GetBlinkRemoteDragFormat());
+    rfmt.dwAspect = DVASPECT_CONTENT;
+    rfmt.lindex = -1;
+    rfmt.tymed = TYMED_HGLOBAL;
+    if (obj->QueryGetData(&rfmt) == S_OK) {
+        out.push_back(kInternalRemoteDragSentinel);
+        return out;
+    }
 
     FORMATETC fmt{};
     fmt.cfFormat = CF_HDROP;
@@ -226,6 +254,212 @@ private:
     FORMATETC fmt_{};
 };
 
+class MultiFormatEnum final : public IEnumFORMATETC {
+public:
+    explicit MultiFormatEnum(std::vector<FORMATETC> fmts, ULONG pos = 0)
+        : fmts_(std::move(fmts)), pos_(pos) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IEnumFORMATETC) {
+            *ppv = static_cast<IEnumFORMATETC*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = --refs_;
+        if (n == 0) delete this;
+        return n;
+    }
+
+    HRESULT STDMETHODCALLTYPE Next(ULONG celt, FORMATETC* rgelt, ULONG* fetched) override {
+        if (!rgelt) return E_POINTER;
+        ULONG done = 0;
+        while (done < celt && pos_ < fmts_.size()) {
+            rgelt[done++] = fmts_[pos_++];
+        }
+        if (fetched) *fetched = done;
+        return (done == celt) ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE Skip(ULONG celt) override {
+        pos_ = std::min<ULONG>(static_cast<ULONG>(fmts_.size()), pos_ + celt);
+        return (pos_ < fmts_.size()) ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE Reset() override { pos_ = 0; return S_OK; }
+    HRESULT STDMETHODCALLTYPE Clone(IEnumFORMATETC** ppenum) override {
+        if (!ppenum) return E_POINTER;
+        *ppenum = new MultiFormatEnum(fmts_, pos_);
+        return S_OK;
+    }
+
+private:
+    std::atomic<ULONG> refs_{1};
+    std::vector<FORMATETC> fmts_;
+    ULONG pos_ = 0;
+};
+
+class RemoteFileDataObject final : public IDataObject {
+public:
+    RemoteFileDataObject(std::vector<RemoteDragItem> items, RemoteFetchToTempFn fetch_fn)
+        : items_(std::move(items)), fetch_fn_(std::move(fetch_fn)) {
+        cf_internal_ = static_cast<CLIPFORMAT>(GetBlinkRemoteDragFormat());
+        cf_desc_ = static_cast<CLIPFORMAT>(GetFileDescriptorFormat());
+        cf_contents_ = static_cast<CLIPFORMAT>(GetFileContentsFormat());
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDataObject) {
+            *ppv = static_cast<IDataObject*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = --refs_;
+        if (n == 0) delete this;
+        return n;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* fmt) override {
+        if (!fmt) return E_POINTER;
+        if (fmt->dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
+        if (fmt->cfFormat == cf_internal_ && (fmt->tymed & TYMED_HGLOBAL)) return S_OK;
+        if (fmt->cfFormat == cf_desc_ && (fmt->tymed & TYMED_HGLOBAL)) return S_OK;
+        if (fmt->cfFormat == cf_contents_ && (fmt->tymed & TYMED_ISTREAM)) {
+            if (fmt->lindex == -1 || (fmt->lindex >= 0 && static_cast<size_t>(fmt->lindex) < items_.size())) {
+                return S_OK;
+            }
+            return DV_E_LINDEX;
+        }
+        return DV_E_FORMATETC;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetData(FORMATETC* fmt, STGMEDIUM* med) override {
+        if (!fmt || !med) return E_POINTER;
+        const HRESULT qhr = QueryGetData(fmt);
+        if (FAILED(qhr)) return qhr;
+
+        if (fmt->cfFormat == cf_internal_) {
+            HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DWORD));
+            if (!hg) return E_OUTOFMEMORY;
+            if (auto* p = static_cast<DWORD*>(GlobalLock(hg))) {
+                *p = static_cast<DWORD>(items_.size());
+                GlobalUnlock(hg);
+            }
+            med->tymed = TYMED_HGLOBAL;
+            med->hGlobal = hg;
+            med->pUnkForRelease = nullptr;
+            return S_OK;
+        }
+
+        if (fmt->cfFormat == cf_desc_) {
+            const size_t n = items_.size();
+            const size_t bytes = sizeof(UINT) + n * sizeof(FILEDESCRIPTORW);
+            HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+            if (!hg) return E_OUTOFMEMORY;
+            auto* fgd = static_cast<FILEGROUPDESCRIPTORW*>(GlobalLock(hg));
+            if (!fgd) {
+                GlobalFree(hg);
+                return E_OUTOFMEMORY;
+            }
+            fgd->cItems = static_cast<UINT>(n);
+            for (size_t i = 0; i < n; ++i) {
+                const auto& it = items_[i];
+                auto& fd = fgd->fgd[i];
+                fd.dwFlags = FD_ATTRIBUTES | FD_PROGRESSUI;
+                fd.dwFileAttributes = it.is_directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+                if (!it.is_directory) {
+                    fd.dwFlags |= FD_FILESIZE;
+                    fd.nFileSizeHigh = static_cast<DWORD>(it.size_bytes >> 32);
+                    fd.nFileSizeLow = static_cast<DWORD>(it.size_bytes & 0xFFFFFFFFu);
+                }
+                wcsncpy_s(fd.cFileName, it.name.c_str(), _TRUNCATE);
+            }
+            GlobalUnlock(hg);
+            med->tymed = TYMED_HGLOBAL;
+            med->hGlobal = hg;
+            med->pUnkForRelease = nullptr;
+            return S_OK;
+        }
+
+        if (fmt->cfFormat == cf_contents_) {
+            const LONG idx = (fmt->lindex < 0) ? 0 : fmt->lindex;
+            if (idx < 0 || static_cast<size_t>(idx) >= items_.size()) return DV_E_LINDEX;
+            const auto& it = items_[static_cast<size_t>(idx)];
+            if (it.is_directory) return E_FAIL;
+
+            wchar_t temp_buf[MAX_PATH * 2]{};
+            GetTempPathW(static_cast<DWORD>(std::size(temp_buf)), temp_buf);
+            const std::wstring dir = std::wstring(temp_buf) + L"BlinkDragOut";
+            CreateDirectoryW(dir.c_str(), nullptr);
+            const std::wstring temp_file = dir + L"\d_" + std::to_wstring(GetTickCount64()) +
+                                           L"_" + std::to_wstring(idx) + L".tmp";
+            if (!fetch_fn_ || !fetch_fn_(it, temp_file)) {
+                DeleteFileW(temp_file.c_str());
+                return E_FAIL;
+            }
+            IStream* stm = nullptr;
+            const HRESULT shr = SHCreateStreamOnFileEx(
+                temp_file.c_str(),
+                STGM_READ | STGM_SHARE_DENY_WRITE | STGM_DELETEONRELEASE,
+                FILE_ATTRIBUTE_TEMPORARY,
+                FALSE,
+                nullptr,
+                &stm);
+            if (FAILED(shr) || !stm) {
+                DeleteFileW(temp_file.c_str());
+                return FAILED(shr) ? shr : E_FAIL;
+            }
+            med->tymed = TYMED_ISTREAM;
+            med->pstm = stm;
+            med->pUnkForRelease = nullptr;
+            return S_OK;
+        }
+        return DV_E_FORMATETC;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC*, STGMEDIUM*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC*, FORMATETC* out) override {
+        if (out) out->ptd = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE SetData(FORMATETC*, STGMEDIUM*, BOOL) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD dir, IEnumFORMATETC** ppenum) override {
+        if (!ppenum) return E_POINTER;
+        if (dir == DATADIR_GET) {
+            std::vector<FORMATETC> fmts;
+            fmts.push_back({cf_desc_, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
+            fmts.push_back({cf_contents_, nullptr, DVASPECT_CONTENT, -1, TYMED_ISTREAM});
+            fmts.push_back({cf_internal_, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
+            *ppenum = new MultiFormatEnum(std::move(fmts));
+            return S_OK;
+        }
+        *ppenum = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC*, DWORD, IAdviseSink*, DWORD*) override {
+        return OLE_E_ADVISENOTSUPPORTED;
+    }
+    HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
+    HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA**) override { return OLE_E_ADVISENOTSUPPORTED; }
+
+private:
+    std::atomic<ULONG> refs_{1};
+    std::vector<RemoteDragItem> items_;
+    RemoteFetchToTempFn fetch_fn_;
+    CLIPFORMAT cf_internal_ = 0;
+    CLIPFORMAT cf_desc_ = 0;
+    CLIPFORMAT cf_contents_ = 0;
+};
+
 class BlinkDropTargetImpl final : public IDropTarget {
 public:
     explicit BlinkDropTargetImpl(DropTargetCallbacks cb) : cb_(std::move(cb)) {}
@@ -360,6 +594,17 @@ void UpdateAutostartRunValue(bool enable, const std::wstring& exe) {
 DWORD StartFileDragDrop(const std::vector<std::wstring>& paths) {
     if (paths.empty()) return DROPEFFECT_NONE;
     auto* data_obj = new FileDataObject(paths);
+    auto* drop_src = new FileDropSource();
+    DWORD effect = DROPEFFECT_NONE;
+    DoDragDrop(data_obj, drop_src, DROPEFFECT_COPY | DROPEFFECT_MOVE, &effect);
+    drop_src->Release();
+    data_obj->Release();
+    return effect;
+}
+
+DWORD StartRemoteFileDragDrop(const std::vector<RemoteDragItem>& items, RemoteFetchToTempFn fetch_fn) {
+    if (items.empty()) return DROPEFFECT_NONE;
+    auto* data_obj = new RemoteFileDataObject(items, std::move(fetch_fn));
     auto* drop_src = new FileDropSource();
     DWORD effect = DROPEFFECT_NONE;
     DoDragDrop(data_obj, drop_src, DROPEFFECT_COPY | DROPEFFECT_MOVE, &effect);
