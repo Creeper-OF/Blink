@@ -1,5 +1,6 @@
 #include "BlinkWindow.h"
 #include "BatchRenameDialog.h"
+#include "DragDrop.h"
 #include "PropertiesDialog.h"
 #include "RemoteDialog.h"
 #include "ShareManagerDialog.h"
@@ -417,6 +418,14 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
         case CtxAction::PrefRebuildIndex:
             RebuildIndexAsync();
             break;
+        case CtxAction::PrefToggleDefaultFm: {
+            std::wstring msg;
+            SetBlinkDefaultFileManager(!is_default_fm_, !is_default_fm_, &msg);
+            is_default_fm_ = IsBlinkDefaultFileManager();
+            status_toast_ = msg;
+            Render();
+            break;
+        }
         case CtxAction::PrefToggleCloseTray:
             settings_.close_action = (settings_.close_action == 2) ? 1 : 2;
             core::SaveSettings(settings_);

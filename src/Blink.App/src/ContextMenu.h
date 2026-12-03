@@ -52,6 +52,7 @@ enum class CtxAction : uint8_t {
     PrefShareCenter,
     PrefRebuildIndex,
     PrefToggleCloseTray,
+    PrefToggleDefaultFm,
     PrefExitApp
 };
 
@@ -92,7 +93,7 @@ struct CtxMenuState {
     void OpenForRemoteEmpty(int pane_idx, float x, float y, float win_w, float win_h);
     void OpenForDrive(int drive_idx, float x, float y, float win_w, float win_h);
     void OpenForViewDropdown(float x, float y, float win_w, float win_h, int view_mode, bool show_hidden);
-    void OpenForAppPrefs(float x, float y, float win_w, float win_h, int close_action);
+    void OpenForAppPrefs(float x, float y, float win_w, float win_h, int close_action, bool is_default_fm);
 
     bool UpdateHover(float x, float y);
     CtxAction HitTestClick(float x, float y) const;

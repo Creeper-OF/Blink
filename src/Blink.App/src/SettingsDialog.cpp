@@ -419,10 +419,11 @@ bool ShowSettingsDialog(
     const int x = orc.left + ((orc.right - orc.left) - w) / 2;
     const int y = orc.top + ((orc.bottom - orc.top) - h) / 2;
 
+    const DWORD style = (WS_OVERLAPPEDWINDOW & ~WS_SYSMENU & ~WS_MAXIMIZEBOX & ~WS_MINIMIZEBOX & ~WS_THICKFRAME) | WS_CLIPCHILDREN;
     HWND hwnd = CreateWindowExW(
-        WS_EX_NOREDIRECTIONBITMAP | WS_EX_DLGMODALFRAME,
+        WS_EX_NOREDIRECTIONBITMAP,
         L"BlinkV2SettingsGlassDlg", L"Blink 设置中心",
-        WS_POPUP | WS_CLIPCHILDREN,
+        style,
         x, y, w, h, owner, nullptr, inst, nullptr);
     if (!hwnd) return false;
     st.hwnd = hwnd;
@@ -441,6 +442,7 @@ bool ShowSettingsDialog(
     st.f_center = st.host.CreateTextFormat(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
     if (owner) EnableWindow(owner, FALSE);
     ShowWindow(hwnd, SW_SHOW);
     RenderSettingsDlg(&st);
@@ -647,10 +649,11 @@ bool ShowFirstRunDialog(
     const int x = orc.left + ((orc.right - orc.left) - w) / 2;
     const int y = orc.top + ((orc.bottom - orc.top) - h) / 2;
 
+    const DWORD style = (WS_OVERLAPPEDWINDOW & ~WS_SYSMENU & ~WS_MAXIMIZEBOX & ~WS_MINIMIZEBOX & ~WS_THICKFRAME) | WS_CLIPCHILDREN;
     HWND hwnd = CreateWindowExW(
-        WS_EX_NOREDIRECTIONBITMAP | WS_EX_DLGMODALFRAME,
+        WS_EX_NOREDIRECTIONBITMAP,
         L"BlinkV2FirstRunGlassDlg", L"欢迎使用 Blink",
-        WS_POPUP | WS_CLIPCHILDREN,
+        style,
         x, y, w, h, owner, nullptr, inst, nullptr);
     if (!hwnd) return false;
     st.hwnd = hwnd;
@@ -668,6 +671,7 @@ bool ShowFirstRunDialog(
     st.f_center = st.host.CreateTextFormat(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
     if (owner) EnableWindow(owner, FALSE);
     ShowWindow(hwnd, SW_SHOW);
     RenderFirstRunDlg(&st);

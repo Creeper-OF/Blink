@@ -190,7 +190,7 @@ void CtxMenuState::OpenForViewDropdown(float x, float y, float win_w, float win_
     LayoutPopup(x, y, win_w, win_h);
 }
 
-void CtxMenuState::OpenForAppPrefs(float x, float y, float win_w, float win_h, int close_action) {
+void CtxMenuState::OpenForAppPrefs(float x, float y, float win_w, float win_h, int close_action, bool is_default_fm) {
     open = true;
     for_items = false;
     target_pane = 0;
@@ -207,6 +207,7 @@ void CtxMenuState::OpenForAppPrefs(float x, float y, float win_w, float win_h, i
         {L"⇄", L"Blink 共享中心…", L"", CtxAction::PrefShareCenter},
         {L"⚡", L"重建全盘索引…", L"", CtxAction::PrefRebuildIndex},
         {L"", L"", L"", CtxAction::None, true},
+        {is_default_fm ? L"✓" : L" ", L"设为默认文件管理器", L"", CtxAction::PrefToggleDefaultFm},
         {stay_tray ? L"✓" : L" ", L"关闭时后台常驻托盘", L"", CtxAction::PrefToggleCloseTray},
         {L"", L"", L"", CtxAction::None, true},
         {L"✕", L"退出 Blink", L"", CtxAction::PrefExitApp, false, true},

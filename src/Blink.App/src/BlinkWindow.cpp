@@ -957,7 +957,7 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
             case HitKind::BrandLogo: {
                 ctx_menu_.OpenForAppPrefs(
                     h.rect.left, h.rect.bottom + 4.0f, host_.WidthDip(), host_.HeightDip(),
-                    settings_.close_action);
+                    settings_.close_action, is_default_fm_);
                 ctx_anim_.Snap(0.0f);
                 ctx_anim_.target = 1.0f;
                 KickAnimation();
@@ -1209,7 +1209,7 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
     for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
         const auto& h = hits_[static_cast<size_t>(i)];
         if (h.rect.Contains(x, y) && h.kind == HitKind::BrandLogo) {
-            ctx_menu_.OpenForAppPrefs(x, y, W, H, settings_.close_action);
+            ctx_menu_.OpenForAppPrefs(x, y, W, H, settings_.close_action, is_default_fm_);
             ctx_anim_.Snap(0.0f);
             ctx_anim_.target = 1.0f;
             KickAnimation();
@@ -1956,6 +1956,7 @@ void BlinkWindow::ShowTrayContextMenu() {
     constexpr UINT kCmdAppearance = 1002;
     constexpr UINT kCmdShare = 1003;
     constexpr UINT kCmdIndex = 1004;
+    constexpr UINT kCmdToggleDefaultFm = 1009;
     constexpr UINT kCmdToggleTray = 1005;
     constexpr UINT kCmdExit = 1006;
 
@@ -1967,6 +1968,8 @@ void BlinkWindow::ShowTrayContextMenu() {
     AppendMenuW(menu, MF_STRING, kCmdShare, L"Blink 共享中心…");
     AppendMenuW(menu, MF_STRING, kCmdIndex, L"重建全盘索引…");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (is_default_fm_ ? MF_CHECKED : 0),
+                kCmdToggleDefaultFm, L"设为 Windows 默认文件管理器");
     AppendMenuW(menu, MF_STRING | (settings_.close_action == 2 ? MF_CHECKED : 0),
                 kCmdToggleTray, L"关闭按钮：最小化到系统托盘");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -2013,6 +2016,14 @@ void BlinkWindow::ShowTrayContextMenu() {
             bring_front();
             RebuildIndexAsync();
             break;
+        case kCmdToggleDefaultFm: {
+            std::wstring msg;
+            SetBlinkDefaultFileManager(!is_default_fm_, !is_default_fm_, &msg);
+            is_default_fm_ = IsBlinkDefaultFileManager();
+            status_toast_ = msg;
+            Render();
+            break;
+        }
         case kCmdToggleTray:
             settings_.close_action = (settings_.close_action == 2) ? 1 : 2;
             core::SaveSettings(settings_);
