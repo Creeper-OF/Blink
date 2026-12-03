@@ -82,7 +82,7 @@ std::string EncodeFtpName(const std::wstring& w, bool use_utf8) {
     return out;
 }
 
-bool FtpResolvePath(const ShareConfig& cfg, const std::wstring& vpath, std::wstring& out_local) {
+bool FtpResolvePath(const ShareConfig& cfg, const std::wstring& vpath, std::wstring& out_local, ShareItem* out_item = nullptr) {
     std::wstring p = vpath;
     while (!p.empty() && p.front() == L'/') p.erase(p.begin());
     while (!p.empty() && p.back() == L'/') p.pop_back();
@@ -108,6 +108,7 @@ bool FtpResolvePath(const ShareConfig& cfg, const std::wstring& vpath, std::wstr
     std::wstring base = found->local_path;
     if (base.size() > 3 && (base.back() == L'\\' || base.back() == L'/')) base.pop_back();
     out_local = clean.empty() ? base : ((base.back() == L'\\') ? (base + clean) : (base + L"\\" + clean));
+    if (out_item) *out_item = *found;
     return true;
 }
 
@@ -183,6 +184,7 @@ void HandleFtpClient(SOCKET cli) {
     bool use_utf8 = true;
     std::string pending_user;
     std::wstring cwd = L"/";
+    std::wstring rename_from_local;
     SOCKET pasv_listen = INVALID_SOCKET;
 
     std::string rx;
@@ -357,6 +359,96 @@ void HandleFtpClient(SOCKET cli) {
             CloseHandle(hf);
             closesocket(data);
             FtpSend(cli, "226 Transfer complete");
+            continue;
+        }
+        if (cmd == "STOR") {
+            std::wstring local;
+            ShareItem si;
+            if (!FtpResolvePath(cfg, JoinVPath(cwd, DecodeFtpArg(arg)), local, &si)) { FtpSend(cli, "550 Invalid path"); continue; }
+            if (si.read_only) { FtpSend(cli, "550 Permission denied (read-only share)"); continue; }
+            HANDLE hf = CreateFileW(local.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf == INVALID_HANDLE_VALUE) { FtpSend(cli, "550 Cannot create file"); continue; }
+            FtpSend(cli, "150 Opening data connection for upload");
+            SOCKET data = AcceptDataConn(pasv_listen);
+            if (data == INVALID_SOCKET) { CloseHandle(hf); FtpSend(cli, "425 Data connection failed"); continue; }
+            std::vector<char> fbuf(65536);
+            int n = 0;
+            while ((n = recv(data, fbuf.data(), static_cast<int>(fbuf.size()), 0)) > 0) {
+                DWORD w = 0;
+                WriteFile(hf, fbuf.data(), static_cast<DWORD>(n), &w, nullptr);
+            }
+            CloseHandle(hf);
+            closesocket(data);
+            FtpSend(cli, "226 Upload complete");
+            continue;
+        }
+        if (cmd == "MKD" || cmd == "XMKD") {
+            std::wstring local;
+            ShareItem si;
+            const std::wstring vtarget = JoinVPath(cwd, DecodeFtpArg(arg));
+            if (!FtpResolvePath(cfg, vtarget, local, &si)) { FtpSend(cli, "550 Invalid path"); continue; }
+            if (si.read_only) { FtpSend(cli, "550 Permission denied (read-only share)"); continue; }
+            if (CreateDirectoryW(local.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS) {
+                FtpSend(cli, "257 \"" + EncodeFtpName(vtarget, use_utf8) + "\" created");
+            } else {
+                FtpSend(cli, "550 Cannot create directory");
+            }
+            continue;
+        }
+        if (cmd == "DELE") {
+            std::wstring local;
+            ShareItem si;
+            if (!FtpResolvePath(cfg, JoinVPath(cwd, DecodeFtpArg(arg)), local, &si)) { FtpSend(cli, "550 Not found"); continue; }
+            if (si.read_only) { FtpSend(cli, "550 Permission denied (read-only share)"); continue; }
+            FtpSend(cli, DeleteFileW(local.c_str()) ? "250 File deleted" : "550 Cannot delete file");
+            continue;
+        }
+        if (cmd == "RMD" || cmd == "XRMD") {
+            std::wstring local;
+            ShareItem si;
+            if (!FtpResolvePath(cfg, JoinVPath(cwd, DecodeFtpArg(arg)), local, &si)) { FtpSend(cli, "550 Not found"); continue; }
+            if (si.read_only) { FtpSend(cli, "550 Permission denied (read-only share)"); continue; }
+            FtpSend(cli, RemoveDirectoryW(local.c_str()) ? "250 Directory removed" : "550 Cannot remove directory");
+            continue;
+        }
+        if (cmd == "RNFR") {
+            std::wstring local;
+            ShareItem si;
+            if (!FtpResolvePath(cfg, JoinVPath(cwd, DecodeFtpArg(arg)), local, &si) || si.read_only) {
+                FtpSend(cli, "550 Permission denied or not found");
+                continue;
+            }
+            rename_from_local = local;
+            FtpSend(cli, "350 Ready for RNTO");
+            continue;
+        }
+        if (cmd == "RNTO") {
+            std::wstring local;
+            ShareItem si;
+            if (rename_from_local.empty() || !FtpResolvePath(cfg, JoinVPath(cwd, DecodeFtpArg(arg)), local, &si) || si.read_only) {
+                rename_from_local.clear();
+                FtpSend(cli, "550 Rename failed");
+                continue;
+            }
+            const bool ok = MoveFileExW(rename_from_local.c_str(), local.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+            rename_from_local.clear();
+            FtpSend(cli, ok ? "250 Renamed" : "550 Rename failed");
+            continue;
+        }
+        if (cmd == "MDTM") {
+            std::wstring local;
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (FtpResolvePath(cfg, JoinVPath(cwd, DecodeFtpArg(arg)), local) &&
+                GetFileAttributesExW(local.c_str(), GetFileExInfoStandard, &fad)) {
+                SYSTEMTIME st{};
+                FileTimeToSystemTime(&fad.ftLastWriteTime, &st);
+                char tbuf[32]{};
+                std::snprintf(tbuf, sizeof(tbuf), "213 %04u%02u%02u%02u%02u%02u",
+                              st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+                FtpSend(cli, tbuf);
+            } else {
+                FtpSend(cli, "550 Not found");
+            }
             continue;
         }
         FtpSend(cli, "502 Command not implemented");

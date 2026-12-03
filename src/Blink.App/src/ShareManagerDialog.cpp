@@ -310,11 +310,11 @@ void RenderShareDlg(ShareDlgState* st) {
         const wchar_t* ptitles[] = {L"SMB 服务", L"WebDAV 服务", L"FTP 服务", L"SFTP 服务", L"NFS 服务", L"DLNA 服务"};
         const wchar_t* pdescs[] = {
             L"提示：Windows 系统独占 445 端口且资源管理器不支持改端口；建议双方都使用 Blink，或使用 WebDAV / FTP（资源管理器可直接访问）",
-            L"开启后支持 Blink 局域网互连、Windows 资源管理器原生直连及浏览器下载（支持 Blink 独立账号）",
-            L"开启内置 FTP 服务端（支持自定义端口、被动端口范围、空闲超时与 Blink 独立账号）",
-            L"开启 SFTP 安全文件传输服务配置（自定义端口与公网穿透映射）",
-            L"开启 NFS 网络文件系统共享配置（适用于 Linux / 媒体播放器挂载）",
-            L"开启 DLNA 局域网影音投屏与媒体库共享配置（电视 / 盒子播放）"
+            L"【内置服务端已就绪】支持 Blink 局域网互连（左侧一键搜索设备）、资源管理器直连及浏览器下载",
+            L"【内置服务端已就绪】支持读写上传/新建/删除/重命名、UTF-8/GBK 中文路径、自定义端口与被动端口范围",
+            L"【配置已预留 · 暂未内置 SFTP 服务端】两台 Blink 电脑互连请直接使用 WebDAV（默认 52440 端口）或左侧「搜索局域网设备」",
+            L"【配置已预留 · 暂未内置 NFS 服务端】当前已保存端口配置，推荐先使用内置 WebDAV 或 FTP 服务",
+            L"【配置已预留 · 暂未内置 DLNA 服务端】当前已保存端口配置，局域网影音播放推荐先使用 WebDAV"
         };
         float px = cx;
         for (int i = 0; i < 6; ++i) {
