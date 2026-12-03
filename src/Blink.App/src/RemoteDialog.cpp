@@ -179,7 +179,7 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             add(L"BUTTON", L"取消", WS_TABSTOP, 368, 322, 88, 32, kIdCancel);
 
             SyncProtocolLayout(hwnd, st);
-            if (st->is_edit && st->out) {
+            if (st->out && (st->is_edit || !st->out->endpoint.empty())) {
                 const auto& p = *st->out;
                 st->proto = p.protocol;
                 CheckRadioButton(hwnd, kIdProtoSftp, kIdProtoSmb,
@@ -199,7 +199,7 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetDlgItemTextW(hwnd, kIdKey, p.key_path.c_str());
                 CheckDlgButton(hwnd, kIdAllowSelfSigned, p.allow_self_signed ? BST_CHECKED : BST_UNCHECKED);
             }
-            SetFocus(GetDlgItem(hwnd, kIdHost));
+            SetFocus(GetDlgItem(hwnd, (st->out && !st->out->endpoint.empty() && st->out->password.empty()) ? kIdPass : kIdHost));
             return 0;
         }
         case WM_COMMAND: {

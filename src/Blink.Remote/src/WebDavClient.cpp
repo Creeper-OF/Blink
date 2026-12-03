@@ -135,6 +135,21 @@ struct HttpResponse {
     std::wstring error;
 };
 
+bool IsPrivateLanOrLoopbackHost(const std::wstring& host) {
+    if (host.empty()) return false;
+    if (_wcsicmp(host.c_str(), L"localhost") == 0) return true;
+    if (host.starts_with(L"127.") || host.starts_with(L"10.") || host.starts_with(L"192.168.")) return true;
+    if (host.starts_with(L"172.")) {
+        const size_t dot2 = host.find(L'.', 4);
+        if (dot2 != std::wstring::npos) {
+            const int b = _wtoi(host.substr(4, dot2 - 4).c_str());
+            if (b >= 16 && b <= 31) return true;
+        }
+    }
+    if (host.ends_with(L".local") || host.ends_with(L".lan")) return true;
+    return false;
+}
+
 HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
                             const std::wstring& target_url,
                             const std::wstring& extra_headers,
@@ -152,7 +167,11 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
         return res;
     }
 
-    HINTERNET hSession = WinHttpOpen(L"BlinkV2/2.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    // Bypass system proxy (e.g. Clash/VPN) for private LAN & loopback hosts to prevent WinHTTP 12029!
+    const DWORD access_type = IsPrivateLanOrLoopbackHost(orig.host)
+        ? WINHTTP_ACCESS_TYPE_NO_PROXY
+        : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+    HINTERNET hSession = WinHttpOpen(L"BlinkV2/2.0", access_type,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) {
         res.error = L"WinHTTP 初始化失败";
