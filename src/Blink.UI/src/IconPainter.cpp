@@ -66,7 +66,8 @@ ComPtr<ID2D1Bitmap1> LoadBitmapFromFile(ID2D1DeviceContext* dc, const std::wstri
     ComPtr<ID2D1Bitmap1> bmp;
     D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
         D2D1_BITMAP_OPTIONS_NONE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
     if (FAILED(dc->CreateBitmapFromWicBitmap(converter.Get(), &props, &bmp))) {
         return nullptr;
     }
@@ -122,23 +123,31 @@ void DrawWallpaperCover(ID2D1DeviceContext* dc, ID2D1Bitmap1* bmp,
                         float width, float height, float opacity, float blur_sigma) {
     if (!dc || !bmp || width <= 1.0f || height <= 1.0f || opacity <= 0.0f) return;
 
-    const D2D1_SIZE_F sz = bmp->GetSize();
-    if (sz.width <= 0.0f || sz.height <= 0.0f) return;
+    const D2D1_SIZE_U px = bmp->GetPixelSize();
+    if (px.width == 0 || px.height == 0) return;
+    const float bw = static_cast<float>(px.width);
+    const float bh = static_cast<float>(px.height);
 
-    const float scale = std::max(width / sz.width, height / sz.height);
-    const float draw_w = sz.width * scale;
-    const float draw_h = sz.height * scale;
+    const float scale = std::max(width / bw, height / bh);
+    const float draw_w = bw * scale;
+    const float draw_h = bh * scale;
     const float x = (width - draw_w) * 0.5f;
     const float y = (height - draw_h) * 0.5f;
     const float clamped_op = std::clamp(opacity, 0.0f, 1.0f);
 
-    if (blur_sigma > 0.5f) {
+    if (blur_sigma > 0.05f) {
         ComPtr<ID2D1Effect> blur;
         ComPtr<ID2D1Effect> scale_fx;
         if (SUCCEEDED(dc->CreateEffect(CLSID_D2D1Scale, &scale_fx)) &&
             SUCCEEDED(dc->CreateEffect(CLSID_D2D1GaussianBlur, &blur))) {
+            // Account for bitmap DPI vs 96-DPI effect space so blurred & unblurred sizes match 1:1
+            float bdpi_x = 96.0f, bdpi_y = 96.0f;
+            bmp->GetDpi(&bdpi_x, &bdpi_y);
+            const float sx = scale * (bdpi_x > 0.0f ? (bdpi_x / 96.0f) : 1.0f);
+            const float sy = scale * (bdpi_y > 0.0f ? (bdpi_y / 96.0f) : 1.0f);
             scale_fx->SetInput(0, bmp);
-            scale_fx->SetValue(D2D1_SCALE_PROP_SCALE, D2D1::Vector2F(scale, scale));
+            scale_fx->SetValue(D2D1_SCALE_PROP_SCALE, D2D1::Vector2F(sx, sy));
+            scale_fx->SetValue(D2D1_SCALE_PROP_INTERPOLATION_MODE, D2D1_SCALE_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             blur->SetInputEffect(0, scale_fx.Get());
             blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, std::clamp(blur_sigma, 0.0f, 24.0f));
             blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
