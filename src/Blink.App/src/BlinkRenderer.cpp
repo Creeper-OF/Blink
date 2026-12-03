@@ -828,9 +828,10 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
     const ui::RectF dr{W - dw - 12.0f, kTitleBarHeight + kToolbarHeight + 8.0f,
                        W - 12.0f, H - kStatusBarHeight - 10.0f};
 
+    const float drawer_alpha = std::clamp(settings_.theme.surface_opacity * 0.85f, 0.42f, 0.78f);
     auto br_bg = host_.CreateBrush(palette_.is_dark
-        ? core::ColorRgba{0.11f, 0.12f, 0.15f, 0.96f}
-        : core::ColorRgba{0.97f, 0.98f, 1.00f, 0.97f});
+        ? core::ColorRgba{palette_.window_tint.r, palette_.window_tint.g, palette_.window_tint.b, drawer_alpha}
+        : core::ColorRgba{palette_.window_tint.r, palette_.window_tint.g, palette_.window_tint.b, std::min(0.84f, drawer_alpha + 0.08f)});
     auto br_track = host_.CreateBrush(palette_.is_dark
         ? core::ColorRgba{0.06f, 0.07f, 0.09f, 0.72f}
         : core::ColorRgba{0.90f, 0.92f, 0.95f, 0.85f});

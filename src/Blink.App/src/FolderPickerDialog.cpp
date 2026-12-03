@@ -207,6 +207,7 @@ LRESULT CALLBACK FolderPickerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         }
         case WM_NCCALCSIZE: return wp ? 0 : DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_NCACTIVATE: return DefWindowProcW(hwnd, msg, TRUE, lp);
         case WM_NCHITTEST: {
             if (!st) break;
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};

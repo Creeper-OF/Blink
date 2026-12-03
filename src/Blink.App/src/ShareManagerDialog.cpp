@@ -74,7 +74,7 @@ struct ShareDlgState {
     HWND edit_hwnd = nullptr;
     WNDPROC orig_edit_proc = nullptr;
     ui::DCompHost host;
-    ui::ComPtr<IDWriteTextFormat> f_title, f_h2, f_body, f_small, f_center;
+    ui::ComPtr<IDWriteTextFormat> f_title, f_h2, f_body, f_small, f_small_wrap, f_center, f_tab_active;
 };
 
 bool& ProtoEnabledRef(remote::ShareConfig& c, int ptab) {
@@ -309,7 +309,7 @@ void RenderShareDlg(ShareDlgState* st) {
         const wchar_t* pnames[] = {L"SMB", L"WebDAV", L"FTP", L"SFTP", L"NFS", L"DLNA"};
         const wchar_t* ptitles[] = {L"SMB 服务", L"WebDAV 服务", L"FTP 服务", L"SFTP 服务", L"NFS 服务", L"DLNA 服务"};
         const wchar_t* pdescs[] = {
-            L"提示：Windows 系统 LanmanServer 独占 445 端口（仅支持系统账号）；独立账号请优先使用 WebDAV/FTP",
+            L"提示：Windows 系统独占 445 端口且资源管理器不支持改端口；建议双方都使用 Blink，或使用 WebDAV / FTP（资源管理器可直接访问）",
             L"开启后支持 Blink 局域网互连、Windows 资源管理器原生直连及浏览器下载（支持 Blink 独立账号）",
             L"开启内置 FTP 服务端（支持自定义端口、被动端口范围、空闲超时与 Blink 独立账号）",
             L"开启 SFTP 安全文件传输服务配置（自定义端口与公网穿透映射）",
@@ -322,37 +322,37 @@ void RenderShareDlg(ShareDlgState* st) {
             const D2D1_RECT_F tr{px, 12.0f, px + tw, 44.0f};
             const bool active = (st->proto_tab == i);
             const bool hov = hit(tr, ShareHitKind::ProtoTab, i);
-            txt(pnames[i], tr, active ? st->f_h2.Get() : st->f_body.Get(),
+            txt(pnames[i], tr, active ? st->f_tab_active.Get() : st->f_center.Get(),
                 active ? b_txt.Get() : (hov ? b_acc.Get() : b_mut.Get()));
             if (active) {
-                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(px + 8, 42, px + tw - 8, 45), 1.5f, 1.5f), b_acc.Get());
+                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(px + 10, 42, px + tw - 10, 45), 1.5f, 1.5f), b_acc.Get());
             }
             px += tw + 6.0f;
         }
         dc->DrawLine(D2D1::Point2F(cx, 45.0f), D2D1::Point2F(cx + cw, 45.0f), b_bdr.Get(), 1.0f);
 
-        // 1. Main Protocol Service Card (toggle + port + advanced/domain + folder range link)
+        // 1. Main Protocol Service Card (toggle + auto-wrapping hint + port + folder range link)
         const bool p_on = ProtoEnabledRef(st->work, st->proto_tab);
         const uint16_t p_port = ProtoPortRef(st->work, st->proto_tab);
-        const D2D1_RECT_F c1{cx, 56, cx + cw, 224};
+        const D2D1_RECT_F c1{cx, 54, cx + cw, 232};
         glass_card(c1);
-        txt(ptitles[st->proto_tab], D2D1::RectF(c1.left + 16, c1.top + 12, c1.right - 72, c1.top + 34), st->f_h2.Get(), b_txt.Get());
-        txt(pdescs[st->proto_tab], D2D1::RectF(c1.left + 16, c1.top + 36, c1.right - 72, c1.top + 56), st->f_small.Get(), b_mut.Get());
-        draw_toggle(c1.right - 58, c1.top + 20, p_on, ShareHitKind::ProtoToggle);
+        txt(ptitles[st->proto_tab], D2D1::RectF(c1.left + 16, c1.top + 10, c1.right - 72, c1.top + 32), st->f_h2.Get(), b_txt.Get());
+        txt(pdescs[st->proto_tab], D2D1::RectF(c1.left + 16, c1.top + 33, c1.right - 72, c1.top + 69), st->f_small_wrap.Get(), b_mut.Get());
+        draw_toggle(c1.right - 58, c1.top + 18, p_on, ShareHitKind::ProtoToggle);
 
-        dc->DrawLine(D2D1::Point2F(c1.left + 16, c1.top + 66), D2D1::Point2F(c1.right - 16, c1.top + 66), b_bdr.Get(), 0.8f);
-        txt(L"服务端口", D2D1::RectF(c1.left + 16, c1.top + 74, c1.left + 124, c1.top + 94), st->f_small.Get(), b_mut.Get());
-        draw_input({c1.left + 16, c1.top + 96, c1.left + 126, c1.top + 128}, 1, ShareHitKind::FieldPort, st->port_str, L"端口");
+        dc->DrawLine(D2D1::Point2F(c1.left + 16, c1.top + 74), D2D1::Point2F(c1.right - 16, c1.top + 74), b_bdr.Get(), 0.8f);
+        txt(L"服务端口", D2D1::RectF(c1.left + 16, c1.top + 80, c1.left + 124, c1.top + 100), st->f_small.Get(), b_mut.Get());
+        draw_input({c1.left + 16, c1.top + 102, c1.left + 126, c1.top + 134}, 1, ShareHitKind::FieldPort, st->port_str, L"端口");
         if (st->proto_tab == 2) {
-            txt(L"被动式端口范围", D2D1::RectF(c1.left + 142, c1.top + 74, c1.left + 320, c1.top + 94), st->f_small.Get(), b_mut.Get());
-            draw_input({c1.left + 142, c1.top + 96, c1.left + 332, c1.top + 128}, 5, ShareHitKind::FieldPasvRange, st->pasv_str, L"55536-55899");
-            txt(L"空闲超时（秒）", D2D1::RectF(c1.left + 348, c1.top + 74, c1.right - 16, c1.top + 94), st->f_small.Get(), b_mut.Get());
-            draw_input({c1.left + 348, c1.top + 96, c1.right - 16, c1.top + 128}, 6, ShareHitKind::FieldIdleSec, st->idle_str, L"900");
+            txt(L"被动式端口范围", D2D1::RectF(c1.left + 142, c1.top + 80, c1.left + 320, c1.top + 100), st->f_small.Get(), b_mut.Get());
+            draw_input({c1.left + 142, c1.top + 102, c1.left + 332, c1.top + 134}, 5, ShareHitKind::FieldPasvRange, st->pasv_str, L"55536-55899");
+            txt(L"空闲超时（秒）", D2D1::RectF(c1.left + 348, c1.top + 80, c1.right - 16, c1.top + 100), st->f_small.Get(), b_mut.Get());
+            draw_input({c1.left + 348, c1.top + 102, c1.right - 16, c1.top + 134}, 6, ShareHitKind::FieldIdleSec, st->idle_str, L"900");
         } else {
-            txt(L"公网 / 内网穿透域名（可选，如 https://nas.me:8443）", D2D1::RectF(c1.left + 142, c1.top + 74, c1.right - 16, c1.top + 94), st->f_small.Get(), b_mut.Get());
-            draw_input({c1.left + 142, c1.top + 96, c1.right - 16, c1.top + 128}, 2, ShareHitKind::FieldDomain, st->work.public_domain, L"点击输入自定义域名或穿透地址…");
+            txt(L"公网 / 内网穿透域名（可选，如 https://nas.me:8443）", D2D1::RectF(c1.left + 142, c1.top + 80, c1.right - 16, c1.top + 100), st->f_small.Get(), b_mut.Get());
+            draw_input({c1.left + 142, c1.top + 102, c1.right - 16, c1.top + 134}, 2, ShareHitKind::FieldDomain, st->work.public_domain, L"点击输入自定义域名或穿透地址…");
         }
-        draw_pill({c1.left + 16, c1.top + 136, c1.left + 168, c1.top + 160}, L"设置可见文件夹范围 ↗", ShareHitKind::ProtoJumpFolders, 0, false);
+        draw_pill({c1.left + 16, c1.top + 142, c1.left + 168, c1.top + 168}, L"设置可见文件夹范围 ↗", ShareHitKind::ProtoJumpFolders, 0, false);
 
         // 2. 「连接方式」双卡片 (fnOS style)
         txt(L"连接方式", D2D1::RectF(cx, 234, cx + 140, 256), st->f_h2.Get(), b_txt.Get());
@@ -643,6 +643,8 @@ LRESULT CALLBACK ShareDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_NCCALCSIZE:
             return wp ? 0 : DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_NCACTIVATE:
+            return DefWindowProcW(hwnd, msg, TRUE, lp); // Keep Win11 Acrylic/Mica alive when unfocused!
         case WM_NCHITTEST: {
             if (!st) break;
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -762,7 +764,11 @@ bool ShowShareManagerDialog(HWND owner, remote::ShareConfig& cfg,
     st.f_h2 = st.host.CreateTextFormat(L"Segoe UI Variable Text", 14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     st.f_body = st.host.CreateTextFormat(L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_NORMAL);
     st.f_small = st.host.CreateTextFormat(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    st.f_small_wrap = st.host.CreateTextFormat(L"Segoe UI Variable Text", 11.8f, DWRITE_FONT_WEIGHT_NORMAL,
+                                               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    if (st.f_small_wrap) st.f_small_wrap->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
     st.f_center = st.host.CreateTextFormat(L"Segoe UI Variable Text", 12.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
+    st.f_tab_active = st.host.CreateTextFormat(L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
 
     SetWindowPos(dlg, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
     if (owner) EnableWindow(owner, FALSE);
