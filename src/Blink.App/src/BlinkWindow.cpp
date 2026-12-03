@@ -31,7 +31,7 @@ BlinkWindow::BlinkWindow(StartupOptions opts)
     settings_ = core::LoadSettings();
     remotes_ = remote::LoadRemoteProfiles();
     share_cfg_ = remote::LoadShareConfig();
-    if (share_cfg_.enabled && !opts_.measure_startup) {
+    if (share_cfg_.enabled && opts_.is_primary_instance && !opts_.measure_startup) {
         remote::StartOrUpdateShareServer(share_cfg_);
     }
     palette_ = core::ResolvePalette(settings_.theme);
@@ -110,11 +110,13 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
 
     if (!host_.Initialize(hwnd_, w, h, dpi)) return false;
     ui::InitThumbnailCache(hwnd_, kMsgThumbReady);
-    if (!opts_.measure_startup) InitTrayIcon();
+    if (opts_.is_primary_instance && !opts_.measure_startup) InitTrayIcon();
     RegisterOleDropTarget();
-    AddClipboardFormatListener(hwnd_);
-    if (share_cfg_.clipboard_sync_enabled && !opts_.measure_startup) {
-        SyncClipboardService();
+    if (opts_.is_primary_instance) {
+        AddClipboardFormatListener(hwnd_);
+        if (share_cfg_.clipboard_sync_enabled && !opts_.measure_startup) {
+            SyncClipboardService();
+        }
     }
     InitTextFormats();
     app_logo_bmp_ = ui::LoadBitmapFromResource(host_.Context(), instance, 101);
@@ -1949,6 +1951,7 @@ void BlinkWindow::ShowTrayContextMenu() {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     constexpr UINT kCmdOpen = 1001;
+    constexpr UINT kCmdNewWin = 1008;
     constexpr UINT kCmdSettings = 1007;
     constexpr UINT kCmdAppearance = 1002;
     constexpr UINT kCmdShare = 1003;
@@ -1957,6 +1960,7 @@ void BlinkWindow::ShowTrayContextMenu() {
     constexpr UINT kCmdExit = 1006;
 
     AppendMenuW(menu, MF_STRING, kCmdOpen, L"打开 Blink");
+    AppendMenuW(menu, MF_STRING, kCmdNewWin, L"新建 Blink 窗口");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdSettings, L"Blink 设置中心…");
     AppendMenuW(menu, MF_STRING, kCmdAppearance, L"外观与个性化设置…");
@@ -1984,6 +1988,12 @@ void BlinkWindow::ShowTrayContextMenu() {
             bring_front();
             Render();
             break;
+        case kCmdNewWin: {
+            wchar_t self_exe[MAX_PATH]{};
+            GetModuleFileNameW(nullptr, self_exe, MAX_PATH);
+            ShellExecuteW(nullptr, L"open", self_exe, nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        }
         case kCmdSettings:
             bring_front();
             OpenSettingsCenter();
@@ -2021,7 +2031,7 @@ void BlinkWindow::ShowTrayContextMenu() {
 }
 
 void BlinkWindow::HandleCloseRequest() {
-    if (force_exit_ || opts_.measure_startup || !opts_.bench_dir.empty()) {
+    if (force_exit_ || !opts_.is_primary_instance || opts_.measure_startup || !opts_.bench_dir.empty()) {
         DestroyWindow(hwnd_);
         return;
     }

@@ -108,6 +108,7 @@ struct StartupOptions {
     int64_t qpc_freq = 1;
     bool measure_startup = false;
     bool start_minimized = false;
+    bool is_primary_instance = true;
     std::wstring measure_out_path;
     std::wstring bench_dir;
     std::wstring initial_path;

@@ -62,23 +62,31 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
         LocalFree(argv);
     }
 
-    // Single-instance guard for normal GUI launches: prevent duplicate Blink processes
-    // and duplicate System Tray icons; forward any --open folder path to the existing window!
-    HANDLE single_mutex = nullptr;
+    // Primary-owner mutex: allows multiple Blink windows side-by-side for drag-and-drop,
+    // while guaranteeing ONLY ONE System Tray icon and ONE ShareServer/ClipboardSync owner!
+    HANDLE primary_mutex = nullptr;
     if (!opts.measure_startup && opts.bench_dir.empty()) {
-        single_mutex = CreateMutexW(nullptr, FALSE, L"Local\\BlinkV2SingleInstanceMutex");
-        if (single_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        primary_mutex = CreateMutexW(nullptr, FALSE, L"Local\\BlinkV2PrimaryOwnerMutex");
+        if (primary_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+            opts.is_primary_instance = false;
+            // If primary window is currently hidden in the System Tray and no explicit --new-window
+            // was requested, wake up the hidden primary window instead of leaving it invisible.
             if (HWND existing = FindWindowW(L"BlinkV2MainWindowClass", nullptr)) {
-                COPYDATASTRUCT cds{};
-                cds.dwData = 0x424C4B31u; // "BLK1"
-                cds.cbData = static_cast<DWORD>((opts.initial_path.size() + 1) * sizeof(wchar_t));
-                cds.lpData = const_cast<wchar_t*>(opts.initial_path.c_str());
-                SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
-                                    SMTO_ABORTIFHUNG, 2000, nullptr);
+                if (!IsWindowVisible(existing) && opts.initial_path.empty()) {
+                    COPYDATASTRUCT cds{};
+                    cds.dwData = 0x424C4B31u; // "BLK1"
+                    cds.cbData = sizeof(wchar_t);
+                    wchar_t empty_w = L'\0';
+                    cds.lpData = &empty_w;
+                    SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                                        SMTO_ABORTIFHUNG, 2000, nullptr);
+                    CloseHandle(primary_mutex);
+                    OleUninitialize();
+                    return 0;
+                }
             }
-            CloseHandle(single_mutex);
-            OleUninitialize();
-            return 0;
+            CloseHandle(primary_mutex);
+            primary_mutex = nullptr;
         }
     }
 
@@ -91,7 +99,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
     }
     blink::remote::ShutdownRemoteSessions();
 
-    if (single_mutex) CloseHandle(single_mutex);
+    if (primary_mutex) CloseHandle(primary_mutex);
     OleUninitialize();
     return exit_code;
 }
