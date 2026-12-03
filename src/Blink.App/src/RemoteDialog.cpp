@@ -221,9 +221,16 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (id == kIdUseHttps && st && st->proto == remote::RemoteProtocol::WebDav) {
                 const bool https = (IsDlgButtonChecked(hwnd, kIdUseHttps) == BST_CHECKED);
+                EnableWindow(GetDlgItem(hwnd, kIdAllowSelfSigned), https);
                 const std::wstring cur_port = GetItemText(hwnd, kIdPort);
                 if (cur_port.empty() || cur_port == L"443" || cur_port == L"80") {
                     SetDlgItemTextW(hwnd, kIdPort, https ? L"443" : L"80");
+                }
+                std::wstring cur_host = GetItemText(hwnd, kIdHost);
+                if (!https && cur_host.rfind(L"https://", 0) == 0) {
+                    SetDlgItemTextW(hwnd, kIdHost, (L"http://" + cur_host.substr(8)).c_str());
+                } else if (https && cur_host.rfind(L"http://", 0) == 0) {
+                    SetDlgItemTextW(hwnd, kIdHost, (L"https://" + cur_host.substr(7)).c_str());
                 }
                 return 0;
             }
@@ -267,10 +274,10 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 } else if (st->proto == remote::RemoteProtocol::WebDav) {
                     const bool https = (IsDlgButtonChecked(hwnd, kIdUseHttps) == BST_CHECKED);
                     st->out->allow_http = !https;
-                    // Allow either bare host/IP (RaiDrive style) OR full pasted URL
+                    // Allow either bare host/IP (RaiDrive style) OR full pasted URL, always honoring HTTPS checkbox!
                     if (host.rfind(L"http://", 0) == 0 || host.rfind(L"https://", 0) == 0) {
-                        st->out->endpoint = host;
-                        if (host.rfind(L"http://", 0) == 0) st->out->allow_http = true;
+                        std::wstring rest = (host.rfind(L"https://", 0) == 0) ? host.substr(8) : host.substr(7);
+                        st->out->endpoint = (https ? L"https://" : L"http://") + rest;
                     } else {
                         std::wstring clean_host = StripSchemePrefix(host);
                         while (!clean_host.empty() && clean_host.back() == L'/') clean_host.pop_back();
