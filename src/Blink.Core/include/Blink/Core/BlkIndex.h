@@ -3,6 +3,7 @@
 #include "Blink/Core/ThreadPool.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -153,12 +154,15 @@ private:
     double open_ms_ = 0.0;
 };
 
+using BlkBuildProgressCallback = std::function<void(const std::wstring& stage, uint32_t scanned_nodes)>;
+
 // Builds a BLK6 index file. Uses NTFS MFT direct scan when elevated/available,
 // or falls back automatically to parallel multi-core directory walking.
 BlkBuildStats BuildBlkIndex(
     const std::vector<std::wstring>& roots,
     const std::wstring& output_path,
     ThreadPool* pool = nullptr,
-    bool prefer_mft = true);
+    bool prefer_mft = true,
+    BlkBuildProgressCallback progress = nullptr);
 
 } // namespace blink::core

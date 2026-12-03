@@ -344,25 +344,111 @@ void BlinkWindow::LoadIndexAsync() {
 
 void BlinkWindow::RebuildIndexAsync() {
     if (index_building_) return;
+
+    auto is_elevated = []() -> bool {
+        HANDLE tok = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+        TOKEN_ELEVATION elev{};
+        DWORD len = 0;
+        const bool ok = GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &len) && elev.TokenIsElevated != 0;
+        CloseHandle(tok);
+        return ok;
+    };
+
+    wchar_t exe_buf[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    const std::wstring svc_exe = core::JoinPath(core::ParentDirectoryPath(exe_buf), L"BlinkIndexService.exe");
+    const bool has_svc_exe = (GetFileAttributesW(svc_exe.c_str()) != INVALID_FILE_ATTRIBUTES);
+    const std::wstring out_path = core::DefaultUserIndexPath();
+
+    bool use_uac_mft = false;
+    if (!is_elevated() && has_svc_exe) {
+        const int ans = MessageBoxW(
+            hwnd_,
+            L"是否使用管理员权限启动 NTFS MFT 极速建索引？\n\n"
+            L"• 是（推荐）：直接读取 NTFS 主文件表，全盘通常仅需 2～5 秒\n"
+            L"• 否：普通权限极速遍历（跳过 WinSxS 等系统冗余目录，约 10～30 秒）\n"
+            L"• 取消：暂不重建",
+            L"Blink — 全盘索引构建方式",
+            MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (ans == IDCANCEL) return;
+        use_uac_mft = (ans == IDYES);
+    }
+
+    // CRITICAL: Release MapViewOfFile handle BEFORE replacing index.blk6 on disk!
+    blk_index_.Close();
     index_building_ = true;
-    index_status_text_ = L"正在建立全盘索引...";
+    index_status_text_ = use_uac_mft ? L"正在等待 MFT 极速建索引…" : L"正在建立全盘索引…";
     Render();
 
     HWND target = hwnd_;
-    pool_.Post(core::TaskLane::BackgroundUi, [this, target]() {
+    if (use_uac_mft) {
+        const std::wstring params = L"--build-now --out \"" + out_path + L"\"";
+        SHELLEXECUTEINFOW sei{sizeof(sei)};
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.hwnd = hwnd_;
+        sei.lpVerb = L"runas";
+        sei.lpFile = svc_exe.c_str();
+        sei.lpParameters = params.c_str();
+        sei.nShow = SW_HIDE;
+        if (ShellExecuteExW(&sei) && sei.hProcess) {
+            HANDLE hproc = sei.hProcess;
+            const uint64_t t0 = GetTickCount64();
+            pool_.Post(core::TaskLane::BackgroundUi, [this, target, hproc, t0]() {
+                WaitForSingleObject(hproc, 120000);
+                DWORD code = 1;
+                GetExitCodeProcess(hproc, &code);
+                CloseHandle(hproc);
+                const double sec = static_cast<double>(GetTickCount64() - t0) / 1000.0;
+                wchar_t msg[128]{};
+                if (code == 0) {
+                    swprintf_s(msg, L"NTFS MFT 全盘索引完成（%.1f 秒）", sec);
+                } else {
+                    swprintf_s(msg, L"MFT 索引构建失败（退出码 %lu）", code);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(data_mutex_);
+                    status_toast_ = msg;
+                }
+                PostMessageW(target, kMsgIndexReady, 0, 0);
+            });
+            return;
+        }
+        // User declined UAC prompt: fall back to unprivileged fast walk
+        index_status_text_ = L"已取消提权，改用普通极速扫描…";
+        Render();
+    }
+
+    pool_.Post(core::TaskLane::BackgroundUi, [this, target, out_path]() {
         std::vector<std::wstring> roots;
         for (const auto& d : core::EnumerateDrives()) {
             if (d.drive_type == DRIVE_FIXED) roots.push_back(d.root);
         }
-        // Fallback: if non-admin, index user profile + D:\Work (fast!) if C:\ is huge;
-        // BuildBlkIndex tries NTFS MFT first automatically when elevated!
-        const std::wstring out = core::DefaultUserIndexPath();
-        const auto stats = core::BuildBlkIndex(roots, out, &pool_, true);
+        auto on_progress = [this, target](const std::wstring& stage, uint32_t count) {
+            wchar_t buf[128]{};
+            if (count >= 10000) {
+                swprintf_s(buf, L"%ls (%.1f 万项)", stage.c_str(), static_cast<double>(count) / 10000.0);
+            } else {
+                swprintf_s(buf, L"%ls (%u 项)", stage.c_str(), count);
+            }
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                index_status_text_ = buf;
+            }
+            PostMessageW(target, kMsgIndexReady, 1, 0);
+        };
+        const auto stats = core::BuildBlkIndex(roots, out_path, &pool_, true, on_progress);
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             if (stats.error.empty()) {
-                index_status_text_ = L"索引完成 (" + std::to_wstring(stats.node_count) + L" 项)";
+                wchar_t toast[160]{};
+                swprintf_s(toast, L"全盘索引完成：%u 项 · %.1f 秒（%ls）",
+                           stats.node_count, (stats.scan_ms + stats.write_ms) / 1000.0,
+                           stats.used_mft ? L"NTFS MFT" : L"快速遍历");
+                status_toast_ = toast;
+                index_status_text_ = L"索引就绪 (" + std::to_wstring(stats.node_count) + L" 项)";
             } else {
+                status_toast_ = L"索引失败：" + stats.error;
                 index_status_text_ = L"索引失败：" + stats.error;
             }
         }

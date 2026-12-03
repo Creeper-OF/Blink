@@ -363,6 +363,10 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             DrainListingResults();
             return 0;
         case kMsgIndexReady:
+            if (wp == 1) {
+                Render();
+                return 0;
+            }
             index_building_ = false;
             LoadIndexAsync();
             Render();

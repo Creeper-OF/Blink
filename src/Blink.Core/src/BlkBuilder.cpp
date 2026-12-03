@@ -83,7 +83,8 @@ struct BuildArenas {
 };
 
 // Fast direct NTFS Master File Table scan via FSCTL_ENUM_USN_DATA (requires Admin / Service).
-bool TryScanNtfsMft(const std::wstring& root_path, uint32_t vol_idx, BuildArenas& out) {
+bool TryScanNtfsMft(const std::wstring& root_path, uint32_t vol_idx, BuildArenas& out,
+                    const BlkBuildProgressCallback& progress) {
     if (root_path.size() < 2 || root_path[1] != L':' || root_path.size() > 3) return false;
     const wchar_t drive = root_path[0];
     std::wstring vol_dev = L"\\\\.\\";
@@ -156,6 +157,9 @@ bool TryScanNtfsMft(const std::wstring& root_path, uint32_t vol_idx, BuildArenas
                 root_idx, name, PackFlags(rec->FileAttributes, vol_idx), 0, 0, frn48);
             frn_map[frn48] = nidx;
             temp.push_back({frn48, pfrn48, nidx});
+            if (progress && (out.nodes.size() & 0x7FFFu) == 0) {
+                progress(L"MFT 极速扫描 " + root_norm, static_cast<uint32_t>(out.nodes.size()));
+            }
             off += rec->RecordLength;
         }
     }
@@ -181,8 +185,24 @@ bool TryScanNtfsMft(const std::wstring& root_path, uint32_t vol_idx, BuildArenas
     return true;
 }
 
-// Fast unprivileged parallel directory tree walker (works for any standard user without UAC).
-void WalkDirectoryTree(const std::wstring& root_path, uint32_t vol_idx, BuildArenas& out, ThreadPool* pool) {
+bool ShouldSkipWalkDir(const std::wstring& parent_path, const wchar_t* name) {
+    if (!name || !name[0]) return true;
+    if (_wcsicmp(name, L"$Recycle.Bin") == 0 ||
+        _wcsicmp(name, L"System Volume Information") == 0) {
+        return true;
+    }
+    // Windows\WinSxS contains 100k+ hardlinked system manifests/DLLs that slow non-MFT walks dramatically
+    if (_wcsicmp(name, L"WinSxS") == 0 && parent_path.size() >= 7) {
+        const size_t pos = parent_path.find_last_of(L'\\');
+        const wchar_t* tail = (pos != std::wstring::npos) ? (parent_path.c_str() + pos + 1) : parent_path.c_str();
+        if (_wcsicmp(tail, L"Windows") == 0) return true;
+    }
+    return false;
+}
+
+// Fast unprivileged parallel directory tree walker (zero-sort FindFirstFileExW + bounded batches).
+void WalkDirectoryTree(const std::wstring& root_path, uint32_t vol_idx, BuildArenas& out,
+                       ThreadPool* pool, const BlkBuildProgressCallback& progress) {
     const std::wstring norm = NormalizeDirectoryPath(root_path);
     if (norm.empty()) return;
 
@@ -193,49 +213,93 @@ void WalkDirectoryTree(const std::wstring& root_path, uint32_t vol_idx, BuildAre
         std::wstring path;
         uint32_t parent_idx;
     };
+    struct FastEntry {
+        std::wstring name;
+        DWORD attrs = 0;
+        uint64_t size_bytes = 0;
+        uint64_t modified_ft = 0;
+    };
+    struct BatchOut {
+        std::vector<FastEntry> entries;
+        uint32_t parent_idx = 0;
+        std::wstring dir_path;
+    };
 
-    std::vector<DirJob> frontier;
+    std::deque<DirJob> frontier;
     frontier.push_back({norm, root_idx});
     uint32_t added = 1;
+    uint64_t last_prog_tick = GetTickCount64();
 
     while (!frontier.empty()) {
-        const size_t batch_n = frontier.size();
-        struct BatchOut {
-            std::vector<FileEntry> entries;
-            uint32_t parent_idx = 0;
-            std::wstring dir_path;
-        };
-        std::vector<BatchOut> results(batch_n);
+        constexpr size_t kMaxBatch = 2048;
+        const size_t batch_n = std::min(frontier.size(), kMaxBatch);
+        std::vector<DirJob> batch;
+        batch.reserve(batch_n);
+        for (size_t i = 0; i < batch_n; ++i) {
+            batch.push_back(std::move(frontier.front()));
+            frontier.pop_front();
+        }
 
+        std::vector<BatchOut> results(batch_n);
         auto worker = [&](size_t begin, size_t end, uint32_t) {
             for (size_t i = begin; i < end; ++i) {
-                auto listing = EnumerateDirectory(frontier[i].path, true);
-                results[i].entries = std::move(listing.entries);
-                results[i].parent_idx = frontier[i].parent_idx;
-                results[i].dir_path = frontier[i].path;
+                const std::wstring& dp = batch[i].path;
+                results[i].parent_idx = batch[i].parent_idx;
+                results[i].dir_path = dp;
+
+                std::wstring pat = dp;
+                if (!pat.empty() && pat.back() != L'\\') pat.push_back(L'\\');
+                pat.push_back(L'*');
+
+                WIN32_FIND_DATAW fd{};
+                HANDLE h = FindFirstFileExW(pat.c_str(), FindExInfoBasic, &fd,
+                                            FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+                if (h == INVALID_HANDLE_VALUE) continue;
+                auto& vec = results[i].entries;
+                vec.reserve(32);
+                do {
+                    if (fd.cFileName[0] == L'.' &&
+                        (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0'))) {
+                        continue;
+                    }
+                    FastEntry fe;
+                    fe.name = fd.cFileName;
+                    fe.attrs = fd.dwFileAttributes;
+                    fe.size_bytes = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+                    fe.modified_ft = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                                     fd.ftLastWriteTime.dwLowDateTime;
+                    vec.push_back(std::move(fe));
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
             }
         };
 
         if (pool && batch_n >= 4) {
-            pool->ParallelFor(TaskLane::BackgroundUi, batch_n, 2, worker);
+            pool->ParallelFor(TaskLane::HeavyIo, batch_n, 4, worker);
         } else {
             worker(0, batch_n, 0);
         }
 
-        std::vector<DirJob> next_frontier;
         for (auto& r : results) {
             for (const auto& e : r.entries) {
                 const uint32_t nidx = out.AddNode(
-                    r.parent_idx, e.name, PackFlags(e.attributes, vol_idx),
+                    r.parent_idx, e.name, PackFlags(e.attrs, vol_idx),
                     e.size_bytes, e.modified_ft, 0);
                 ++added;
-                // Index junctions/symlinks themselves, but do not infinitely recurse into reparse loops
-                if (e.is_directory && !e.is_reparse) {
-                    next_frontier.push_back({JoinPath(r.dir_path, e.name), nidx});
+                const bool is_dir = (e.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                const bool is_reparse = (e.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                if (is_dir && !is_reparse && !ShouldSkipWalkDir(r.dir_path, e.name.c_str())) {
+                    frontier.push_back({JoinPath(r.dir_path, e.name), nidx});
                 }
             }
         }
-        frontier = std::move(next_frontier);
+        if (progress) {
+            const uint64_t now = GetTickCount64();
+            if (now - last_prog_tick >= 180) {
+                last_prog_tick = now;
+                progress(L"正在扫描 " + norm, static_cast<uint32_t>(out.nodes.size()));
+            }
+        }
     }
 
     BlkVolume vol{};
@@ -266,7 +330,8 @@ void RollupFolderSizes(std::vector<BlkNode>& nodes) {
 BlkBuildStats BuildBlkIndex(const std::vector<std::wstring>& roots,
                             const std::wstring& output_path,
                             ThreadPool* pool,
-                            bool prefer_mft) {
+                            bool prefer_mft,
+                            BlkBuildProgressCallback progress) {
     LARGE_INTEGER t0{}, t1{}, t2{}, freq{};
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t0);
@@ -283,10 +348,10 @@ BlkBuildStats BuildBlkIndex(const std::vector<std::wstring>& roots,
         const std::wstring r = NormalizeDirectoryPath(roots[vi]);
         if (r.empty()) continue;
 
-        if (prefer_mft && TryScanNtfsMft(r, vi, arenas)) {
+        if (prefer_mft && TryScanNtfsMft(r, vi, arenas, progress)) {
             stats.used_mft = true;
         } else {
-            WalkDirectoryTree(r, vi, arenas, pool);
+            WalkDirectoryTree(r, vi, arenas, pool, progress);
         }
     }
 

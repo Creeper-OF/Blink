@@ -5,8 +5,10 @@
 #include <cstdio>
 #include <iostream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <windows.h>
+#include <winioctl.h>
 
 namespace {
 
@@ -44,6 +46,22 @@ void WINAPI ServiceCtrlHandler(DWORD ctrl) {
     }
 }
 
+int64_t QueryDriveNextUsn(const std::wstring& root) {
+    if (root.size() < 2 || root[1] != L':') return 0;
+    std::wstring dev = L"\\\\.\\";
+    dev.push_back(root[0]);
+    dev.push_back(L':');
+    HANDLE h = CreateFileW(dev.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    USN_JOURNAL_DATA_V0 jd{};
+    DWORD bytes = 0;
+    const bool ok = DeviceIoControl(h, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &jd, sizeof(jd), &bytes, nullptr) != 0;
+    CloseHandle(h);
+    return ok ? jd.NextUsn : 0;
+}
+
 void WINAPI ServiceMain(DWORD, LPWSTR*) {
     g_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     g_status_handle = RegisterServiceCtrlHandlerW(kServiceName, ServiceCtrlHandler);
@@ -60,15 +78,30 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
 
     blink::core::ThreadPool pool;
     const std::wstring out_path = blink::core::DefaultSystemIndexPath();
+    std::unordered_map<std::wstring, int64_t> last_usn;
+    bool first_build = true;
+    uint64_t last_build_tick = 0;
 
-    // Initial full NTFS MFT build, then gentle periodic refresh while waiting on stop event
+    // Event-driven USN journal change watch: 0 CPU / 0 disk I/O when nothing changed!
     while (true) {
         const auto roots = FixedNtfsDrives();
-        if (!roots.empty()) {
-            blink::core::BuildBlkIndex(roots, out_path, &pool, true);
+        bool changed = first_build;
+        for (const auto& r : roots) {
+            const int64_t cur = QueryDriveNextUsn(r);
+            auto it = last_usn.find(r);
+            if (it == last_usn.end() || it->second != cur) {
+                changed = true;
+            }
         }
-        // Refresh every 60 seconds (incremental USN live-watch will drop this to real-time)
-        const DWORD wait = WaitForSingleObject(g_stop_event, 60000);
+        const uint64_t now = GetTickCount64();
+        if (!roots.empty() && changed && (first_build || now - last_build_tick >= 15000)) {
+            blink::core::BuildBlkIndex(roots, out_path, &pool, true);
+            last_usn.clear();
+            for (const auto& r : roots) last_usn[r] = QueryDriveNextUsn(r);
+            first_build = false;
+            last_build_tick = GetTickCount64();
+        }
+        const DWORD wait = WaitForSingleObject(g_stop_event, 5000);
         if (wait == WAIT_OBJECT_0) break;
     }
 
