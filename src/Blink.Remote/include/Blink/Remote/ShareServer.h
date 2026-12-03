@@ -94,6 +94,6 @@ bool IsShareServerRunning();
 uint16_t ActiveShareServerPort();
 
 // LAN Peer Discovery (UDP port 52441; only replies when ShareConfig::enabled == true)
-std::vector<LanPeerInfo> DiscoverLanPeers(int timeout_ms = 800);
+std::vector<LanPeerInfo> DiscoverLanPeers(int timeout_ms = 800, bool include_self = false);
 
 } // namespace blink::remote

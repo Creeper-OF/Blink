@@ -386,7 +386,7 @@ int wmain(int argc, wchar_t** argv) {
               "ShareServer WebDAV lists files inside shared folder");
 
         // Verify LAN discovery sees our active share server
-        const auto peers = blink::remote::DiscoverLanPeers(400);
+        const auto peers = blink::remote::DiscoverLanPeers(400, true);
         bool saw_self = false;
         for (const auto& p : peers) {
             if (p.device_name == L"BlinkUnitTestNAS" && p.port == 52491 && p.require_auth) saw_self = true;

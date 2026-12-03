@@ -1,241 +1,370 @@
 #include "RemoteDialog.h"
+#include "Blink/UI/DCompHost.h"
 
 #include <commdlg.h>
-#include <dwmapi.h>
+#include <windowsx.h>
+
+#include <algorithm>
 #include <string>
+#include <vector>
 
 namespace blink::app {
 
 namespace {
 
-constexpr int kIdName = 1001;
-constexpr int kIdProtoSftp = 1002;
-constexpr int kIdProtoWebDav = 1003;
-constexpr int kIdProtoSmb = 1004;
-constexpr int kIdUseHttps = 1005;
-constexpr int kIdLblHost = 1006;
-constexpr int kIdHost = 1007;
-constexpr int kIdLblPort = 1008;
-constexpr int kIdPort = 1009;
-constexpr int kIdLblPath = 1010;
-constexpr int kIdPath = 1011;
-constexpr int kIdUser = 1012;
-constexpr int kIdPass = 1013;
-constexpr int kIdLblKey = 1014;
-constexpr int kIdKey = 1015;
-constexpr int kIdKeyBrowse = 1016;
-constexpr int kIdAllowSelfSigned = 1017;
-constexpr int kIdHint = 1018;
-constexpr int kIdOk = IDOK;
-constexpr int kIdCancel = IDCANCEL;
+enum class RemHitKind : uint8_t {
+    None = 0,
+    CaptionClose,
+    ProtoTab,
+    FieldName,
+    FieldHost,
+    FieldPort,
+    FieldPath,
+    FieldUser,
+    FieldPass,
+    FieldKey,
+    BtnBrowseKey,
+    ToggleHttps,
+    ToggleSelfSigned,
+    BtnSave,
+    BtnCancel
+};
 
-struct DialogState {
+struct RemHit {
+    D2D1_RECT_F r{};
+    RemHitKind kind = RemHitKind::None;
+    int param = 0;
+};
+
+struct RemoteDlgState {
     remote::RemoteProfile* out = nullptr;
     remote::RemoteProtocol proto = remote::RemoteProtocol::Sftp;
     bool is_edit = false;
-    bool is_dark = true;
+    bool use_https = false;
+    bool allow_self_signed = false;
+    std::wstring name, host, port_str, path, user, pass, key_path, err_toast;
+    int active_field = 0; // 1=name,2=host,3=port,4=path,5=user,6=pass,7=key
+    int hover_idx = -1;
     bool accepted = false;
     bool done = false;
-    HFONT font = nullptr;
-    HBRUSH br_bg = nullptr;
-    HBRUSH br_edit = nullptr;
-};
+    std::vector<RemHit> hits;
 
-std::wstring GetItemText(HWND hwnd, int id) {
-    wchar_t buf[1024]{};
-    GetDlgItemTextW(hwnd, id, buf, static_cast<int>(std::size(buf)));
-    std::wstring s(buf);
-    while (!s.empty() && (s.front() == L' ' || s.front() == L'\t')) s.erase(s.begin());
-    while (!s.empty() && (s.back() == L' ' || s.back() == L'\t')) s.pop_back();
-    return s;
-}
+    core::ThemeConfig theme;
+    core::ThemePalette pal;
+    HWND hwnd = nullptr;
+    HWND edit_hwnd = nullptr;
+    WNDPROC orig_edit_proc = nullptr;
+    ui::DCompHost host_ui;
+    ui::ComPtr<IDWriteTextFormat> f_title, f_h2, f_body, f_small, f_small_wrap, f_center;
+};
 
 std::wstring StripSchemePrefix(std::wstring s) {
     const size_t pos = s.find(L"://");
-    if (pos != std::wstring::npos) {
-        s = s.substr(pos + 3);
-    }
+    if (pos != std::wstring::npos) s = s.substr(pos + 3);
     while (!s.empty() && (s.front() == L'/' || s.front() == L'\\')) s.erase(s.begin());
     return s;
 }
 
-void ShowCtrl(HWND hwnd, int id, bool visible) {
-    HWND c = GetDlgItem(hwnd, id);
-    if (c) ShowWindow(c, visible ? SW_SHOW : SW_HIDE);
-}
-
-void SyncProtocolLayout(HWND hwnd, DialogState* st) {
-    if (!st) return;
-    const bool is_sftp = (st->proto == remote::RemoteProtocol::Sftp);
-    const bool is_dav  = (st->proto == remote::RemoteProtocol::WebDav);
-    const bool is_smb  = (st->proto == remote::RemoteProtocol::Smb);
-
-    ShowCtrl(hwnd, kIdUseHttps, is_dav);
-    ShowCtrl(hwnd, kIdLblPort, !is_smb);
-    ShowCtrl(hwnd, kIdPort, !is_smb);
-    ShowCtrl(hwnd, kIdLblKey, is_sftp);
-    ShowCtrl(hwnd, kIdKey, is_sftp);
-    ShowCtrl(hwnd, kIdKeyBrowse, is_sftp);
-    ShowCtrl(hwnd, kIdAllowSelfSigned, is_dav);
-
-    if (is_sftp) {
-        SetDlgItemTextW(hwnd, kIdLblHost, L"主机 / IP:");
-        SetDlgItemTextW(hwnd, kIdLblPath, L"起始目录:");
-        SetDlgItemTextW(hwnd, kIdPort, L"22");
-        SetDlgItemTextW(hwnd, kIdPath, L"/");
-        SetDlgItemTextW(hwnd, kIdHint,
-                        L"SFTP 基于 SSH 加密协议（默认端口 22，无需填写 http/https），默认挂载根目录 /。");
-    } else if (is_dav) {
-        const bool https = (IsDlgButtonChecked(hwnd, kIdUseHttps) == BST_CHECKED);
-        SetDlgItemTextW(hwnd, kIdLblHost, L"域名 / IP:");
-        SetDlgItemTextW(hwnd, kIdLblPath, L"远端路径:");
-        SetDlgItemTextW(hwnd, kIdPort, https ? L"443" : L"80");
-        SetDlgItemTextW(hwnd, kIdPath, L"/dav");
-        SetDlgItemTextW(hwnd, kIdHint,
-                        L"参考 RaiDrive：勾选 HTTPS 自动走 https://，无需手打协议头，仅填域名或 IP。");
-    } else {
-        SetDlgItemTextW(hwnd, kIdLblHost, L"主机 / IP:");
-        SetDlgItemTextW(hwnd, kIdLblPath, L"共享目录:");
-        SetDlgItemTextW(hwnd, kIdPath, L"share");
-        SetDlgItemTextW(hwnd, kIdHint,
-                        L"SMB 局域网共享（自动连接 \\\\主机\\共享目录，原生满速浏览，支持拖拽与预览）。");
+std::wstring* FieldPtr(RemoteDlgState* st, int f) {
+    switch (f) {
+        case 1: return &st->name;
+        case 2: return &st->host;
+        case 3: return &st->port_str;
+        case 4: return &st->path;
+        case 5: return &st->user;
+        case 6: return &st->pass;
+        case 7: return &st->key_path;
+        default: return nullptr;
     }
 }
 
-LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    auto* st = reinterpret_cast<DialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+void SyncEdit(RemoteDlgState* st) {
+    if (!st || !st->edit_hwnd || st->active_field == 0) return;
+    wchar_t buf[512]{};
+    GetWindowTextW(st->edit_hwnd, buf, static_cast<int>(std::size(buf)));
+    if (auto* dst = FieldPtr(st, st->active_field)) *dst = buf;
+}
 
-    switch (msg) {
-        case WM_CREATE: {
-            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            st = static_cast<DialogState*>(cs->lpCreateParams);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+void CommitEdit(RemoteDlgState* st) {
+    if (!st || st->active_field == 0) return;
+    SyncEdit(st);
+    st->active_field = 0;
+    if (st->edit_hwnd) ShowWindow(st->edit_hwnd, SW_HIDE);
+    if (st->hwnd) SetFocus(st->hwnd);
+}
 
-            st->font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS,
-                                   L"Segoe UI Variable Text");
-            st->br_bg = CreateSolidBrush(st->is_dark ? RGB(28, 30, 38) : RGB(246, 248, 252));
-            st->br_edit = CreateSolidBrush(st->is_dark ? RGB(42, 45, 56) : RGB(255, 255, 255));
-            const BOOL dark_attr = st->is_dark ? TRUE : FALSE;
-            DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark_attr, sizeof(dark_attr));
-            const DWORD corner = 2 /*DWMWCP_ROUND*/;
-            DwmSetWindowAttribute(hwnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
+void BeginEdit(RemoteDlgState* st, int f) {
+    if (!st || !st->edit_hwnd) return;
+    if (st->active_field == f) return;
+    CommitEdit(st);
+    st->active_field = f;
+    const auto* src = FieldPtr(st, f);
+    SetWindowTextW(st->edit_hwnd, src ? src->c_str() : L"");
+    MoveWindow(st->edit_hwnd, -2000, -2000, 200, 24, FALSE);
+    ShowWindow(st->edit_hwnd, SW_SHOW);
+    SetFocus(st->edit_hwnd);
+    const int len = src ? static_cast<int>(src->size()) : 0;
+    SendMessageW(st->edit_hwnd, EM_SETSEL, len, len);
+}
 
-            auto add = [&](const wchar_t* cls, const wchar_t* txt, DWORD style,
-                           int x, int y, int w, int h, int id, DWORD ex = 0) {
-                HWND c = CreateWindowExW(ex, cls, txt, WS_CHILD | WS_VISIBLE | style,
-                                         x, y, w, h, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-                                         cs->hInstance, nullptr);
-                if (c && st->font) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
-                return c;
-            };
+void SwitchProtocol(RemoteDlgState* st, remote::RemoteProtocol np) {
+    if (st->proto == np) return;
+    st->proto = np;
+    st->err_toast.clear();
+    if (np == remote::RemoteProtocol::Sftp) {
+        if (st->port_str.empty() || st->port_str == L"80" || st->port_str == L"443" || st->port_str == L"445") st->port_str = L"22";
+        if (st->path.empty() || st->path == L"/dav" || st->path == L"share") st->path = L"/";
+    } else if (np == remote::RemoteProtocol::WebDav) {
+        if (st->port_str.empty() || st->port_str == L"22" || st->port_str == L"445") st->port_str = st->use_https ? L"443" : L"52440";
+        if (st->path.empty() || st->path == L"/" || st->path == L"share") st->path = L"/dav";
+    } else {
+        st->port_str = L"445";
+        if (st->path.empty() || st->path == L"/" || st->path == L"/dav") st->path = L"share";
+    }
+}
 
-            // Row 1: Protocol Tabs (RaiDrive-style clear separation: SFTP / WebDAV / SMB)
-            add(L"STATIC", L"选择协议:", 0, 18, 18, 76, 22, 0);
-            HWND rb_sftp = add(L"BUTTON", L"SFTP (SSH)", WS_TABSTOP | BS_AUTORADIOBUTTON | WS_GROUP,
-                               102, 16, 108, 24, kIdProtoSftp);
-            add(L"BUTTON", L"WebDAV", WS_TABSTOP | BS_AUTORADIOBUTTON, 218, 16, 92, 24, kIdProtoWebDav);
-            add(L"BUTTON", L"SMB 局域网", WS_TABSTOP | BS_AUTORADIOBUTTON, 320, 16, 120, 24, kIdProtoSmb);
-            SendMessageW(rb_sftp, BM_SETCHECK, BST_CHECKED, 0);
+void RenderRemoteDlg(RemoteDlgState* st) {
+    if (!st) return;
+    ID2D1DeviceContext* dc = st->host_ui.BeginDraw();
+    if (!dc) return;
 
-            // Row 2: Display Name
-            add(L"STATIC", L"连接名称:", 0, 18, 52, 76, 22, 0);
-            add(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 102, 48, 344, 26, kIdName, WS_EX_CLIENTEDGE);
+    const float W = st->host_ui.WidthDip();
+    const float H = st->host_ui.HeightDip();
+    const auto& p = st->pal;
+    dc->Clear(D2D1::ColorF(p.window_tint.r, p.window_tint.g, p.window_tint.b, p.window_tint.a));
 
-            // Row 3: Host / IP + Port (no need to type http:// or sftp://)
-            add(L"STATIC", L"主机 / IP:", 0, 18, 88, 76, 22, kIdLblHost);
-            add(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 102, 84, 246, 26, kIdHost, WS_EX_CLIENTEDGE);
-            add(L"STATIC", L"端口:", 0, 356, 88, 34, 22, kIdLblPort);
-            add(L"EDIT", L"22", WS_TABSTOP | ES_NUMBER, 392, 84, 54, 26, kIdPort, WS_EX_CLIENTEDGE);
+    auto b_card = st->host_ui.CreateBrush(p.card_bg);
+    auto b_hov = st->host_ui.CreateBrush(p.card_hover);
+    auto b_in = st->host_ui.CreateBrush(p.is_dark ? core::ColorRgba{0.05f, 0.06f, 0.09f, 0.58f}
+                                                  : core::ColorRgba{1.0f, 1.0f, 1.0f, 0.78f});
+    auto b_bdr = st->host_ui.CreateBrush(p.border);
+    auto b_rim = st->host_ui.CreateBrush(p.is_dark ? core::ColorRgba{1.0f, 1.0f, 1.0f, 0.12f}
+                                                   : core::ColorRgba{1.0f, 1.0f, 1.0f, 0.82f});
+    auto b_txt = st->host_ui.CreateBrush(p.text_primary);
+    auto b_mut = st->host_ui.CreateBrush(p.text_secondary);
+    auto b_acc = st->host_ui.CreateBrush(p.accent);
+    auto b_asub = st->host_ui.CreateBrush(p.accent_subtle);
+    auto b_red = st->host_ui.CreateBrush(p.danger);
+    auto b_wht = st->host_ui.CreateBrush({1.0f, 1.0f, 1.0f, 1.0f});
 
-            // Row 4: Path / Share + HTTPS toggle (WebDAV)
-            add(L"STATIC", L"起始目录:", 0, 18, 124, 76, 22, kIdLblPath);
-            add(L"EDIT", L"/", WS_TABSTOP | ES_AUTOHSCROLL, 102, 120, 232, 26, kIdPath, WS_EX_CLIENTEDGE);
-            HWND cb_https = add(L"BUTTON", L"启用 HTTPS", WS_TABSTOP | BS_AUTOCHECKBOX,
-                                344, 122, 104, 22, kIdUseHttps);
-            SendMessageW(cb_https, BM_SETCHECK, BST_CHECKED, 0);
+    st->hits.clear();
+    auto hit = [&](D2D1_RECT_F r, RemHitKind k, int param = 0) -> bool {
+        const int idx = static_cast<int>(st->hits.size());
+        st->hits.push_back({r, k, param});
+        return idx == st->hover_idx;
+    };
+    auto txt = [&](const std::wstring& s, D2D1_RECT_F r, IDWriteTextFormat* f, ID2D1Brush* b) {
+        dc->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), f, r, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    };
+    auto pill = [&](D2D1_RECT_F r, const std::wstring& lbl, RemHitKind k, int param, bool primary, bool active = false) {
+        const bool h = hit(r, k, param);
+        ID2D1Brush* fill = primary ? b_acc.Get() : (active ? b_asub.Get() : (h ? b_hov.Get() : b_card.Get()));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(r, 7, 7), fill);
+        if (!primary) dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 7, 7), active ? b_acc.Get() : b_bdr.Get(), active ? 1.4f : 1.0f);
+        txt(lbl, r, st->f_center.Get(), primary ? b_wht.Get() : (active ? b_acc.Get() : b_txt.Get()));
+    };
+    auto input = [&](D2D1_RECT_F r, int fid, RemHitKind k, const std::wstring& val, const std::wstring& ph, bool mask = false) {
+        const bool foc = (st->active_field == fid);
+        const bool hov = hit(r, k);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(r, 7, 7), hov && !foc ? b_hov.Get() : b_in.Get());
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 7, 7), foc ? b_acc.Get() : b_bdr.Get(), foc ? 1.5f : 1.0f);
+        std::wstring shown = val.empty() ? ph : (mask ? std::wstring(val.size(), L'•') : val);
+        if (foc) shown = (val.empty() ? L"|" : (shown + L"|"));
+        txt(shown, D2D1::RectF(r.left + 10, r.top, r.right - 10, r.bottom), st->f_body.Get(),
+            (val.empty() && !foc) ? b_mut.Get() : b_txt.Get());
+    };
 
-            // Row 5: Username
-            add(L"STATIC", L"用户名:", 0, 18, 160, 76, 22, 0);
-            add(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 102, 156, 344, 26, kIdUser, WS_EX_CLIENTEDGE);
+    const float pad = 18.0f;
+    const float cw = W - pad * 2.0f;
 
-            // Row 6: Password (encrypted in Windows Credential Manager)
-            add(L"STATIC", L"密码:", 0, 18, 196, 76, 22, 0);
-            add(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, 102, 192, 344, 26, kIdPass, WS_EX_CLIENTEDGE);
+    // Frameless Title Bar
+    txt(st->is_edit ? L"编辑远端存储连接" : L"添加远端存储连接", D2D1::RectF(pad, 10, W - 54, 38), st->f_title.Get(), b_txt.Get());
+    const D2D1_RECT_F close_r{W - 44, 8, W - 10, 36};
+    const bool hc = hit(close_r, RemHitKind::CaptionClose);
+    if (hc) dc->FillRoundedRectangle(D2D1::RoundedRect(close_r, 6, 6), b_red.Get());
+    txt(L"✕", close_r, st->f_center.Get(), hc ? b_wht.Get() : b_mut.Get());
 
-            // Row 7: Protocol-specific optional row (SSH Key for SFTP / Self-Signed for WebDAV)
-            add(L"STATIC", L"SSH 私钥:", 0, 18, 232, 76, 22, kIdLblKey);
-            add(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 102, 228, 266, 26, kIdKey, WS_EX_CLIENTEDGE);
-            add(L"BUTTON", L"浏览...", WS_TABSTOP, 374, 228, 72, 26, kIdKeyBrowse);
-            add(L"BUTTON", L"信任自签证书 / 私有 CA（HTTPS）",
-                WS_TABSTOP | BS_AUTOCHECKBOX, 102, 230, 340, 22, kIdAllowSelfSigned);
+    // Protocol Segmented Switcher (SFTP | WebDAV | SMB)
+    const wchar_t* plabels[] = {L"SFTP (SSH)", L"WebDAV", L"SMB 共享"};
+    const remote::RemoteProtocol pvals[] = {remote::RemoteProtocol::Sftp, remote::RemoteProtocol::WebDav, remote::RemoteProtocol::Smb};
+    const float pw = (cw - 16.0f) / 3.0f;
+    for (int i = 0; i < 3; ++i) {
+        const float px = pad + i * (pw + 8.0f);
+        pill({px, 48, px + pw, 80}, plabels[i], RemHitKind::ProtoTab, static_cast<int>(pvals[i]), false, st->proto == pvals[i]);
+    }
 
-            // Row 8: Protocol hint (generous height so 2 lines never clip!)
-            add(L"STATIC", L"", 0, 18, 266, 442, 44, kIdHint);
+    // Main Form Glass Card
+    const D2D1_RECT_F card{pad, 92, pad + cw, H - 64};
+    dc->FillRoundedRectangle(D2D1::RoundedRect(card, 10, 10), b_card.Get());
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(card, 10, 10), b_bdr.Get(), 1.0f);
+    dc->DrawLine(D2D1::Point2F(card.left + 10, card.top + 0.5f), D2D1::Point2F(card.right - 10, card.top + 0.5f), b_rim.Get(), 1.0f);
 
-            // Row 9: Action buttons
-            add(L"BUTTON", L"保存并连接", WS_TABSTOP | BS_DEFPUSHBUTTON, 254, 322, 106, 32, kIdOk);
-            add(L"BUTTON", L"取消", WS_TABSTOP, 368, 322, 88, 32, kIdCancel);
+    const bool is_sftp = (st->proto == remote::RemoteProtocol::Sftp);
+    const bool is_dav = (st->proto == remote::RemoteProtocol::WebDav);
+    const float lx = card.left + 16.0f;
+    const float ix = card.left + 96.0f;
+    const float rx = card.right - 16.0f;
 
-            SyncProtocolLayout(hwnd, st);
-            if (st->out && (st->is_edit || !st->out->endpoint.empty())) {
-                const auto& p = *st->out;
-                st->proto = p.protocol;
-                CheckRadioButton(hwnd, kIdProtoSftp, kIdProtoSmb,
-                                 p.protocol == remote::RemoteProtocol::Sftp ? kIdProtoSftp
-                                 : (p.protocol == remote::RemoteProtocol::Smb ? kIdProtoSmb : kIdProtoWebDav));
-                if (p.protocol == remote::RemoteProtocol::WebDav) {
-                    const bool is_http = (_wcsnicmp(p.endpoint.c_str(), L"http://", 7) == 0) || p.allow_http;
-                    CheckDlgButton(hwnd, kIdUseHttps, is_http ? BST_UNCHECKED : BST_CHECKED);
-                    EnableWindow(GetDlgItem(hwnd, kIdAllowSelfSigned), !is_http);
-                }
-                SyncProtocolLayout(hwnd, st);
-                SetDlgItemTextW(hwnd, kIdName, p.name.c_str());
-                SetDlgItemTextW(hwnd, kIdHost, p.endpoint.c_str());
-                if (p.port > 0) SetDlgItemTextW(hwnd, kIdPort, std::to_wstring(p.port).c_str());
-                if (!p.remote_root.empty()) SetDlgItemTextW(hwnd, kIdPath, p.remote_root.c_str());
-                SetDlgItemTextW(hwnd, kIdUser, p.username.c_str());
-                SetDlgItemTextW(hwnd, kIdPass, p.password.c_str());
-                SetDlgItemTextW(hwnd, kIdKey, p.key_path.c_str());
-                CheckDlgButton(hwnd, kIdAllowSelfSigned, p.allow_self_signed ? BST_CHECKED : BST_UNCHECKED);
-            }
-            SetFocus(GetDlgItem(hwnd, (st->out && !st->out->endpoint.empty() && st->out->password.empty()) ? kIdPass : kIdHost));
-            return 0;
+    float y = card.top + 14.0f;
+    txt(L"显示名称", D2D1::RectF(lx, y, ix - 6, y + 30), st->f_small.Get(), b_mut.Get());
+    input({ix, y, rx, y + 30}, 1, RemHitKind::FieldName, st->name, L"如 家庭 NAS / 办公室电脑");
+
+    y += 40.0f;
+    txt(is_dav ? L"域名 / IP" : L"主机 / IP", D2D1::RectF(lx, y, ix - 6, y + 30), st->f_small.Get(), b_mut.Get());
+    if (is_sftp || is_dav) {
+        input({ix, y, rx - 114, y + 30}, 2, RemHitKind::FieldHost, st->host, is_dav ? L"10.0.0.237 或 http://..." : L"192.168.1.10");
+        txt(L"端口", D2D1::RectF(rx - 106, y, rx - 72, y + 30), st->f_small.Get(), b_mut.Get());
+        input({rx - 70, y, rx, y + 30}, 3, RemHitKind::FieldPort, st->port_str, is_dav ? L"52440" : L"22");
+    } else {
+        input({ix, y, rx, y + 30}, 2, RemHitKind::FieldHost, st->host, L"192.168.1.10");
+    }
+
+    y += 40.0f;
+    txt(is_dav ? L"远端路径" : (is_sftp ? L"起始目录" : L"共享目录"), D2D1::RectF(lx, y, ix - 6, y + 30), st->f_small.Get(), b_mut.Get());
+    if (is_dav) {
+        input({ix, y, rx - 118, y + 30}, 4, RemHitKind::FieldPath, st->path, L"/dav");
+        pill({rx - 110, y + 1, rx, y + 29}, st->use_https ? L"✓ HTTPS" : L"HTTP 明文", RemHitKind::ToggleHttps, 0, st->use_https);
+    } else {
+        input({ix, y, rx, y + 30}, 4, RemHitKind::FieldPath, st->path, is_sftp ? L"/" : L"share");
+    }
+
+    y += 40.0f;
+    txt(L"用户名", D2D1::RectF(lx, y, ix - 6, y + 30), st->f_small.Get(), b_mut.Get());
+    input({ix, y, rx, y + 30}, 5, RemHitKind::FieldUser, st->user, L"独立共享用户名或 SSH 用户名");
+
+    y += 40.0f;
+    txt(L"密码", D2D1::RectF(lx, y, ix - 6, y + 30), st->f_small.Get(), b_mut.Get());
+    input({ix, y, rx, y + 30}, 6, RemHitKind::FieldPass, st->pass, L"将加密存入 Windows 凭据管理器", true);
+
+    y += 40.0f;
+    if (is_sftp) {
+        txt(L"SSH 私钥", D2D1::RectF(lx, y, ix - 6, y + 30), st->f_small.Get(), b_mut.Get());
+        input({ix, y, rx - 76, y + 30}, 7, RemHitKind::FieldKey, st->key_path, L"可选（留空使用密码登录）");
+        pill({rx - 68, y + 1, rx, y + 29}, L"浏览…", RemHitKind::BtnBrowseKey, 0, false);
+    } else if (is_dav) {
+        if (st->use_https) {
+            pill({ix, y + 1, ix + 240, y + 29}, st->allow_self_signed ? L"✓ 信任自签证书 / 私有 CA" : L"信任自签证书 / 私有 CA",
+                 RemHitKind::ToggleSelfSigned, 0, false, st->allow_self_signed);
+        } else {
+            txt(L"局域网明文 HTTP 直连，自动绕过系统代理（零 SSL 证书要求）", D2D1::RectF(ix, y, rx, y + 30), st->f_small.Get(), b_mut.Get());
         }
-        case WM_COMMAND: {
-            const int id = LOWORD(wp);
-            if (id == kIdProtoSftp && st) {
-                st->proto = remote::RemoteProtocol::Sftp;
-                SyncProtocolLayout(hwnd, st);
-                return 0;
-            }
-            if (id == kIdProtoWebDav && st) {
-                st->proto = remote::RemoteProtocol::WebDav;
-                SyncProtocolLayout(hwnd, st);
-                return 0;
-            }
-            if (id == kIdProtoSmb && st) {
-                st->proto = remote::RemoteProtocol::Smb;
-                SyncProtocolLayout(hwnd, st);
-                return 0;
-            }
-            if (id == kIdUseHttps && st && st->proto == remote::RemoteProtocol::WebDav) {
-                const bool https = (IsDlgButtonChecked(hwnd, kIdUseHttps) == BST_CHECKED);
-                EnableWindow(GetDlgItem(hwnd, kIdAllowSelfSigned), https);
-                const std::wstring cur_port = GetItemText(hwnd, kIdPort);
-                if (cur_port.empty() || cur_port == L"443" || cur_port == L"80") {
-                    SetDlgItemTextW(hwnd, kIdPort, https ? L"443" : L"80");
+    }
+
+    const wchar_t* hint = is_sftp
+        ? L"SFTP 原生 SSH 加密传输（无需 SSL 证书），首次连接弹窗确认主机指纹。"
+        : (is_dav ? L"Blink 局域网共享默认走 HTTP 52440 端口；填纯 IP 或完整 URL 均会自动读取右侧端口框。"
+                  : L"SMB 局域网原生共享（\\\\主机\\共享目录），系统 445 端口仅支持 Windows 账号。");
+    txt(st->err_toast.empty() ? std::wstring(hint) : st->err_toast,
+        D2D1::RectF(lx, card.bottom - 42, rx, card.bottom - 8),
+        st->f_small_wrap.Get(), st->err_toast.empty() ? b_mut.Get() : b_red.Get());
+
+    // Footer
+    const float fy = H - 52.0f;
+    pill({W - 216, fy + 8, W - 134, fy + 40}, L"取消", RemHitKind::BtnCancel, 0, false);
+    pill({W - 124, fy + 8, W - pad, fy + 40}, L"保存并连接", RemHitKind::BtnSave, 0, true);
+
+    st->host_ui.EndDraw(true);
+}
+
+void SaveRemoteForm(HWND hwnd, RemoteDlgState* st) {
+    CommitEdit(st);
+    auto trim = [](std::wstring s) {
+        while (!s.empty() && (s.front() == L' ' || s.front() == L'\t')) s.erase(s.begin());
+        while (!s.empty() && (s.back() == L' ' || s.back() == L'\t')) s.pop_back();
+        return s;
+    };
+    std::wstring host = trim(st->host);
+    if (host.empty()) {
+        st->err_toast = L"请填写服务器域名或 IP 地址。";
+        RenderRemoteDlg(st);
+        return;
+    }
+    const uint16_t port = st->port_str.empty() ? 0 : static_cast<uint16_t>(_wtoi(st->port_str.c_str()));
+    std::wstring path = trim(st->path);
+
+    st->out->protocol = st->proto;
+    st->out->username = trim(st->user);
+    st->out->password = st->pass;
+    st->out->key_path = trim(st->key_path);
+    st->out->allow_self_signed = st->allow_self_signed;
+
+    if (st->proto == remote::RemoteProtocol::Sftp) {
+        host = StripSchemePrefix(host);
+        const size_t sl = host.find(L'/');
+        if (sl != std::wstring::npos) host = host.substr(0, sl);
+        st->out->endpoint = host;
+        st->out->port = (port == 0) ? 22 : port;
+        st->out->remote_root = path.empty() ? L"/" : path;
+        st->out->allow_http = false;
+    } else if (st->proto == remote::RemoteProtocol::WebDav) {
+        st->out->allow_http = !st->use_https;
+        std::wstring clean_host = StripSchemePrefix(host);
+        const size_t first_slash = clean_host.find(L'/');
+        std::wstring authority = (first_slash == std::wstring::npos) ? clean_host : clean_host.substr(0, first_slash);
+        std::wstring url_path = (first_slash == std::wstring::npos) ? L"" : clean_host.substr(first_slash);
+        while (!authority.empty() && authority.back() == L'/') authority.pop_back();
+        const bool non_default = (port > 0) && !((st->use_https && port == 443) || (!st->use_https && port == 80));
+        if (non_default && authority.find(L':') == std::wstring::npos) {
+            authority += L":" + std::to_wstring(port);
+        }
+        if (url_path.empty() && !path.empty() && path != L"/") {
+            url_path = (path.front() == L'/') ? path : (L"/" + path);
+        }
+        st->out->endpoint = (st->use_https ? L"https://" : L"http://") + authority + url_path;
+        st->out->port = port;
+        st->out->remote_root = L"/";
+    } else {
+        host = StripSchemePrefix(host);
+        st->out->endpoint = host;
+        st->out->port = 445;
+        st->out->remote_root = path;
+        st->out->allow_http = false;
+    }
+
+    st->out->name = trim(st->name);
+    if (st->out->name.empty()) {
+        const wchar_t* tag = (st->proto == remote::RemoteProtocol::Sftp) ? L"SFTP · "
+                           : (st->proto == remote::RemoteProtocol::Smb)  ? L"SMB · " : L"WebDAV · ";
+        st->out->name = std::wstring(tag) + host;
+    }
+    st->accepted = true;
+    st->done = true;
+    DestroyWindow(hwnd);
+}
+
+void HandleRemoteClick(HWND hwnd, RemoteDlgState* st, float x, float y) {
+    bool hit_in = false;
+    for (int i = static_cast<int>(st->hits.size()) - 1; i >= 0; --i) {
+        const auto& h = st->hits[static_cast<size_t>(i)];
+        if (x < h.r.left || x > h.r.right || y < h.r.top || y > h.r.bottom) continue;
+        if (h.kind >= RemHitKind::FieldName && h.kind <= RemHitKind::FieldKey) {
+            BeginEdit(st, static_cast<int>(h.kind) - static_cast<int>(RemHitKind::FieldName) + 1);
+            hit_in = true;
+            break;
+        }
+        CommitEdit(st);
+        switch (h.kind) {
+            case RemHitKind::CaptionClose:
+            case RemHitKind::BtnCancel:
+                st->done = true; DestroyWindow(hwnd); return;
+            case RemHitKind::ProtoTab:
+                SwitchProtocol(st, static_cast<remote::RemoteProtocol>(h.param));
+                break;
+            case RemHitKind::ToggleHttps:
+                st->use_https = !st->use_https;
+                if (st->port_str.empty() || st->port_str == L"443" || st->port_str == L"80") {
+                    st->port_str = st->use_https ? L"443" : L"80";
                 }
-                std::wstring cur_host = GetItemText(hwnd, kIdHost);
-                if (!https && cur_host.rfind(L"https://", 0) == 0) {
-                    SetDlgItemTextW(hwnd, kIdHost, (L"http://" + cur_host.substr(8)).c_str());
-                } else if (https && cur_host.rfind(L"http://", 0) == 0) {
-                    SetDlgItemTextW(hwnd, kIdHost, (L"https://" + cur_host.substr(7)).c_str());
+                if (!st->use_https && _wcsnicmp(st->host.c_str(), L"https://", 8) == 0) {
+                    st->host = L"http://" + st->host.substr(8);
+                } else if (st->use_https && _wcsnicmp(st->host.c_str(), L"http://", 7) == 0) {
+                    st->host = L"https://" + st->host.substr(7);
                 }
-                return 0;
-            }
-            if (id == kIdKeyBrowse) {
+                break;
+            case RemHitKind::ToggleSelfSigned:
+                st->allow_self_signed = !st->allow_self_signed;
+                break;
+            case RemHitKind::BtnBrowseKey: {
                 wchar_t buf[MAX_PATH]{};
                 OPENFILENAMEW ofn{sizeof(ofn)};
                 ofn.hwndOwner = hwnd;
@@ -243,168 +372,185 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ofn.lpstrFile = buf;
                 ofn.nMaxFile = MAX_PATH;
                 ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-                if (GetOpenFileNameW(&ofn)) {
-                    SetDlgItemTextW(hwnd, kIdKey, buf);
-                }
-                return 0;
+                if (GetOpenFileNameW(&ofn)) st->key_path = buf;
+                break;
             }
-            if (id == kIdOk && st && st->out) {
-                std::wstring host = GetItemText(hwnd, kIdHost);
-                if (host.empty()) {
-                    MessageBoxW(hwnd, L"请填写服务器域名或 IP 地址。", L"Blink", MB_OK | MB_ICONWARNING);
-                    return 0;
+            case RemHitKind::BtnSave:
+                SaveRemoteForm(hwnd, st);
+                return;
+            default: break;
+        }
+        RenderRemoteDlg(st);
+        return;
+    }
+    if (!hit_in) CommitEdit(st);
+    RenderRemoteDlg(st);
+}
+
+LRESULT CALLBACK RemEditProc(HWND ed, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<RemoteDlgState*>(GetWindowLongPtrW(ed, GWLP_USERDATA));
+    if (msg == WM_KEYDOWN && (wp == VK_RETURN || wp == VK_ESCAPE)) {
+        if (st) { CommitEdit(st); RenderRemoteDlg(st); }
+        return 0;
+    }
+    const LRESULT r = (st && st->orig_edit_proc) ? CallWindowProcW(st->orig_edit_proc, ed, msg, wp, lp)
+                                                 : DefWindowProcW(ed, msg, wp, lp);
+    if (st && (msg == WM_CHAR || msg == WM_KEYUP || msg == WM_PASTE || msg == WM_CUT || msg == WM_IME_COMPOSITION)) {
+        SyncEdit(st);
+        RenderRemoteDlg(st);
+    }
+    return r;
+}
+
+LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<RemoteDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_NCCREATE: {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            return TRUE;
+        }
+        case WM_NCCALCSIZE: return wp ? 0 : DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_NCACTIVATE: return DefWindowProcW(hwnd, msg, TRUE, lp);
+        case WM_NCHITTEST: {
+            if (!st) break;
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &pt);
+            const float sc = 96.0f / st->host_ui.Dpi();
+            const float x = pt.x * sc, y = pt.y * sc;
+            if (y < 42.0f) {
+                for (const auto& h : st->hits) {
+                    if (x >= h.r.left && x <= h.r.right && y >= h.r.top && y <= h.r.bottom) return HTCLIENT;
                 }
-                const std::wstring port_s = GetItemText(hwnd, kIdPort);
-                const uint16_t port = port_s.empty() ? 0 : static_cast<uint16_t>(_wtoi(port_s.c_str()));
-                std::wstring path = GetItemText(hwnd, kIdPath);
-
-                st->out->protocol = st->proto;
-                st->out->username = GetItemText(hwnd, kIdUser);
-                st->out->password = GetItemText(hwnd, kIdPass);
-                st->out->key_path = GetItemText(hwnd, kIdKey);
-                st->out->allow_self_signed = (IsDlgButtonChecked(hwnd, kIdAllowSelfSigned) == BST_CHECKED);
-
-                if (st->proto == remote::RemoteProtocol::Sftp) {
-                    host = StripSchemePrefix(host);
-                    const size_t slash = host.find(L'/');
-                    if (slash != std::wstring::npos) host = host.substr(0, slash);
-                    st->out->endpoint = host;
-                    st->out->port = (port == 0) ? 22 : port;
-                    st->out->remote_root = path.empty() ? L"/" : path;
-                    st->out->allow_http = false;
-                } else if (st->proto == remote::RemoteProtocol::WebDav) {
-                    const bool https = (IsDlgButtonChecked(hwnd, kIdUseHttps) == BST_CHECKED);
-                    st->out->allow_http = !https;
-                    // Allow either bare host/IP (RaiDrive style) OR full pasted URL, always honoring HTTPS checkbox + Port box!
-                    std::wstring clean_host = StripSchemePrefix(host);
-                    const size_t first_slash = clean_host.find(L'/');
-                    std::wstring authority = (first_slash == std::wstring::npos) ? clean_host : clean_host.substr(0, first_slash);
-                    std::wstring url_path = (first_slash == std::wstring::npos) ? L"" : clean_host.substr(first_slash);
-                    while (!authority.empty() && authority.back() == L'/') authority.pop_back();
-                    const bool non_default_port =
-                        (port > 0) && !((https && port == 443) || (!https && port == 80));
-                    if (non_default_port && authority.find(L':') == std::wstring::npos) {
-                        authority += L":" + std::to_wstring(port);
-                    }
-                    if (url_path.empty() && !path.empty() && path != L"/") {
-                        url_path = (path.front() == L'/') ? path : (L"/" + path);
-                    }
-                    st->out->endpoint = (https ? L"https://" : L"http://") + authority + url_path;
-                    st->out->port = port;
-                    st->out->remote_root = L"/";
-                } else {
-                    // SMB: bare host + share name
-                    host = StripSchemePrefix(host);
-                    st->out->endpoint = host;
-                    st->out->port = 445;
-                    st->out->remote_root = path;
-                    st->out->allow_http = false;
-                }
-
-                st->out->name = GetItemText(hwnd, kIdName);
-                if (st->out->name.empty()) {
-                    const wchar_t* tag = (st->proto == remote::RemoteProtocol::Sftp) ? L"SFTP · "
-                                       : (st->proto == remote::RemoteProtocol::Smb)  ? L"SMB · "
-                                                                                     : L"WebDAV · ";
-                    st->out->name = std::wstring(tag) + host;
-                }
-
-                st->accepted = true;
-                st->done = true;
-                DestroyWindow(hwnd);
-                return 0;
+                return HTCAPTION;
             }
-            if (id == kIdCancel && st) {
-                st->done = true;
-                DestroyWindow(hwnd);
-                return 0;
-            }
+            return HTCLIENT;
+        }
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            RenderRemoteDlg(st);
+            EndPaint(hwnd, &ps);
             return 0;
         }
-        case WM_ERASEBKGND:
-            if (st && st->br_bg) {
-                RECT rc{};
-                GetClientRect(hwnd, &rc);
-                FillRect(reinterpret_cast<HDC>(wp), &rc, st->br_bg);
-                return 1;
+        case WM_MOUSEMOVE:
+            if (st) {
+                const float sc = 96.0f / st->host_ui.Dpi();
+                const float x = GET_X_LPARAM(lp) * sc, y = GET_Y_LPARAM(lp) * sc;
+                int nh = -1;
+                for (int i = static_cast<int>(st->hits.size()) - 1; i >= 0; --i) {
+                    const auto& r = st->hits[static_cast<size_t>(i)].r;
+                    if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) { nh = i; break; }
+                }
+                if (nh != st->hover_idx) { st->hover_idx = nh; RenderRemoteDlg(st); }
             }
-            break;
-        case WM_CTLCOLORSTATIC:
-        case WM_CTLCOLORBTN:
-            if (st && st->br_bg) {
-                HDC hdc = reinterpret_cast<HDC>(wp);
-                SetTextColor(hdc, st->is_dark ? RGB(234, 238, 246) : RGB(24, 28, 36));
-                SetBkColor(hdc, st->is_dark ? RGB(28, 30, 38) : RGB(246, 248, 252));
-                return reinterpret_cast<LRESULT>(st->br_bg);
+            return 0;
+        case WM_LBUTTONUP:
+            if (st) {
+                const float sc = 96.0f / st->host_ui.Dpi();
+                HandleRemoteClick(hwnd, st, GET_X_LPARAM(lp) * sc, GET_Y_LPARAM(lp) * sc);
             }
-            break;
-        case WM_CTLCOLOREDIT:
-            if (st && st->br_edit) {
-                HDC hdc = reinterpret_cast<HDC>(wp);
-                SetTextColor(hdc, st->is_dark ? RGB(242, 245, 252) : RGB(20, 24, 32));
-                SetBkColor(hdc, st->is_dark ? RGB(42, 45, 56) : RGB(255, 255, 255));
-                return reinterpret_cast<LRESULT>(st->br_edit);
-            }
+            return 0;
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE && st) { st->done = true; DestroyWindow(hwnd); return 0; }
             break;
         case WM_CLOSE:
             if (st) st->done = true;
             DestroyWindow(hwnd);
             return 0;
-        case WM_DESTROY:
-            if (st) {
-                if (st->font) { DeleteObject(st->font); st->font = nullptr; }
-                if (st->br_bg) { DeleteObject(st->br_bg); st->br_bg = nullptr; }
-                if (st->br_edit) { DeleteObject(st->br_edit); st->br_edit = nullptr; }
-            }
-            return 0;
-        default:
-            return DefWindowProcW(hwnd, msg, wp, lp);
+        default: break;
     }
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 } // namespace
 
 bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profile,
-                                   bool is_edit, bool is_dark) {
-    WNDCLASSEXW wc{sizeof(wc)};
-    wc.lpfnWndProc = RemoteDlgProc;
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
-    wc.lpszClassName = L"BlinkV2AddRemoteDialog";
-    RegisterClassExW(&wc);
-
-    DialogState st;
-    st.out = &out_profile;
-    st.is_edit = is_edit;
-    st.is_dark = is_dark;
-
-    RECT pr{};
-    GetWindowRect(owner, &pr);
-    const int w = 492;
-    const int h = 414;
-    const int x = pr.left + ((pr.right - pr.left) - w) / 2;
-    const int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
-
-    EnableWindow(owner, FALSE);
-    HWND dlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
-        wc.lpszClassName,
-        is_edit ? L"编辑远端存储连接 (SFTP / WebDAV / SMB)" : L"添加远端存储 (SFTP / WebDAV / SMB)",
-        WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        x, y, w, h,
-        owner, nullptr, wc.hInstance, &st);
-
-    MSG msg{};
-    while (!st.done && IsWindow(dlg) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (!IsDialogMessageW(dlg, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+                                   bool is_edit, const core::ThemeConfig& theme,
+                                   const core::ThemePalette& palette) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSEXW wc{sizeof(wc)};
+        wc.lpfnWndProc = RemoteDlgProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"BlinkRemoteGlassDlg";
+        RegisterClassExW(&wc);
+        reg = true;
     }
 
-    EnableWindow(owner, TRUE);
-    SetForegroundWindow(owner);
+    RemoteDlgState st;
+    st.out = &out_profile;
+    st.is_edit = is_edit;
+    st.theme = theme;
+    st.pal = palette;
+    if (is_edit || !out_profile.endpoint.empty()) {
+        st.proto = out_profile.protocol;
+        st.name = out_profile.name;
+        st.host = out_profile.endpoint;
+        st.port_str = (out_profile.port > 0) ? std::to_wstring(out_profile.port) : L"";
+        st.path = out_profile.remote_root;
+        st.user = out_profile.username;
+        st.pass = out_profile.password;
+        st.key_path = out_profile.key_path;
+        st.allow_self_signed = out_profile.allow_self_signed;
+        st.use_https = (out_profile.protocol == remote::RemoteProtocol::WebDav) &&
+                       !out_profile.allow_http &&
+                       (_wcsnicmp(out_profile.endpoint.c_str(), L"http://", 7) != 0);
+    } else {
+        st.proto = remote::RemoteProtocol::Sftp;
+        st.port_str = L"22";
+        st.path = L"/";
+    }
+
+    const float dpi = static_cast<float>(owner ? GetDpiForWindow(owner) : 96);
+    const int win_w = static_cast<int>(510.0f * dpi / 96.0f);
+    const int win_h = static_cast<int>(458.0f * dpi / 96.0f);
+    RECT orc{};
+    if (owner) GetWindowRect(owner, &orc);
+    const int wx = owner ? (orc.left + (orc.right - orc.left - win_w) / 2) : CW_USEDEFAULT;
+    const int wy = owner ? (orc.top + (orc.bottom - orc.top - win_h) / 2) : CW_USEDEFAULT;
+
+    const DWORD style = (WS_OVERLAPPEDWINDOW & ~WS_SYSMENU & ~WS_MAXIMIZEBOX & ~WS_MINIMIZEBOX & ~WS_THICKFRAME) | WS_CLIPCHILDREN;
+    HWND dlg = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, L"BlinkRemoteGlassDlg", L"远端存储连接", style,
+                               wx, wy, win_w, win_h, owner, nullptr, GetModuleHandleW(nullptr), &st);
+    if (!dlg) return false;
+    st.hwnd = dlg;
+
+    st.edit_hwnd = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, -2000, -2000, 200, 24,
+                                   dlg, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (st.edit_hwnd) {
+        SetWindowLongPtrW(st.edit_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+        st.orig_edit_proc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(st.edit_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&RemEditProc)));
+    }
+
+    if (!st.host_ui.Initialize(dlg, static_cast<uint32_t>(win_w), static_cast<uint32_t>(win_h), dpi)) {
+        DestroyWindow(dlg);
+        return false;
+    }
+    st.host_ui.ApplyWindowBackdrop(dlg, theme.backdrop, palette.is_dark, theme.glass_intensity, theme.surface_opacity, false);
+    st.f_title = st.host_ui.CreateTextFormat(L"Segoe UI Variable Text", 16.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    st.f_h2 = st.host_ui.CreateTextFormat(L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    st.f_body = st.host_ui.CreateTextFormat(L"Segoe UI Variable Text", 13.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    st.f_small = st.host_ui.CreateTextFormat(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    st.f_small_wrap = st.host_ui.CreateTextFormat(L"Segoe UI Variable Text", 11.8f, DWRITE_FONT_WEIGHT_NORMAL,
+                                                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    if (st.f_small_wrap) st.f_small_wrap->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    st.f_center = st.host_ui.CreateTextFormat(L"Segoe UI Variable Text", 12.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    SetWindowPos(dlg, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+    if (owner) EnableWindow(owner, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    RenderRemoteDlg(&st);
+
+    MSG m{};
+    while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
+        TranslateMessage(&m);
+        DispatchMessage(&m);
+    }
+    if (owner) { EnableWindow(owner, TRUE); SetForegroundWindow(owner); }
     return st.accepted;
 }
 

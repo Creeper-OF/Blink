@@ -447,7 +447,7 @@ void BlinkWindow::RunGlobalSearch(const std::wstring& query) {
 
 void BlinkWindow::AddRemoteConnection() {
     remote::RemoteProfile prof;
-    if (!ShowAddRemoteConnectionDialog(hwnd_, prof, false, palette_.is_dark)) return;
+    if (!ShowAddRemoteConnectionDialog(hwnd_, prof, false, settings_.theme, palette_)) return;
     remotes_.push_back(prof);
     remote::SaveRemoteProfiles(remotes_);
     const int idx = static_cast<int>(remotes_.size()) - 1;

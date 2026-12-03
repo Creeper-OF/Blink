@@ -1,14 +1,17 @@
 #pragma once
 
+#include "Blink/Core/Theme.h"
 #include "Blink/Remote/RemoteClient.h"
 
 #include <windows.h>
 
 namespace blink::app {
 
-// Opens a clean, IME-friendly native "Add / Edit Remote Storage Connection" window.
-// When is_edit is true, pre-populates all fields from out_profile.
+// Opens Blink's native frameless DCompHost glass "Add / Edit Remote Storage Connection" dialog.
+// Syncs Acrylic/Mica backdrop & ThemePalette with the main window (zero control ghosting).
 bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profile,
-                                   bool is_edit = false, bool is_dark = true);
+                                   bool is_edit,
+                                   const core::ThemeConfig& theme,
+                                   const core::ThemePalette& palette);
 
 } // namespace blink::app

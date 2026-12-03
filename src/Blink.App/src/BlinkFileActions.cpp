@@ -341,7 +341,7 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
             if (ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
                 const auto old_prof = remotes_[static_cast<size_t>(ridx)];
                 auto edited = old_prof;
-                if (ShowAddRemoteConnectionDialog(hwnd_, edited, true, palette_.is_dark)) {
+                if (ShowAddRemoteConnectionDialog(hwnd_, edited, true, settings_.theme, palette_)) {
                     if (old_prof.endpoint != edited.endpoint || old_prof.username != edited.username) {
                         remote::DeleteRemoteCredential(remote::CredentialKeyForProfile(old_prof));
                     }
@@ -577,7 +577,7 @@ void BlinkWindow::ConnectToLanPeer(int peer_idx) {
     prof.allow_http = true;
     prof.username = L"blink";
     if (peer.require_auth) {
-        if (!ShowAddRemoteConnectionDialog(hwnd_, prof, false, palette_.is_dark)) {
+        if (!ShowAddRemoteConnectionDialog(hwnd_, prof, false, settings_.theme, palette_)) {
             return;
         }
     }

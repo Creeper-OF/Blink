@@ -245,16 +245,41 @@ void NotifyLocalClipboardText(const std::wstring& text) {
         port = g_clip_cfg.clipboard_port;
     }
 
-    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s == INVALID_SOCKET) return;
-    BOOL bcast = TRUE;
-    setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bcast), sizeof(bcast));
-    sockaddr_in dst{};
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(port);
-    dst.sin_addr.s_addr = INADDR_BROADCAST;
-    sendto(s, pkt.data(), static_cast<int>(pkt.size()), 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
-    closesocket(s);
+    auto send_on = [&](const std::wstring& bind_ip) {
+        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCKET) return;
+        BOOL bcast = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bcast), sizeof(bcast));
+        if (!bind_ip.empty()) {
+            sockaddr_in loc{};
+            loc.sin_family = AF_INET;
+            loc.sin_port = 0;
+            if (InetPtonW(AF_INET, bind_ip.c_str(), &loc.sin_addr) == 1) {
+                bind(s, reinterpret_cast<const sockaddr*>(&loc), sizeof(loc));
+            }
+        }
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(port);
+        dst.sin_addr.s_addr = INADDR_BROADCAST;
+        sendto(s, pkt.data(), static_cast<int>(pkt.size()), 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+        if (!bind_ip.empty()) {
+            in_addr bin{};
+            if (InetPtonW(AF_INET, bind_ip.c_str(), &bin) == 1) {
+                sockaddr_in sub{};
+                sub.sin_family = AF_INET;
+                sub.sin_port = htons(port);
+                sub.sin_addr.s_addr = (bin.s_addr & htonl(0xFFFFFF00u)) | htonl(0x000000FFu);
+                sendto(s, pkt.data(), static_cast<int>(pkt.size()), 0, reinterpret_cast<const sockaddr*>(&sub), sizeof(sub));
+            }
+        }
+        closesocket(s);
+    };
+    bool sent_phys = false;
+    for (const auto& a : EnumerateLanAdapters()) {
+        if (!a.is_virtual) { send_on(a.ip); sent_phys = true; }
+    }
+    if (!sent_phys) send_on(L"");
 }
 
 } // namespace blink::remote
