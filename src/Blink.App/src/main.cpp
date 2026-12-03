@@ -62,6 +62,26 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
         LocalFree(argv);
     }
 
+    // Single-instance guard for normal GUI launches: prevent duplicate Blink processes
+    // and duplicate System Tray icons; forward any --open folder path to the existing window!
+    HANDLE single_mutex = nullptr;
+    if (!opts.measure_startup && opts.bench_dir.empty()) {
+        single_mutex = CreateMutexW(nullptr, FALSE, L"Local\\BlinkV2SingleInstanceMutex");
+        if (single_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+            if (HWND existing = FindWindowW(L"BlinkV2MainWindowClass", nullptr)) {
+                COPYDATASTRUCT cds{};
+                cds.dwData = 0x424C4B31u; // "BLK1"
+                cds.cbData = static_cast<DWORD>((opts.initial_path.size() + 1) * sizeof(wchar_t));
+                cds.lpData = const_cast<wchar_t*>(opts.initial_path.c_str());
+                SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                                    SMTO_ABORTIFHUNG, 2000, nullptr);
+            }
+            CloseHandle(single_mutex);
+            OleUninitialize();
+            return 0;
+        }
+    }
+
     int exit_code = 1;
     {
         blink::app::BlinkWindow window(std::move(opts));
@@ -71,6 +91,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
     }
     blink::remote::ShutdownRemoteSessions();
 
+    if (single_mutex) CloseHandle(single_mutex);
     OleUninitialize();
     return exit_code;
 }

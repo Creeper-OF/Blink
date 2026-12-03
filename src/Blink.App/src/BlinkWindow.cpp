@@ -136,30 +136,8 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
         NavigatePane(0, 0, opts_.bench_dir, true);
     } else if (!opts_.initial_path.empty()) {
         NavigatePane(0, 0, opts_.initial_path, true);
-    } else if (!settings_.session_tabs.empty() && !opts_.measure_startup) {
-        tabs_.clear();
-        for (size_t i = 0; i < settings_.session_tabs.size(); ++i) {
-            TabWorkspace tw;
-            tw.split_mode = settings_.split_pane;
-            tw.panes[0].view_mode = settings_.default_view;
-            tw.panes[1].view_mode = settings_.default_view;
-            tabs_.push_back(std::move(tw));
-        }
-        active_tab_ = std::clamp(settings_.session_active_tab, 0,
-                                 std::max(0, static_cast<int>(tabs_.size()) - 1));
-        for (int i = 0; i < static_cast<int>(settings_.session_tabs.size()); ++i) {
-            const std::wstring& p = settings_.session_tabs[static_cast<size_t>(i)];
-            if (!p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                NavigatePane(i, 0, p, true);
-            }
-        }
-        if (settings_.split_pane && !settings_.session_split_right_path.empty() &&
-            GetFileAttributesW(settings_.session_split_right_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            NavigatePane(active_tab_, 1, settings_.session_split_right_path, true);
-        }
-        SyncPaneWatchers();
-        Render();
     } else {
+        // Default landing location on launch: Home & Drives (主页与磁盘)
         Render();
     }
     if (!settings_.default_fm_prompted && !opts_.measure_startup && opts_.bench_dir.empty() && !is_default_fm_) {
@@ -524,15 +502,53 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             Render();
             return 0;
         case kMsgTrayIcon:
-            if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
+            if (lp == WM_LBUTTONUP) {
                 ShowWindow(hwnd_, SW_SHOW);
                 if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
                 SetForegroundWindow(hwnd_);
+                Render();
+            } else if (lp == WM_LBUTTONDBLCLK) {
+                ShowWindow(hwnd_, SW_SHOW);
+                if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+                SetForegroundWindow(hwnd_);
+                active_remote_idx_ = -1;
+                active_remote_dir_.clear();
+                NavigatePane(active_tab_, 0, L"", true);
                 Render();
             } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
                 ShowTrayContextMenu();
             }
             return 0;
+        case WM_COPYDATA: {
+            const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lp);
+            if (cds && cds->dwData == 0x424C4B31u) {
+                ShowWindow(hwnd_, SW_SHOW);
+                if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+                SetForegroundWindow(hwnd_);
+                std::wstring req_path;
+                if (cds->lpData && cds->cbData >= sizeof(wchar_t)) {
+                    req_path.assign(static_cast<const wchar_t*>(cds->lpData));
+                }
+                if (!req_path.empty()) {
+                    const auto& cur_p = tabs_[static_cast<size_t>(active_tab_)].panes[0];
+                    if (!cur_p.current_path.empty() && tabs_.size() < 10) {
+                        TabWorkspace tw;
+                        tw.panes[0].view_mode = settings_.default_view;
+                        tw.panes[1].view_mode = settings_.default_view;
+                        tabs_.push_back(std::move(tw));
+                        active_tab_ = static_cast<int>(tabs_.size()) - 1;
+                    }
+                    NavigatePane(active_tab_, 0, req_path, true);
+                } else {
+                    active_remote_idx_ = -1;
+                    active_remote_dir_.clear();
+                    NavigatePane(active_tab_, 0, L"", true);
+                }
+                Render();
+                return TRUE;
+            }
+            return FALSE;
+        }
         case WM_CLOSE:
             HandleCloseRequest();
             return 0;
