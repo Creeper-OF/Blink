@@ -44,6 +44,10 @@ enum class ShareHitKind : uint8_t {
     FieldClipPort,
     FieldClipRoom,
     FieldClipRelay,
+    ToggleDavHttp,
+    ToggleDavHttps,
+    FieldDavHttpsPort,
+    FieldDavCert,
     BtnSave,
     BtnCancel
 };
@@ -68,6 +72,7 @@ struct ShareDlgState {
     std::wstring pasv_str;
     std::wstring idle_str;
     std::wstring clip_port_str;
+    std::wstring dav_https_port_str;
     std::wstring conn_left_url;
     std::wstring conn_right_url;
     int hover_idx = -1;
@@ -140,6 +145,8 @@ std::wstring* FieldStorage(ShareDlgState* st, int field) {
     if (field == 7) return &st->clip_port_str;
     if (field == 8) return &st->work.clipboard_room_key;
     if (field == 9) return &st->work.clipboard_relay_url;
+    if (field == 10) return &st->dav_https_port_str;
+    if (field == 11) return &st->work.webdav_cert_source;
     return nullptr;
 }
 
@@ -167,6 +174,9 @@ void SyncEditToField(ShareDlgState* st) {
     } else if (st->active_field == 7) {
         const int cp = _wtoi(st->clip_port_str.c_str());
         if (cp >= 1024 && cp <= 65535) st->work.clipboard_port = static_cast<uint16_t>(cp);
+    } else if (st->active_field == 10) {
+        const int hp = _wtoi(st->dav_https_port_str.c_str());
+        if (hp >= 1 && hp <= 65535) st->work.webdav_https_port = static_cast<uint16_t>(hp);
     }
 }
 
@@ -345,28 +355,49 @@ void RenderShareDlg(ShareDlgState* st) {
         // 1. Main Protocol Service Card (toggle + auto-wrapping hint + port + folder range link)
         const bool p_on = ProtoEnabledRef(st->work, st->proto_tab);
         const uint16_t p_port = ProtoPortRef(st->work, st->proto_tab);
-        const D2D1_RECT_F c1{cx, 54, cx + cw, 232};
+        const float c1_bot = (st->proto_tab == 1) ? 264.0f : 232.0f;
+        const D2D1_RECT_F c1{cx, 54, cx + cw, c1_bot};
         glass_card(c1);
         txt(ptitles[st->proto_tab], D2D1::RectF(c1.left + 16, c1.top + 10, c1.right - 72, c1.top + 32), st->f_h2.Get(), b_txt.Get());
         txt(pdescs[st->proto_tab], D2D1::RectF(c1.left + 16, c1.top + 33, c1.right - 72, c1.top + 69), st->f_small_wrap.Get(), b_mut.Get());
         draw_toggle(c1.right - 58, c1.top + 18, p_on, ShareHitKind::ProtoToggle);
 
         dc->DrawLine(D2D1::Point2F(c1.left + 16, c1.top + 74), D2D1::Point2F(c1.right - 16, c1.top + 74), b_bdr.Get(), 0.8f);
-        txt(L"服务端口", D2D1::RectF(c1.left + 16, c1.top + 80, c1.left + 124, c1.top + 100), st->f_small.Get(), b_mut.Get());
-        draw_input({c1.left + 16, c1.top + 102, c1.left + 126, c1.top + 134}, 1, ShareHitKind::FieldPort, st->port_str, L"端口");
-        if (st->proto_tab == 2) {
-            txt(L"被动式端口范围", D2D1::RectF(c1.left + 142, c1.top + 80, c1.left + 320, c1.top + 100), st->f_small.Get(), b_mut.Get());
-            draw_input({c1.left + 142, c1.top + 102, c1.left + 332, c1.top + 134}, 5, ShareHitKind::FieldPasvRange, st->pasv_str, L"55536-55899");
-            txt(L"空闲超时（秒）", D2D1::RectF(c1.left + 348, c1.top + 80, c1.right - 16, c1.top + 100), st->f_small.Get(), b_mut.Get());
-            draw_input({c1.left + 348, c1.top + 102, c1.right - 16, c1.top + 134}, 6, ShareHitKind::FieldIdleSec, st->idle_str, L"900");
+        if (st->proto_tab == 1) {
+            // WebDAV dual HTTP + HTTPS checkboxes (both ON by default, either can be toggled off) + cert URL/path
+            draw_pill({c1.left + 16, c1.top + 82, c1.left + 126, c1.top + 108},
+                      st->work.webdav_http_enabled ? L"✓ 启用 HTTP" : L"启用 HTTP", ShareHitKind::ToggleDavHttp, 0, st->work.webdav_http_enabled);
+            draw_pill({c1.left + 134, c1.top + 82, c1.left + 250, c1.top + 108},
+                      st->work.webdav_https_enabled ? L"✓ 启用 HTTPS" : L"启用 HTTPS", ShareHitKind::ToggleDavHttps, 0, st->work.webdav_https_enabled);
+            draw_pill({c1.right - 166, c1.top + 82, c1.right - 16, c1.top + 108}, L"设置可见文件夹范围 ↗", ShareHitKind::ProtoJumpFolders, 0, false);
+
+            txt(L"HTTP 端口", D2D1::RectF(c1.left + 16, c1.top + 114, c1.left + 100, c1.top + 132), st->f_small.Get(), b_mut.Get());
+            draw_input({c1.left + 16, c1.top + 134, c1.left + 100, c1.top + 162}, 1, ShareHitKind::FieldPort, st->port_str, L"52440");
+            txt(L"HTTPS 端口", D2D1::RectF(c1.left + 110, c1.top + 114, c1.left + 198, c1.top + 132), st->f_small.Get(), b_mut.Get());
+            draw_input({c1.left + 110, c1.top + 134, c1.left + 198, c1.top + 162}, 10, ShareHitKind::FieldDavHttpsPort, st->dav_https_port_str, L"52443");
+            txt(L"公网 / 穿透域名（可选）", D2D1::RectF(c1.left + 208, c1.top + 114, c1.right - 16, c1.top + 132), st->f_small.Get(), b_mut.Get());
+            draw_input({c1.left + 208, c1.top + 134, c1.right - 16, c1.top + 162}, 2, ShareHitKind::FieldDomain, st->work.public_domain, L"如 https://nas.me:8443");
+
+            txt(L"TLS 证书位置（本地路径或 http(s):// 网络地址）", D2D1::RectF(c1.left + 16, c1.top + 166, c1.right - 16, c1.top + 184), st->f_small.Get(), b_mut.Get());
+            draw_input({c1.left + 16, c1.top + 184, c1.right - 16, c1.top + 204}, 11, ShareHitKind::FieldDavCert, st->work.webdav_cert_source, L"D:\\cert.pem 或 https://your-host/cert.pem");
         } else {
-            txt(L"公网 / 内网穿透域名（可选，如 https://nas.me:8443）", D2D1::RectF(c1.left + 142, c1.top + 80, c1.right - 16, c1.top + 100), st->f_small.Get(), b_mut.Get());
-            draw_input({c1.left + 142, c1.top + 102, c1.right - 16, c1.top + 134}, 2, ShareHitKind::FieldDomain, st->work.public_domain, L"点击输入自定义域名或穿透地址…");
+            txt(L"服务端口", D2D1::RectF(c1.left + 16, c1.top + 80, c1.left + 124, c1.top + 100), st->f_small.Get(), b_mut.Get());
+            draw_input({c1.left + 16, c1.top + 102, c1.left + 126, c1.top + 134}, 1, ShareHitKind::FieldPort, st->port_str, L"端口");
+            if (st->proto_tab == 2) {
+                txt(L"被动式端口范围", D2D1::RectF(c1.left + 142, c1.top + 80, c1.left + 320, c1.top + 100), st->f_small.Get(), b_mut.Get());
+                draw_input({c1.left + 142, c1.top + 102, c1.left + 332, c1.top + 134}, 5, ShareHitKind::FieldPasvRange, st->pasv_str, L"55536-55899");
+                txt(L"空闲超时（秒）", D2D1::RectF(c1.left + 348, c1.top + 80, c1.right - 16, c1.top + 100), st->f_small.Get(), b_mut.Get());
+                draw_input({c1.left + 348, c1.top + 102, c1.right - 16, c1.top + 134}, 6, ShareHitKind::FieldIdleSec, st->idle_str, L"900");
+            } else {
+                txt(L"公网 / 内网穿透域名（可选，如 https://nas.me:8443）", D2D1::RectF(c1.left + 142, c1.top + 80, c1.right - 16, c1.top + 100), st->f_small.Get(), b_mut.Get());
+                draw_input({c1.left + 142, c1.top + 102, c1.right - 16, c1.top + 134}, 2, ShareHitKind::FieldDomain, st->work.public_domain, L"点击输入自定义域名或穿透地址…");
+            }
+            draw_pill({c1.left + 16, c1.top + 142, c1.left + 168, c1.top + 168}, L"设置可见文件夹范围 ↗", ShareHitKind::ProtoJumpFolders, 0, false);
         }
-        draw_pill({c1.left + 16, c1.top + 142, c1.left + 168, c1.top + 168}, L"设置可见文件夹范围 ↗", ShareHitKind::ProtoJumpFolders, 0, false);
 
         // 2. 「连接方式」双卡片 (fnOS style)
-        txt(L"连接方式", D2D1::RectF(cx, 234, cx + 140, 256), st->f_h2.Get(), b_txt.Get());
+        const float conn_y = c1_bot + 8.0f;
+        txt(L"连接方式", D2D1::RectF(cx, conn_y, cx + 140, conn_y + 20), st->f_h2.Get(), b_txt.Get());
         const std::wstring ip = remote::PickPrimaryLanIp(st->work.bind_ip);
         const std::wstring port_s = std::to_wstring(p_port);
         std::wstring left_title, left_hint, right_title, right_hint;
@@ -401,17 +432,20 @@ void RenderShareDlg(ShareDlgState* st) {
             txt(url, D2D1::RectF(r.left + 14, r.top + 60, r.right - 64, r.top + 86), st->f_body.Get(), b_acc.Get());
             draw_pill({r.right - 56, r.top + 60, r.right - 12, r.top + 86}, L"复制", k, 0, false);
         };
-        conn_card({cx, 260, cx + half, 358}, left_title, left_hint, st->conn_left_url, ShareHitKind::CopyConnLeft);
-        conn_card({cx + half + 12, 260, cx + cw, 358}, right_title, right_hint, st->conn_right_url, ShareHitKind::CopyConnRight);
+        conn_card({cx, conn_y + 24, cx + half, conn_y + 118}, left_title, left_hint, st->conn_left_url, ShareHitKind::CopyConnLeft);
+        conn_card({cx + half + 12, conn_y + 24, cx + cw, conn_y + 118}, right_title, right_hint, st->conn_right_url, ShareHitKind::CopyConnRight);
 
         // 3. 「其他连接方式」底部信息条 (IP / 端口 / 主机名)
-        const D2D1_RECT_F c4{cx, 370, cx + cw, 444};
-        glass_card(c4);
-        txt(L"其他连接方式", D2D1::RectF(c4.left + 16, c4.top + 10, c4.right - 16, c4.top + 30), st->f_small.Get(), b_mut.Get());
-        txt(L"IP 地址   " + ip, D2D1::RectF(c4.left + 16, c4.top + 38, c4.left + cw * 0.42f, c4.top + 62), st->f_body.Get(), b_txt.Get());
-        txt(L"端口   " + port_s, D2D1::RectF(c4.left + cw * 0.43f, c4.top + 38, c4.left + cw * 0.68f, c4.top + 62), st->f_body.Get(), b_txt.Get());
-        txt(L"主机名   " + (st->work.device_name.empty() ? L"Blink-PC" : st->work.device_name),
-            D2D1::RectF(c4.left + cw * 0.69f, c4.top + 38, c4.right - 14, c4.top + 62), st->f_body.Get(), b_txt.Get());
+        const float info_y = conn_y + 126;
+        if (info_y + 52 < foot_y) {
+            const D2D1_RECT_F c4{cx, info_y, cx + cw, std::min(foot_y - 8.0f, info_y + 66.0f)};
+            glass_card(c4);
+            txt(L"其他连接方式", D2D1::RectF(c4.left + 16, c4.top + 8, c4.right - 16, c4.top + 26), st->f_small.Get(), b_mut.Get());
+            txt(L"IP 地址   " + ip, D2D1::RectF(c4.left + 16, c4.top + 30, c4.left + cw * 0.42f, c4.top + 54), st->f_body.Get(), b_txt.Get());
+            txt(L"端口   " + port_s, D2D1::RectF(c4.left + cw * 0.43f, c4.top + 30, c4.left + cw * 0.68f, c4.top + 54), st->f_body.Get(), b_txt.Get());
+            txt(L"主机名   " + (st->work.device_name.empty() ? L"Blink-PC" : st->work.device_name),
+                D2D1::RectF(c4.left + cw * 0.69f, c4.top + 30, c4.right - 14, c4.top + 54), st->f_body.Get(), b_txt.Get());
+        }
     } else if (st->tab == 1) {
         txt(L"共享文件夹 / 磁盘", D2D1::RectF(cx, 16, cx + cw - 178, 42), st->f_title.Get(), b_txt.Get());
         draw_pill({cx + cw - 174, 14, cx + cw - 44, 42}, L"+ 添加共享目录", ShareHitKind::AddFolderBtn, 0, true);
@@ -545,6 +579,8 @@ void HandleShareClick(HWND hwnd, ShareDlgState* st, float x, float y) {
         if (h.kind == ShareHitKind::FieldClipPort) { BeginFieldEdit(st, 7); hit_input = true; break; }
         if (h.kind == ShareHitKind::FieldClipRoom) { BeginFieldEdit(st, 8); hit_input = true; break; }
         if (h.kind == ShareHitKind::FieldClipRelay) { BeginFieldEdit(st, 9); hit_input = true; break; }
+        if (h.kind == ShareHitKind::FieldDavHttpsPort) { BeginFieldEdit(st, 10); hit_input = true; break; }
+        if (h.kind == ShareHitKind::FieldDavCert) { BeginFieldEdit(st, 11); hit_input = true; break; }
         CommitFieldEdit(st);
         switch (h.kind) {
             case ShareHitKind::CaptionClose:
@@ -634,6 +670,14 @@ void HandleShareClick(HWND hwnd, ShareDlgState* st, float x, float y) {
             case ShareHitKind::ToggleClipSync:
                 st->work.clipboard_sync_enabled = !st->work.clipboard_sync_enabled;
                 st->toast = st->work.clipboard_sync_enabled ? L"已开启局域网剪贴板同步（点击保存生效）" : L"已关闭剪贴板同步";
+                break;
+            case ShareHitKind::ToggleDavHttp:
+                st->work.webdav_http_enabled = !st->work.webdav_http_enabled;
+                st->toast = st->work.webdav_http_enabled ? L"WebDAV HTTP 已开启" : L"WebDAV HTTP 已关闭";
+                break;
+            case ShareHitKind::ToggleDavHttps:
+                st->work.webdav_https_enabled = !st->work.webdav_https_enabled;
+                st->toast = st->work.webdav_https_enabled ? L"WebDAV HTTPS 已开启" : L"WebDAV HTTPS 已关闭";
                 break;
             case ShareHitKind::BtnSave:
                 if (st->work.enabled && st->work.require_auth && st->work.password.empty()) {
@@ -758,6 +802,7 @@ bool ShowShareManagerDialog(HWND owner, remote::ShareConfig& cfg,
     st.proto_tab = 0; // Default to SMB tab (fnOS layout: SMB | WebDAV | FTP | SFTP | NFS | DLNA)
     LoadProtoStrings(&st);
     st.clip_port_str = std::to_wstring(cfg.clipboard_port);
+    st.dav_https_port_str = std::to_wstring(cfg.webdav_https_port);
     st.adapters = remote::EnumerateLanAdapters();
     if (!initial_add_path.empty()) {
         st.tab = 1;

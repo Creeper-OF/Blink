@@ -24,6 +24,10 @@ struct ShareConfig {
     bool enabled = false;           // Master toggle: only serves & discoverable when true
     uint16_t port = 52440;          // WebDAV / HTTP customizable TCP port
     bool enable_webdav = true;      // WebDAV + Browser UI service switch
+    bool webdav_http_enabled = true;  // WebDAV HTTP toggle (default ON, can be unchecked)
+    bool webdav_https_enabled = true; // WebDAV HTTPS toggle (default ON, can be unchecked)
+    uint16_t webdav_https_port = 52443;
+    std::wstring webdav_cert_source;  // Local cert path or http(s):// network URL
     bool enable_smb = false;        // SMB protocol switch (native Windows SMB info)
     uint16_t smb_port = 445;
     bool enable_ftp = false;        // Built-in FTP server switch

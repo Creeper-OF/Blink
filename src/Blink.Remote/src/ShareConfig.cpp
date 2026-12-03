@@ -110,6 +110,10 @@ ShareConfig LoadShareConfig() {
             const int p = _wtoi(v.c_str());
             if (p >= 1 && p <= 65535) cfg.port = static_cast<uint16_t>(p);
         } else if (k == L"enable_webdav") cfg.enable_webdav = (v != L"0" && v != L"false");
+        else if (k == L"webdav_http_enabled") cfg.webdav_http_enabled = (v != L"0" && v != L"false");
+        else if (k == L"webdav_https_enabled") cfg.webdav_https_enabled = (v != L"0" && v != L"false");
+        else if (k == L"webdav_https_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.webdav_https_port = static_cast<uint16_t>(p); }
+        else if (k == L"webdav_cert_source") cfg.webdav_cert_source = v;
         else if (k == L"enable_smb") cfg.enable_smb = (v == L"1" || v == L"true");
         else if (k == L"smb_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.smb_port = static_cast<uint16_t>(p); }
         else if (k == L"enable_ftp") cfg.enable_ftp = (v == L"1" || v == L"true");
@@ -195,6 +199,10 @@ bool SaveShareConfig(const ShareConfig& cfg) {
     wl(L"enabled=" + std::wstring(cfg.enabled ? L"1" : L"0"));
     wl(L"port=" + std::to_wstring(cfg.port));
     wl(L"enable_webdav=" + std::wstring(cfg.enable_webdav ? L"1" : L"0"));
+    wl(L"webdav_http_enabled=" + std::wstring(cfg.webdav_http_enabled ? L"1" : L"0"));
+    wl(L"webdav_https_enabled=" + std::wstring(cfg.webdav_https_enabled ? L"1" : L"0"));
+    wl(L"webdav_https_port=" + std::to_wstring(cfg.webdav_https_port));
+    wl(L"webdav_cert_source=" + cfg.webdav_cert_source);
     wl(L"enable_smb=" + std::wstring(cfg.enable_smb ? L"1" : L"0"));
     wl(L"smb_port=" + std::to_wstring(cfg.smb_port));
     wl(L"enable_ftp=" + std::wstring(cfg.enable_ftp ? L"1" : L"0"));

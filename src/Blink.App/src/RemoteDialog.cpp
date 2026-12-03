@@ -186,8 +186,9 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                  p.protocol == remote::RemoteProtocol::Sftp ? kIdProtoSftp
                                  : (p.protocol == remote::RemoteProtocol::Smb ? kIdProtoSmb : kIdProtoWebDav));
                 if (p.protocol == remote::RemoteProtocol::WebDav) {
-                    const bool is_https = (p.endpoint.rfind(L"http://", 0) != 0);
-                    CheckDlgButton(hwnd, kIdUseHttps, is_https ? BST_CHECKED : BST_UNCHECKED);
+                    const bool is_http = (_wcsnicmp(p.endpoint.c_str(), L"http://", 7) == 0) || p.allow_http;
+                    CheckDlgButton(hwnd, kIdUseHttps, is_http ? BST_UNCHECKED : BST_CHECKED);
+                    EnableWindow(GetDlgItem(hwnd, kIdAllowSelfSigned), !is_http);
                 }
                 SyncProtocolLayout(hwnd, st);
                 SetDlgItemTextW(hwnd, kIdName, p.name.c_str());
