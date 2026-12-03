@@ -2,11 +2,13 @@
 #include "Blink/UI/DCompHost.h"
 #include "Blink/UI/IconPainter.h"
 
+#include <shellapi.h>
 #include <shlobj.h>
 #include <windowsx.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -27,6 +29,8 @@ enum class SetHitKind : uint8_t {
     BtnClearThumbCache,
     BtnOpenAppearance,
     BtnOpenShare,
+    BtnCopyQq,
+    BtnOpenBilibili,
     BtnSave,
     BtnCancel
 };
@@ -89,7 +93,7 @@ struct SettingsDlgState {
     bool is_autostart = false;
     bool accepted = false;
     bool done = false;
-    int tab = 0; // 0=常规与托盘, 1=索引与缓存
+    int tab = 0; // 0=常规与托盘, 1=索引与缓存, 2=关于软件
     int hover_idx = -1;
     std::wstring toast;
     ThumbCacheStats thumb_stats;
@@ -97,6 +101,7 @@ struct SettingsDlgState {
 
     HWND hwnd = nullptr;
     ui::DCompHost host;
+    ui::ComPtr<ID2D1Bitmap1> logo_bmp;
     ui::ComPtr<IDWriteTextFormat> f_title, f_h2, f_body, f_small, f_center;
 };
 
@@ -157,8 +162,8 @@ void RenderSettingsDlg(SettingsDlgState* st) {
     dc->DrawLine(D2D1::Point2F(rail_w, 0), D2D1::Point2F(rail_w, H), b_bdr.Get(), 1.0f);
 
     txt(L"Blink 设置中心", D2D1::RectF(18, 16, rail_w - 10, 42), st->f_title.Get(), b_txt.Get());
-    const wchar_t* navs[] = {L"常规与托盘", L"索引与缓存"};
-    for (int i = 0; i < 2; ++i) {
+    const wchar_t* navs[] = {L"常规与托盘", L"索引与缓存", L"关于软件"};
+    for (int i = 0; i < 3; ++i) {
         const float ny = 64.0f + i * 42.0f;
         const D2D1_RECT_F nr{12, ny, rail_w - 12, ny + 36.0f};
         const bool sel = (st->tab == i);
@@ -228,7 +233,7 @@ void RenderSettingsDlg(SettingsDlgState* st) {
         txt(L"登录后静默驻留右下角托盘，不弹窗打扰，保持局域网共享与秒开体验",
             D2D1::RectF(c3.left + 16, c3.top + 97, c3.right - 74, c3.top + 117), st->f_small.Get(), b_mut.Get());
         toggle(c3.right - 58, c3.top + 84, st->is_autostart, SetHitKind::ToggleAutoStart);
-    } else {
+    } else if (st->tab == 1) {
         txt(L"全盘索引与缓存管理", D2D1::RectF(cx, 16, cx + cw - 40, 42), st->f_title.Get(), b_txt.Get());
 
         const D2D1_RECT_F c1{cx, 54, cx + cw, 174};
@@ -246,6 +251,39 @@ void RenderSettingsDlg(SettingsDlgState* st) {
                    st->thumb_stats.files, static_cast<double>(st->thumb_stats.bytes) / (1024.0 * 1024.0));
         txt(cbuf, D2D1::RectF(c2.left + 16, c2.top + 42, c2.right - 16, c2.top + 64), st->f_small.Get(), b_mut.Get());
         pill({c2.left + 16, c2.top + 76, c2.left + 172, c2.top + 106}, L"清理全部缩略图缓存", SetHitKind::BtnClearThumbCache, 0, false);
+    } else {
+        txt(L"关于 Blink", D2D1::RectF(cx, 16, cx + cw - 40, 42), st->f_title.Get(), b_txt.Get());
+
+        // Brand & Version Card
+        const D2D1_RECT_F c1{cx, 54, cx + cw, 162};
+        card(c1);
+        if (st->logo_bmp) {
+            if (!p.is_dark) {
+                auto b_badge = st->host.CreateBrush({0.09f, 0.11f, 0.16f, 0.90f});
+                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(c1.left + 16, c1.top + 18, c1.left + 84, c1.top + 86), 14, 14), b_badge.Get());
+            }
+            dc->DrawBitmap(st->logo_bmp.Get(), D2D1::RectF(c1.left + 20, c1.top + 22, c1.left + 80, c1.top + 82),
+                           1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        }
+        txt(L"Blink 文件管理器", D2D1::RectF(c1.left + 98, c1.top + 18, c1.right - 16, c1.top + 44), st->f_title.Get(), b_txt.Get());
+        txt(L"版本：v2.0.0（x64 原生单文件版）", D2D1::RectF(c1.left + 98, c1.top + 46, c1.right - 16, c1.top + 68), st->f_body.Get(), b_acc.Get());
+        txt(L"C++20 · Win32 · Direct2D 1.1 · DirectComposition · 零运行库依赖",
+            D2D1::RectF(c1.left + 98, c1.top + 72, c1.right - 16, c1.top + 92), st->f_small.Get(), b_mut.Get());
+
+        // Author & Contact Card
+        const D2D1_RECT_F c2{cx, 176, cx + cw, 344};
+        card(c2);
+        txt(L"开发者信息", D2D1::RectF(c2.left + 16, c2.top + 14, c2.right - 16, c2.top + 36), st->f_h2.Get(), b_txt.Get());
+        txt(L"网名", D2D1::RectF(c2.left + 16, c2.top + 46, c2.left + 88, c2.top + 68), st->f_small.Get(), b_mut.Get());
+        txt(L"CreeperOF / OFEOFAGF", D2D1::RectF(c2.left + 92, c2.top + 44, c2.right - 16, c2.top + 68), st->f_body.Get(), b_txt.Get());
+
+        txt(L"QQ", D2D1::RectF(c2.left + 16, c2.top + 82, c2.left + 88, c2.top + 104), st->f_small.Get(), b_mut.Get());
+        txt(L"3477349297", D2D1::RectF(c2.left + 92, c2.top + 80, c2.right - 110, c2.top + 104), st->f_body.Get(), b_txt.Get());
+        pill({c2.right - 102, c2.top + 78, c2.right - 16, c2.top + 106}, L"复制 QQ", SetHitKind::BtnCopyQq, 0, false);
+
+        txt(L"Bilibili", D2D1::RectF(c2.left + 16, c2.top + 122, c2.left + 88, c2.top + 144), st->f_small.Get(), b_mut.Get());
+        txt(L"https://space.bilibili.com/326214", D2D1::RectF(c2.left + 92, c2.top + 120, c2.right - 118, c2.top + 144), st->f_small.Get(), b_acc.Get());
+        pill({c2.right - 110, c2.top + 118, c2.right - 16, c2.top + 146}, L"访问主页 ↗", SetHitKind::BtnOpenBilibili, 0, true);
     }
 
     // Bottom footer
@@ -354,6 +392,29 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             st->done = true; DestroyWindow(hwnd);
                             if (st->cbs.on_open_share_center) st->cbs.on_open_share_center();
                             return 0;
+                        case SetHitKind::BtnCopyQq: {
+                            const wchar_t* qq = L"3477349297";
+                            if (OpenClipboard(hwnd)) {
+                                EmptyClipboard();
+                                const size_t bytes = (wcslen(qq) + 1) * sizeof(wchar_t);
+                                if (HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+                                    if (void* ptr = GlobalLock(hg)) {
+                                        std::memcpy(ptr, qq, bytes);
+                                        GlobalUnlock(hg);
+                                        if (!SetClipboardData(CF_UNICODETEXT, hg)) GlobalFree(hg);
+                                    } else GlobalFree(hg);
+                                }
+                                CloseClipboard();
+                            }
+                            st->toast = L"已复制 QQ 号：3477349297";
+                            RenderSettingsDlg(st);
+                            return 0;
+                        }
+                        case SetHitKind::BtnOpenBilibili:
+                            ShellExecuteW(hwnd, L"open", L"https://space.bilibili.com/326214", nullptr, nullptr, SW_SHOWNORMAL);
+                            st->toast = L"已在浏览器打开 Bilibili 主页";
+                            RenderSettingsDlg(st);
+                            return 0;
                         default: break;
                     }
                 }
@@ -435,6 +496,7 @@ bool ShowSettingsDialog(
     }
     st.host.ApplyWindowBackdrop(hwnd, settings.theme.backdrop, palette.is_dark,
                                 settings.theme.glass_intensity, settings.theme.surface_opacity, false);
+    st.logo_bmp = ui::LoadBitmapFromResource(st.host.Context(), inst, 101);
     st.f_title = st.host.CreateTextFormat(L"Segoe UI Variable Display", 16.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     st.f_h2 = st.host.CreateTextFormat(L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     st.f_body = st.host.CreateTextFormat(L"Segoe UI Variable Text", 12.5f, DWRITE_FONT_WEIGHT_NORMAL);
