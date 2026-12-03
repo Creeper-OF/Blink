@@ -684,8 +684,9 @@ void BlinkWindow::RenderPreviewPane(ID2D1DeviceContext* dc, const ui::RectF& b) 
         }
     } else {
         const ui::RectF thumb_rc{pbox.left + 8.0f, pbox.top + 8.0f, pbox.right - 8.0f, pbox.bottom - 8.0f};
-        if (!ui::TryDrawMediaThumbnail(dc, thumb_rc, preview_data_.full_path, preview_data_.category,
-                                       preview_data_.is_cloud_offline, active_remote_idx_ >= 0, 6.0f)) {
+        if (!TryDrawEntryThumbnail(dc, thumb_rc, preview_data_.full_path, preview_data_.name,
+                                   preview_data_.category, preview_data_.size_bytes,
+                                   preview_data_.is_cloud_offline, 6.0f)) {
             ui::DrawSystemFileIcon(
                 dc,
                 {pbox.left + cw * 0.5f - 36.0f, pbox.top + box_h * 0.5f - 36.0f,
@@ -735,6 +736,52 @@ void BlinkWindow::RenderPreviewPane(ID2D1DeviceContext* dc, const ui::RectF& b) 
             }
         }
     }
+}
+
+bool BlinkWindow::TryDrawEntryThumbnail(ID2D1DeviceContext* dc, const ui::RectF& bounds,
+                                        const std::wstring& full_path, const std::wstring& file_name,
+                                        core::FileCategory category, uint64_t size_bytes,
+                                        bool is_cloud_offline, float corner_radius) {
+    if (category != core::FileCategory::Video && category != core::FileCategory::Image) return false;
+    if (active_remote_idx_ < 0 || active_remote_idx_ >= static_cast<int>(remotes_.size())) {
+        return ui::TryDrawMediaThumbnail(dc, bounds, full_path, category, is_cloud_offline, false, corner_radius);
+    }
+
+    const remote::RemoteProfile prof = remotes_[static_cast<size_t>(active_remote_idx_)];
+    const std::wstring cache_key = remote::RemoteCacheKey(prof, full_path) + L"|" + std::to_wstring(size_bytes);
+    return ui::TryDrawRemoteThumbnail(
+        dc, bounds, cache_key, category, corner_radius,
+        [prof, full_path, file_name, category, size_bytes](
+            uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_bgra) -> bool {
+            if (category == core::FileCategory::Video) {
+                const std::wstring url = remote::RegisterRemoteStreamUrl(prof, full_path, file_name, size_bytes);
+                if (url.empty()) return false;
+                return ui::ExtractVideoThumbnailFromUrl(url, 320, out_w, out_h, out_bgra);
+            }
+            if (category == core::FileCategory::Image) {
+                constexpr uint64_t kMaxRemoteImgBytes = 20ULL * 1024 * 1024;
+                if (size_bytes > kMaxRemoteImgBytes) return false;
+                wchar_t tmp_dir[MAX_PATH]{};
+                if (!GetTempPathW(MAX_PATH, tmp_dir)) return false;
+                static std::atomic<uint64_t> seq{0};
+                std::wstring ext = L".img";
+                const size_t dot = file_name.find_last_of(L'.');
+                if (dot != std::wstring::npos && dot + 1 < file_name.size() && file_name.size() - dot <= 8) {
+                    ext = file_name.substr(dot);
+                }
+                const std::wstring tmp_file = std::wstring(tmp_dir) + L"blink_rthumb_" +
+                    std::to_wstring(GetCurrentProcessId()) + L"_" +
+                    std::to_wstring(++seq) + ext;
+                const auto res = remote::RemoteDownload(prof, full_path, tmp_file);
+                bool ok = false;
+                if (res.ok) {
+                    ok = ui::ExtractImageThumbnailFromFile(tmp_file, out_w, out_h, out_bgra);
+                }
+                DeleteFileW(tmp_file.c_str());
+                return ok;
+            }
+            return false;
+        });
 }
 
 } // namespace blink::app

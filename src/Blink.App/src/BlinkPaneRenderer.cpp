@@ -282,8 +282,8 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
 
                 const std::wstring full_path = pane.FullPathAtVisible(vi);
                 const ui::RectF thumb_rc{cr.left + 8.0f, cr.top + 6.0f, cr.right - 8.0f, cr.top + 56.0f};
-                if (!ui::TryDrawMediaThumbnail(dc, thumb_rc, full_path, e.category,
-                                               e.is_cloud_offline, active_remote_idx_ >= 0, 6.0f)) {
+                if (!TryDrawEntryThumbnail(dc, thumb_rc, full_path, e.name, e.category,
+                                           e.size_bytes, e.is_cloud_offline, 6.0f)) {
                     ui::DrawSystemFileIcon(dc, {cr.left + 26.0f, cr.top + 8.0f, cr.right - 26.0f, cr.top + 54.0f},
                                            full_path, e.extension, e.category,
                                            e.is_directory, e.is_reparse, e.is_cloud_offline,

@@ -5,7 +5,9 @@
 #include "Blink/UI/Animation.h"
 
 #include <d2d1_1.h>
+#include <functional>
 #include <string>
+#include <vector>
 #include <wrl/client.h>
 
 namespace blink::ui {
@@ -97,5 +99,33 @@ bool TryDrawMediaThumbnail(
     bool is_cloud_offline,
     bool is_remote,
     float corner_radius = 6.0f);
+
+using RemoteThumbJobFn = std::function<bool(uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_bgra)>;
+
+// Draws a cached remote video/image thumbnail (WebDAV / SFTP) fetched on a dedicated
+// background remote worker thread with persistent disk cache (%LOCALAPPDATA%\BlinkV2\thumb_cache).
+bool TryDrawRemoteThumbnail(
+    ID2D1DeviceContext* dc,
+    const RectF& bounds,
+    const std::wstring& cache_key,
+    core::FileCategory category,
+    float corner_radius,
+    RemoteThumbJobFn fetch_fn);
+
+// Decodes a single video keyframe via Windows Media Foundation from an HTTP Range URL
+// (e.g. Blink's local RemoteStreamProxy) and downscales to max_dim BGRA.
+bool ExtractVideoThumbnailFromUrl(
+    const std::wstring& url,
+    uint32_t max_dim,
+    uint32_t& out_w,
+    uint32_t& out_h,
+    std::vector<uint8_t>& out_bgra);
+
+// Extracts a thumbnail from a local image file (up to 320px) into premultiplied BGRA.
+bool ExtractImageThumbnailFromFile(
+    const std::wstring& file_path,
+    uint32_t& out_w,
+    uint32_t& out_h,
+    std::vector<uint8_t>& out_bgra);
 
 } // namespace blink::ui

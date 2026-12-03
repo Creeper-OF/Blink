@@ -1,0 +1,269 @@
+#include "Blink/UI/IconPainter.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <propvarutil.h>
+#include <shlobj.h>
+#include <wincodec.h>
+
+namespace blink::ui {
+
+namespace {
+
+uint64_t Fnv1a64(const std::wstring& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (wchar_t ch : s) {
+        h ^= static_cast<uint64_t>(ch & 0xFF);
+        h *= 1099511628211ULL;
+        h ^= static_cast<uint64_t>((ch >> 8) & 0xFF);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::wstring ThumbCacheDir() {
+    wchar_t* appdata = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &appdata)) || !appdata) return {};
+    std::wstring dir = std::wstring(appdata) + L"\\BlinkV2\\thumb_cache";
+    CoTaskMemFree(appdata);
+    CreateDirectoryW((dir.substr(0, dir.find_last_of(L'\\'))).c_str(), nullptr);
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+std::wstring DiskCachePathForKey(const std::wstring& key) {
+    const std::wstring dir = ThumbCacheDir();
+    if (dir.empty()) return {};
+    wchar_t hex[32]{};
+    swprintf_s(hex, L"%016llx.bth", static_cast<unsigned long long>(Fnv1a64(key)));
+    return dir + L"\\" + hex;
+}
+
+void DownscaleRgb32ToBgra(const uint8_t* src, int src_stride, uint32_t sw, uint32_t sh,
+                          uint32_t max_dim, uint32_t& out_w, uint32_t& out_h,
+                          std::vector<uint8_t>& out_bgra) {
+    const float sc = std::min(1.0f, static_cast<float>(max_dim) / static_cast<float>(std::max(sw, sh)));
+    out_w = std::max<uint32_t>(1, static_cast<uint32_t>(std::round(sw * sc)));
+    out_h = std::max<uint32_t>(1, static_cast<uint32_t>(std::round(sh * sc)));
+    out_bgra.resize(static_cast<size_t>(out_w) * out_h * 4);
+
+    const bool bottom_up = src_stride < 0;
+    const int abs_stride = bottom_up ? -src_stride : src_stride;
+    const uint8_t* base = bottom_up ? (src + static_cast<ptrdiff_t>(sh - 1) * src_stride) : src;
+
+    for (uint32_t y = 0; y < out_h; ++y) {
+        const uint32_t sy = std::min(sh - 1, (y * sh) / out_h);
+        const uint8_t* srow = bottom_up
+            ? (base - static_cast<ptrdiff_t>(sy) * abs_stride)
+            : (base + static_cast<ptrdiff_t>(sy) * abs_stride);
+        uint8_t* drow = out_bgra.data() + static_cast<size_t>(y) * out_w * 4;
+        for (uint32_t x = 0; x < out_w; ++x) {
+            const uint32_t sx = std::min(sw - 1, (x * sw) / out_w);
+            const uint8_t* sp = srow + static_cast<size_t>(sx) * 4;
+            uint8_t* dp = drow + static_cast<size_t>(x) * 4;
+            dp[0] = sp[0];
+            dp[1] = sp[1];
+            dp[2] = sp[2];
+            dp[3] = 255;
+        }
+    }
+}
+
+} // namespace
+
+namespace detail {
+
+bool LoadDiskThumb(const std::wstring& key, uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_bgra) {
+    const std::wstring p = DiskCachePathForKey(key);
+    if (p.empty()) return false;
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return false;
+    char magic[4]{};
+    uint32_t w = 0, h = 0;
+    in.read(magic, 4);
+    in.read(reinterpret_cast<char*>(&w), 4);
+    in.read(reinterpret_cast<char*>(&h), 4);
+    if (!in || std::memcmp(magic, "BTH1", 4) != 0 || w == 0 || h == 0 || w > 512 || h > 512) return false;
+    const size_t bytes = static_cast<size_t>(w) * h * 4;
+    out_bgra.resize(bytes);
+    in.read(reinterpret_cast<char*>(out_bgra.data()), static_cast<std::streamsize>(bytes));
+    if (!in || static_cast<size_t>(in.gcount()) != bytes) {
+        out_bgra.clear();
+        return false;
+    }
+    out_w = w;
+    out_h = h;
+    return true;
+}
+
+void SaveDiskThumb(const std::wstring& key, uint32_t w, uint32_t h, const std::vector<uint8_t>& bgra) {
+    if (w == 0 || h == 0 || bgra.size() != static_cast<size_t>(w) * h * 4) return;
+    const std::wstring p = DiskCachePathForKey(key);
+    if (p.empty()) return;
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    if (!out) return;
+    out.write("BTH1", 4);
+    out.write(reinterpret_cast<const char*>(&w), 4);
+    out.write(reinterpret_cast<const char*>(&h), 4);
+    out.write(reinterpret_cast<const char*>(bgra.data()), static_cast<std::streamsize>(bgra.size()));
+}
+
+} // namespace detail
+
+bool ExtractVideoThumbnailFromUrl(
+    const std::wstring& url,
+    uint32_t max_dim,
+    uint32_t& out_w,
+    uint32_t& out_h,
+    std::vector<uint8_t>& out_bgra) {
+    if (url.empty() || max_dim == 0) return false;
+
+    ComPtr<IMFAttributes> attrs;
+    if (FAILED(MFCreateAttributes(&attrs, 2))) return false;
+    attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+
+    ComPtr<IMFSourceReader> reader;
+    if (FAILED(MFCreateSourceReaderFromURL(url.c_str(), attrs.Get(), &reader)) || !reader) {
+        return false;
+    }
+
+    reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+    if (FAILED(reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE))) {
+        return false;
+    }
+
+    ComPtr<IMFMediaType> out_type;
+    if (FAILED(MFCreateMediaType(&out_type))) return false;
+    out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+    if (FAILED(reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+                                           nullptr, out_type.Get()))) {
+        return false;
+    }
+
+    // Try seeking ~1.2s in to avoid black fade-in frames (ignore errors on short clips)
+    PROPVARIANT pos;
+    PropVariantInit(&pos);
+    pos.vt = VT_I8;
+    pos.hVal.QuadPart = 12000000LL; // 1.2s in 100ns units
+    reader->SetCurrentPosition(GUID_NULL, pos);
+    PropVariantClear(&pos);
+
+    ComPtr<IMFSample> sample;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        DWORD flags = 0;
+        LONGLONG ts = 0;
+        sample.Reset();
+        const HRESULT hr = reader->ReadSample(
+            static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+            0, nullptr, &flags, &ts, &sample);
+        if (FAILED(hr)) break;
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+            if (attempt == 0) {
+                // Retry from 0 if 1.2s was past EOF
+                PROPVARIANT zero;
+                PropVariantInit(&zero);
+                zero.vt = VT_I8;
+                zero.hVal.QuadPart = 0;
+                reader->SetCurrentPosition(GUID_NULL, zero);
+                PropVariantClear(&zero);
+                continue;
+            }
+            break;
+        }
+        if (sample) break;
+    }
+    if (!sample) return false;
+
+    ComPtr<IMFMediaType> cur_type;
+    if (FAILED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &cur_type)) || !cur_type) {
+        return false;
+    }
+    UINT32 fw = 0, fh = 0;
+    if (FAILED(MFGetAttributeSize(cur_type.Get(), MF_MT_FRAME_SIZE, &fw, &fh)) || fw == 0 || fh == 0) {
+        return false;
+    }
+    LONG stride = static_cast<LONG>(fw * 4);
+    UINT32 raw_stride = 0;
+    if (SUCCEEDED(cur_type->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride)) && raw_stride != 0) {
+        stride = static_cast<LONG>(raw_stride);
+    }
+
+    ComPtr<IMFMediaBuffer> buf;
+    if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || !buf) return false;
+
+    BYTE* data = nullptr;
+    DWORD cur_len = 0;
+    if (FAILED(buf->Lock(&data, nullptr, &cur_len)) || !data) return false;
+
+    const size_t needed = static_cast<size_t>(std::abs(stride)) * fh;
+    const bool ok = (cur_len >= needed);
+    if (ok) {
+        DownscaleRgb32ToBgra(data, stride, fw, fh, max_dim, out_w, out_h, out_bgra);
+    }
+    buf->Unlock();
+    return ok;
+}
+
+bool ExtractImageThumbnailFromFile(
+    const std::wstring& file_path,
+    uint32_t& out_w,
+    uint32_t& out_h,
+    std::vector<uint8_t>& out_bgra) {
+    if (file_path.empty()) return false;
+    ComPtr<IWICImagingFactory> fac;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&fac))) || !fac) {
+        return false;
+    }
+    ComPtr<IWICBitmapDecoder> dec;
+    if (FAILED(fac->CreateDecoderFromFilename(file_path.c_str(), nullptr, GENERIC_READ,
+                                              WICDecodeMetadataCacheOnDemand, &dec)) || !dec) {
+        return false;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(dec->GetFrame(0, &frame)) || !frame) return false;
+
+    UINT sw = 0, sh = 0;
+    if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0) return false;
+
+    constexpr uint32_t kMaxDim = 320;
+    const float sc = std::min(1.0f, static_cast<float>(kMaxDim) / static_cast<float>(std::max(sw, sh)));
+    const UINT dw = std::max<UINT>(1, static_cast<UINT>(std::round(sw * sc)));
+    const UINT dh = std::max<UINT>(1, static_cast<UINT>(std::round(sh * sc)));
+
+    ComPtr<IWICBitmapSource> src = frame;
+    if (dw != sw || dh != sh) {
+        ComPtr<IWICBitmapScaler> scaler;
+        if (SUCCEEDED(fac->CreateBitmapScaler(&scaler)) && scaler &&
+            SUCCEEDED(scaler->Initialize(frame.Get(), dw, dh, WICBitmapInterpolationModeFant))) {
+            src = scaler;
+        }
+    }
+
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(fac->CreateFormatConverter(&conv)) || !conv) return false;
+    if (FAILED(conv->Initialize(src.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+
+    out_w = dw;
+    out_h = dh;
+    out_bgra.resize(static_cast<size_t>(dw) * dh * 4);
+    if (FAILED(conv->CopyPixels(nullptr, dw * 4, static_cast<UINT>(out_bgra.size()), out_bgra.data()))) {
+        out_bgra.clear();
+        return false;
+    }
+    return true;
+}
+
+} // namespace blink::ui

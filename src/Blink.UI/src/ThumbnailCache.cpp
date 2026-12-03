@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <mfapi.h>
 #include <mutex>
 #include <shobjidl.h>
 #include <thread>
@@ -13,6 +14,11 @@
 #include <vector>
 
 namespace blink::ui {
+
+namespace detail {
+bool LoadDiskThumb(const std::wstring& key, uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_bgra);
+void SaveDiskThumb(const std::wstring& key, uint32_t w, uint32_t h, const std::vector<uint8_t>& bgra);
+} // namespace detail
 
 namespace {
 
@@ -37,12 +43,20 @@ struct ThumbJob {
     bool cloud_offline = false;
 };
 
+struct RemoteThumbJob {
+    std::wstring key;
+    RemoteThumbJobFn fn;
+};
+
 struct ThumbCacheState {
     std::mutex mtx;
     std::condition_variable cv;
+    std::condition_variable remote_cv;
     std::unordered_map<std::wstring, ThumbEntry> entries;
     std::deque<ThumbJob> queue;
+    std::deque<RemoteThumbJob> remote_queue;
     std::thread worker;
+    std::thread remote_worker;
     bool running = false;
     bool stop = false;
     HWND notify_hwnd = nullptr;
@@ -240,6 +254,65 @@ void EvictIfNeededLocked(ThumbCacheState& s) {
     }
 }
 
+void RemoteWorkerLoop() {
+    const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT mf_hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    auto& s = State();
+    uint64_t last_notify = 0;
+
+    for (;;) {
+        RemoteThumbJob job;
+        {
+            std::unique_lock<std::mutex> lk(s.mtx);
+            s.remote_cv.wait(lk, [&] { return s.stop || !s.remote_queue.empty(); });
+            if (s.stop) break;
+            job = std::move(s.remote_queue.back());
+            s.remote_queue.pop_back();
+        }
+
+        uint32_t w = 0, h = 0;
+        std::vector<uint8_t> bgra;
+        bool ok = detail::LoadDiskThumb(job.key, w, h, bgra);
+        if (!ok && job.fn) {
+            ok = job.fn(w, h, bgra);
+            if (ok && w > 0 && h > 0) {
+                detail::SaveDiskThumb(job.key, w, h, bgra);
+            }
+        }
+
+        HWND notify_hwnd = nullptr;
+        UINT notify_msg = 0;
+        bool should_notify = false;
+        {
+            std::lock_guard<std::mutex> lk(s.mtx);
+            auto it = s.entries.find(job.key);
+            if (it != s.entries.end()) {
+                if (ok && w > 0 && h > 0) {
+                    it->second.width = w;
+                    it->second.height = h;
+                    it->second.bgra = std::move(bgra);
+                    it->second.state = ThumbState::Ready;
+                    const uint64_t now = GetTickCount64();
+                    if (s.remote_queue.empty() || now - last_notify >= 40) {
+                        last_notify = now;
+                        should_notify = true;
+                        notify_hwnd = s.notify_hwnd;
+                        notify_msg = s.notify_msg;
+                    }
+                } else {
+                    it->second.state = ThumbState::Failed;
+                }
+            }
+        }
+        if (should_notify && notify_hwnd && notify_msg) {
+            PostMessageW(notify_hwnd, notify_msg, 0, 0);
+        }
+    }
+
+    if (SUCCEEDED(mf_hr)) MFShutdown();
+    if (SUCCEEDED(co_hr)) CoUninitialize();
+}
+
 } // namespace
 
 void InitThumbnailCache(HWND notify_hwnd, UINT notify_msg) {
@@ -251,24 +324,30 @@ void InitThumbnailCache(HWND notify_hwnd, UINT notify_msg) {
         s.stop = false;
         s.running = true;
         s.worker = std::thread(WorkerLoop);
+        s.remote_worker = std::thread(RemoteWorkerLoop);
     }
 }
 
 void ShutdownThumbnailCache() {
     auto& s = State();
     std::thread to_join;
+    std::thread remote_to_join;
     {
         std::lock_guard<std::mutex> lk(s.mtx);
         s.stop = true;
         s.notify_hwnd = nullptr;
         s.queue.clear();
+        s.remote_queue.clear();
         if (s.running) {
             to_join = std::move(s.worker);
+            remote_to_join = std::move(s.remote_worker);
             s.running = false;
         }
     }
     s.cv.notify_all();
+    s.remote_cv.notify_all();
     if (to_join.joinable()) to_join.join();
+    if (remote_to_join.joinable()) remote_to_join.join();
     {
         std::lock_guard<std::mutex> lk(s.mtx);
         s.entries.clear();
@@ -280,6 +359,7 @@ void ClearThumbnailCache() {
     auto& s = State();
     std::lock_guard<std::mutex> lk(s.mtx);
     s.queue.clear();
+    s.remote_queue.clear();
     s.entries.clear();
     s.last_dc = nullptr;
 }
@@ -390,7 +470,122 @@ bool TryDrawMediaThumbnail(
         dc->DrawBitmap(bmp.Get(), dst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
     }
 
-    // Subtle crisp frame around thumbnail
+    ComPtr<ID2D1SolidColorBrush> br_border;
+    if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.18f), &br_border)) && br_border) {
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(dst, rad, rad), br_border.Get(), 1.0f);
+    }
+
+    if (category == core::FileCategory::Video) {
+        DrawVideoPlayBadge(dc, dst);
+    }
+    return true;
+}
+
+bool TryDrawRemoteThumbnail(
+    ID2D1DeviceContext* dc,
+    const RectF& bounds,
+    const std::wstring& cache_key,
+    core::FileCategory category,
+    float corner_radius,
+    RemoteThumbJobFn fetch_fn) {
+    if (!dc || cache_key.empty() || !fetch_fn) return false;
+    if (category != core::FileCategory::Video && category != core::FileCategory::Image) return false;
+    const float avail_w = bounds.Width();
+    const float avail_h = bounds.Height();
+    if (avail_w <= 4.0f || avail_h <= 4.0f) return false;
+
+    const std::wstring key = L"rem:" + ToLowerKey(cache_key);
+    ComPtr<ID2D1Bitmap1> bmp;
+
+    {
+        auto& s = State();
+        std::lock_guard<std::mutex> lk(s.mtx);
+        if (s.last_dc != dc) {
+            for (auto& [_, e] : s.entries) e.bmp.Reset();
+            s.last_dc = dc;
+        }
+
+        auto it = s.entries.find(key);
+        if (it == s.entries.end()) {
+            ThumbEntry entry;
+            entry.state = ThumbState::Pending;
+            entry.lru_tick = ++s.tick_counter;
+            s.entries.emplace(key, std::move(entry));
+
+            constexpr size_t kMaxPending = 48;
+            if (s.remote_queue.size() >= kMaxPending) {
+                const std::wstring dropped = s.remote_queue.front().key;
+                s.remote_queue.pop_front();
+                auto dit = s.entries.find(dropped);
+                if (dit != s.entries.end() && dit->second.state == ThumbState::Pending) {
+                    s.entries.erase(dit);
+                }
+            }
+            s.remote_queue.push_back({key, std::move(fetch_fn)});
+            s.remote_cv.notify_one();
+            return false;
+        }
+
+        ThumbEntry& entry = it->second;
+        entry.lru_tick = ++s.tick_counter;
+        if (entry.state != ThumbState::Ready) return false;
+
+        if (!entry.bmp) {
+            if (entry.bgra.empty() || entry.width == 0 || entry.height == 0) {
+                entry.state = ThumbState::Failed;
+                return false;
+            }
+            D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_NONE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            const HRESULT hr = dc->CreateBitmap(
+                D2D1::SizeU(entry.width, entry.height),
+                entry.bgra.data(),
+                entry.width * 4,
+                &props,
+                &entry.bmp);
+            entry.bgra.clear();
+            entry.bgra.shrink_to_fit();
+            if (FAILED(hr) || !entry.bmp) {
+                entry.state = ThumbState::Failed;
+                return false;
+            }
+        }
+        bmp = entry.bmp;
+        EvictIfNeededLocked(s);
+    }
+
+    if (!bmp) return false;
+    const D2D1_SIZE_F bsz = bmp->GetSize();
+    if (bsz.width <= 0.0f || bsz.height <= 0.0f) return false;
+
+    const float scale = std::min(avail_w / bsz.width, avail_h / bsz.height);
+    const float draw_w = bsz.width * scale;
+    const float draw_h = bsz.height * scale;
+    const float cx = (bounds.left + bounds.right) * 0.5f;
+    const float cy = (bounds.top + bounds.bottom) * 0.5f;
+    const D2D1_RECT_F dst{
+        cx - draw_w * 0.5f,
+        cy - draw_h * 0.5f,
+        cx + draw_w * 0.5f,
+        cy + draw_h * 0.5f
+    };
+
+    const float rad = std::min(corner_radius, std::min(draw_w, draw_h) * 0.25f);
+    D2D1_BITMAP_BRUSH_PROPERTIES1 bprops = D2D1::BitmapBrushProperties1(
+        D2D1_EXTEND_MODE_CLAMP,
+        D2D1_EXTEND_MODE_CLAMP,
+        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+    ComPtr<ID2D1BitmapBrush1> bbrush;
+    if (SUCCEEDED(dc->CreateBitmapBrush(bmp.Get(), &bprops, nullptr, &bbrush)) && bbrush) {
+        bbrush->SetTransform(
+            D2D1::Matrix3x2F::Scale(scale, scale) *
+            D2D1::Matrix3x2F::Translation(dst.left, dst.top));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(dst, rad, rad), bbrush.Get());
+    } else {
+        dc->DrawBitmap(bmp.Get(), dst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+    }
+
     ComPtr<ID2D1SolidColorBrush> br_border;
     if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.18f), &br_border)) && br_border) {
         dc->DrawRoundedRectangle(D2D1::RoundedRect(dst, rad, rad), br_border.Get(), 1.0f);

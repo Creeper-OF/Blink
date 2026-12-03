@@ -78,6 +78,7 @@ add_library(Blink.UI STATIC
     src/Blink.UI/src/Animation.cpp
     src/Blink.UI/src/IconPainter.cpp
     src/Blink.UI/src/ThumbnailCache.cpp
+    src/Blink.UI/src/RemoteThumbnailDecoder.cpp
 )
 target_include_directories(Blink.UI PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.UI/include
@@ -98,6 +99,9 @@ target_link_libraries(Blink.UI PUBLIC
     shlwapi
     user32
     gdi32
+    mfplat
+    mfreadwrite
+    mfuuid
 )
 
 # ---------------------------------------------------------------------------

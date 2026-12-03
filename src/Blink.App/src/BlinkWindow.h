@@ -198,6 +198,10 @@ private:
     void RefreshPreviewForSelection();
     void ExtractSelectedArchive();
     void RenderPreviewPane(ID2D1DeviceContext* dc, const ui::RectF& bounds);
+    bool TryDrawEntryThumbnail(ID2D1DeviceContext* dc, const ui::RectF& bounds,
+                               const std::wstring& full_path, const std::wstring& file_name,
+                               core::FileCategory category, uint64_t size_bytes,
+                               bool is_cloud_offline, float corner_radius = 6.0f);
 
     // Theme & Animation
     void RefreshTheme(bool persist = false);
