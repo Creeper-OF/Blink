@@ -427,4 +427,44 @@ bool RegisterVolatileAssocSilently() {
     return false;
 }
 
+bool IsBlinkAutoStartEnabled() {
+    HKEY h_run = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunSubkey, 0, KEY_READ, &h_run) != ERROR_SUCCESS) {
+        return false;
+    }
+    wchar_t val[MAX_PATH * 4]{};
+    DWORD bytes = sizeof(val);
+    DWORD type = 0;
+    const LONG rc = RegQueryValueExW(h_run, L"BlinkV2AutoStart", nullptr, &type,
+                                     reinterpret_cast<BYTE*>(val), &bytes);
+    RegCloseKey(h_run);
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return false;
+    return val[0] != L'\0';
+}
+
+bool SetBlinkAutoStart(bool enable, std::wstring* status_msg) {
+    HKEY h_run = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunSubkey, 0, nullptr,
+                        REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &h_run, nullptr) != ERROR_SUCCESS) {
+        if (status_msg) *status_msg = L"写入开机自启注册表失败";
+        return false;
+    }
+    bool ok = false;
+    if (enable) {
+        wchar_t exe_buf[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+        const std::wstring val = L"\"" + std::wstring(exe_buf) + L"\" --minimized";
+        const DWORD bytes = static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t));
+        ok = (RegSetValueExW(h_run, L"BlinkV2AutoStart", 0, REG_SZ,
+                             reinterpret_cast<const BYTE*>(val.c_str()), bytes) == ERROR_SUCCESS);
+        if (status_msg) *status_msg = ok ? L"已开启开机自启（静默驻留系统托盘）" : L"开启开机自启失败";
+    } else {
+        const LSTATUS rc = RegDeleteValueW(h_run, L"BlinkV2AutoStart");
+        ok = (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND);
+        if (status_msg) *status_msg = ok ? L"已关闭开机自启" : L"关闭开机自启失败";
+    }
+    RegCloseKey(h_run);
+    return ok;
+}
+
 } // namespace blink::app

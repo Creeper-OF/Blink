@@ -22,6 +22,7 @@ enum class SetHitKind : uint8_t {
     DefaultView,
     ToggleHidden,
     ToggleDefaultFm,
+    ToggleAutoStart,
     BtnRebuildIndex,
     BtnClearThumbCache,
     BtnOpenAppearance,
@@ -85,6 +86,7 @@ struct SettingsDlgState {
     core::ThemePalette pal;
     SettingsDialogCallbacks cbs;
     bool is_default_fm = false;
+    bool is_autostart = false;
     bool accepted = false;
     bool done = false;
     int tab = 0; // 0=常规与托盘, 1=索引与缓存
@@ -213,13 +215,19 @@ void RenderSettingsDlg(SettingsDlgState* st) {
         txt(L"显示隐藏文件与系统隐藏文件夹", D2D1::RectF(c2.left + 16, c2.top + 92, c2.right - 74, c2.top + 116), st->f_body.Get(), b_txt.Get());
         toggle(c2.right - 58, c2.top + 93, st->work.show_hidden, SetHitKind::ToggleHidden);
 
-        // Card 3: Default File Manager
-        const D2D1_RECT_F c3{cx, 304, cx + cw, 378};
+        // Card 3: Default File Manager + Auto-Start on Login
+        const D2D1_RECT_F c3{cx, 304, cx + cw, 434};
         card(c3);
-        txt(L"设为 Windows 默认文件管理器", D2D1::RectF(c3.left + 16, c3.top + 12, c3.right - 74, c3.top + 34), st->f_h2.Get(), b_txt.Get());
-        txt(L"采用内存易失性注册表（REG_OPTION_VOLATILE），删掉程序重启即自动无痕还原系统资源管理器",
-            D2D1::RectF(c3.left + 16, c3.top + 38, c3.right - 74, c3.top + 64), st->f_small.Get(), b_mut.Get());
-        toggle(c3.right - 58, c3.top + 24, st->is_default_fm, SetHitKind::ToggleDefaultFm);
+        txt(L"设为 Windows 默认文件管理器", D2D1::RectF(c3.left + 16, c3.top + 10, c3.right - 74, c3.top + 30), st->f_h2.Get(), b_txt.Get());
+        txt(L"采用易失性内存注册表（REG_OPTION_VOLATILE），删掉程序重启即无痕还原",
+            D2D1::RectF(c3.left + 16, c3.top + 33, c3.right - 74, c3.top + 53), st->f_small.Get(), b_mut.Get());
+        toggle(c3.right - 58, c3.top + 20, st->is_default_fm, SetHitKind::ToggleDefaultFm);
+
+        dc->DrawLine(D2D1::Point2F(c3.left + 16, c3.top + 64), D2D1::Point2F(c3.right - 16, c3.top + 64), b_bdr.Get(), 0.8f);
+        txt(L"开机自动启动 Blink（静默驻留系统托盘）", D2D1::RectF(c3.left + 16, c3.top + 74, c3.right - 74, c3.top + 94), st->f_h2.Get(), b_txt.Get());
+        txt(L"登录后静默驻留右下角托盘，不弹窗打扰，保持局域网共享与秒开体验",
+            D2D1::RectF(c3.left + 16, c3.top + 97, c3.right - 74, c3.top + 117), st->f_small.Get(), b_mut.Get());
+        toggle(c3.right - 58, c3.top + 84, st->is_autostart, SetHitKind::ToggleAutoStart);
     } else {
         txt(L"全盘索引与缓存管理", D2D1::RectF(cx, 16, cx + cw - 40, 42), st->f_title.Get(), b_txt.Get());
 
@@ -314,6 +322,14 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             }
                             RenderSettingsDlg(st);
                             return 0;
+                        case SetHitKind::ToggleAutoStart:
+                            if (st->cbs.on_toggle_autostart) {
+                                std::wstring msg_out;
+                                st->is_autostart = st->cbs.on_toggle_autostart(!st->is_autostart, &msg_out);
+                                st->toast = msg_out;
+                            }
+                            RenderSettingsDlg(st);
+                            return 0;
                         case SetHitKind::BtnClearThumbCache:
                             ClearDiskThumbCache();
                             st->thumb_stats = MeasureThumbCache();
@@ -387,12 +403,13 @@ bool ShowSettingsDialog(
     st.pal = palette;
     st.cbs = cbs;
     st.is_default_fm = cbs.is_default_fm;
+    st.is_autostart = cbs.is_autostart;
     st.thumb_stats = MeasureThumbCache();
 
     const UINT dpi_u = owner ? GetDpiForWindow(owner) : 96u;
     const float sc = static_cast<float>(dpi_u) / 96.0f;
     const int w = static_cast<int>(680.0f * sc);
-    const int h = static_cast<int>(456.0f * sc);
+    const int h = static_cast<int>(512.0f * sc);
     RECT orc{};
     if (owner && GetWindowRect(owner, &orc)) {
         // center on owner
@@ -436,6 +453,237 @@ bool ShowSettingsDialog(
     if (owner) {
         EnableWindow(owner, TRUE);
         SetForegroundWindow(owner);
+    }
+    return st.accepted;
+}
+
+namespace {
+
+struct FirstRunState {
+    core::ThemePalette pal;
+    bool def_fm = true;
+    bool autostart = true;
+    bool accepted = false;
+    bool done = false;
+    int hover_idx = -1;
+    std::vector<SetHit> hits;
+    HWND hwnd = nullptr;
+    ui::DCompHost host;
+    ui::ComPtr<IDWriteTextFormat> f_title, f_h2, f_small, f_center;
+};
+
+void RenderFirstRunDlg(FirstRunState* st) {
+    auto* dc = st->host.BeginDraw();
+    if (!dc) return;
+    const float W = st->host.WidthDip();
+    const float H = st->host.HeightDip();
+    st->hits.clear();
+
+    const auto& p = st->pal;
+    auto b_tint = st->host.CreateBrush(p.window_tint);
+    auto b_card = st->host.CreateBrush(p.card_bg);
+    auto b_hov = st->host.CreateBrush(p.card_hover);
+    auto b_bdr = st->host.CreateBrush(p.border);
+    auto b_txt = st->host.CreateBrush(p.text_primary);
+    auto b_mut = st->host.CreateBrush(p.text_secondary);
+    auto b_acc = st->host.CreateBrush(p.accent);
+    auto b_wht = st->host.CreateBrush({1.0f, 1.0f, 1.0f, 1.0f});
+    auto b_red = st->host.CreateBrush(p.danger);
+
+    dc->Clear(D2D1::ColorF(0, 0.0f));
+    dc->FillRectangle(D2D1::RectF(0, 0, W, H), b_tint.Get());
+
+    auto hit = [&](const D2D1_RECT_F& r, SetHitKind k) -> bool {
+        const int idx = static_cast<int>(st->hits.size());
+        st->hits.push_back({r, k, 0});
+        return idx == st->hover_idx;
+    };
+    auto txt = [&](const std::wstring& s, const D2D1_RECT_F& r, IDWriteTextFormat* f, ID2D1Brush* br) {
+        dc->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), f, r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    };
+    auto toggle = [&](float x, float y, bool on, SetHitKind k) {
+        const D2D1_RECT_F r{x, y, x + 44.0f, y + 24.0f};
+        hit(r, k);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(r, 12, 12), on ? b_acc.Get() : b_hov.Get());
+        if (!on) dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 12, 12), b_bdr.Get(), 1.0f);
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(on ? (x + 32.0f) : (x + 12.0f), y + 12.0f), 8.0f, 8.0f), b_wht.Get());
+    };
+    auto pill = [&](const D2D1_RECT_F& r, const std::wstring& lbl, SetHitKind k, bool primary) {
+        const bool hov = hit(r, k);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(r, 7, 7),
+                                 primary ? b_acc.Get() : (hov ? b_hov.Get() : b_card.Get()));
+        if (!primary) dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 7, 7), b_bdr.Get(), 0.9f);
+        txt(lbl, r, st->f_center.Get(), primary ? b_wht.Get() : b_txt.Get());
+    };
+
+    const D2D1_RECT_F close_r{W - 42.0f, 8.0f, W - 10.0f, 34.0f};
+    const bool hov_c = hit(close_r, SetHitKind::CaptionClose);
+    if (hov_c) dc->FillRoundedRectangle(D2D1::RoundedRect(close_r, 6, 6), b_red.Get());
+    txt(L"✕", close_r, st->f_center.Get(), hov_c ? b_wht.Get() : b_mut.Get());
+
+    txt(L"欢迎使用 Blink", D2D1::RectF(22, 16, W - 50, 44), st->f_title.Get(), b_txt.Get());
+    txt(L"按需开启首次启动推荐项，点确定即可生效", D2D1::RectF(22, 44, W - 22, 64), st->f_small.Get(), b_mut.Get());
+
+    const D2D1_RECT_F c1{22, 74, W - 22, 146};
+    dc->FillRoundedRectangle(D2D1::RoundedRect(c1, 10, 10), b_card.Get());
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(c1, 10, 10), b_bdr.Get(), 0.9f);
+    txt(L"设为 Windows 默认文件管理器", D2D1::RectF(c1.left + 16, c1.top + 12, c1.right - 76, c1.top + 34), st->f_h2.Get(), b_txt.Get());
+    txt(L"采用易失性内存注册表，删除程序重启后自动无痕还原系统资源管理器",
+        D2D1::RectF(c1.left + 16, c1.top + 38, c1.right - 76, c1.bottom - 8), st->f_small.Get(), b_mut.Get());
+    toggle(c1.right - 60, c1.top + 24, st->def_fm, SetHitKind::ToggleDefaultFm);
+
+    const D2D1_RECT_F c2{22, 158, W - 22, 230};
+    dc->FillRoundedRectangle(D2D1::RoundedRect(c2, 10, 10), b_card.Get());
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(c2, 10, 10), b_bdr.Get(), 0.9f);
+    txt(L"开机自动启动 Blink（静默驻留托盘）", D2D1::RectF(c2.left + 16, c2.top + 12, c2.right - 76, c2.top + 34), st->f_h2.Get(), b_txt.Get());
+    txt(L"开机静默驻留任务栏右下角托盘，不弹窗打扰，随时秒开并保持共享在线",
+        D2D1::RectF(c2.left + 16, c2.top + 38, c2.right - 76, c2.bottom - 8), st->f_small.Get(), b_mut.Get());
+    toggle(c2.right - 60, c2.top + 24, st->autostart, SetHitKind::ToggleAutoStart);
+
+    txt(L"提示：后续如果想开启或关闭，随时点击左上角 Blink → 设置中心（或右键托盘图标）调整",
+        D2D1::RectF(22, 244, W - 22, 266), st->f_small.Get(), b_mut.Get());
+
+    pill({W - 216, H - 48, W - 124, H - 16}, L"暂不开启", SetHitKind::BtnCancel, false);
+    pill({W - 114, H - 48, W - 22, H - 16}, L"确定", SetHitKind::BtnSave, true);
+    st->host.EndDraw(true);
+}
+
+LRESULT CALLBACK FirstRunDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<FirstRunState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_NCCALCSIZE: return wp ? 0 : DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_NCACTIVATE: return DefWindowProcW(hwnd, msg, TRUE, lp);
+        case WM_NCHITTEST: {
+            if (!st) return HTCLIENT;
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &pt);
+            const float sc = 96.0f / st->host.Dpi();
+            const float x = pt.x * sc, y = pt.y * sc;
+            if (y < 44.0f) {
+                for (const auto& h : st->hits) {
+                    if (x >= h.r.left && x <= h.r.right && y >= h.r.top && y <= h.r.bottom) return HTCLIENT;
+                }
+                return HTCAPTION;
+            }
+            return HTCLIENT;
+        }
+        case WM_MOUSEMOVE:
+            if (st) {
+                const float sc = 96.0f / st->host.Dpi();
+                const float x = GET_X_LPARAM(lp) * sc, y = GET_Y_LPARAM(lp) * sc;
+                int hov = -1;
+                for (int i = static_cast<int>(st->hits.size()) - 1; i >= 0; --i) {
+                    const auto& r = st->hits[static_cast<size_t>(i)].r;
+                    if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) { hov = i; break; }
+                }
+                if (hov != st->hover_idx) { st->hover_idx = hov; RenderFirstRunDlg(st); }
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (st) {
+                const float sc = 96.0f / st->host.Dpi();
+                const float x = GET_X_LPARAM(lp) * sc, y = GET_Y_LPARAM(lp) * sc;
+                for (int i = static_cast<int>(st->hits.size()) - 1; i >= 0; --i) {
+                    const auto h = st->hits[static_cast<size_t>(i)];
+                    if (x < h.r.left || x > h.r.right || y < h.r.top || y > h.r.bottom) continue;
+                    if (h.kind == SetHitKind::ToggleDefaultFm) { st->def_fm = !st->def_fm; RenderFirstRunDlg(st); return 0; }
+                    if (h.kind == SetHitKind::ToggleAutoStart) { st->autostart = !st->autostart; RenderFirstRunDlg(st); return 0; }
+                    if (h.kind == SetHitKind::BtnSave) { st->accepted = true; st->done = true; DestroyWindow(hwnd); return 0; }
+                    if (h.kind == SetHitKind::BtnCancel || h.kind == SetHitKind::CaptionClose) { st->done = true; DestroyWindow(hwnd); return 0; }
+                }
+            }
+            return 0;
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE && st) { st->done = true; DestroyWindow(hwnd); return 0; }
+            if (wp == VK_RETURN && st) { st->accepted = true; st->done = true; DestroyWindow(hwnd); return 0; }
+            break;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{}; BeginPaint(hwnd, &ps);
+            if (st) RenderFirstRunDlg(st);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_ERASEBKGND: return 1;
+        case WM_CLOSE:
+            if (st) st->done = true;
+            DestroyWindow(hwnd);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+bool ShowFirstRunDialog(
+    HWND owner,
+    const core::ThemeConfig& theme,
+    const core::ThemePalette& palette,
+    bool& out_default_fm,
+    bool& out_autostart) {
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSEXW wc{sizeof(wc)};
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = FirstRunDlgProc;
+        wc.hInstance = inst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"BlinkV2FirstRunGlassDlg";
+        RegisterClassExW(&wc);
+        reg = true;
+    }
+
+    FirstRunState st;
+    st.pal = palette;
+    st.def_fm = out_default_fm;
+    st.autostart = out_autostart;
+
+    const UINT dpi_u = owner ? GetDpiForWindow(owner) : 96u;
+    const float sc = static_cast<float>(dpi_u) / 96.0f;
+    const int w = static_cast<int>(536.0f * sc);
+    const int h = static_cast<int>(326.0f * sc);
+    RECT orc{100, 100, 1100, 760};
+    if (owner) GetWindowRect(owner, &orc);
+    const int x = orc.left + ((orc.right - orc.left) - w) / 2;
+    const int y = orc.top + ((orc.bottom - orc.top) - h) / 2;
+
+    HWND hwnd = CreateWindowExW(
+        WS_EX_NOREDIRECTIONBITMAP | WS_EX_DLGMODALFRAME,
+        L"BlinkV2FirstRunGlassDlg", L"欢迎使用 Blink",
+        WS_POPUP | WS_CLIPCHILDREN,
+        x, y, w, h, owner, nullptr, inst, nullptr);
+    if (!hwnd) return false;
+    st.hwnd = hwnd;
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+
+    if (!st.host.Initialize(hwnd, static_cast<uint32_t>(w), static_cast<uint32_t>(h), static_cast<float>(dpi_u))) {
+        DestroyWindow(hwnd);
+        return false;
+    }
+    st.host.ApplyWindowBackdrop(hwnd, theme.backdrop, palette.is_dark,
+                                theme.glass_intensity, theme.surface_opacity, false);
+    st.f_title = st.host.CreateTextFormat(L"Segoe UI Variable Display", 17.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    st.f_h2 = st.host.CreateTextFormat(L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    st.f_small = st.host.CreateTextFormat(L"Segoe UI Variable Text", 11.2f, DWRITE_FONT_WEIGHT_NORMAL);
+    st.f_center = st.host.CreateTextFormat(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    if (owner) EnableWindow(owner, FALSE);
+    ShowWindow(hwnd, SW_SHOW);
+    RenderFirstRunDlg(&st);
+
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if (owner) {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
+    if (st.accepted) {
+        out_default_fm = st.def_fm;
+        out_autostart = st.autostart;
     }
     return st.accepted;
 }

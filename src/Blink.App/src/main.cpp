@@ -47,6 +47,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
             const std::wstring arg = argv[i];
             if (arg == L"--measure-startup") {
                 opts.measure_startup = true;
+            } else if (arg == L"--minimized") {
+                opts.start_minimized = true;
             } else if (arg == L"--measure-out" && i + 1 < argc) {
                 opts.measure_out_path = argv[++i];
             } else if (arg == L"--bench-dir" && i + 1 < argc) {

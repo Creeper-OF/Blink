@@ -33,4 +33,8 @@ bool SetBlinkDefaultFileManager(bool enable, bool manage_autostart = true, std::
 // Fast (<3ms, zero-UI, HIGH_PRIORITY_CLASS) logon helper invoked via `Blink.exe --register-volatile`.
 bool RegisterVolatileAssocSilently();
 
+// User-controlled Windows logon auto-start (`Blink.exe --minimized` into System Tray).
+bool IsBlinkAutoStartEnabled();
+bool SetBlinkAutoStart(bool enable, std::wstring* status_msg = nullptr);
+
 } // namespace blink::app

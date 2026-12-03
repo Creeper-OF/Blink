@@ -123,8 +123,12 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
 
     SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
                  SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
-    ShowWindow(hwnd_, cmd_show);
-    UpdateWindow(hwnd_);
+    if (opts_.start_minimized) {
+        ShowWindow(hwnd_, SW_HIDE);
+    } else {
+        ShowWindow(hwnd_, cmd_show);
+        UpdateWindow(hwnd_);
+    }
 
     QueryDrivesAsync();
     LoadIndexAsync();
@@ -394,23 +398,25 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             if (!settings_.default_fm_prompted) {
                 settings_.default_fm_prompted = true;
                 core::SaveSettings(settings_);
-                if (!is_default_fm_) {
-                    const int ans = MessageBoxW(
-                        hwnd_,
-                        L"是否将 Blink 设为默认文件管理器并开启开机静默注册？\n\n"
-                        L"• 采用 Windows 内存级易失性注册表（REG_OPTION_VOLATILE），不污染硬盘\n"
-                        L"• 开机仅花 <3ms 静默写入即退出，常驻内存为 0\n"
-                        L"• 日后若直接删除 Blink 文件夹，重启电脑后会自动完美恢复系统原生文件资源管理器\n\n"
-                        L"（随时可在右上角「外观」抽屉底部一键切换或还原）",
-                        L"Blink — 首次启动设置",
-                        MB_YESNO | MB_ICONQUESTION);
-                    if (ans == IDYES) {
-                        std::wstring fm_msg;
-                        SetBlinkDefaultFileManager(true, true, &fm_msg);
+                bool want_default_fm = !is_default_fm_;
+                bool want_autostart = !IsBlinkAutoStartEnabled();
+                if (ShowFirstRunDialog(hwnd_, settings_.theme, palette_, want_default_fm, want_autostart)) {
+                    std::wstring msg1, msg2;
+                    if (want_default_fm) {
+                        SetBlinkDefaultFileManager(true, true, &msg1);
                         is_default_fm_ = IsBlinkDefaultFileManager();
-                        status_toast_ = fm_msg;
-                        Render();
                     }
+                    if (want_autostart) {
+                        SetBlinkAutoStart(true, &msg2);
+                    }
+                    if (want_default_fm && want_autostart) {
+                        status_toast_ = L"已设为默认文件管理器并开启开机自启（静默托盘）";
+                    } else if (!msg1.empty()) {
+                        status_toast_ = msg1;
+                    } else if (!msg2.empty()) {
+                        status_toast_ = msg2;
+                    }
+                    Render();
                 }
             }
             return 0;
@@ -2029,6 +2035,7 @@ void BlinkWindow::HandleCloseRequest() {
 void BlinkWindow::OpenSettingsCenter() {
     SettingsDialogCallbacks cbs;
     cbs.is_default_fm = is_default_fm_;
+    cbs.is_autostart = IsBlinkAutoStartEnabled();
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
         cbs.index_status_text = index_status_text_;
@@ -2049,6 +2056,10 @@ void BlinkWindow::OpenSettingsCenter() {
         SetBlinkDefaultFileManager(enable, enable, out_msg);
         is_default_fm_ = IsBlinkDefaultFileManager();
         return is_default_fm_;
+    };
+    cbs.on_toggle_autostart = [](bool enable, std::wstring* out_msg) -> bool {
+        SetBlinkAutoStart(enable, out_msg);
+        return IsBlinkAutoStartEnabled();
     };
 
     const bool old_hidden = settings_.show_hidden;
