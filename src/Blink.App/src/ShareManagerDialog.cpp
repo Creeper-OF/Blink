@@ -40,6 +40,10 @@ enum class ShareHitKind : uint8_t {
     SelectNicAuto,
     SelectNicItem,
     RefreshNicBtn,
+    ToggleClipSync,
+    FieldClipPort,
+    FieldClipRoom,
+    FieldClipRelay,
     BtnSave,
     BtnCancel
 };
@@ -63,6 +67,7 @@ struct ShareDlgState {
     std::wstring port_str;
     std::wstring pasv_str;
     std::wstring idle_str;
+    std::wstring clip_port_str;
     std::wstring conn_left_url;
     std::wstring conn_right_url;
     int hover_idx = -1;
@@ -132,6 +137,9 @@ std::wstring* FieldStorage(ShareDlgState* st, int field) {
     if (field == 4) return &st->work.password;
     if (field == 5) return &st->pasv_str;
     if (field == 6) return &st->idle_str;
+    if (field == 7) return &st->clip_port_str;
+    if (field == 8) return &st->work.clipboard_room_key;
+    if (field == 9) return &st->work.clipboard_relay_url;
     return nullptr;
 }
 
@@ -156,6 +164,9 @@ void SyncEditToField(ShareDlgState* st) {
     } else if (st->active_field == 6) {
         const int s = _wtoi(st->idle_str.c_str());
         if (s >= 30 && s <= 86400) st->work.ftp_idle_sec = static_cast<uint32_t>(s);
+    } else if (st->active_field == 7) {
+        const int cp = _wtoi(st->clip_port_str.c_str());
+        if (cp >= 1024 && cp <= 65535) st->work.clipboard_port = static_cast<uint16_t>(cp);
     }
 }
 
@@ -279,8 +290,8 @@ void RenderShareDlg(ShareDlgState* st) {
     txt(st->work.enabled ? (L"运行中 · :" + std::to_wstring(st->work.port)) : L"服务未开启",
         D2D1::RectF(40, 48, st_pill.right - 8, 72), st->f_small.Get(), st->work.enabled ? b_txt.Get() : b_mut.Get());
 
-    const wchar_t* nav_labels[] = {L"服务与网络", L"共享文件夹", L"账号与直链", L"网卡选择"};
-    for (int i = 0; i < 4; ++i) {
+    const wchar_t* nav_labels[] = {L"服务与网络", L"共享文件夹", L"账号与直链", L"网卡选择", L"剪贴板共享"};
+    for (int i = 0; i < 5; ++i) {
         const float ny = 94.0f + i * 42.0f;
         const D2D1_RECT_F nr{12, ny, rail_w - 12, ny + 36.0f};
         const bool sel = (st->tab == i);
@@ -454,7 +465,7 @@ void RenderShareDlg(ShareDlgState* st) {
             draw_pill({row.right - 38, row.top + 10, row.right - 10, row.top + 38}, L"×", ShareHitKind::TempRevoke, i, false, true);
             ty += 56.0f;
         }
-    } else {
+    } else if (st->tab == 3) {
         // Tab 3: 网卡选择（指定局域网共享与链接生成的首选网卡）
         txt(L"网卡与局域网 IP 选择", D2D1::RectF(cx, 16, cx + cw - 150, 42), st->f_title.Get(), b_txt.Get());
         draw_pill({cx + cw - 144, 14, cx + cw - 44, 42}, L"刷新网卡", ShareHitKind::RefreshNicBtn, 0, false);
@@ -488,6 +499,25 @@ void RenderShareDlg(ShareDlgState* st) {
                 st->f_center.Get(), sel ? b_acc.Get() : b_txt.Get());
             ny += 64.0f;
         }
+    } else {
+        // Tab 4: 跨设备剪贴板共享（含 4 层防广播风暴保护）
+        txt(L"跨设备剪贴板共享", D2D1::RectF(cx, 16, cx + cw - 48, 42), st->f_title.Get(), b_txt.Get());
+        const D2D1_RECT_F cc{cx, 54, cx + cw, 134};
+        glass_card(cc);
+        txt(L"开启局域网剪贴板同步（UDP 实时互通）", D2D1::RectF(cc.left + 16, cc.top + 12, cc.right - 72, cc.top + 34), st->f_h2.Get(), b_txt.Get());
+        txt(L"内置 4 层防广播风暴保护：SHA-256 内容哈希去重 + 源设备 ID + 单调序列号 + 1.5s 回环抑制窗口，杜绝多机无限回传",
+            D2D1::RectF(cc.left + 16, cc.top + 36, cc.right - 72, cc.bottom - 8), st->f_small_wrap.Get(), b_mut.Get());
+        draw_toggle(cc.right - 58, cc.top + 22, st->work.clipboard_sync_enabled, ShareHitKind::ToggleClipSync);
+
+        const D2D1_RECT_F cp{cx, 146, cx + cw, 316};
+        glass_card(cp);
+        txt(L"局域网 UDP 端口", D2D1::RectF(cp.left + 16, cp.top + 14, cp.left + 146, cp.top + 34), st->f_small.Get(), b_mut.Get());
+        txt(L"设备配对口令（留空=局域网公开；填写相同口令的 Blink 才互通）", D2D1::RectF(cp.left + 158, cp.top + 14, cp.right - 16, cp.top + 34), st->f_small.Get(), b_mut.Get());
+        draw_input({cp.left + 16, cp.top + 38, cp.left + 140, cp.top + 72}, 7, ShareHitKind::FieldClipPort, st->clip_port_str, L"52442");
+        draw_input({cp.left + 158, cp.top + 38, cp.right - 16, cp.top + 72}, 8, ShareHitKind::FieldClipRoom, st->work.clipboard_room_key, L"可选配对口令…");
+
+        txt(L"公网中继服务器地址（可选，连接同一公网服务器实现跨网段剪贴板互通）", D2D1::RectF(cp.left + 16, cp.top + 88, cp.right - 16, cp.top + 108), st->f_small.Get(), b_mut.Get());
+        draw_input({cp.left + 16, cp.top + 112, cp.right - 16, cp.top + 146}, 9, ShareHitKind::FieldClipRelay, st->work.clipboard_relay_url, L"如 https://clip.example.com/room（留空仅走局域网）");
     }
 
     // 3. Pinned Glass Footer Bar
@@ -512,6 +542,9 @@ void HandleShareClick(HWND hwnd, ShareDlgState* st, float x, float y) {
         if (h.kind == ShareHitKind::FieldPass) { BeginFieldEdit(st, 4); hit_input = true; break; }
         if (h.kind == ShareHitKind::FieldPasvRange) { BeginFieldEdit(st, 5); hit_input = true; break; }
         if (h.kind == ShareHitKind::FieldIdleSec) { BeginFieldEdit(st, 6); hit_input = true; break; }
+        if (h.kind == ShareHitKind::FieldClipPort) { BeginFieldEdit(st, 7); hit_input = true; break; }
+        if (h.kind == ShareHitKind::FieldClipRoom) { BeginFieldEdit(st, 8); hit_input = true; break; }
+        if (h.kind == ShareHitKind::FieldClipRelay) { BeginFieldEdit(st, 9); hit_input = true; break; }
         CommitFieldEdit(st);
         switch (h.kind) {
             case ShareHitKind::CaptionClose:
@@ -597,6 +630,10 @@ void HandleShareClick(HWND hwnd, ShareDlgState* st, float x, float y) {
             case ShareHitKind::RefreshNicBtn:
                 st->adapters = remote::EnumerateLanAdapters();
                 st->toast = L"已刷新本机网卡列表（共 " + std::to_wstring(st->adapters.size()) + L" 项）";
+                break;
+            case ShareHitKind::ToggleClipSync:
+                st->work.clipboard_sync_enabled = !st->work.clipboard_sync_enabled;
+                st->toast = st->work.clipboard_sync_enabled ? L"已开启局域网剪贴板同步（点击保存生效）" : L"已关闭剪贴板同步";
                 break;
             case ShareHitKind::BtnSave:
                 if (st->work.enabled && st->work.require_auth && st->work.password.empty()) {
@@ -720,6 +757,7 @@ bool ShowShareManagerDialog(HWND owner, remote::ShareConfig& cfg,
     st.pal = palette;
     st.proto_tab = 0; // Default to SMB tab (fnOS layout: SMB | WebDAV | FTP | SFTP | NFS | DLNA)
     LoadProtoStrings(&st);
+    st.clip_port_str = std::to_wstring(cfg.clipboard_port);
     st.adapters = remote::EnumerateLanAdapters();
     if (!initial_add_path.empty()) {
         st.tab = 1;

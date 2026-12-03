@@ -43,6 +43,10 @@ struct ShareConfig {
     std::wstring public_domain;     // Optional custom domain/URL for NAT traversal (e.g. https://nas.me:8443)
     std::wstring device_name;       // Shown in LAN discovery & browser header
     std::wstring bind_ip;           // Empty = auto-select best physical LAN NIC; non-empty = pinned NIC IPv4
+    bool clipboard_sync_enabled = false; // Stage D: opt-in LAN / relay clipboard sharing
+    uint16_t clipboard_port = 52442;
+    std::wstring clipboard_room_key;     // Optional room passphrase (SHA-256 matched)
+    std::wstring clipboard_relay_url;    // Optional public relay URL for cross-network sync
     std::vector<ShareItem> shares;
     std::vector<TempFileLink> temp_links;
 };

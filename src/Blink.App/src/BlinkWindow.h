@@ -12,6 +12,7 @@
 #include "Blink/FileOps/FileOps.h"
 #include "Blink/Remote/RemoteClient.h"
 #include "Blink/Remote/ShareServer.h"
+#include "Blink/Remote/ClipboardSync.h"
 #include "Blink/UI/Animation.h"
 #include "Blink/UI/DCompHost.h"
 
@@ -193,6 +194,7 @@ private:
     void OpenBlinkPropertiesForPath(const std::wstring& path);
     void ScanLanPeersAsync();
     void ConnectToLanPeer(int peer_idx);
+    void SyncClipboardService();
     void RefreshPreviewForSelection();
     void ExtractSelectedArchive();
     void RenderPreviewPane(ID2D1DeviceContext* dc, const ui::RectF& bounds);
@@ -218,6 +220,7 @@ private:
     static constexpr UINT kMsgDirChanged = WM_APP + 6;
     static constexpr UINT kMsgTransferDone = WM_APP + 7;
     static constexpr UINT kMsgLanPeersReady = WM_APP + 8;
+    static constexpr UINT kMsgRemoteClipboard = WM_APP + 9;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr float kTitleBarHeight = 40.0f;
     static constexpr float kToolbarHeight = 44.0f;
@@ -265,6 +268,8 @@ private:
     remote::ShareConfig share_cfg_;
     std::vector<remote::LanPeerInfo> lan_peers_;
     bool lan_scanning_ = false;
+    std::wstring pending_remote_clip_sender_;
+    std::wstring pending_remote_clip_text_;
     int active_remote_idx_ = -1;
     std::wstring active_remote_dir_;
     std::wstring status_toast_;

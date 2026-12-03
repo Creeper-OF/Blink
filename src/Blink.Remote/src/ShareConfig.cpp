@@ -128,6 +128,10 @@ ShareConfig LoadShareConfig() {
         else if (k == L"public_domain") cfg.public_domain = v;
         else if (k == L"device_name" && !v.empty()) cfg.device_name = v;
         else if (k == L"bind_ip") cfg.bind_ip = v;
+        else if (k == L"clipboard_sync_enabled") cfg.clipboard_sync_enabled = (v == L"1" || v == L"true");
+        else if (k == L"clipboard_port") { const int p = _wtoi(v.c_str()); if (p >= 1024 && p <= 65535) cfg.clipboard_port = static_cast<uint16_t>(p); }
+        else if (k == L"clipboard_room_key") cfg.clipboard_room_key = v;
+        else if (k == L"clipboard_relay_url") cfg.clipboard_relay_url = v;
         else if (k == L"share") {
             // format: alias|ro|enabled|local_path
             std::vector<std::wstring> parts;
@@ -209,6 +213,10 @@ bool SaveShareConfig(const ShareConfig& cfg) {
     wl(L"public_domain=" + cfg.public_domain);
     wl(L"device_name=" + (cfg.device_name.empty() ? DefaultDeviceName() : cfg.device_name));
     wl(L"bind_ip=" + cfg.bind_ip);
+    wl(L"clipboard_sync_enabled=" + std::wstring(cfg.clipboard_sync_enabled ? L"1" : L"0"));
+    wl(L"clipboard_port=" + std::to_wstring(cfg.clipboard_port));
+    wl(L"clipboard_room_key=" + cfg.clipboard_room_key);
+    wl(L"clipboard_relay_url=" + cfg.clipboard_relay_url);
 
     for (const auto& s : cfg.shares) {
         wl(L"share=" + s.alias + L"|" + (s.read_only ? L"1" : L"0") + L"|" +

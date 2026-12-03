@@ -124,6 +124,7 @@ add_library(Blink.Remote STATIC
     src/Blink.Remote/src/ShareServer.cpp
     src/Blink.Remote/src/FtpServer.cpp
     src/Blink.Remote/src/LanDiscovery.cpp
+    src/Blink.Remote/src/ClipboardSync.cpp
 )
 target_include_directories(Blink.Remote PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.Remote/include

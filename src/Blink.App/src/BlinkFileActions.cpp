@@ -499,8 +499,21 @@ void BlinkWindow::OpenShareManager(const std::wstring& add_path) {
         } else {
             status_toast_ = err.empty() ? L"启动共享服务失败" : err;
         }
+        SyncClipboardService();
         Render();
     }
+}
+
+void BlinkWindow::SyncClipboardService() {
+    HWND target = hwnd_;
+    remote::StartOrUpdateClipboardSync(share_cfg_, [this, target](const std::wstring& sender, const std::wstring& text) {
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            pending_remote_clip_sender_ = sender;
+            pending_remote_clip_text_ = text;
+        }
+        if (target) PostMessageW(target, kMsgRemoteClipboard, 0, 0);
+    });
 }
 
 void BlinkWindow::OpenBlinkPropertiesForPath(const std::wstring& path) {

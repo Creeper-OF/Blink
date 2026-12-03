@@ -5,6 +5,7 @@
 #include "Blink/FileOps/FileOps.h"
 #include "Blink/Remote/RemoteClient.h"
 #include "Blink/Remote/ShareServer.h"
+#include "Blink/Remote/ClipboardSync.h"
 
 #include <cstdio>
 #include <fstream>
@@ -395,6 +396,35 @@ int wmain(int argc, wchar_t** argv) {
         // Verify stopping share server makes device invisible on LAN
         blink::remote::StopShareServer();
         Check(!blink::remote::IsShareServerRunning(), "StopShareServer cleanly shuts down server and beacon");
+    }
+
+    // 10. Stage D: Clipboard Sync Anti-Broadcast-Storm 4-Layer Guard
+    {
+        const std::string h1 = blink::remote::ComputeSha256Hex("hello blink clipboard");
+        const std::string h2 = blink::remote::ComputeSha256Hex("hello blink clipboard");
+        Check(h1.size() == 64 && h1 == h2, "ComputeSha256Hex produces deterministic 64-char SHA-256");
+
+        blink::remote::ClipboardStormGuard guard("dev_A");
+        uint64_t seq = 0;
+        std::string out_h;
+        Check(guard.ShouldBroadcastLocal("copy_1", 1000, seq, out_h) && seq == 1,
+              "ClipboardStormGuard broadcasts novel local copy");
+        Check(!guard.ShouldBroadcastLocal("copy_1", 2000, seq, out_h),
+              "ClipboardStormGuard deduplicates identical repeated local copy");
+        Check(!guard.ShouldBroadcastLocal("copy_2", 1100, seq, out_h),
+              "ClipboardStormGuard enforces 250ms minimum broadcast cooldown");
+        Check(!guard.ShouldAcceptRemote("dev_A", 99, blink::remote::ComputeSha256Hex("self"), 2000),
+              "ClipboardStormGuard drops self-originated packets");
+
+        const std::string rhash = blink::remote::ComputeSha256Hex("from_dev_B");
+        Check(guard.ShouldAcceptRemote("dev_B", 1, rhash, 3000),
+              "ClipboardStormGuard accepts novel packet from remote peer");
+        Check(!guard.ShouldAcceptRemote("dev_B", 1, rhash, 3100),
+              "ClipboardStormGuard drops duplicate/stale sequence number from same peer");
+        Check(!guard.ShouldBroadcastLocal("from_dev_B", 3200, seq, out_h),
+              "ClipboardStormGuard suppresses echo re-broadcast of remote-applied clipboard (zero storm!)");
+        Check(guard.ShouldBroadcastLocal("fresh_local_after_window", 5000, seq, out_h) && seq == 2,
+              "ClipboardStormGuard resumes normal broadcast after suppression window expires");
     }
 
     // Clean up temp folder

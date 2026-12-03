@@ -1,0 +1,260 @@
+#include "Blink/Remote/ClipboardSync.h"
+#include "RemoteInternal.h"
+
+#include <bcrypt.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace blink::remote {
+
+std::string ComputeSha256Hex(const std::string& data) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    uint8_t digest[32]{};
+    bool ok = false;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
+        if (BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0) {
+            if (BCryptHashData(hash, reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),
+                               static_cast<ULONG>(data.size()), 0) == 0 &&
+                BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0) {
+                ok = true;
+            }
+            BCryptDestroyHash(hash);
+        }
+        BCryptCloseAlgorithmProvider(alg, 0);
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(64, '0');
+    if (ok) {
+        for (size_t i = 0; i < 32; ++i) {
+            out[i * 2] = kHex[(digest[i] >> 4) & 0xF];
+            out[i * 2 + 1] = kHex[digest[i] & 0xF];
+        }
+    }
+    return out;
+}
+
+ClipboardStormGuard::ClipboardStormGuard(std::string local_device_id)
+    : local_id_(std::move(local_device_id)) {}
+
+bool ClipboardStormGuard::ShouldBroadcastLocal(const std::string& utf8_text, uint64_t now_ms,
+                                               uint64_t& out_seq, std::string& out_hash) {
+    if (utf8_text.empty() || utf8_text.size() > 56 * 1024) return false;
+    const std::string h = ComputeSha256Hex(utf8_text);
+    // Layer 3: Suppress echo if this text was just applied from a remote peer or within suppression window
+    if (h == last_applied_remote_hash_ || now_ms < suppress_until_ms_) {
+        return false;
+    }
+    // Layer 3b: Deduplicate identical repeated clipboard writes
+    if (h == last_sent_hash_) {
+        return false;
+    }
+    // Layer 4: Outbound minimum cooldown (250 ms) to stop bursty clipboard managers
+    if (last_broadcast_ms_ > 0 && now_ms < last_broadcast_ms_ + 250) {
+        return false;
+    }
+    ++local_seq_;
+    last_sent_hash_ = h;
+    last_broadcast_ms_ = now_ms;
+    out_seq = local_seq_;
+    out_hash = h;
+    return true;
+}
+
+bool ClipboardStormGuard::ShouldAcceptRemote(const std::string& origin_id, uint64_t seq,
+                                             const std::string& content_hash, uint64_t now_ms) {
+    // Layer 1: Ignore packets originating from ourselves
+    if (origin_id.empty() || origin_id == local_id_) return false;
+    // Layer 2: Per-origin monotonic sequence number check
+    auto it = peer_last_seq_.find(origin_id);
+    if (it != peer_last_seq_.end() && seq <= it->second) {
+        return false;
+    }
+    peer_last_seq_[origin_id] = seq;
+    // Layer 3: Ignore if content matches what we already have/sent
+    if (content_hash.empty() || content_hash == last_sent_hash_ || content_hash == last_applied_remote_hash_) {
+        return false;
+    }
+    last_applied_remote_hash_ = content_hash;
+    last_sent_hash_ = content_hash;
+    suppress_until_ms_ = now_ms + 1500; // 1.5s echo-suppression window
+    return true;
+}
+
+namespace {
+
+constexpr const char* kClipPrefix = "BLINK_CLIP_V1|";
+
+std::mutex g_clip_mu;
+std::atomic<bool> g_clip_running{false};
+std::thread g_clip_thread;
+SOCKET g_clip_sock = INVALID_SOCKET;
+ShareConfig g_clip_cfg;
+uint16_t g_clip_port = 0;
+RemoteClipboardCallback g_clip_cb;
+ClipboardStormGuard g_guard(detail::WideToUtf8(GenerateShareToken()).substr(0, 16));
+
+std::string RoomHash(const ShareConfig& cfg) {
+    if (cfg.clipboard_room_key.empty()) return "public";
+    return ComputeSha256Hex("blink-room:" + detail::WideToUtf8(cfg.clipboard_room_key)).substr(0, 16);
+}
+
+void ClipListenerProc() {
+    std::vector<char> buf(64 * 1024);
+    while (g_clip_running.load()) {
+        SOCKET s = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> lock(g_clip_mu);
+            s = g_clip_sock;
+        }
+        if (s == INVALID_SOCKET) break;
+
+        fd_set rfds{};
+        FD_ZERO(&rfds);
+        FD_SET(s, &rfds);
+        timeval tv{0, 250000};
+        if (select(0, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+
+        sockaddr_in from{};
+        int fromlen = sizeof(from);
+        const int n = recvfrom(s, buf.data(), static_cast<int>(buf.size() - 1), 0,
+                               reinterpret_cast<sockaddr*>(&from), &fromlen);
+        if (n <= 0) continue;
+        std::string pkt(buf.data(), static_cast<size_t>(n));
+        if (!pkt.starts_with(kClipPrefix)) continue;
+
+        // Format: BLINK_CLIP_V1|<origin_id>|<seq>|<sha256>|<room_hash>|<sender_name>|<utf8_text>
+        std::vector<std::string> fields;
+        size_t pos = std::strlen(kClipPrefix);
+        for (int i = 0; i < 5; ++i) {
+            const size_t bar = pkt.find('|', pos);
+            if (bar == std::string::npos) { fields.clear(); break; }
+            fields.push_back(pkt.substr(pos, bar - pos));
+            pos = bar + 1;
+        }
+        if (fields.size() != 5 || pos >= pkt.size()) continue;
+        const std::string text_utf8 = pkt.substr(pos);
+        const std::string& origin_id = fields[0];
+        const uint64_t seq = _strtoui64(fields[1].c_str(), nullptr, 10);
+        const std::string& sha = fields[2];
+        const std::string& room = fields[3];
+        const std::string& sender = fields[4];
+
+        // Verify content integrity + room key match
+        if (ComputeSha256Hex(text_utf8) != sha) continue;
+
+        RemoteClipboardCallback cb;
+        bool accept = false;
+        {
+            std::lock_guard<std::mutex> lock(g_clip_mu);
+            if (!g_clip_cfg.clipboard_sync_enabled) continue;
+            if (room != RoomHash(g_clip_cfg)) continue;
+            accept = g_guard.ShouldAcceptRemote(origin_id, seq, sha, GetTickCount64());
+            if (accept) cb = g_clip_cb;
+        }
+        if (accept && cb) {
+            cb(detail::Utf8ToWide(sender), detail::Utf8ToWide(text_utf8));
+        }
+    }
+}
+
+} // namespace
+
+void StopClipboardSync() {
+    g_clip_running.store(false);
+    {
+        std::lock_guard<std::mutex> lock(g_clip_mu);
+        if (g_clip_sock != INVALID_SOCKET) {
+            closesocket(g_clip_sock);
+            g_clip_sock = INVALID_SOCKET;
+        }
+        g_clip_port = 0;
+    }
+    if (g_clip_thread.joinable()) g_clip_thread.join();
+}
+
+bool StartOrUpdateClipboardSync(const ShareConfig& cfg, RemoteClipboardCallback on_remote_text) {
+    if (!cfg.clipboard_sync_enabled) {
+        StopClipboardSync();
+        return true;
+    }
+    if (!detail::EnsureNetStackInit()) return false;
+
+    bool need_rebind = false;
+    {
+        std::lock_guard<std::mutex> lock(g_clip_mu);
+        g_clip_cb = std::move(on_remote_text);
+        need_rebind = (!g_clip_running.load() || g_clip_port != cfg.clipboard_port);
+        if (!need_rebind) g_clip_cfg = cfg;
+    }
+    if (!need_rebind) return true;
+
+    StopClipboardSync();
+
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return false;
+    BOOL reuse = TRUE;
+    BOOL bcast = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bcast), sizeof(bcast));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(cfg.clipboard_port);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        closesocket(s);
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_clip_mu);
+        g_clip_cfg = cfg;
+        g_clip_sock = s;
+        g_clip_port = cfg.clipboard_port;
+        g_clip_running.store(true);
+    }
+    g_clip_thread = std::thread(ClipListenerProc);
+    return true;
+}
+
+bool IsClipboardSyncRunning() { return g_clip_running.load(); }
+
+void NotifyLocalClipboardText(const std::wstring& text) {
+    if (!g_clip_running.load() || text.empty()) return;
+    const std::string utf8 = detail::WideToUtf8(text);
+    std::string pkt;
+    uint16_t port = 52442;
+    {
+        std::lock_guard<std::mutex> lock(g_clip_mu);
+        if (!g_clip_cfg.clipboard_sync_enabled) return;
+        uint64_t seq = 0;
+        std::string sha;
+        if (!g_guard.ShouldBroadcastLocal(utf8, GetTickCount64(), seq, sha)) return;
+        std::string dev = detail::WideToUtf8(g_clip_cfg.device_name.empty() ? L"Blink-PC" : g_clip_cfg.device_name);
+        for (char& ch : dev) if (ch == '|') ch = '_';
+        pkt = std::string(kClipPrefix) + g_guard.LocalDeviceId() + "|" + std::to_string(seq) + "|" +
+              sha + "|" + RoomHash(g_clip_cfg) + "|" + dev + "|" + utf8;
+        port = g_clip_cfg.clipboard_port;
+    }
+
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return;
+    BOOL bcast = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bcast), sizeof(bcast));
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+    dst.sin_addr.s_addr = INADDR_BROADCAST;
+    sendto(s, pkt.data(), static_cast<int>(pkt.size()), 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    closesocket(s);
+}
+
+} // namespace blink::remote

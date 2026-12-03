@@ -48,7 +48,9 @@ BlinkWindow::BlinkWindow(StartupOptions opts)
 }
 
 BlinkWindow::~BlinkWindow() {
+    remote::StopClipboardSync();
     remote::StopShareServer();
+    if (hwnd_) RemoveClipboardFormatListener(hwnd_);
     pane_watchers_[0].Stop();
     pane_watchers_[1].Stop();
     RevokeOleDropTarget();
@@ -100,6 +102,10 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
 
     if (!host_.Initialize(hwnd_, w, h, dpi)) return false;
     RegisterOleDropTarget();
+    AddClipboardFormatListener(hwnd_);
+    if (share_cfg_.clipboard_sync_enabled && !opts_.measure_startup) {
+        SyncClipboardService();
+    }
     InitTextFormats();
     ReloadWallpaperBitmap();
     RefreshTheme(false);
@@ -444,6 +450,46 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 ? (L"局域网发现 " + std::to_wstring(cnt) + L" 台已开启共享的 Blink 设备")
                 : L"未在局域网内发现开启共享的 Blink 设备";
             Render();
+            return 0;
+        }
+        case WM_CLIPBOARDUPDATE: {
+            if (share_cfg_.clipboard_sync_enabled && IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+                if (OpenClipboard(hwnd_)) {
+                    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+                        if (const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(h))) {
+                            std::wstring txt(p);
+                            GlobalUnlock(h);
+                            if (!txt.empty() && txt.size() <= 28000) {
+                                remote::NotifyLocalClipboardText(txt);
+                            }
+                        }
+                    }
+                    CloseClipboard();
+                }
+            }
+            return 0;
+        }
+        case kMsgRemoteClipboard: {
+            std::wstring sender, txt;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                sender = std::move(pending_remote_clip_sender_);
+                txt = std::move(pending_remote_clip_text_);
+            }
+            if (!txt.empty() && OpenClipboard(hwnd_)) {
+                EmptyClipboard();
+                const size_t bytes = (txt.size() + 1) * sizeof(wchar_t);
+                if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+                    if (void* p = GlobalLock(h)) {
+                        std::memcpy(p, txt.c_str(), bytes);
+                        GlobalUnlock(h);
+                        if (!SetClipboardData(CF_UNICODETEXT, h)) GlobalFree(h);
+                    } else GlobalFree(h);
+                }
+                CloseClipboard();
+                status_toast_ = L"已同步来自 " + (sender.empty() ? L"局域网设备" : sender) + L" 的剪贴板";
+                Render();
+            }
             return 0;
         }
         case WM_DESTROY:
