@@ -135,29 +135,29 @@ void DrawWallpaperCover(ID2D1DeviceContext* dc, ID2D1Bitmap1* bmp,
     const float y = (height - draw_h) * 0.5f;
     const float clamped_op = std::clamp(opacity, 0.0f, 1.0f);
 
-    if (blur_sigma > 0.05f) {
-        ComPtr<ID2D1Effect> blur;
-        ComPtr<ID2D1Effect> scale_fx;
-        if (SUCCEEDED(dc->CreateEffect(CLSID_D2D1Scale, &scale_fx)) &&
-            SUCCEEDED(dc->CreateEffect(CLSID_D2D1GaussianBlur, &blur))) {
-            // Account for bitmap DPI vs 96-DPI effect space so blurred & unblurred sizes match 1:1
-            float bdpi_x = 96.0f, bdpi_y = 96.0f;
-            bmp->GetDpi(&bdpi_x, &bdpi_y);
-            const float sx = scale * (bdpi_x > 0.0f ? (bdpi_x / 96.0f) : 1.0f);
-            const float sy = scale * (bdpi_y > 0.0f ? (bdpi_y / 96.0f) : 1.0f);
-            scale_fx->SetInput(0, bmp);
-            scale_fx->SetValue(D2D1_SCALE_PROP_SCALE, D2D1::Vector2F(sx, sy));
-            scale_fx->SetValue(D2D1_SCALE_PROP_INTERPOLATION_MODE, D2D1_SCALE_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-            blur->SetInputEffect(0, scale_fx.Get());
-            blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, std::clamp(blur_sigma, 0.0f, 24.0f));
-            blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
-            dc->PushLayer(D2D1::LayerParameters1(
-                D2D1::RectF(0, 0, width, height), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                D2D1::IdentityMatrix(), clamped_op), nullptr);
-            dc->DrawImage(blur.Get(), D2D1::Point2F(x, y));
-            dc->PopLayer();
-            return;
-        }
+    // Unified transform + single GaussianBlur pipeline (0.0f = exact sharp pass-through):
+    // avoids CLSID_D2D1Scale DPI mismatch and guarantees zero size jump from 0% to 100%!
+    ComPtr<ID2D1Effect> blur;
+    if (SUCCEEDED(dc->CreateEffect(CLSID_D2D1GaussianBlur, &blur)) && blur) {
+        const float eff_sigma = (blur_sigma > 0.0f && scale > 0.01f)
+            ? std::clamp(blur_sigma / scale, 0.0f, 64.0f)
+            : 0.0f;
+        blur->SetInput(0, bmp);
+        blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, eff_sigma);
+        blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
+
+        D2D1_MATRIX_3X2_F old_tx{};
+        dc->GetTransform(&old_tx);
+        dc->PushLayer(D2D1::LayerParameters1(
+            D2D1::RectF(0, 0, width, height), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            D2D1::IdentityMatrix(), clamped_op), nullptr);
+        dc->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) *
+                         D2D1::Matrix3x2F::Translation(x, y) * old_tx);
+        dc->DrawImage(blur.Get(), D2D1::Point2F(0.0f, 0.0f),
+                      D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        dc->SetTransform(old_tx);
+        dc->PopLayer();
+        return;
     }
 
     dc->DrawBitmap(bmp, D2D1::RectF(x, y, x + draw_w, y + draw_h),
