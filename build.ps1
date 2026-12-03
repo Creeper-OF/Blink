@@ -50,12 +50,16 @@ if ($UseSubst) {
 }
 
 Write-Host "[Blink v2] 正在编译 ($Configuration / x64 / Ninja)..." -ForegroundColor Cyan
+$BuildExit = 0
 if ($SubstDrive) {
     subst $SubstDrive $Root
+    Push-Location "$SubstDrive\"
     try {
         $EnvCmd = "call `"$VcVars`" >nul && chcp 65001 >nul && cmake -S $SubstDrive/ -B $SubstDrive/$RelBuildDir -G Ninja -DCMAKE_BUILD_TYPE=$Configuration && cmake --build $SubstDrive/$RelBuildDir --parallel"
         cmd.exe /c $EnvCmd
+        $BuildExit = $LASTEXITCODE
     } finally {
+        Pop-Location
         subst $SubstDrive /D 2>$null
     }
 } else {
@@ -63,12 +67,13 @@ if ($SubstDrive) {
     try {
         $EnvCmd = "call `"$VcVars`" >nul && chcp 65001 >nul && cmake -S . -B `"$RelBuildDir`" -G Ninja -DCMAKE_BUILD_TYPE=$Configuration && cmake --build `"$RelBuildDir`" --parallel"
         cmd.exe /c $EnvCmd
+        $BuildExit = $LASTEXITCODE
     } finally {
         Pop-Location
     }
 }
-if ($LASTEXITCODE -ne 0) {
-    throw "编译失败，退出码：$LASTEXITCODE"
+if ($BuildExit -ne 0) {
+    throw "编译失败，退出码：$BuildExit"
 }
 
 $BinDir = Join-Path $BuildDir "bin"
