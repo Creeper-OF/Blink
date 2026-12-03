@@ -240,6 +240,13 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
         std::ofstream dl_out;
         if (download_file_path && status >= 200 && status < 300) {
             dl_out.open(*download_file_path, std::ios::binary | std::ios::trunc);
+            if (!dl_out.is_open()) {
+                WinHttpCloseHandle(hReq);
+                WinHttpCloseHandle(hConn);
+                res.ok = false;
+                res.error = L"无法创建本地目标文件";
+                break;
+            }
         }
 
         char buf[16384];
@@ -254,8 +261,12 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
 
         WinHttpCloseHandle(hReq);
         WinHttpCloseHandle(hConn);
-        res.ok = (status >= 200 && status < 300);
-        if (!res.ok) res.error = L"服务器返回 HTTP " + std::to_wstring(status);
+        res.ok = (status >= 200 && status < 300) && (!download_file_path || dl_out.good());
+        if (!res.ok && res.error.empty()) {
+            res.error = (download_file_path && !dl_out.good())
+                ? L"写入本地文件失败"
+                : (L"服务器返回 HTTP " + std::to_wstring(status));
+        }
         break;
     }
 
@@ -311,6 +322,8 @@ RemoteOpResult WebDavList(const RemoteProfile& prof, const std::wstring& remote_
 
     out.status_code = http.status;
     if (!http.ok && http.status != 207) {
+        out.not_found = (http.status == 404);
+        out.disconnected = (http.status == 0);
         out.message = http.error;
         return out;
     }

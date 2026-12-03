@@ -97,9 +97,16 @@ void DirWatcher::Watch(const std::wstring& dir_path, std::function<void()> on_ch
             const DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
             if (wr == WAIT_OBJECT_0 || !running_.load(std::memory_order_acquire)) {
                 CancelIoEx(hdir, &ov);
+                DWORD dummy = 0;
+                GetOverlappedResult(hdir, &ov, &dummy, TRUE);
                 break;
             }
-            if (wr != WAIT_OBJECT_0 + 1) break;
+            if (wr != WAIT_OBJECT_0 + 1) {
+                CancelIoEx(hdir, &ov);
+                DWORD dummy = 0;
+                GetOverlappedResult(hdir, &ov, &dummy, TRUE);
+                break;
+            }
 
             DWORD transferred = 0;
             if (!GetOverlappedResult(hdir, &ov, &transferred, FALSE)) {

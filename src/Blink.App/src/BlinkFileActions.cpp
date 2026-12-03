@@ -92,7 +92,9 @@ void BlinkWindow::StartAsyncTransfer(std::vector<std::wstring> sources, std::wst
     HWND target = hwnd_;
     pool_.Post(core::TaskLane::BackgroundUi,
                [this, target, sources = std::move(sources), dest_dir = std::move(dest_dir), is_move]() {
+                   const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
                    const auto res = ops::CopyOrMovePaths(nullptr, sources, dest_dir, is_move);
+                   if (SUCCEEDED(hr_com)) CoUninitialize();
                    std::wstring toast;
                    if (res.ok) {
                        if (is_move && sources.size() == 1) {
@@ -177,9 +179,15 @@ void BlinkWindow::CopySelectedPathText() {
         const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
         HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes);
         if (h) {
-            std::memcpy(GlobalLock(h), text.c_str(), bytes);
-            GlobalUnlock(h);
-            SetClipboardData(CF_UNICODETEXT, h);
+            if (void* ptr = GlobalLock(h)) {
+                std::memcpy(ptr, text.c_str(), bytes);
+                GlobalUnlock(h);
+                if (!SetClipboardData(CF_UNICODETEXT, h)) {
+                    GlobalFree(h);
+                }
+            } else {
+                GlobalFree(h);
+            }
         }
         CloseClipboard();
         status_toast_ = L"已复制文件路径";
@@ -290,7 +298,7 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
                 auto edited = old_prof;
                 if (ShowAddRemoteConnectionDialog(hwnd_, edited, true, palette_.is_dark)) {
                     if (old_prof.endpoint != edited.endpoint || old_prof.username != edited.username) {
-                        remote::DeleteRemoteCredential(L"BlinkV2:Remote:" + old_prof.endpoint + L"|" + old_prof.username);
+                        remote::DeleteRemoteCredential(remote::CredentialKeyForProfile(old_prof));
                     }
                     remotes_[static_cast<size_t>(ridx)] = edited;
                     remote::SaveRemoteProfiles(remotes_);
@@ -306,7 +314,7 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
             const int ridx = ctx_menu_.target_pane;
             if (ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
                 const auto prof = remotes_[static_cast<size_t>(ridx)];
-                remote::DeleteRemoteCredential(L"BlinkV2:Remote:" + prof.endpoint + L"|" + prof.username);
+                remote::DeleteRemoteCredential(remote::CredentialKeyForProfile(prof));
                 remotes_.erase(remotes_.begin() + ridx);
                 if (active_remote_idx_ == ridx) {
                     active_remote_idx_ = -1;

@@ -153,7 +153,7 @@ private:
     void RunGlobalSearch(const std::wstring& query);
     void AddRemoteConnection();
     void BrowseRemoteProfile(int remote_idx, const std::wstring& remote_dir);
-    void DownloadRemoteItem(const std::wstring& remote_path, const std::wstring& file_name);
+    void DownloadRemoteItem(const std::wstring& remote_path, const std::wstring& file_name, uint64_t known_size = 0);
     void QueryDrivesAsync();
     void PickWallpaperFile();
     void ReloadWallpaperBitmap();
@@ -220,7 +220,6 @@ private:
     double last_frame_ms_ = 0.0;
     double working_set_mb_ = 0.0;
 
-    core::ThreadPool pool_;
     core::AppSettings settings_;
     core::ThemePalette palette_;
     ui::DCompHost host_;
@@ -300,6 +299,9 @@ private:
     ui::RectF max_button_rect_{};
     ui::RectF addr_bar_rect_{};
     ui::RectF filter_box_rect_{};
+    ui::RectF sidebar_rect_{};
+    float sidebar_scroll_y_ = 0.0f;
+    float sidebar_max_scroll_ = 0.0f;
     std::vector<PathCrumb> active_crumbs_;
     std::vector<HitTarget> hits_;
 
@@ -325,6 +327,9 @@ private:
     ui::ComPtr<IDWriteTextFormat> fmt_small_;
     ui::ComPtr<IDWriteTextFormat> fmt_right_;
     ui::ComPtr<IDWriteTextFormat> fmt_center_;
+
+    // Declared last so worker threads are joined before mutexes, queues, and shared state are destroyed.
+    core::ThreadPool pool_;
 };
 
 } // namespace blink::app

@@ -48,11 +48,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
         LocalFree(argv);
     }
 
-    blink::app::BlinkWindow window(std::move(opts));
     int exit_code = 1;
-    if (window.Create(instance, cmd_show)) {
-        exit_code = window.RunMessageLoop();
+    {
+        blink::app::BlinkWindow window(std::move(opts));
+        if (window.Create(instance, cmd_show)) {
+            exit_code = window.RunMessageLoop();
+        }
     }
+    blink::remote::ShutdownRemoteSessions();
 
     OleUninitialize();
     return exit_code;

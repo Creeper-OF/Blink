@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlinkV2 VERSION 2.0.0 LANGUAGES CXX)
+project(BlinkV2 VERSION 2.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,11 +8,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 if(MSVC)
     add_compile_options(
         /utf-8
-        /W4
-        /permissive-
-        /Zc:__cplusplus
-        /EHsc
         /MP
+        $<$<COMPILE_LANGUAGE:CXX>:/W4>
+        $<$<COMPILE_LANGUAGE:CXX>:/permissive->
+        $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>
+        $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
     )
     add_compile_definitions(
         UNICODE
@@ -22,10 +22,35 @@ if(MSVC)
         _WIN32_WINNT=0x0A00
         NTDDI_VERSION=0x0A00000C
     )
-    # Use static CRT in Release for a 100% standalone single-file exe (< 1 MB)
+    # Use static CRT in Release for a 100% standalone single-file exe
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     add_compile_options($<$<CONFIG:Release>:/O2> $<$<CONFIG:Release>:/GL> $<$<CONFIG:Release>:/Gw> $<$<CONFIG:Release>:/Gy>)
     add_link_options($<$<CONFIG:Release>:/LTCG> $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
+endif()
+
+# ---------------------------------------------------------------------------
+# Third-Party: Static libssh2 with Windows native WinCNG (Zero OpenSSL!)
+# ---------------------------------------------------------------------------
+set(CRYPTO_BACKEND "WinCNG" CACHE STRING "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
+set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(ENABLE_ZLIB_COMPRESSION OFF CACHE BOOL "" FORCE)
+set(LIBSSH2_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
+
+set(BLINK_LIBSSH2_LOCAL "${CMAKE_CURRENT_SOURCE_DIR}/.build/v2/deps/libssh2")
+if(EXISTS "${BLINK_LIBSSH2_LOCAL}/CMakeLists.txt")
+    add_subdirectory("${BLINK_LIBSSH2_LOCAL}" "${CMAKE_CURRENT_BINARY_DIR}/deps/libssh2" EXCLUDE_FROM_ALL)
+else()
+    include(FetchContent)
+    FetchContent_Declare(
+        libssh2
+        GIT_REPOSITORY https://github.com/libssh2/libssh2.git
+        GIT_TAG libssh2-1.11.1
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(libssh2)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -87,16 +112,33 @@ target_include_directories(Blink.FileOps PUBLIC
 target_link_libraries(Blink.FileOps PUBLIC Blink.Core shell32 ole32 user32)
 
 # ---------------------------------------------------------------------------
-# Blink.Remote (WebDAV WinHTTP + SFTP OpenSSH + Connection Store)
+# Blink.Remote (WebDAV WinHTTP + Native Persistent libssh2 SFTP + SMB + Disk Cache)
 # ---------------------------------------------------------------------------
 add_library(Blink.Remote STATIC
     src/Blink.Remote/src/WebDavClient.cpp
     src/Blink.Remote/src/SftpClient.cpp
+    src/Blink.Remote/src/RemoteCache.cpp
+    src/Blink.Remote/src/RemoteStreamProxy.cpp
+    src/Blink.Remote/src/WinFspMount.cpp
 )
 target_include_directories(Blink.Remote PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.Remote/include
 )
-target_link_libraries(Blink.Remote PUBLIC Blink.Core winhttp shell32 ole32 advapi32 mpr)
+target_include_directories(Blink.Remote PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/.build/v2/deps/winfsp/inc
+)
+target_link_libraries(Blink.Remote PUBLIC
+    Blink.Core
+    libssh2_static
+    winhttp
+    ws2_32
+    bcrypt
+    crypt32
+    shell32
+    ole32
+    advapi32
+    mpr
+)
 
 # ---------------------------------------------------------------------------
 # Blink.App (Main desktop executable)

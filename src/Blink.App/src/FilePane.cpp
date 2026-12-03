@@ -137,11 +137,11 @@ void FilePane::ToggleSort(core::SortField field) {
 }
 
 void FilePane::ClearSelection() {
-    std::fill(selected.begin(), selected.end(), 0);
+    std::fill(selected.begin(), selected.end(), static_cast<uint8_t>(0));
 }
 
 void FilePane::SelectAll() {
-    std::fill(selected.begin(), selected.end(), 1);
+    std::fill(selected.begin(), selected.end(), static_cast<uint8_t>(1));
 }
 
 void FilePane::ClickRow(int row, bool ctrl, bool shift) {

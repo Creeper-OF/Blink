@@ -168,16 +168,34 @@ bool DCompHost::Resize(uint32_t width_px, uint32_t height_px, float dpi) {
 
 void DCompHost::ApplyWindowBackdrop(HWND hwnd, core::BackdropMode mode, bool dark_mode,
                                     float /*glass_intensity*/, float /*surface_opacity*/, bool force_opaque) {
+    if (backdrop_applied_ &&
+        last_backdrop_mode_ == mode &&
+        last_dark_mode_ == dark_mode &&
+        last_force_opaque_ == force_opaque) {
+        return; // Avoid redundant DWM resets that break/flicker Win11 Acrylic & Mica!
+    }
+    backdrop_applied_ = true;
+    last_backdrop_mode_ = mode;
+    last_dark_mode_ = dark_mode;
+    last_force_opaque_ = force_opaque;
+
     const BOOL dark = dark_mode ? TRUE : FALSE;
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
 
     const DWORD corner = 2; // DWMWCP_ROUND
     DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
 
-    // Case 1: Maximized/fullscreen app took focus -> clean opaque solid
+    auto disable_blur_behind_if_needed = [&]() {
+        if (blur_behind_active_) {
+            DWM_BLURBEHIND bb_off{DWM_BB_ENABLE, FALSE, nullptr, FALSE};
+            DwmEnableBlurBehindWindow(hwnd, &bb_off);
+            blur_behind_active_ = false;
+        }
+    };
+
+    // Case 1: Fullscreen app took over monitor -> clean opaque solid
     if (force_opaque) {
-        DWM_BLURBEHIND bb_off{DWM_BB_ENABLE, FALSE, nullptr, FALSE};
-        DwmEnableBlurBehindWindow(hwnd, &bb_off);
+        disable_blur_behind_if_needed();
         DWORD backdrop = 1; // DWMSBT_NONE
         DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
         const MARGINS margins = {-1, -1, -1, -1};
@@ -196,12 +214,12 @@ void DCompHost::ApplyWindowBackdrop(HWND hwnd, core::BackdropMode mode, bool dar
         DWM_BLURBEHIND bb{DWM_BB_ENABLE | DWM_BB_BLURREGION, TRUE, empty_rgn, FALSE};
         DwmEnableBlurBehindWindow(hwnd, &bb);
         if (empty_rgn) DeleteObject(empty_rgn);
+        blur_behind_active_ = true;
         return;
     }
 
     // Case 3: Official Win11 DWM Mica / Mica Alt / Acrylic (ZERO drag flicker, ZERO black frames!)
-    DWM_BLURBEHIND bb_off{DWM_BB_ENABLE, FALSE, nullptr, FALSE};
-    DwmEnableBlurBehindWindow(hwnd, &bb_off);
+    disable_blur_behind_if_needed();
     const MARGINS margins = {-1, -1, -1, -1};
     DwmExtendFrameIntoClientArea(hwnd, &margins);
 

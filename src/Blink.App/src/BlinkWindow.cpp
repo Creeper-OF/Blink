@@ -393,16 +393,18 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case kMsgTransferDone: {
-            transfer_active_ = false;
+            if (wp == 0) transfer_active_ = false;
             {
                 std::lock_guard<std::mutex> lock(data_mutex_);
                 status_toast_ = transfer_result_toast_;
                 transfer_result_toast_.clear();
             }
-            auto& ws = tabs_[static_cast<size_t>(active_tab_)];
-            for (int p = 0; p < (ws.split_mode ? 2 : 1); ++p) {
-                if (!ws.panes[p].current_path.empty() && !ws.panes[p].is_search_view) {
-                    NavigatePane(active_tab_, p, ws.panes[p].current_path, false);
+            if (wp == 0) {
+                auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+                for (int p = 0; p < (ws.split_mode ? 2 : 1); ++p) {
+                    if (!ws.panes[p].current_path.empty() && !ws.panes[p].is_search_view) {
+                        NavigatePane(active_tab_, p, ws.panes[p].current_path, false);
+                    }
                 }
             }
             Render();
@@ -768,7 +770,12 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
             case HitKind::NavRefresh: RefreshActivePane(); return;
             case HitKind::CrumbClick:
                 if (h.param >= 0 && h.param < static_cast<int>(active_crumbs_.size())) {
-                    NavigatePane(active_tab_, active_p, active_crumbs_[static_cast<size_t>(h.param)].full_path);
+                    const std::wstring& target = active_crumbs_[static_cast<size_t>(h.param)].full_path;
+                    if (active_remote_idx_ >= 0 && h.param > 0) {
+                        BrowseRemoteProfile(active_remote_idx_, target);
+                    } else {
+                        NavigatePane(active_tab_, active_p, target);
+                    }
                 }
                 return;
             case HitKind::AddressEdit:
@@ -1082,6 +1089,14 @@ void BlinkWindow::OnMButtonUp(float x, float y) {
 }
 
 void BlinkWindow::OnMouseWheel(int delta, float x, float y) {
+    const float step = -static_cast<float>(delta) / 120.0f * 104.0f;
+    if (sidebar_rect_.Contains(x, y)) {
+        if (sidebar_max_scroll_ > 0.0f) {
+            sidebar_scroll_y_ = std::clamp(sidebar_scroll_y_ + step * 0.65f, 0.0f, sidebar_max_scroll_);
+            Render();
+        }
+        return;
+    }
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     int target_pane = ws.split_mode ? ws.active_pane : 0;
     if (ws.split_mode) {
@@ -1089,7 +1104,6 @@ void BlinkWindow::OnMouseWheel(int delta, float x, float y) {
         else if (ws.panes[1].viewport_rect.Contains(x, y)) target_pane = 1;
     }
     auto& pane = ws.panes[target_pane];
-    const float step = -static_cast<float>(delta) / 120.0f * 104.0f;
     pane.scroll_y.target = std::clamp(pane.scroll_y.target + step, 0.0f, pane.max_scroll);
     KickAnimation();
 }
@@ -1260,7 +1274,14 @@ void BlinkWindow::BeginEditOverlay(EditOverlayMode mode) {
 
     std::wstring init_text;
     if (mode == EditOverlayMode::AddressBar) {
-        init_text = pane.current_path;
+        if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
+            const auto& rp = remotes_[static_cast<size_t>(active_remote_idx_)];
+            const std::wstring scheme = (rp.protocol == remote::RemoteProtocol::Sftp) ? L"sftp://" : L"webdav://";
+            const std::wstring rname = rp.name.empty() ? rp.endpoint : rp.name;
+            init_text = scheme + rname + remote::NormalizeRemotePath(active_remote_dir_);
+        } else {
+            init_text = pane.current_path;
+        }
     } else if (mode == EditOverlayMode::FilterBox) {
         init_text = pane.filter_text;
     } else if (mode == EditOverlayMode::RenameBox && pane.focused_row >= 0) {
@@ -1294,7 +1315,50 @@ void BlinkWindow::CommitEditOverlay(bool apply) {
     const int active_p = ws.split_mode ? ws.active_pane : 0;
     if (apply) {
         if (mode == EditOverlayMode::AddressBar) {
-            NavigatePane(active_tab_, active_p, buf, true);
+            std::wstring addr = buf;
+            while (!addr.empty() && (addr.front() == L' ' || addr.front() == L'\t')) addr.erase(addr.begin());
+            while (!addr.empty() && (addr.back() == L' ' || addr.back() == L'\t')) addr.pop_back();
+
+            // Support editing remote paths directly:
+            //   1) "/vol2/movies" while already in a remote connection
+            //   2) "sftp://NAS/vol2" or "webdav://NAS/dav" (also forgiving backslashes/spaces)
+            std::wstring low = core::ToLowerFast(addr);
+            for (auto& ch : low) if (ch == L'\\') ch = L'/';
+            const bool is_sftp_url = low.starts_with(L"sftp://");
+            const bool is_dav_url  = low.starts_with(L"webdav://");
+            if (is_sftp_url || is_dav_url) {
+                std::wstring norm_url = addr;
+                for (auto& ch : norm_url) if (ch == L'\\') ch = L'/';
+                const size_t rest_pos = is_sftp_url ? 7 : 9;
+                std::wstring rest = norm_url.substr(rest_pos);
+                size_t slash = rest.find(L'/');
+                std::wstring prof_key = (slash == std::wstring::npos) ? rest : rest.substr(0, slash);
+                std::wstring rdir = (slash == std::wstring::npos) ? L"/" : rest.substr(slash);
+                while (!prof_key.empty() && prof_key.back() == L' ') prof_key.pop_back();
+                const std::wstring prof_low = core::ToLowerFast(prof_key);
+                int matched = -1;
+                for (int i = 0; i < static_cast<int>(remotes_.size()); ++i) {
+                    const auto& rp = remotes_[static_cast<size_t>(i)];
+                    if (core::ToLowerFast(rp.name) == prof_low || core::ToLowerFast(rp.endpoint) == prof_low) {
+                        matched = i;
+                        break;
+                    }
+                }
+                if (matched < 0 && active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
+                    matched = active_remote_idx_;
+                }
+                if (matched >= 0) {
+                    BrowseRemoteProfile(matched, remote::NormalizeRemotePath(rdir));
+                } else {
+                    status_toast_ = L"未找到匹配的远端连接：" + prof_key;
+                    Render();
+                }
+            } else if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size()) &&
+                       !addr.empty() && addr.front() == L'/') {
+                BrowseRemoteProfile(active_remote_idx_, remote::NormalizeRemotePath(addr));
+            } else {
+                NavigatePane(active_tab_, active_p, addr, true);
+            }
         } else if (mode == EditOverlayMode::FilterBox) {
             if (global_search_mode_) RunGlobalSearch(buf);
             else { ws.panes[active_p].SetFilter(buf); Render(); }
@@ -1343,26 +1407,26 @@ void BlinkWindow::UpdateFocusBackdropState(bool window_active, HWND other_hwnd) 
             const bool is_desktop = (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
                                      wcscmp(cls, L"Shell_TrayWnd") == 0);
             if (!is_desktop) {
-                if (IsZoomed(fg)) {
-                    should_be_opaque = true;
-                } else {
-                    RECT fr{};
-                    MONITORINFO mi{sizeof(mi)};
-                    if (GetWindowRect(fg, &fr) &&
-                        GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mi)) {
-                        const RECT& mr = mi.rcMonitor;
-                        if (fr.left <= mr.left && fr.top <= mr.top &&
-                            fr.right >= mr.right && fr.bottom >= mr.bottom) {
-                            should_be_opaque = true; // Fullscreen app covered monitor
-                        }
+                // Only disable frosted glass when a true fullscreen app (covering full monitor
+                // including taskbar) takes over — keep Acrylic/Mica alive alongside maximized apps!
+                RECT fr{};
+                MONITORINFO mi{sizeof(mi)};
+                if (GetWindowRect(fg, &fr) &&
+                    GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mi)) {
+                    const RECT& mr = mi.rcMonitor;
+                    if (fr.left <= mr.left && fr.top <= mr.top &&
+                        fr.right >= mr.right && fr.bottom >= mr.bottom) {
+                        should_be_opaque = true;
                     }
                 }
             }
         }
     }
-    inactive_opaque_ = should_be_opaque;
-    RefreshTheme(false);
-    Render();
+    if (inactive_opaque_ != should_be_opaque) {
+        inactive_opaque_ = should_be_opaque;
+        RefreshTheme(false);
+        Render();
+    }
 }
 
 void BlinkWindow::RefreshTheme(bool persist) {
@@ -1373,6 +1437,9 @@ void BlinkWindow::RefreshTheme(bool persist) {
         effective.surface_opacity = 1.0f;
     }
     palette_ = core::ResolvePalette(effective);
+    if (inactive_opaque_) {
+        palette_.window_tint.a = 1.0f;
+    }
     host_.ApplyWindowBackdrop(hwnd_, effective_backdrop, palette_.is_dark,
                               settings_.theme.glass_intensity, settings_.theme.surface_opacity,
                               inactive_opaque_);

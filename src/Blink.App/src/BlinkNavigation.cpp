@@ -8,6 +8,9 @@
 #include <fstream>
 #include <psapi.h>
 #include <shellapi.h>
+#include <shlwapi.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 
 namespace blink::app {
 
@@ -21,6 +24,108 @@ double CurrentWorkingSetMb() {
         return static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
     }
     return 0.0;
+}
+
+std::wstring ExtractExeFromCommandLine(const std::wstring& raw_cmd) {
+    if (raw_cmd.empty()) return {};
+    wchar_t expanded[MAX_PATH * 4]{};
+    const DWORD en = ExpandEnvironmentStringsW(raw_cmd.c_str(), expanded, static_cast<DWORD>(std::size(expanded)));
+    std::wstring s = (en > 0 && en < std::size(expanded)) ? std::wstring(expanded) : raw_cmd;
+    while (!s.empty() && (s.front() == L' ' || s.front() == L'\t')) s.erase(s.begin());
+    if (s.empty()) return {};
+    std::wstring cand;
+    if (s.front() == L'"') {
+        const size_t q2 = s.find(L'"', 1);
+        if (q2 != std::wstring::npos) cand = s.substr(1, q2 - 1);
+    } else {
+        const size_t sp = s.find(L' ');
+        cand = (sp != std::wstring::npos) ? s.substr(0, sp) : s;
+    }
+    const std::wstring low = core::ToLowerFast(cand);
+    if (cand.empty() ||
+        low.find(L"applicationframehost") != std::wstring::npos ||
+        low.find(L"explorer.exe") != std::wstring::npos ||
+        low.find(L"openwith.exe") != std::wstring::npos ||
+        low.find(L"rundll32.exe") != std::wstring::npos) {
+        return {};
+    }
+    if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+    return {};
+}
+
+std::wstring ReadRegString(HKEY root, const std::wstring& subkey, const wchar_t* value_name) {
+    wchar_t buf[MAX_PATH * 4]{};
+    DWORD bytes = sizeof(buf);
+    DWORD type = 0;
+    if (RegGetValueW(root, subkey.c_str(), value_name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                     &type, buf, &bytes) == ERROR_SUCCESS && buf[0] != L'\0') {
+        return std::wstring(buf);
+    }
+    return {};
+}
+
+struct ResolvedMediaPlayer {
+    std::wstring exe_path;   // Win32 desktop player (e.g. PotPlayer, VLC, mpv)
+    std::wstring uwp_aumid;  // Modern Win11 UWP app (e.g. Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic)
+};
+
+ResolvedMediaPlayer ResolveDefaultMediaPlayer(const std::wstring& file_name) {
+    ResolvedMediaPlayer out;
+    const size_t dot = file_name.find_last_of(L'.');
+    if (dot != std::wstring::npos) {
+        const std::wstring ext = file_name.substr(dot);
+
+        // 1. Official Windows 10/11 default app ProgId (handles UserChoiceLatest on Win11 24H2+!)
+        std::wstring prog_id;
+        {
+            Microsoft::WRL::ComPtr<IApplicationAssociationRegistration> aar;
+            if (SUCCEEDED(CoCreateInstance(CLSID_ApplicationAssociationRegistration, nullptr,
+                                           CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&aar)))) {
+                PWSTR raw_prog = nullptr;
+                if (SUCCEEDED(aar->QueryCurrentDefault(ext.c_str(), AT_FILEEXTENSION, AL_EFFECTIVE, &raw_prog)) && raw_prog) {
+                    prog_id = raw_prog;
+                    CoTaskMemFree(raw_prog);
+                }
+            }
+        }
+        if (prog_id.empty()) {
+            const std::wstring base = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\" + ext;
+            prog_id = ReadRegString(HKEY_CURRENT_USER, base + L"\\UserChoiceLatest\\ProgId", L"ProgId");
+            if (prog_id.empty()) {
+                prog_id = ReadRegString(HKEY_CURRENT_USER, base + L"\\UserChoice", L"ProgId");
+            }
+        }
+        if (!prog_id.empty()) {
+            // 1a. Win32 desktop player registered under ProgId\shell\open\command
+            const std::wstring cmd = ReadRegString(HKEY_CLASSES_ROOT, prog_id + L"\\shell\\open\\command", nullptr);
+            out.exe_path = ExtractExeFromCommandLine(cmd);
+            if (!out.exe_path.empty()) return out;
+
+            // 1b. Modern Windows 11 UWP default app (e.g. Media Player / Movies & TV)
+            const std::wstring aumid = ReadRegString(HKEY_CLASSES_ROOT, prog_id + L"\\Application", L"AppUserModelID");
+            if (!aumid.empty()) {
+                out.uwp_aumid = aumid;
+                return out;
+            }
+        }
+
+        // 2. AssocQueryStringW fallback (only for Win32 desktop apps; never falls back to legacy wmplayer.exe)
+        wchar_t exe_buf[MAX_PATH * 2]{};
+        DWORD sz = static_cast<DWORD>(std::size(exe_buf));
+        if (SUCCEEDED(AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, ext.c_str(), L"open", exe_buf, &sz)) &&
+            exe_buf[0] != L'\0') {
+            out.exe_path = ExtractExeFromCommandLine(L"\"" + std::wstring(exe_buf) + L"\"");
+            if (!out.exe_path.empty()) return out;
+        }
+        wchar_t cmd_buf[MAX_PATH * 4]{};
+        DWORD csz = static_cast<DWORD>(std::size(cmd_buf));
+        if (SUCCEEDED(AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_COMMAND, ext.c_str(), L"open", cmd_buf, &csz)) &&
+            cmd_buf[0] != L'\0') {
+            out.exe_path = ExtractExeFromCommandLine(cmd_buf);
+            if (!out.exe_path.empty()) return out;
+        }
+    }
+    return out;
 }
 
 } // namespace
@@ -156,7 +261,7 @@ void BlinkWindow::ActivateVisibleItem(int pane_idx, int vis_idx) {
         if (entry->is_directory) {
             BrowseRemoteProfile(active_remote_idx_, full);
         } else {
-            DownloadRemoteItem(full, entry->name);
+            DownloadRemoteItem(full, entry->name, entry->size_bytes);
         }
         return;
     }
@@ -183,16 +288,19 @@ void BlinkWindow::DrainListingResults() {
         if (item.tab_idx >= 0 && item.tab_idx < static_cast<int>(tabs_.size()) &&
             (item.pane_idx == 0 || item.pane_idx == 1)) {
             auto& target_pane = tabs_[static_cast<size_t>(item.tab_idx)].panes[item.pane_idx];
+            const bool gen_match = (target_pane.load_generation == item.generation);
+            const std::wstring listing_path = item.listing.path;
+            if (gen_match && target_pane.preserve_scroll_next_load) {
+                // Capture the user's LIVE scroll position & focus right now (in case they scrolled
+                // while background remote/local sync was in flight!)
+                target_pane.saved_scroll_y = target_pane.scroll_y.target;
+                target_pane.saved_focused_row = target_pane.focused_row;
+            }
             target_pane.ApplyListing(std::move(item.listing), item.generation);
-            if (active_remote_idx_ >= 0 && target_pane.is_search_view) {
+            if (gen_match && active_remote_idx_ >= 0 && target_pane.is_search_view) {
                 target_pane.entry_full_paths.clear();
                 target_pane.entry_full_paths.reserve(target_pane.entries.size());
-                std::wstring base;
-                for (wchar_t ch : active_remote_dir_) {
-                    if (ch == L'\\') ch = L'/';
-                    if (ch == L'/' && !base.empty() && base.back() == L'/') continue;
-                    base.push_back(ch);
-                }
+                std::wstring base = remote::NormalizeRemotePath(listing_path);
                 if (base.empty() || base.back() != L'/') base.push_back(L'/');
                 for (const auto& e : target_pane.entries) {
                     target_pane.entry_full_paths.push_back(base + e.name);
@@ -365,23 +473,67 @@ void BlinkWindow::BrowseRemoteProfile(int remote_idx, const std::wstring& remote
     }
 
     active_remote_idx_ = remote_idx;
-    active_remote_dir_ = remote_dir.empty() ? L"/" : remote_dir;
+    active_remote_dir_ = remote::NormalizeRemotePath(remote_dir);
     SyncPaneWatchers();
 
     pane.current_path = (prof.protocol == remote::RemoteProtocol::Sftp ? L"sftp://" : L"webdav://") +
                         prof.name + L" " + active_remote_dir_;
     pane.is_search_view = true; // Reuse entry_full_paths for remote paths
-    pane.is_loading = true;
     pane.error_message.clear();
     pane.load_generation++;
     const uint64_t gen = pane.load_generation;
     const int t = active_tab_;
     const std::wstring dir_copy = active_remote_dir_;
     HWND target = hwnd_;
+
+    // Instant 0 ms paint from persistent disk cache if available
+    std::vector<remote::RemoteEntry> cached_entries;
+    const bool had_cache = remote::LoadCachedRemoteDir(prof, dir_copy, cached_entries);
+    if (had_cache) {
+        core::DirectoryListing cached_listing;
+        cached_listing.path = dir_copy;
+        for (const auto& re : cached_entries) {
+            core::FileEntry e;
+            e.name = re.name;
+            e.name_lower = core::ToLowerFast(re.name);
+            e.is_directory = re.is_directory;
+            e.size_bytes = re.size_bytes;
+            if (!e.is_directory) {
+                const size_t dot = e.name_lower.find_last_of(L'.');
+                if (dot != std::wstring::npos && dot > 0 && dot + 1 < e.name_lower.size()) {
+                    e.extension = e.name_lower.substr(dot + 1);
+                }
+            }
+            e.category = core::ClassifyExtension(e.extension, e.is_directory);
+            cached_listing.entries.push_back(std::move(e));
+        }
+        pane.ApplyListing(std::move(cached_listing), gen);
+        pane.entry_full_paths.clear();
+        pane.entry_full_paths.reserve(pane.entries.size());
+        std::wstring base = dir_copy;
+        if (base.empty() || base.back() != L'/') base.push_back(L'/');
+        for (const auto& e : pane.entries) {
+            pane.entry_full_paths.push_back(base + e.name);
+        }
+        pane.preserve_scroll_next_load = true;
+        pane.saved_scroll_y = pane.scroll_y.target;
+        pane.saved_focused_row = pane.focused_row;
+    } else {
+        pane.is_loading = true;
+    }
     Render();
 
-    pool_.Post(core::TaskLane::HeavyIo, [this, target, t, p, gen, prof, dir_copy]() {
+    pool_.Post(core::TaskLane::HeavyIo, [this, target, t, p, gen, prof, dir_copy, had_cache]() {
         const auto res = remote::RemoteList(prof, dir_copy);
+        if (!res.ok && res.disconnected && had_cache) {
+            // Offline graceful degradation: keep showing the disk-cached directory!
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                transfer_result_toast_ = L"远端连接已断开，当前显示离线缓存";
+            }
+            PostMessageW(target, kMsgTransferDone, 1, 0);
+            return;
+        }
         core::DirectoryListing listing;
         listing.path = dir_copy;
         if (!res.ok) {
@@ -411,18 +563,50 @@ void BlinkWindow::BrowseRemoteProfile(int remote_idx, const std::wstring& remote
     });
 }
 
-void BlinkWindow::DownloadRemoteItem(const std::wstring& remote_path, const std::wstring& file_name) {
+void BlinkWindow::DownloadRemoteItem(const std::wstring& remote_path, const std::wstring& file_name, uint64_t known_size) {
     if (active_remote_idx_ < 0 || active_remote_idx_ >= static_cast<int>(remotes_.size())) return;
+    const auto prof = remotes_[static_cast<size_t>(active_remote_idx_)];
 
-    // RaiDrive-style seamless open: download to local cache (%TEMP%\BlinkRemoteCache)
-    // in the background with our floating progress card, then immediately open with default app!
+    // Priority 1: WinFsp on-demand chunk-streaming virtual mount (ZERO 127.0.0.1 port,
+    // 100% native Windows default app compatibility for BOTH UWP Media Player & PotPlayer/VLC/Photos!)
+    if (remote::IsStreamableMediaExtension(file_name) && remote::IsWinFspAvailable()) {
+        const std::wstring vfs_path = remote::RegisterWinFspVirtualFile(prof, remote_path, file_name, known_size);
+        if (!vfs_path.empty()) {
+            ShellExecuteW(hwnd_, nullptr, vfs_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            status_toast_ = L"已通过虚拟流式挂载直接打开：" + file_name;
+            Render();
+            return;
+        }
+    }
+
+    // Priority 2 (Fallback when WinFsp is not installed): local HTTP Range proxy for Win32 desktop players
+    if (remote::IsStreamableMediaExtension(file_name)) {
+        const auto player = ResolveDefaultMediaPlayer(file_name);
+        if (!player.exe_path.empty()) {
+            const std::wstring stream_url = remote::RegisterRemoteStreamUrl(prof, remote_path, file_name, known_size);
+            if (!stream_url.empty()) {
+                const std::wstring args = L"\"" + stream_url + L"\"";
+                ShellExecuteW(hwnd_, L"open", player.exe_path.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
+                status_toast_ = L"已直连流媒体播放：" + file_name;
+                Render();
+                return;
+            }
+        }
+    }
+
+    if (transfer_active_) {
+        status_toast_ = L"当前已有传输任务正在进行，请稍候…";
+        Render();
+        return;
+    }
+
+    // Non-media files: download to local cache (%TEMP%\BlinkRemoteCache) then open with default app
     wchar_t temp_buf[MAX_PATH * 2]{};
     GetTempPathW(static_cast<DWORD>(std::size(temp_buf)), temp_buf);
     const std::wstring cache_dir = std::wstring(temp_buf) + L"BlinkRemoteCache";
     CreateDirectoryW(cache_dir.c_str(), nullptr);
     const std::wstring local_path = core::JoinPath(cache_dir, file_name);
 
-    const auto prof = remotes_[static_cast<size_t>(active_remote_idx_)];
     transfer_active_ = true;
     transfer_phase_ = 0.0f;
     transfer_label_ = L"正在缓存并打开 " + file_name + L"…";
@@ -432,6 +616,7 @@ void BlinkWindow::DownloadRemoteItem(const std::wstring& remote_path, const std:
 
     HWND target = hwnd_;
     pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, remote_path, local_path, file_name]() {
+        const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         const auto r = remote::RemoteDownload(prof, remote_path, local_path);
         std::wstring toast;
         if (r.ok) {
@@ -440,6 +625,7 @@ void BlinkWindow::DownloadRemoteItem(const std::wstring& remote_path, const std:
         } else {
             toast = r.message.empty() ? L"远端文件下载失败" : r.message;
         }
+        if (SUCCEEDED(hr_com)) CoUninitialize();
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             transfer_result_toast_ = std::move(toast);

@@ -243,9 +243,10 @@ void BlinkWindow::Render() {
         ui::DrawFluentGlyph(dc, {r.left + 7.0f, r.top + 7.0f, r.right - 7.0f, r.bottom - 7.0f}, g, col, 1.4f);
         bx += 32.0f;
     };
-    nav_icon_btn(ui::FluentGlyph::Back, HitKind::NavBack, active_pane.CanGoBack());
+    const bool remote_can_up = (active_remote_idx_ >= 0 && active_remote_dir_.size() > 1);
+    nav_icon_btn(ui::FluentGlyph::Back, HitKind::NavBack, active_pane.CanGoBack() || remote_can_up);
     nav_icon_btn(ui::FluentGlyph::Forward, HitKind::NavForward, active_pane.CanGoForward());
-    nav_icon_btn(ui::FluentGlyph::Up, HitKind::NavUp, active_pane.CanGoUp());
+    nav_icon_btn(ui::FluentGlyph::Up, HitKind::NavUp, active_pane.CanGoUp() || remote_can_up);
     nav_icon_btn(ui::FluentGlyph::Refresh, HitKind::NavRefresh, true);
     bx += 8.0f;
 
@@ -263,24 +264,67 @@ void BlinkWindow::Render() {
                              addr_editing ? 1.5f : 0.8f);
     push_hit(addr_bar_rect_, HitKind::AddressEdit);
 
-    active_crumbs_ = active_pane.BuildBreadcrumbs();
+    if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
+        active_crumbs_.clear();
+        active_crumbs_.push_back({L"主页", L""});
+        const auto& rp = remotes_[static_cast<size_t>(active_remote_idx_)];
+        const std::wstring root_lbl = rp.name.empty() ? rp.endpoint : rp.name;
+        active_crumbs_.push_back({root_lbl, L"/"});
+        const std::wstring norm_r = remote::NormalizeRemotePath(active_remote_dir_);
+        size_t pos = 1;
+        while (pos < norm_r.size()) {
+            const size_t next = norm_r.find(L'/', pos);
+            const size_t end = (next == std::wstring::npos) ? norm_r.size() : next;
+            if (end > pos) {
+                active_crumbs_.push_back({norm_r.substr(pos, end - pos), norm_r.substr(0, end)});
+            }
+            if (next == std::wstring::npos) break;
+            pos = next + 1;
+        }
+    } else {
+        active_crumbs_ = active_pane.BuildBreadcrumbs();
+    }
+
     if (addr_editing) {
         RenderActiveEditOverlay(dc, addr_bar_rect_);
     } else {
+        auto measure_crumb = [](const std::wstring& lbl) -> float {
+            float w = 16.0f;
+            for (wchar_t ch : lbl) w += (ch > 127) ? 13.5f : 7.4f;
+            return std::clamp(w, 28.0f, 148.0f);
+        };
+        std::vector<float> widths(active_crumbs_.size(), 0.0f);
+        float total_w = 0.0f;
+        for (size_t i = 0; i < active_crumbs_.size(); ++i) {
+            widths[i] = measure_crumb(active_crumbs_[i].label);
+            total_w += widths[i] + (i + 1 < active_crumbs_.size() ? 12.0f : 0.0f);
+        }
+        const float avail_w = std::max(40.0f, addr_bar_rect_.Width() - 20.0f);
+        size_t start_idx = 0;
+        while (start_idx + 1 < active_crumbs_.size() && total_w > avail_w) {
+            total_w -= (widths[start_idx] + 12.0f);
+            ++start_idx;
+        }
+
         float cx_crumb = addr_bar_rect_.left + 8.0f;
-        for (int i = 0; i < static_cast<int>(active_crumbs_.size()); ++i) {
-            const auto& c = active_crumbs_[static_cast<size_t>(i)];
-            const float est_w = std::clamp(static_cast<float>(c.label.size()) * 9.5f + 18.0f, 38.0f, 144.0f);
-            if (cx_crumb + est_w > addr_bar_rect_.right - 22.0f) break;
+        if (start_idx > 0) {
+            draw_text(L"…", {cx_crumb, addr_bar_rect_.top + 3.0f, cx_crumb + 16.0f, addr_bar_rect_.bottom - 3.0f},
+                      fmt_center_.Get(), br_muted.Get());
+            cx_crumb += 16.0f;
+        }
+        for (size_t i = start_idx; i < active_crumbs_.size(); ++i) {
+            const auto& c = active_crumbs_[i];
+            const float est_w = std::min(widths[i], std::max(28.0f, addr_bar_rect_.right - 12.0f - cx_crumb));
+            if (cx_crumb + 20.0f > addr_bar_rect_.right - 8.0f) break;
             const ui::RectF cr{cx_crumb, addr_bar_rect_.top + 3.0f, cx_crumb + est_w, addr_bar_rect_.bottom - 3.0f};
-            if (push_hit(cr, HitKind::CrumbClick, i)) {
+            if (push_hit(cr, HitKind::CrumbClick, static_cast<int>(i))) {
                 dc->FillRoundedRectangle(ToRounded(cr, 5.0f), br_hover.Get());
             }
-            const bool is_last = (i + 1 == static_cast<int>(active_crumbs_.size()));
+            const bool is_last = (i + 1 == active_crumbs_.size());
             draw_text(c.label, cr, is_last ? fmt_body_bold_.Get() : fmt_center_.Get(),
                       is_last ? br_text.Get() : br_muted.Get());
             cx_crumb += est_w;
-            if (!is_last && cx_crumb + 12.0f < addr_bar_rect_.right - 16.0f) {
+            if (!is_last && cx_crumb + 12.0f < addr_bar_rect_.right - 8.0f) {
                 draw_text(L"›", {cx_crumb, cr.top, cx_crumb + 12.0f, cr.bottom}, fmt_center_.Get(), br_muted.Get());
                 cx_crumb += 12.0f;
             }
@@ -353,8 +397,9 @@ void BlinkWindow::Render() {
     const float body_bottom = H - kStatusBarHeight - 2.0f;
     dc->DrawLine(D2D1::Point2F(0.0f, body_top - 2.0f), D2D1::Point2F(W, body_top - 2.0f), br_border.Get(), 1.0f);
 
-    // 4. Borderless Integrated Frosted Left Sidebar (No nested card box!)
+    // 4. Borderless Integrated Frosted Left Sidebar (Scrollable with mouse wheel!)
     const ui::RectF side_r{0.0f, body_top - 1.0f, kSidebarWidth, body_bottom + 1.0f};
+    sidebar_rect_ = side_r;
     dc->FillRectangle(ToD2D(side_r), br_sidebar.Get());
     dc->DrawLine(D2D1::Point2F(kSidebarWidth, body_top - 1.0f),
                  D2D1::Point2F(kSidebarWidth, body_bottom + 1.0f), br_border.Get(), 1.0f);
@@ -367,63 +412,71 @@ void BlinkWindow::Render() {
         local_drives = drives_;
     }
 
-    float sy = side_r.top + 10.0f;
+    dc->PushAxisAlignedClip(ToD2D(side_r), D2D1_ANTIALIAS_MODE_ALIASED);
+    auto in_side = [&](float top, float bottom) {
+        return bottom >= side_r.top && top <= side_r.bottom;
+    };
+
+    float sy = side_r.top + 10.0f - sidebar_scroll_y_;
     const std::wstring cur_lower = core::ToLowerFast(active_pane.current_path);
     for (int i = 0; i < static_cast<int>(local_places.size()); ++i) {
-        if (sy + 32.0f > side_r.bottom - 10.0f) break;
         const auto& pl = local_places[static_cast<size_t>(i)];
         const ui::RectF nr{10.0f, sy, kSidebarWidth - 10.0f, sy + 30.0f};
-        const bool sel = (active_remote_idx_ < 0 && core::ToLowerFast(pl.path) == cur_lower);
-        const bool hov = push_hit(nr, HitKind::SidebarPlace, i);
-        if (sel) {
-            dc->FillRoundedRectangle(ToRounded(nr, 7.0f), br_accent_sub.Get());
-            dc->FillRoundedRectangle(
-                ToRounded({nr.left + 2.0f, nr.top + 7.0f, nr.left + 5.0f, nr.bottom - 7.0f}, 1.5f),
-                br_accent.Get());
-        } else if (hov) {
-            dc->FillRoundedRectangle(ToRounded(nr, 7.0f), br_hover.Get());
+        if (in_side(nr.top, nr.bottom)) {
+            const bool sel = (active_remote_idx_ < 0 && core::ToLowerFast(pl.path) == cur_lower);
+            const bool hov = push_hit(nr, HitKind::SidebarPlace, i);
+            if (sel) {
+                dc->FillRoundedRectangle(ToRounded(nr, 7.0f), br_accent_sub.Get());
+                dc->FillRoundedRectangle(
+                    ToRounded({nr.left + 2.0f, nr.top + 7.0f, nr.left + 5.0f, nr.bottom - 7.0f}, 1.5f),
+                    br_accent.Get());
+            } else if (hov) {
+                dc->FillRoundedRectangle(ToRounded(nr, 7.0f), br_hover.Get());
+            }
+            ui::DrawFluentGlyph(dc, {nr.left + 12.0f, nr.top + 7.5f, nr.left + 27.0f, nr.top + 22.5f},
+                                GlyphForPlace(pl.name), sel ? palette_.accent : palette_.text_secondary, 1.35f);
+            draw_text(pl.name, {nr.left + 35.0f, nr.top, nr.right - 8.0f, nr.bottom},
+                      sel ? fmt_body_bold_.Get() : fmt_body_.Get(), br_text.Get());
         }
-        ui::DrawFluentGlyph(dc, {nr.left + 12.0f, nr.top + 7.5f, nr.left + 27.0f, nr.top + 22.5f},
-                            GlyphForPlace(pl.name), sel ? palette_.accent : palette_.text_secondary, 1.35f);
-        draw_text(pl.name, {nr.left + 35.0f, nr.top, nr.right - 8.0f, nr.bottom},
-                  sel ? fmt_body_bold_.Get() : fmt_body_.Get(), br_text.Get());
         sy += 32.0f;
     }
 
     // Pinned Favorites section (user-curated quick shortcuts)
-    if (sy + 52.0f < side_r.bottom &&
-        (!settings_.pinned_folders.empty() || (!active_pane.current_path.empty() && !active_pane.is_search_view && active_remote_idx_ < 0))) {
+    if (!settings_.pinned_folders.empty() || (!active_pane.current_path.empty() && !active_pane.is_search_view && active_remote_idx_ < 0)) {
         sy += 6.0f;
-        dc->DrawLine(D2D1::Point2F(16.0f, sy - 3.0f), D2D1::Point2F(kSidebarWidth - 16.0f, sy - 3.0f), br_border.Get(), 1.0f);
-        draw_text(L"已固定收藏", {18.0f, sy + 2.0f, kSidebarWidth - 52.0f, sy + 20.0f},
-                  fmt_small_.Get(), br_muted.Get());
-        if (!active_pane.current_path.empty() && !active_pane.is_search_view && active_remote_idx_ < 0) {
-            const ui::RectF pin_btn{kSidebarWidth - 54.0f, sy + 1.0f, kSidebarWidth - 12.0f, sy + 20.0f};
-            if (push_hit(pin_btn, HitKind::SidebarPinAdd)) {
-                dc->FillRoundedRectangle(ToRounded(pin_btn, 5.0f), br_hover.Get());
+        if (in_side(sy - 4.0f, sy + 22.0f)) {
+            dc->DrawLine(D2D1::Point2F(16.0f, sy - 3.0f), D2D1::Point2F(kSidebarWidth - 16.0f, sy - 3.0f), br_border.Get(), 1.0f);
+            draw_text(L"已固定收藏", {18.0f, sy + 2.0f, kSidebarWidth - 52.0f, sy + 20.0f},
+                      fmt_small_.Get(), br_muted.Get());
+            if (!active_pane.current_path.empty() && !active_pane.is_search_view && active_remote_idx_ < 0) {
+                const ui::RectF pin_btn{kSidebarWidth - 54.0f, sy + 1.0f, kSidebarWidth - 12.0f, sy + 20.0f};
+                if (push_hit(pin_btn, HitKind::SidebarPinAdd)) {
+                    dc->FillRoundedRectangle(ToRounded(pin_btn, 5.0f), br_hover.Get());
+                }
+                draw_text(L"+ 固定", pin_btn, fmt_center_.Get(), br_accent.Get());
             }
-            draw_text(L"+ 固定", pin_btn, fmt_center_.Get(), br_accent.Get());
         }
         sy += 23.0f;
         for (int i = 0; i < static_cast<int>(settings_.pinned_folders.size()); ++i) {
-            if (sy + 28.0f > side_r.bottom - 6.0f) break;
             const std::wstring& pf = settings_.pinned_folders[static_cast<size_t>(i)];
             const ui::RectF pr{10.0f, sy, kSidebarWidth - 10.0f, sy + 27.0f};
-            const ui::RectF rm_r{pr.right - 22.0f, pr.top + 4.0f, pr.right - 4.0f, pr.bottom - 4.0f};
-            const bool sel = (active_remote_idx_ < 0 && core::ToLowerFast(pf) == cur_lower);
-            const bool hov = push_hit(pr, HitKind::SidebarPinnedItem, i);
-            const bool hov_rm = push_hit(rm_r, HitKind::SidebarPinnedRemove, i);
-            if (sel) dc->FillRoundedRectangle(ToRounded(pr, 7.0f), br_accent_sub.Get());
-            else if (hov || hov_rm) dc->FillRoundedRectangle(ToRounded(pr, 7.0f), br_hover.Get());
+            if (in_side(pr.top, pr.bottom)) {
+                const ui::RectF rm_r{pr.right - 22.0f, pr.top + 4.0f, pr.right - 4.0f, pr.bottom - 4.0f};
+                const bool sel = (active_remote_idx_ < 0 && core::ToLowerFast(pf) == cur_lower);
+                const bool hov = push_hit(pr, HitKind::SidebarPinnedItem, i);
+                const bool hov_rm = push_hit(rm_r, HitKind::SidebarPinnedRemove, i);
+                if (sel) dc->FillRoundedRectangle(ToRounded(pr, 7.0f), br_accent_sub.Get());
+                else if (hov || hov_rm) dc->FillRoundedRectangle(ToRounded(pr, 7.0f), br_hover.Get());
 
-            const size_t sep = pf.find_last_of(L"\\/");
-            const std::wstring leaf = (sep != std::wstring::npos && sep + 1 < pf.size()) ? pf.substr(sep + 1) : pf;
-            ui::DrawFileIcon(dc, {pr.left + 10.0f, pr.top + 5.5f, pr.left + 26.0f, pr.top + 21.5f},
-                             core::FileCategory::Folder, false, false, palette_.is_dark);
-            draw_text(leaf, {pr.left + 32.0f, pr.top, pr.right - 24.0f, pr.bottom},
-                      sel ? fmt_body_bold_.Get() : fmt_small_.Get(), br_text.Get());
-            if (hov || hov_rm) {
-                draw_text(L"×", rm_r, fmt_center_.Get(), hov_rm ? br_danger.Get() : br_muted.Get());
+                const size_t sep = pf.find_last_of(L"\\/");
+                const std::wstring leaf = (sep != std::wstring::npos && sep + 1 < pf.size()) ? pf.substr(sep + 1) : pf;
+                ui::DrawFileIcon(dc, {pr.left + 10.0f, pr.top + 5.5f, pr.left + 26.0f, pr.top + 21.5f},
+                                 core::FileCategory::Folder, false, false, palette_.is_dark);
+                draw_text(leaf, {pr.left + 32.0f, pr.top, pr.right - 24.0f, pr.bottom},
+                          sel ? fmt_body_bold_.Get() : fmt_small_.Get(), br_text.Get());
+                if (hov || hov_rm) {
+                    draw_text(L"×", rm_r, fmt_center_.Get(), hov_rm ? br_danger.Get() : br_muted.Get());
+                }
             }
             sy += 28.0f;
         }
@@ -431,49 +484,52 @@ void BlinkWindow::Render() {
 
     // Drives section
     sy += 8.0f;
-    if (sy + 24.0f < side_r.bottom) {
+    if (in_side(sy - 4.0f, sy + 22.0f)) {
         dc->DrawLine(D2D1::Point2F(16.0f, sy - 4.0f), D2D1::Point2F(kSidebarWidth - 16.0f, sy - 4.0f), br_border.Get(), 1.0f);
         draw_text(L"此电脑与磁盘", {18.0f, sy + 2.0f, kSidebarWidth - 12.0f, sy + 20.0f},
                   fmt_small_.Get(), br_muted.Get());
-        sy += 24.0f;
     }
+    sy += 24.0f;
     constexpr uint64_t kMaxSaneDrive = 100ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL;
     for (int i = 0; i < static_cast<int>(local_drives.size()); ++i) {
-        if (sy + 36.0f > side_r.bottom - 6.0f) break;
         const auto& d = local_drives[static_cast<size_t>(i)];
         const ui::RectF dr{10.0f, sy, kSidebarWidth - 10.0f, sy + 33.0f};
-        const bool sel = (active_remote_idx_ < 0 && core::ToLowerFast(d.root) == cur_lower);
-        const bool hov = push_hit(dr, HitKind::SidebarDrive, i);
-        if (sel) dc->FillRoundedRectangle(ToRounded(dr, 7.0f), br_accent_sub.Get());
-        else if (hov) dc->FillRoundedRectangle(ToRounded(dr, 7.0f), br_hover.Get());
+        if (in_side(dr.top, dr.bottom)) {
+            const bool sel = (active_remote_idx_ < 0 && core::ToLowerFast(d.root) == cur_lower);
+            const bool hov = push_hit(dr, HitKind::SidebarDrive, i);
+            if (sel) dc->FillRoundedRectangle(ToRounded(dr, 7.0f), br_accent_sub.Get());
+            else if (hov) dc->FillRoundedRectangle(ToRounded(dr, 7.0f), br_hover.Get());
 
-        ui::DrawFluentGlyph(dc, {dr.left + 10.0f, dr.top + 5.0f, dr.left + 24.0f, dr.top + 19.0f},
-                            ui::FluentGlyph::Drive, sel ? palette_.accent : palette_.text_secondary, 1.3f);
-        draw_text(d.label + L" (" + d.root.substr(0, 2) + L")",
-                  {dr.left + 32.0f, dr.top + 2.0f, dr.right - 8.0f, dr.top + 20.0f},
-                  fmt_small_.Get(), br_text.Get());
-        if (d.total_bytes > 0 && d.total_bytes < kMaxSaneDrive) {
-            const float ratio = std::clamp(
-                static_cast<float>(d.total_bytes - d.free_bytes) / static_cast<float>(d.total_bytes),
-                0.02f, 1.0f);
-            const ui::RectF bg{dr.left + 32.0f, dr.bottom - 7.0f, dr.right - 12.0f, dr.bottom - 4.0f};
-            dc->FillRoundedRectangle(ToRounded(bg, 1.5f), br_active.Get());
-            dc->FillRoundedRectangle(
-                ToRounded({bg.left, bg.top, bg.left + bg.Width() * ratio, bg.bottom}, 1.5f),
-                br_accent.Get());
+            ui::DrawFluentGlyph(dc, {dr.left + 10.0f, dr.top + 5.0f, dr.left + 24.0f, dr.top + 19.0f},
+                                ui::FluentGlyph::Drive, sel ? palette_.accent : palette_.text_secondary, 1.3f);
+            draw_text(d.label + L" (" + d.root.substr(0, 2) + L")",
+                      {dr.left + 32.0f, dr.top + 2.0f, dr.right - 8.0f, dr.top + 20.0f},
+                      fmt_small_.Get(), br_text.Get());
+            if (d.total_bytes > 0 && d.total_bytes < kMaxSaneDrive) {
+                const float ratio = std::clamp(
+                    static_cast<float>(d.total_bytes - d.free_bytes) / static_cast<float>(d.total_bytes),
+                    0.02f, 1.0f);
+                const ui::RectF bg{dr.left + 32.0f, dr.bottom - 7.0f, dr.right - 12.0f, dr.bottom - 4.0f};
+                dc->FillRoundedRectangle(ToRounded(bg, 1.5f), br_active.Get());
+                dc->FillRoundedRectangle(
+                    ToRounded({bg.left, bg.top, bg.left + bg.Width() * ratio, bg.bottom}, 1.5f),
+                    br_accent.Get());
+            }
         }
         sy += 36.0f;
     }
 
     // Remote Storage section
     sy += 8.0f;
-    if (sy + 54.0f < side_r.bottom) {
+    if (in_side(sy - 4.0f, sy + 22.0f)) {
         dc->DrawLine(D2D1::Point2F(16.0f, sy - 4.0f), D2D1::Point2F(kSidebarWidth - 16.0f, sy - 4.0f), br_border.Get(), 1.0f);
         draw_text(L"远端存储", {18.0f, sy + 2.0f, kSidebarWidth - 12.0f, sy + 20.0f},
                   fmt_small_.Get(), br_muted.Get());
-        sy += 24.0f;
+    }
+    sy += 24.0f;
 
-        const ui::RectF add_rem{10.0f, sy, kSidebarWidth - 10.0f, sy + 28.0f};
+    const ui::RectF add_rem{10.0f, sy, kSidebarWidth - 10.0f, sy + 28.0f};
+    if (in_side(add_rem.top, add_rem.bottom)) {
         if (push_hit(add_rem, HitKind::SidebarRemoteAdd)) {
             dc->FillRoundedRectangle(ToRounded(add_rem, 7.0f), br_hover.Get());
         }
@@ -481,11 +537,12 @@ void BlinkWindow::Render() {
                             ui::FluentGlyph::Remote, palette_.accent, 1.3f);
         draw_text(L"添加 SFTP / WebDAV / SMB", {add_rem.left + 32.0f, add_rem.top, add_rem.right - 6.0f, add_rem.bottom},
                   fmt_small_.Get(), br_accent.Get());
-        sy += 30.0f;
+    }
+    sy += 30.0f;
 
-        for (int i = 0; i < static_cast<int>(remotes_.size()); ++i) {
-            if (sy + 28.0f > side_r.bottom - 6.0f) break;
-            const ui::RectF rr{10.0f, sy, kSidebarWidth - 10.0f, sy + 26.0f};
+    for (int i = 0; i < static_cast<int>(remotes_.size()); ++i) {
+        const ui::RectF rr{10.0f, sy, kSidebarWidth - 10.0f, sy + 26.0f};
+        if (in_side(rr.top, rr.bottom)) {
             const ui::RectF rm_r{rr.right - 22.0f, rr.top + 3.0f, rr.right - 4.0f, rr.bottom - 3.0f};
             const bool sel = (i == active_remote_idx_);
             const bool hov = push_hit(rr, HitKind::SidebarRemoteItem, i);
@@ -500,9 +557,22 @@ void BlinkWindow::Render() {
             if (hov || hov_rm) {
                 draw_text(L"×", rm_r, fmt_center_.Get(), hov_rm ? br_danger.Get() : br_muted.Get());
             }
-            sy += 28.0f;
         }
+        sy += 28.0f;
     }
+
+    const float side_content_h = (sy + sidebar_scroll_y_) - side_r.top + 10.0f;
+    sidebar_max_scroll_ = std::max(0.0f, side_content_h - side_r.Height());
+    if (sidebar_scroll_y_ > sidebar_max_scroll_) sidebar_scroll_y_ = sidebar_max_scroll_;
+    if (sidebar_max_scroll_ > 0.5f && side_content_h > 1.0f) {
+        const float track_h = std::max(24.0f, side_r.Height() - 12.0f);
+        const float thumb_h = std::max(24.0f, track_h * (side_r.Height() / side_content_h));
+        const float thumb_y = side_r.top + 6.0f + (track_h - thumb_h) * (sidebar_scroll_y_ / sidebar_max_scroll_);
+        dc->FillRoundedRectangle(
+            ToRounded({side_r.right - 5.5f, thumb_y, side_r.right - 2.0f, thumb_y + thumb_h}, 1.75f),
+            br_muted.Get());
+    }
+    dc->PopAxisAlignedClip();
 
     // 5. Main Workspace: Single Pane / Dual Split Pane + Spring-Animated Preview Pane
     const float pane_left = kSidebarWidth + 10.0f;

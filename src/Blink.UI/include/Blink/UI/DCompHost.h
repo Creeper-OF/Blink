@@ -70,6 +70,12 @@ private:
     ComPtr<IDCompositionDevice> dcomp_device_;
     ComPtr<IDCompositionTarget> dcomp_target_;
     ComPtr<IDCompositionVisual> dcomp_visual_;
+
+    bool backdrop_applied_ = false;
+    core::BackdropMode last_backdrop_mode_ = core::BackdropMode::Mica;
+    bool last_dark_mode_ = true;
+    bool last_force_opaque_ = false;
+    bool blur_behind_active_ = false;
 };
 
 } // namespace blink::ui
