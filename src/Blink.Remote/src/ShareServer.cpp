@@ -17,6 +17,8 @@ namespace blink::remote {
 namespace detail {
 void StartOrUpdateLanBeacon(const ShareConfig& cfg);
 void StopLanBeacon();
+void StartOrUpdateFtpServer(const ShareConfig& cfg);
+void StopFtpServer();
 }
 
 namespace {
@@ -586,6 +588,7 @@ bool StartOrUpdateShareServer(const ShareConfig& cfg, std::wstring* out_err) {
     }
     if (!need_rebind) {
         detail::StartOrUpdateLanBeacon(cfg);
+        detail::StartOrUpdateFtpServer(cfg);
         return true;
     }
 
@@ -617,10 +620,12 @@ bool StartOrUpdateShareServer(const ShareConfig& cfg, std::wstring* out_err) {
     }
     g_srv_thread = std::thread(AcceptThreadProc);
     detail::StartOrUpdateLanBeacon(cfg);
+    detail::StartOrUpdateFtpServer(cfg);
     return true;
 }
 
 void StopShareServer() {
+    detail::StopFtpServer();
     detail::StopLanBeacon();
     g_srv_running.store(false);
     {

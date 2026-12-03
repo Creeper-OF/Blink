@@ -122,6 +122,7 @@ add_library(Blink.Remote STATIC
     src/Blink.Remote/src/WinFspMount.cpp
     src/Blink.Remote/src/ShareConfig.cpp
     src/Blink.Remote/src/ShareServer.cpp
+    src/Blink.Remote/src/FtpServer.cpp
     src/Blink.Remote/src/LanDiscovery.cpp
 )
 target_include_directories(Blink.Remote PUBLIC

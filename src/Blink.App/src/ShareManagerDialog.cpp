@@ -17,13 +17,15 @@ enum class ShareHitKind : uint8_t {
     None = 0,
     CaptionClose,
     TabNav,
-    ToggleEnable,
-    ModeWebDav,
-    ModeBrowserOnly,
+    ProtoTab,
+    ProtoToggle,
+    ProtoJumpFolders,
     FieldPort,
     FieldDomain,
-    CopyQuickLan,
-    CopyQuickPub,
+    FieldPasvRange,
+    FieldIdleSec,
+    CopyConnLeft,
+    CopyConnRight,
     AddFolderBtn,
     ShareToggleRo,
     ShareCopyLan,
@@ -53,8 +55,13 @@ struct ShareDlgState {
     bool accepted = false;
     bool done = false;
     int tab = 0;          // 0=服务与网络, 1=共享文件夹, 2=账号与直链
-    int active_field = 0; // 0=none, 1=port, 2=domain, 3=user, 4=pass
+    int proto_tab = 1;    // 0=SMB, 1=WebDAV, 2=FTP, 3=SFTP, 4=NFS, 5=DLNA
+    int active_field = 0; // 0=none, 1=port, 2=domain, 3=user, 4=pass, 5=pasv, 6=idle
     std::wstring port_str;
+    std::wstring pasv_str;
+    std::wstring idle_str;
+    std::wstring conn_left_url;
+    std::wstring conn_right_url;
     int hover_idx = -1;
     std::wstring toast;
     std::vector<ShareHit> hits;
@@ -65,6 +72,38 @@ struct ShareDlgState {
     ui::DCompHost host;
     ui::ComPtr<IDWriteTextFormat> f_title, f_h2, f_body, f_small, f_center;
 };
+
+bool& ProtoEnabledRef(remote::ShareConfig& c, int ptab) {
+    switch (ptab) {
+        case 0: return c.enable_smb;
+        case 1: return c.enable_webdav;
+        case 2: return c.enable_ftp;
+        case 3: return c.enable_sftp;
+        case 4: return c.enable_nfs;
+        default: return c.enable_dlna;
+    }
+}
+
+uint16_t& ProtoPortRef(remote::ShareConfig& c, int ptab) {
+    switch (ptab) {
+        case 0: return c.smb_port;
+        case 1: return c.port;
+        case 2: return c.ftp_port;
+        case 3: return c.sftp_port;
+        case 4: return c.nfs_port;
+        default: return c.dlna_port;
+    }
+}
+
+void LoadProtoStrings(ShareDlgState* st) {
+    st->port_str = std::to_wstring(ProtoPortRef(st->work, st->proto_tab));
+    st->pasv_str = std::to_wstring(st->work.ftp_pasv_min) + L"-" + std::to_wstring(st->work.ftp_pasv_max);
+    st->idle_str = std::to_wstring(st->work.ftp_idle_sec);
+}
+
+void SyncMasterEnabled(remote::ShareConfig& c) {
+    c.enabled = c.enable_smb || c.enable_webdav || c.enable_ftp || c.enable_sftp || c.enable_nfs || c.enable_dlna;
+}
 
 void CopyClipText(HWND owner, const std::wstring& text) {
     if (text.empty()) return;
@@ -87,6 +126,8 @@ std::wstring* FieldStorage(ShareDlgState* st, int field) {
     if (field == 2) return &st->work.public_domain;
     if (field == 3) return &st->work.username;
     if (field == 4) return &st->work.password;
+    if (field == 5) return &st->pasv_str;
+    if (field == 6) return &st->idle_str;
     return nullptr;
 }
 
@@ -95,8 +136,23 @@ void SyncEditToField(ShareDlgState* st) {
     wchar_t buf[512]{};
     GetWindowTextW(st->edit_hwnd, buf, static_cast<int>(std::size(buf)));
     if (auto* dst = FieldStorage(st, st->active_field)) *dst = buf;
-    const int p = _wtoi(st->port_str.c_str());
-    if (p >= 1024 && p <= 65535) st->work.port = static_cast<uint16_t>(p);
+    if (st->active_field == 1) {
+        const int p = _wtoi(st->port_str.c_str());
+        if (p >= 1 && p <= 65535) ProtoPortRef(st->work, st->proto_tab) = static_cast<uint16_t>(p);
+    } else if (st->active_field == 5) {
+        const size_t dash = st->pasv_str.find(L'-');
+        if (dash != std::wstring::npos) {
+            const int lo = _wtoi(st->pasv_str.substr(0, dash).c_str());
+            const int hi = _wtoi(st->pasv_str.substr(dash + 1).c_str());
+            if (lo >= 1024 && hi >= lo && hi <= 65535) {
+                st->work.ftp_pasv_min = static_cast<uint16_t>(lo);
+                st->work.ftp_pasv_max = static_cast<uint16_t>(hi);
+            }
+        }
+    } else if (st->active_field == 6) {
+        const int s = _wtoi(st->idle_str.c_str());
+        if (s >= 30 && s <= 86400) st->work.ftp_idle_sec = static_cast<uint32_t>(s);
+    }
 }
 
 void CommitFieldEdit(ShareDlgState* st) {
@@ -260,40 +316,102 @@ void RenderShareDlg(ShareDlgState* st) {
     const float cw = W - cx - 22.0f;
 
     if (st->tab == 0) {
-        txt(L"服务与网络设置", D2D1::RectF(cx, 16, cx + cw - 48, 42), st->f_title.Get(), b_txt.Get());
-        const D2D1_RECT_F c1{cx, 54, cx + cw, 118};
-        glass_card(c1);
-        txt(L"开启 Blink 文件共享服务", D2D1::RectF(c1.left + 16, c1.top + 12, c1.right - 70, c1.top + 34), st->f_h2.Get(), b_txt.Get());
-        txt(L"仅开启后才监听端口并允许同局域网 Blink 设备搜索发现", D2D1::RectF(c1.left + 16, c1.top + 36, c1.right - 70, c1.bottom - 8), st->f_small.Get(), b_mut.Get());
-        draw_toggle(c1.right - 58, c1.top + 21, st->work.enabled, ShareHitKind::ToggleEnable);
-
-        const float half = (cw - 12.0f) * 0.5f;
-        auto mode_card = [&](D2D1_RECT_F r, bool active, ShareHitKind k, const wchar_t* t, const wchar_t* sub) {
-            const bool hov = hit(r, k);
-            dc->FillRoundedRectangle(D2D1::RoundedRect(r, 10, 10), active ? b_asub.Get() : (hov ? b_hov.Get() : b_card.Get()));
-            dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 10, 10), active ? b_acc.Get() : b_bdr.Get(), active ? 1.5f : 1.0f);
-            txt(t, D2D1::RectF(r.left + 14, r.top + 12, r.right - 14, r.top + 34), st->f_h2.Get(), active ? b_acc.Get() : b_txt.Get());
-            txt(sub, D2D1::RectF(r.left + 14, r.top + 36, r.right - 14, r.bottom - 10), st->f_small.Get(), b_mut.Get());
+        // fnOS-style top 6-protocol horizontal tab bar: SMB | WebDAV | FTP | SFTP | NFS | DLNA
+        const wchar_t* pnames[] = {L"SMB", L"WebDAV", L"FTP", L"SFTP", L"NFS", L"DLNA"};
+        const wchar_t* ptitles[] = {L"SMB 服务", L"WebDAV 服务", L"FTP 服务", L"SFTP 服务", L"NFS 服务", L"DLNA 服务"};
+        const wchar_t* pdescs[] = {
+            L"开启后局域网 Windows / Mac 可通过原生 SMB 或 Blink 互连访问共享文件",
+            L"开启后支持 Blink 局域网互连、Windows 资源管理器原生直连及浏览器下载",
+            L"开启内置 FTP 服务端（支持自定义端口、被动端口范围及空闲超时）",
+            L"开启 SFTP 安全文件传输服务配置（自定义端口与公网穿透映射）",
+            L"开启 NFS 网络文件系统共享配置（适用于 Linux / 媒体播放器挂载）",
+            L"开启 DLNA 局域网影音投屏与媒体库共享配置（电视 / 盒子播放）"
         };
-        mode_card({cx, 130, cx + half, 206}, st->work.enable_webdav, ShareHitKind::ModeWebDav,
-                  L"完整文件共享（WebDAV + 浏览器）", L"Blink 互连 & Windows 资源管理器原生直连");
-        mode_card({cx + half + 12, 130, cx + cw, 206}, !st->work.enable_webdav, ShareHitKind::ModeBrowserOnly,
-                  L"仅浏览器下载模式", L"关闭 WebDAV，仅允许通过网页与临时直链下载");
+        float px = cx;
+        for (int i = 0; i < 6; ++i) {
+            const float tw = (i == 1) ? 74.0f : 58.0f;
+            const D2D1_RECT_F tr{px, 12.0f, px + tw, 44.0f};
+            const bool active = (st->proto_tab == i);
+            const bool hov = hit(tr, ShareHitKind::ProtoTab, i);
+            txt(pnames[i], tr, active ? st->f_h2.Get() : st->f_body.Get(),
+                active ? b_txt.Get() : (hov ? b_acc.Get() : b_mut.Get()));
+            if (active) {
+                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(px + 8, 42, px + tw - 8, 45), 1.5f, 1.5f), b_acc.Get());
+            }
+            px += tw + 6.0f;
+        }
+        dc->DrawLine(D2D1::Point2F(cx, 45.0f), D2D1::Point2F(cx + cw, 45.0f), b_bdr.Get(), 1.0f);
 
-        const D2D1_RECT_F c3{cx, 218, cx + cw, 318};
-        glass_card(c3);
-        txt(L"监听端口", D2D1::RectF(c3.left + 16, c3.top + 14, c3.left + 140, c3.top + 34), st->f_small.Get(), b_mut.Get());
-        txt(L"公网 / 内网穿透域名（可选，如 https://nas.me:8443）", D2D1::RectF(c3.left + 156, c3.top + 14, c3.right - 16, c3.top + 34), st->f_small.Get(), b_mut.Get());
-        draw_input({c3.left + 14, 266, c3.left + 138, 302}, 1, ShareHitKind::FieldPort, st->port_str, L"52440");
-        draw_input({c3.left + 156, 266, c3.right - 14, 302}, 2, ShareHitKind::FieldDomain, st->work.public_domain, L"点击输入自定义域名或穿透地址…");
+        // 1. Main Protocol Service Card (toggle + port + advanced/domain + folder range link)
+        const bool p_on = ProtoEnabledRef(st->work, st->proto_tab);
+        const uint16_t p_port = ProtoPortRef(st->work, st->proto_tab);
+        const D2D1_RECT_F c1{cx, 56, cx + cw, 224};
+        glass_card(c1);
+        txt(ptitles[st->proto_tab], D2D1::RectF(c1.left + 16, c1.top + 12, c1.right - 72, c1.top + 34), st->f_h2.Get(), b_txt.Get());
+        txt(pdescs[st->proto_tab], D2D1::RectF(c1.left + 16, c1.top + 36, c1.right - 72, c1.top + 56), st->f_small.Get(), b_mut.Get());
+        draw_toggle(c1.right - 58, c1.top + 20, p_on, ShareHitKind::ProtoToggle);
 
-        const D2D1_RECT_F c4{cx, 330, cx + cw, 434};
+        dc->DrawLine(D2D1::Point2F(c1.left + 16, c1.top + 66), D2D1::Point2F(c1.right - 16, c1.top + 66), b_bdr.Get(), 0.8f);
+        txt(L"服务端口", D2D1::RectF(c1.left + 16, c1.top + 74, c1.left + 124, c1.top + 94), st->f_small.Get(), b_mut.Get());
+        draw_input({c1.left + 16, c1.top + 96, c1.left + 126, c1.top + 128}, 1, ShareHitKind::FieldPort, st->port_str, L"端口");
+        if (st->proto_tab == 2) {
+            txt(L"被动式端口范围", D2D1::RectF(c1.left + 142, c1.top + 74, c1.left + 320, c1.top + 94), st->f_small.Get(), b_mut.Get());
+            draw_input({c1.left + 142, c1.top + 96, c1.left + 332, c1.top + 128}, 5, ShareHitKind::FieldPasvRange, st->pasv_str, L"55536-55899");
+            txt(L"空闲超时（秒）", D2D1::RectF(c1.left + 348, c1.top + 74, c1.right - 16, c1.top + 94), st->f_small.Get(), b_mut.Get());
+            draw_input({c1.left + 348, c1.top + 96, c1.right - 16, c1.top + 128}, 6, ShareHitKind::FieldIdleSec, st->idle_str, L"900");
+        } else {
+            txt(L"公网 / 内网穿透域名（可选，如 https://nas.me:8443）", D2D1::RectF(c1.left + 142, c1.top + 74, c1.right - 16, c1.top + 94), st->f_small.Get(), b_mut.Get());
+            draw_input({c1.left + 142, c1.top + 96, c1.right - 16, c1.top + 128}, 2, ShareHitKind::FieldDomain, st->work.public_domain, L"点击输入自定义域名或穿透地址…");
+        }
+        draw_pill({c1.left + 16, c1.top + 136, c1.left + 168, c1.top + 160}, L"设置可见文件夹范围 ↗", ShareHitKind::ProtoJumpFolders, 0, false);
+
+        // 2. 「连接方式」双卡片 (fnOS style)
+        txt(L"连接方式", D2D1::RectF(cx, 234, cx + 140, 256), st->f_h2.Get(), b_txt.Get());
+        const std::wstring ip = remote::PickPrimaryLanIp();
+        const std::wstring port_s = std::to_wstring(p_port);
+        std::wstring left_title, left_hint, right_title, right_hint;
+        if (st->proto_tab == 0) {
+            left_title = L"Mac / 跨平台"; left_hint = L"访达 → 前往 → 连接服务器";
+            st->conn_left_url = L"smb://" + ip + (p_port == 445 ? L"" : (L":" + port_s));
+            right_title = L"Windows 资源管理器"; right_hint = L"文件资源管理器地址栏输入";
+            st->conn_right_url = L"\\\\" + ip;
+        } else if (st->proto_tab == 1) {
+            left_title = L"局域网 WebDAV（资源管理器 / Blink）"; left_hint = L"可直接粘贴至资源管理器或 Blink 远端";
+            st->conn_left_url = L"http://" + ip + L":" + port_s + L"/dav/";
+            right_title = L"浏览器网页 / 公网穿透"; right_hint = L"打开网页浏览下载或走自定义域名";
+            const std::wstring pub = remote::BuildSharePublicUrl(st->work, L"", true);
+            st->conn_right_url = pub.empty() ? (L"http://" + ip + L":" + port_s + L"/browse/") : pub;
+        } else if (st->proto_tab == 2) {
+            left_title = L"局域网 FTP"; left_hint = L"FileZilla / 资源管理器 / 浏览器";
+            st->conn_left_url = L"ftp://" + ip + L":" + port_s + L"/";
+            right_title = L"被动模式端口范围"; right_hint = L"路由器 / 防火墙放行此范围";
+            st->conn_right_url = st->pasv_str;
+        } else {
+            const wchar_t* sch[] = {L"smb", L"http", L"ftp", L"sftp", L"nfs", L"http"};
+            left_title = L"局域网地址"; left_hint = L"同局域网设备直接访问";
+            st->conn_left_url = std::wstring(sch[st->proto_tab]) + L"://" + ip + L":" + port_s + L"/";
+            right_title = L"公网 / 穿透地址"; right_hint = L"配置公网域名后可直接复制";
+            st->conn_right_url = st->work.public_domain.empty() ? L"未配置公网域名" : st->work.public_domain;
+        }
+        const float half = (cw - 12.0f) * 0.5f;
+        auto conn_card = [&](D2D1_RECT_F r, const std::wstring& t, const std::wstring& h, const std::wstring& url, ShareHitKind k) {
+            glass_card(r);
+            txt(t, D2D1::RectF(r.left + 14, r.top + 10, r.right - 14, r.top + 30), st->f_small.Get(), b_mut.Get());
+            txt(h, D2D1::RectF(r.left + 14, r.top + 32, r.right - 14, r.top + 52), st->f_small.Get(), b_txt.Get());
+            txt(url, D2D1::RectF(r.left + 14, r.top + 60, r.right - 64, r.top + 86), st->f_body.Get(), b_acc.Get());
+            draw_pill({r.right - 56, r.top + 60, r.right - 12, r.top + 86}, L"复制", k, 0, false);
+        };
+        conn_card({cx, 260, cx + half, 358}, left_title, left_hint, st->conn_left_url, ShareHitKind::CopyConnLeft);
+        conn_card({cx + half + 12, 260, cx + cw, 358}, right_title, right_hint, st->conn_right_url, ShareHitKind::CopyConnRight);
+
+        // 3. 「其他连接方式」底部信息条 (IP / 端口 / 主机名)
+        const D2D1_RECT_F c4{cx, 370, cx + cw, 444};
         glass_card(c4);
-        txt(L"快速访问地址", D2D1::RectF(c4.left + 16, c4.top + 12, c4.right - 16, c4.top + 34), st->f_h2.Get(), b_txt.Get());
-        txt(L"局域网：" + remote::BuildShareLanUrl(st->work, L"", st->work.enable_webdav),
-            D2D1::RectF(c4.left + 16, c4.top + 38, c4.right - 16, c4.top + 58), st->f_small.Get(), b_mut.Get());
-        draw_pill({c4.left + 16, c4.top + 64, c4.left + 156, c4.top + 92}, L"复制局域网地址", ShareHitKind::CopyQuickLan, 0, false);
-        draw_pill({c4.left + 166, c4.top + 64, c4.left + 306, c4.top + 92}, L"复制公网域名地址", ShareHitKind::CopyQuickPub, 0, false);
+        txt(L"其他连接方式", D2D1::RectF(c4.left + 16, c4.top + 10, c4.right - 16, c4.top + 30), st->f_small.Get(), b_mut.Get());
+        txt(L"IP 地址   " + ip, D2D1::RectF(c4.left + 16, c4.top + 38, c4.left + cw * 0.42f, c4.top + 62), st->f_body.Get(), b_txt.Get());
+        txt(L"端口   " + port_s, D2D1::RectF(c4.left + cw * 0.43f, c4.top + 38, c4.left + cw * 0.68f, c4.top + 62), st->f_body.Get(), b_txt.Get());
+        txt(L"主机名   " + (st->work.device_name.empty() ? L"Blink-PC" : st->work.device_name),
+            D2D1::RectF(c4.left + cw * 0.69f, c4.top + 38, c4.right - 14, c4.top + 62), st->f_body.Get(), b_txt.Get());
     } else if (st->tab == 1) {
         txt(L"共享文件夹 / 磁盘", D2D1::RectF(cx, 16, cx + cw - 178, 42), st->f_title.Get(), b_txt.Get());
         draw_pill({cx + cw - 174, 14, cx + cw - 44, 42}, L"+ 添加共享目录", ShareHitKind::AddFolderBtn, 0, true);
@@ -369,6 +487,8 @@ void HandleShareClick(HWND hwnd, ShareDlgState* st, float x, float y) {
         if (h.kind == ShareHitKind::FieldDomain) { BeginFieldEdit(st, 2); hit_input = true; break; }
         if (h.kind == ShareHitKind::FieldUser) { BeginFieldEdit(st, 3); hit_input = true; break; }
         if (h.kind == ShareHitKind::FieldPass) { BeginFieldEdit(st, 4); hit_input = true; break; }
+        if (h.kind == ShareHitKind::FieldPasvRange) { BeginFieldEdit(st, 5); hit_input = true; break; }
+        if (h.kind == ShareHitKind::FieldIdleSec) { BeginFieldEdit(st, 6); hit_input = true; break; }
         CommitFieldEdit(st);
         switch (h.kind) {
             case ShareHitKind::CaptionClose:
@@ -377,15 +497,23 @@ void HandleShareClick(HWND hwnd, ShareDlgState* st, float x, float y) {
                 DestroyWindow(hwnd);
                 return;
             case ShareHitKind::TabNav: st->tab = h.param; break;
-            case ShareHitKind::ToggleEnable: st->work.enabled = !st->work.enabled; break;
-            case ShareHitKind::ModeWebDav: st->work.enable_webdav = true; break;
-            case ShareHitKind::ModeBrowserOnly: st->work.enable_webdav = false; break;
-            case ShareHitKind::CopyQuickLan:
-            case ShareHitKind::CopyQuickPub: {
-                const std::wstring u = (h.kind == ShareHitKind::CopyQuickLan)
-                    ? remote::BuildShareLanUrl(st->work, L"", st->work.enable_webdav)
-                    : remote::BuildSharePublicUrl(st->work, L"", st->work.enable_webdav);
-                if (u.empty()) st->toast = L"请先填写公网 / 穿透域名";
+            case ShareHitKind::ProtoTab:
+                st->proto_tab = h.param;
+                LoadProtoStrings(st);
+                break;
+            case ShareHitKind::ProtoToggle: {
+                bool& en = ProtoEnabledRef(st->work, st->proto_tab);
+                en = !en;
+                SyncMasterEnabled(st->work);
+                break;
+            }
+            case ShareHitKind::ProtoJumpFolders:
+                st->tab = 1;
+                break;
+            case ShareHitKind::CopyConnLeft:
+            case ShareHitKind::CopyConnRight: {
+                const std::wstring& u = (h.kind == ShareHitKind::CopyConnLeft) ? st->conn_left_url : st->conn_right_url;
+                if (u.empty() || u == L"未配置公网域名") st->toast = L"请先填写公网 / 穿透域名";
                 else { CopyClipText(hwnd, u); st->toast = L"已复制：" + u; }
                 break;
             }
@@ -550,7 +678,8 @@ bool ShowShareManagerDialog(HWND owner, remote::ShareConfig& cfg,
     st.out = &cfg;
     st.theme = theme;
     st.pal = palette;
-    st.port_str = std::to_wstring(cfg.port);
+    st.proto_tab = 0; // Default to SMB tab (fnOS layout: SMB | WebDAV | FTP | SFTP | NFS | DLNA)
+    LoadProtoStrings(&st);
     if (!initial_add_path.empty()) {
         st.tab = 1;
         bool dup = false;

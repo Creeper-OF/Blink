@@ -108,8 +108,21 @@ ShareConfig LoadShareConfig() {
         if (k == L"enabled") cfg.enabled = (v == L"1" || v == L"true");
         else if (k == L"port") {
             const int p = _wtoi(v.c_str());
-            if (p >= 1024 && p <= 65535) cfg.port = static_cast<uint16_t>(p);
+            if (p >= 1 && p <= 65535) cfg.port = static_cast<uint16_t>(p);
         } else if (k == L"enable_webdav") cfg.enable_webdav = (v != L"0" && v != L"false");
+        else if (k == L"enable_smb") cfg.enable_smb = (v == L"1" || v == L"true");
+        else if (k == L"smb_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.smb_port = static_cast<uint16_t>(p); }
+        else if (k == L"enable_ftp") cfg.enable_ftp = (v == L"1" || v == L"true");
+        else if (k == L"ftp_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.ftp_port = static_cast<uint16_t>(p); }
+        else if (k == L"ftp_pasv_min") { const int p = _wtoi(v.c_str()); if (p >= 1024 && p <= 65535) cfg.ftp_pasv_min = static_cast<uint16_t>(p); }
+        else if (k == L"ftp_pasv_max") { const int p = _wtoi(v.c_str()); if (p >= 1024 && p <= 65535) cfg.ftp_pasv_max = static_cast<uint16_t>(p); }
+        else if (k == L"ftp_idle_sec") { const int s = _wtoi(v.c_str()); if (s >= 30 && s <= 86400) cfg.ftp_idle_sec = static_cast<uint32_t>(s); }
+        else if (k == L"enable_sftp") cfg.enable_sftp = (v == L"1" || v == L"true");
+        else if (k == L"sftp_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.sftp_port = static_cast<uint16_t>(p); }
+        else if (k == L"enable_nfs") cfg.enable_nfs = (v == L"1" || v == L"true");
+        else if (k == L"nfs_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.nfs_port = static_cast<uint16_t>(p); }
+        else if (k == L"enable_dlna") cfg.enable_dlna = (v == L"1" || v == L"true");
+        else if (k == L"dlna_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.dlna_port = static_cast<uint16_t>(p); }
         else if (k == L"require_auth") cfg.require_auth = (v != L"0" && v != L"false");
         else if (k == L"username" && !v.empty()) cfg.username = v;
         else if (k == L"public_domain") cfg.public_domain = v;
@@ -177,6 +190,19 @@ bool SaveShareConfig(const ShareConfig& cfg) {
     wl(L"enabled=" + std::wstring(cfg.enabled ? L"1" : L"0"));
     wl(L"port=" + std::to_wstring(cfg.port));
     wl(L"enable_webdav=" + std::wstring(cfg.enable_webdav ? L"1" : L"0"));
+    wl(L"enable_smb=" + std::wstring(cfg.enable_smb ? L"1" : L"0"));
+    wl(L"smb_port=" + std::to_wstring(cfg.smb_port));
+    wl(L"enable_ftp=" + std::wstring(cfg.enable_ftp ? L"1" : L"0"));
+    wl(L"ftp_port=" + std::to_wstring(cfg.ftp_port));
+    wl(L"ftp_pasv_min=" + std::to_wstring(cfg.ftp_pasv_min));
+    wl(L"ftp_pasv_max=" + std::to_wstring(cfg.ftp_pasv_max));
+    wl(L"ftp_idle_sec=" + std::to_wstring(cfg.ftp_idle_sec));
+    wl(L"enable_sftp=" + std::wstring(cfg.enable_sftp ? L"1" : L"0"));
+    wl(L"sftp_port=" + std::to_wstring(cfg.sftp_port));
+    wl(L"enable_nfs=" + std::wstring(cfg.enable_nfs ? L"1" : L"0"));
+    wl(L"nfs_port=" + std::to_wstring(cfg.nfs_port));
+    wl(L"enable_dlna=" + std::wstring(cfg.enable_dlna ? L"1" : L"0"));
+    wl(L"dlna_port=" + std::to_wstring(cfg.dlna_port));
     wl(L"require_auth=" + std::wstring(cfg.require_auth ? L"1" : L"0"));
     wl(L"username=" + (cfg.username.empty() ? L"blink" : cfg.username));
     wl(L"public_domain=" + cfg.public_domain);

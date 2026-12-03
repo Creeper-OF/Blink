@@ -22,8 +22,21 @@ struct TempFileLink {
 
 struct ShareConfig {
     bool enabled = false;           // Master toggle: only serves & discoverable when true
-    uint16_t port = 52440;          // Customizable TCP port
-    bool enable_webdav = true;      // True: WebDAV + Browser UI; False: Browser download only
+    uint16_t port = 52440;          // WebDAV / HTTP customizable TCP port
+    bool enable_webdav = true;      // WebDAV + Browser UI service switch
+    bool enable_smb = false;        // SMB protocol switch (native Windows SMB info)
+    uint16_t smb_port = 445;
+    bool enable_ftp = false;        // Built-in FTP server switch
+    uint16_t ftp_port = 2121;
+    uint16_t ftp_pasv_min = 55536;
+    uint16_t ftp_pasv_max = 55899;
+    uint32_t ftp_idle_sec = 900;
+    bool enable_sftp = false;       // SFTP server switch (config persisted)
+    uint16_t sftp_port = 2222;
+    bool enable_nfs = false;        // NFS server switch (config persisted)
+    uint16_t nfs_port = 2049;
+    bool enable_dlna = false;       // DLNA media server switch (config persisted)
+    uint16_t dlna_port = 8200;
     bool require_auth = true;       // ON by default; user must uncheck to allow passwordless sharing
     std::wstring username = L"blink";
     std::wstring password;          // Independent Blink account stored in Windows Credential Manager
