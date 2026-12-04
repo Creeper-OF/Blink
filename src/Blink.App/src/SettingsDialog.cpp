@@ -955,7 +955,7 @@ void OpenModelessSettingsDialog(
         RECT nrc{};
         GetClientRect(hwnd, &nrc);
         st->host.Resize(static_cast<uint32_t>(std::max<LONG>(1, nrc.right - nrc.left)),
-                        static_cast<uint32_t>(std::max<LONG>(1, nrc.bottom - nrc.top)), dpi);
+                        static_cast<uint32_t>(std::max<LONG>(1, nrc.bottom - nrc.top)), static_cast<float>(GetDpiForWindow(hwnd)));
     }
     RenderSettingsDlg(st);
     DwmFlush();
@@ -1180,7 +1180,7 @@ bool ShowFirstRunDialog(
         RECT nrc{};
         GetClientRect(hwnd, &nrc);
         st.host.Resize(static_cast<uint32_t>(std::max<LONG>(1, nrc.right - nrc.left)),
-                       static_cast<uint32_t>(std::max<LONG>(1, nrc.bottom - nrc.top)), dpi);
+                       static_cast<uint32_t>(std::max<LONG>(1, nrc.bottom - nrc.top)), static_cast<float>(GetDpiForWindow(hwnd)));
     }
     RenderFirstRunDlg(&st);
     DwmFlush();
