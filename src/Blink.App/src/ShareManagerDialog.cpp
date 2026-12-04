@@ -64,6 +64,8 @@ struct ShareHit {
 struct ShareDlgState {
     remote::ShareConfig work;
     remote::ShareConfig* out = nullptr;
+    std::function<void(const remote::ShareConfig&)> on_save;
+    bool modeless = true;
     core::ThemeConfig theme;
     core::ThemePalette pal;
     bool accepted = false;
@@ -740,6 +742,7 @@ void HandleShareClick(HWND hwnd, ShareDlgState* st, float x, float y) {
                     break;
                 }
                 if (st->out) *st->out = st->work;
+                if (st->on_save) st->on_save(st->work);
                 st->accepted = true;
                 st->done = true;
                 DestroyWindow(hwnd);
@@ -767,6 +770,8 @@ LRESULT CALLBACK ShareEditProc(HWND ed, UINT msg, WPARAM wp, LPARAM lp) {
     }
     return r;
 }
+
+HWND g_share_hwnd = nullptr;
 
 LRESULT CALLBACK ShareDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* st = reinterpret_cast<ShareDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -827,6 +832,13 @@ LRESULT CALLBACK ShareDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (st) st->done = true;
             DestroyWindow(hwnd);
             return 0;
+        case WM_NCDESTROY:
+            if (g_share_hwnd == hwnd) g_share_hwnd = nullptr;
+            if (st && st->modeless) {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                delete st;
+            }
+            return 0;
         default: break;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -834,39 +846,73 @@ LRESULT CALLBACK ShareDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 } // namespace
 
-bool ShowShareManagerDialog(HWND owner, remote::ShareConfig& cfg,
-                            const core::ThemeConfig& theme, const core::ThemePalette& palette,
-                            const std::wstring& initial_add_path) {
+void CloseShareManagerDialogIfOpen() {
+    if (g_share_hwnd && IsWindow(g_share_hwnd)) {
+        DestroyWindow(g_share_hwnd);
+    }
+    g_share_hwnd = nullptr;
+}
+
+void OpenModelessShareManagerDialog(
+    HWND owner,
+    const remote::ShareConfig& cfg,
+    const core::ThemeConfig& theme,
+    const core::ThemePalette& palette,
+    std::function<void(const remote::ShareConfig& updated)> on_save,
+    const std::wstring& initial_add_path) {
+    if (g_share_hwnd && IsWindow(g_share_hwnd)) {
+        auto* existing = reinterpret_cast<ShareDlgState*>(GetWindowLongPtrW(g_share_hwnd, GWLP_USERDATA));
+        if (existing && !initial_add_path.empty()) {
+            existing->tab = 1;
+            bool dup = false;
+            for (const auto& s : existing->work.shares) {
+                if (_wcsicmp(s.local_path.c_str(), initial_add_path.c_str()) == 0) { dup = true; break; }
+            }
+            if (!dup) {
+                existing->work.shares.push_back({remote::SanitizeShareAlias(initial_add_path), initial_add_path, true, true});
+                existing->toast = L"已自动加入选中目录，点击「保存并应用」生效";
+            }
+            RenderShareDlg(existing);
+        }
+        ShowWindow(g_share_hwnd, SW_RESTORE);
+        SetForegroundWindow(g_share_hwnd);
+        return;
+    }
+
+    HINSTANCE inst = GetModuleHandleW(nullptr);
     static bool reg = false;
     if (!reg) {
         WNDCLASSEXW wc{sizeof(wc)};
         wc.lpfnWndProc = ShareDlgProc;
-        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hInstance = inst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hIcon = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
         wc.lpszClassName = L"BlinkShareGlassDlg";
         RegisterClassExW(&wc);
         reg = true;
     }
 
-    ShareDlgState st;
-    st.work = cfg;
-    st.out = &cfg;
-    st.theme = theme;
-    st.pal = palette;
-    st.proto_tab = 0; // Default to SMB tab (fnOS layout: SMB | WebDAV | FTP | SFTP | NFS | DLNA)
-    LoadProtoStrings(&st);
-    st.clip_port_str = std::to_wstring(cfg.clipboard_port);
-    st.dav_https_port_str = std::to_wstring(cfg.webdav_https_port);
-    st.adapters = remote::EnumerateLanAdapters();
+    auto* st = new ShareDlgState();
+    st->work = cfg;
+    st->out = nullptr;
+    st->on_save = std::move(on_save);
+    st->modeless = true;
+    st->theme = theme;
+    st->pal = palette;
+    st->proto_tab = 0;
+    LoadProtoStrings(st);
+    st->clip_port_str = std::to_wstring(cfg.clipboard_port);
+    st->dav_https_port_str = std::to_wstring(cfg.webdav_https_port);
+    st->adapters = remote::EnumerateLanAdapters();
     if (!initial_add_path.empty()) {
-        st.tab = 1;
+        st->tab = 1;
         bool dup = false;
-        for (const auto& s : st.work.shares) {
+        for (const auto& s : st->work.shares) {
             if (_wcsicmp(s.local_path.c_str(), initial_add_path.c_str()) == 0) { dup = true; break; }
         }
         if (!dup) {
-            st.work.shares.push_back({remote::SanitizeShareAlias(initial_add_path), initial_add_path, true, true});
-            st.toast = L"已自动加入选中目录，点击「保存并应用」生效";
+            st->work.shares.push_back({remote::SanitizeShareAlias(initial_add_path), initial_add_path, true, true});
+            st->toast = L"已自动加入选中目录，点击「保存并应用」生效";
         }
     }
 
@@ -875,50 +921,46 @@ bool ShowShareManagerDialog(HWND owner, remote::ShareConfig& cfg,
     const int win_h = static_cast<int>(530.0f * dpi / 96.0f);
     RECT orc{};
     if (owner) GetWindowRect(owner, &orc);
-    const int wx = owner ? (orc.left + (orc.right - orc.left - win_w) / 2) : CW_USEDEFAULT;
-    const int wy = owner ? (orc.top + (orc.bottom - orc.top - win_h) / 2) : CW_USEDEFAULT;
+    const int wx = owner ? (orc.left + (orc.right - orc.left - win_w) / 2 + 24) : CW_USEDEFAULT;
+    const int wy = owner ? (orc.top + (orc.bottom - orc.top - win_h) / 2 + 20) : CW_USEDEFAULT;
 
-    const DWORD style = (WS_OVERLAPPEDWINDOW & ~WS_SYSMENU & ~WS_MAXIMIZEBOX & ~WS_MINIMIZEBOX & ~WS_THICKFRAME) | WS_CLIPCHILDREN;
+    const DWORD style = (WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME) | WS_CLIPCHILDREN;
     HWND dlg = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, L"BlinkShareGlassDlg", L"Blink 共享中心", style,
-                               wx, wy, win_w, win_h, owner, nullptr, GetModuleHandleW(nullptr), &st);
-    if (!dlg) return false;
-    st.hwnd = dlg;
+                               wx, wy, win_w, win_h, nullptr, nullptr, inst, st);
+    if (!dlg) {
+        delete st;
+        return;
+    }
+    st->hwnd = dlg;
+    g_share_hwnd = dlg;
 
-    st.edit_hwnd = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, -2000, -2000, 200, 24,
-                                   dlg, nullptr, GetModuleHandleW(nullptr), nullptr);
-    if (st.edit_hwnd) {
-        SetWindowLongPtrW(st.edit_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
-        st.orig_edit_proc = reinterpret_cast<WNDPROC>(
-            SetWindowLongPtrW(st.edit_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&ShareEditProc)));
+    st->edit_hwnd = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, -2000, -2000, 200, 24,
+                                    dlg, nullptr, inst, nullptr);
+    if (st->edit_hwnd) {
+        SetWindowLongPtrW(st->edit_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+        st->orig_edit_proc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(st->edit_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&ShareEditProc)));
     }
 
-    if (!st.host.Initialize(dlg, static_cast<uint32_t>(win_w), static_cast<uint32_t>(win_h), dpi)) {
+    if (!st->host.Initialize(dlg, static_cast<uint32_t>(win_w), static_cast<uint32_t>(win_h), dpi)) {
         DestroyWindow(dlg);
-        return false;
+        return;
     }
-    st.host.ApplyWindowBackdrop(dlg, theme.backdrop, palette.is_dark, theme.glass_intensity, theme.surface_opacity, false);
-    st.f_title = st.host.CreateTextFormat(L"Segoe UI Variable Text", 17.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    st.f_h2 = st.host.CreateTextFormat(L"Segoe UI Variable Text", 14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    st.f_body = st.host.CreateTextFormat(L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_NORMAL);
-    st.f_small = st.host.CreateTextFormat(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_NORMAL);
-    st.f_small_wrap = st.host.CreateTextFormat(L"Segoe UI Variable Text", 11.8f, DWRITE_FONT_WEIGHT_NORMAL,
-                                               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    if (st.f_small_wrap) st.f_small_wrap->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-    st.f_center = st.host.CreateTextFormat(L"Segoe UI Variable Text", 12.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
-    st.f_tab_active = st.host.CreateTextFormat(L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    st->host.ApplyWindowBackdrop(dlg, theme.backdrop, palette.is_dark, theme.glass_intensity, theme.surface_opacity, false);
+    st->f_title = st->host.CreateTextFormat(L"Segoe UI Variable Text", 17.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    st->f_h2 = st->host.CreateTextFormat(L"Segoe UI Variable Text", 14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    st->f_body = st->host.CreateTextFormat(L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_NORMAL);
+    st->f_small = st->host.CreateTextFormat(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    st->f_small_wrap = st->host.CreateTextFormat(L"Segoe UI Variable Text", 11.8f, DWRITE_FONT_WEIGHT_NORMAL,
+                                                 DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    if (st->f_small_wrap) st->f_small_wrap->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    st->f_center = st->host.CreateTextFormat(L"Segoe UI Variable Text", 12.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
+    st->f_tab_active = st->host.CreateTextFormat(L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
 
     SetWindowPos(dlg, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
-    if (owner) EnableWindow(owner, FALSE);
     ShowWindow(dlg, SW_SHOW);
-    RenderShareDlg(&st);
-
-    MSG m{};
-    while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
-        TranslateMessage(&m);
-        DispatchMessage(&m);
-    }
-    if (owner) { EnableWindow(owner, TRUE); SetForegroundWindow(owner); }
-    return st.accepted;
+    SetForegroundWindow(dlg);
+    RenderShareDlg(st);
 }
 
 } // namespace blink::app

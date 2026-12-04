@@ -1,6 +1,7 @@
 #include "BlinkWindow.h"
 #include "DragDrop.h"
 #include "SettingsDialog.h"
+#include "ShareManagerDialog.h"
 #include "Blink/UI/IconPainter.h"
 
 #include <algorithm>
@@ -584,6 +585,8 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             HandleCloseRequest();
             return 0;
         case WM_DESTROY:
+            CloseSettingsDialogIfOpen();
+            CloseShareManagerDialogIfOpen();
             shell_menu_bridge_.Shutdown();
             ClearRemoteClipboardIfOwned();
             RemoveTrayIcon();
@@ -2406,20 +2409,21 @@ void BlinkWindow::OpenSettingsCenter() {
         return IsBlinkAutoStartEnabled();
     };
 
-    const bool old_hidden = settings_.show_hidden;
-    const auto old_view = settings_.default_view;
-    if (ShowSettingsDialog(hwnd_, settings_, palette_, cbs)) {
+    cbs.on_apply = [this](const core::AppSettings& updated) {
+        const bool old_hidden = settings_.show_hidden;
+        const auto old_view = settings_.default_view;
+        settings_ = updated;
         core::SaveSettings(settings_);
-        if (settings_.default_view != old_view) {
+        if (settings_.default_view != old_view && active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
             tabs_[static_cast<size_t>(active_tab_)].Active().view_mode = settings_.default_view;
         }
-        status_toast_ = L"已保存设置";
         if (settings_.show_hidden != old_hidden) {
             RefreshActivePane();
         } else {
             Render();
         }
-    }
+    };
+    OpenModelessSettingsDialog(hwnd_, settings_, palette_, cbs);
 }
 
 } // namespace blink::app

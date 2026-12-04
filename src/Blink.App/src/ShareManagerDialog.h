@@ -5,14 +5,21 @@
 
 #include <windows.h>
 
+#include <functional>
 #include <string>
 
 namespace blink::app {
 
-// Opens the NAS-style centralized Blink File Sharing Manager modal dialog,
-// using Blink's own DCompHost frameless Mica/Acrylic glass UI and ThemePalette.
-bool ShowShareManagerDialog(HWND owner, remote::ShareConfig& cfg,
-                            const core::ThemeConfig& theme, const core::ThemePalette& palette,
-                            const std::wstring& initial_add_path = L"");
+// Opens (or focuses) the independent modeless Blink Sharing Center window so the user
+// can keep operating Blink side-by-side without blocking the main file manager.
+void OpenModelessShareManagerDialog(
+    HWND owner,
+    const remote::ShareConfig& cfg,
+    const core::ThemeConfig& theme,
+    const core::ThemePalette& palette,
+    std::function<void(const remote::ShareConfig& updated)> on_save,
+    const std::wstring& initial_add_path = L"");
+
+void CloseShareManagerDialogIfOpen();
 
 } // namespace blink::app

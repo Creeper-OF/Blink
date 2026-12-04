@@ -675,19 +675,23 @@ void BlinkWindow::LaunchShellHost(const std::vector<std::wstring>& paths, bool p
 }
 
 void BlinkWindow::OpenShareManager(const std::wstring& add_path) {
-    if (ShowShareManagerDialog(hwnd_, share_cfg_, settings_.theme, palette_, add_path)) {
-        remote::SaveShareConfig(share_cfg_);
-        std::wstring err;
-        if (remote::StartOrUpdateShareServer(share_cfg_, &err)) {
-            status_toast_ = share_cfg_.enabled
-                ? (L"Blink 文件共享已开启（端口 " + std::to_wstring(share_cfg_.port) + L"）")
-                : L"Blink 文件共享已关闭";
-        } else {
-            status_toast_ = err.empty() ? L"启动共享服务失败" : err;
-        }
-        SyncClipboardService();
-        Render();
-    }
+    OpenModelessShareManagerDialog(
+        hwnd_, share_cfg_, settings_.theme, palette_,
+        [this](const remote::ShareConfig& updated) {
+            share_cfg_ = updated;
+            remote::SaveShareConfig(share_cfg_);
+            std::wstring err;
+            if (remote::StartOrUpdateShareServer(share_cfg_, &err)) {
+                status_toast_ = share_cfg_.enabled
+                    ? (L"Blink 文件共享已开启（端口 " + std::to_wstring(share_cfg_.port) + L"）")
+                    : L"Blink 文件共享已关闭";
+            } else {
+                status_toast_ = err.empty() ? L"启动共享服务失败" : err;
+            }
+            SyncClipboardService();
+            Render();
+        },
+        add_path);
 }
 
 void BlinkWindow::SyncClipboardService() {

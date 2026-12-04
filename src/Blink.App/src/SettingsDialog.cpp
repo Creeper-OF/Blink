@@ -96,6 +96,7 @@ void ClearDiskThumbCache() {
 struct SettingsDlgState {
     core::AppSettings work;
     core::AppSettings* out = nullptr;
+    bool modeless = true;
     core::ThemePalette pal;
     SettingsDialogCallbacks cbs;
     bool is_default_fm = false;
@@ -120,6 +121,14 @@ struct SettingsDlgState {
     ui::ComPtr<ID2D1Bitmap1> logo_bmp;
     ui::ComPtr<IDWriteTextFormat> f_title, f_h2, f_body, f_small, f_center;
 };
+
+HWND g_settings_hwnd = nullptr;
+
+void ApplyLive(SettingsDlgState* st) {
+    if (!st) return;
+    if (st->out) *st->out = st->work;
+    if (st->cbs.on_apply) st->cbs.on_apply(st->work);
+}
 
 void RenderSettingsDlg(SettingsDlgState* st) {
     auto* dc = st->host.BeginDraw();
@@ -482,7 +491,7 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             st->done = true; DestroyWindow(hwnd); return 0;
                         case SetHitKind::BtnSave:
                             st->accepted = true;
-                            if (st->out) *st->out = st->work;
+                            ApplyLive(st);
                             st->done = true; DestroyWindow(hwnd); return 0;
                         case SetHitKind::TabNav:
                             st->capturing_shortcut_idx = -1;
@@ -509,6 +518,7 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             if (h.param >= 0 && h.param < 7) {
                                 const bool cur_hidden = core::IsSidebarPlaceHidden(st->work, kPlaceNames[h.param]);
                                 core::SetSidebarPlaceHidden(st->work, kPlaceNames[h.param], !cur_hidden);
+                                ApplyLive(st);
                                 st->toast = cur_hidden
                                     ? (L"已显示左侧栏入口：" + std::wstring(kPlaceNames[h.param]))
                                     : (L"已隐藏左侧栏入口：" + std::wstring(kPlaceNames[h.param]));
@@ -518,15 +528,18 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         }
                         case SetHitKind::BtnResetSidebarPlaces:
                             st->work.hidden_places.clear();
+                            ApplyLive(st);
                             st->toast = L"已恢复全部左侧栏快捷入口";
                             RenderSettingsDlg(st);
                             return 0;
                         case SetHitKind::ToggleCtrlWheelZoom:
                             st->work.ctrl_wheel_zoom = !st->work.ctrl_wheel_zoom;
+                            ApplyLive(st);
                             RenderSettingsDlg(st);
                             return 0;
                         case SetHitKind::ToggleShiftWheelView:
                             st->work.shift_wheel_view = !st->work.shift_wheel_view;
+                            ApplyLive(st);
                             RenderSettingsDlg(st);
                             return 0;
                         case SetHitKind::ShortcutKeycap:
@@ -539,16 +552,17 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             st->work.ctrl_wheel_zoom = true;
                             st->work.shift_wheel_view = true;
                             st->work.view_zoom = 1.0f;
+                            ApplyLive(st);
                             st->capturing_shortcut_idx = -1;
                             st->toast = L"已恢复全部默认快捷键与滚轮方案";
                             RenderSettingsDlg(st);
                             return 0;
                         case SetHitKind::CloseAction:
-                            st->work.close_action = h.param; RenderSettingsDlg(st); return 0;
+                            st->work.close_action = h.param; ApplyLive(st); RenderSettingsDlg(st); return 0;
                         case SetHitKind::DefaultView:
-                            st->work.default_view = static_cast<core::ViewMode>(h.param); RenderSettingsDlg(st); return 0;
+                            st->work.default_view = static_cast<core::ViewMode>(h.param); ApplyLive(st); RenderSettingsDlg(st); return 0;
                         case SetHitKind::ToggleHidden:
-                            st->work.show_hidden = !st->work.show_hidden; RenderSettingsDlg(st); return 0;
+                            st->work.show_hidden = !st->work.show_hidden; ApplyLive(st); RenderSettingsDlg(st); return 0;
                         case SetHitKind::ToggleDefaultFm:
                             if (st->cbs.on_toggle_default_fm) {
                                 std::wstring msg_out;
@@ -651,6 +665,7 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     nb.alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
                     const auto& meta = acts[static_cast<size_t>(st->capturing_shortcut_idx)];
                     st->work.shortcuts[meta.id] = nb;
+                    ApplyLive(st);
                     st->toast = std::wstring(L"已更新「") + meta.label + L"」为 " + core::FormatShortcutText(nb);
                 }
                 st->capturing_shortcut_idx = -1;
@@ -670,17 +685,37 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (st) st->done = true;
             DestroyWindow(hwnd);
             return 0;
+        case WM_NCDESTROY:
+            if (g_settings_hwnd == hwnd) g_settings_hwnd = nullptr;
+            if (st && st->modeless) {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                delete st;
+            }
+            return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 } // namespace
 
-bool ShowSettingsDialog(
+void CloseSettingsDialogIfOpen() {
+    if (g_settings_hwnd && IsWindow(g_settings_hwnd)) {
+        DestroyWindow(g_settings_hwnd);
+    }
+    g_settings_hwnd = nullptr;
+}
+
+void OpenModelessSettingsDialog(
     HWND owner,
-    core::AppSettings& settings,
+    const core::AppSettings& settings,
     const core::ThemePalette& palette,
     const SettingsDialogCallbacks& cbs) {
+    if (g_settings_hwnd && IsWindow(g_settings_hwnd)) {
+        ShowWindow(g_settings_hwnd, SW_RESTORE);
+        SetForegroundWindow(g_settings_hwnd);
+        return;
+    }
+
     HINSTANCE inst = GetModuleHandleW(nullptr);
     static bool reg = false;
     if (!reg) {
@@ -689,72 +724,68 @@ bool ShowSettingsDialog(
         wc.lpfnWndProc = SettingsDlgProc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hIcon = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
         wc.lpszClassName = L"BlinkV2SettingsGlassDlg";
         RegisterClassExW(&wc);
         reg = true;
     }
 
-    SettingsDlgState st;
-    st.work = settings;
-    st.out = &settings;
-    st.pal = palette;
-    st.cbs = cbs;
-    st.is_default_fm = cbs.is_default_fm;
-    st.is_autostart = cbs.is_autostart;
-    st.thumb_stats = MeasureThumbCache();
+    auto* st = new SettingsDlgState();
+    st->work = settings;
+    st->out = nullptr;
+    st->modeless = true;
+    st->pal = palette;
+    st->cbs = cbs;
+    st->is_default_fm = cbs.is_default_fm;
+    st->is_autostart = cbs.is_autostart;
+    st->thumb_stats = MeasureThumbCache();
 
     const UINT dpi_u = owner ? GetDpiForWindow(owner) : 96u;
     const float sc = static_cast<float>(dpi_u) / 96.0f;
-    const int w = static_cast<int>(680.0f * sc);
-    const int h = static_cast<int>(512.0f * sc);
+    const int w = static_cast<int>(700.0f * sc);
+    const int h = static_cast<int>(548.0f * sc);
     RECT orc{};
     if (owner && GetWindowRect(owner, &orc)) {
-        // center on owner
+        // offset slightly so both Blink and Settings Center are visible side-by-side
     } else {
         orc = {100, 100, 1100, 760};
     }
-    const int x = orc.left + ((orc.right - orc.left) - w) / 2;
-    const int y = orc.top + ((orc.bottom - orc.top) - h) / 2;
+    const int x = orc.left + ((orc.right - orc.left) - w) / 2 + 24;
+    const int y = orc.top + ((orc.bottom - orc.top) - h) / 2 + 20;
 
-    const DWORD style = (WS_OVERLAPPEDWINDOW & ~WS_SYSMENU & ~WS_MAXIMIZEBOX & ~WS_MINIMIZEBOX & ~WS_THICKFRAME) | WS_CLIPCHILDREN;
+    // Independent top-level window (hWndParent = nullptr) so Blink stays 100% interactive!
+    const DWORD style = (WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME) | WS_CLIPCHILDREN;
     HWND hwnd = CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP,
         L"BlinkV2SettingsGlassDlg", L"Blink 设置中心",
         style,
-        x, y, w, h, owner, nullptr, inst, nullptr);
-    if (!hwnd) return false;
-    st.hwnd = hwnd;
-    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
-
-    if (!st.host.Initialize(hwnd, static_cast<uint32_t>(w), static_cast<uint32_t>(h), static_cast<float>(dpi_u))) {
-        DestroyWindow(hwnd);
-        return false;
+        x, y, w, h, nullptr, nullptr, inst, nullptr);
+    if (!hwnd) {
+        delete st;
+        return;
     }
-    st.host.ApplyWindowBackdrop(hwnd, settings.theme.backdrop, palette.is_dark,
-                                settings.theme.glass_intensity, settings.theme.surface_opacity, false);
-    st.logo_bmp = ui::LoadBitmapFromResource(st.host.Context(), inst, 101);
-    st.f_title = st.host.CreateTextFormat(L"Segoe UI Variable Display", 16.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    st.f_h2 = st.host.CreateTextFormat(L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    st.f_body = st.host.CreateTextFormat(L"Segoe UI Variable Text", 12.5f, DWRITE_FONT_WEIGHT_NORMAL);
-    st.f_small = st.host.CreateTextFormat(L"Segoe UI Variable Text", 11.0f, DWRITE_FONT_WEIGHT_NORMAL);
-    st.f_center = st.host.CreateTextFormat(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    st->hwnd = hwnd;
+    g_settings_hwnd = hwnd;
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+
+    if (!st->host.Initialize(hwnd, static_cast<uint32_t>(w), static_cast<uint32_t>(h), static_cast<float>(dpi_u))) {
+        DestroyWindow(hwnd);
+        return;
+    }
+    st->host.ApplyWindowBackdrop(hwnd, settings.theme.backdrop, palette.is_dark,
+                                 settings.theme.glass_intensity, settings.theme.surface_opacity, false);
+    st->logo_bmp = ui::LoadBitmapFromResource(st->host.Context(), inst, 101);
+    st->f_title = st->host.CreateTextFormat(L"Segoe UI Variable Display", 16.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    st->f_h2 = st->host.CreateTextFormat(L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    st->f_body = st->host.CreateTextFormat(L"Segoe UI Variable Text", 12.5f, DWRITE_FONT_WEIGHT_NORMAL);
+    st->f_small = st->host.CreateTextFormat(L"Segoe UI Variable Text", 11.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    st->f_center = st->host.CreateTextFormat(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
-    if (owner) EnableWindow(owner, FALSE);
     ShowWindow(hwnd, SW_SHOW);
-    RenderSettingsDlg(&st);
-
-    MSG msg{};
-    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-    if (owner) {
-        EnableWindow(owner, TRUE);
-        SetForegroundWindow(owner);
-    }
-    return st.accepted;
+    SetForegroundWindow(hwnd);
+    RenderSettingsDlg(st);
 }
 
 namespace {
