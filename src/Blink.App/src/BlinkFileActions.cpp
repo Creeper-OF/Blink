@@ -283,7 +283,7 @@ void BlinkWindow::OpenTerminalInActivePane() {
     }
 }
 
-void BlinkWindow::ExecuteContextAction(CtxAction action) {
+void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) {
     ctx_menu_.Close();
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     const int active_p = ws.split_mode ? ws.active_pane : 0;
@@ -403,6 +403,14 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
                 LaunchShellHost(paths, false, pt, false);
             } else if (!pane.current_path.empty()) {
                 LaunchShellHost({pane.current_path}, false, pt, true);
+            }
+            break;
+        }
+        case CtxAction::ShellExtCommand: {
+            if (shell_cmd_id != 0) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                shell_menu_bridge_.InvokeAsync(ctx_menu_.menu_gen, shell_cmd_id, pt);
             }
             break;
         }

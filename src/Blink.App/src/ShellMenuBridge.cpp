@@ -1,0 +1,438 @@
+#include "ShellMenuBridge.h"
+
+#include <objbase.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cwctype>
+#include <unordered_set>
+
+namespace blink::app {
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+constexpr UINT kMsgBridgeQuery  = WM_APP + 11;
+constexpr UINT kMsgBridgeInvoke = WM_APP + 12;
+constexpr UINT kMsgBridgeCancel = WM_APP + 13;
+
+struct BridgeStaState {
+    ComPtr<IContextMenu> cm;
+    ComPtr<IContextMenu2> cm2;
+    ComPtr<IContextMenu3> cm3;
+    HMENU hmenu = nullptr;
+    HWND owner_hwnd = nullptr;
+    std::vector<PIDLIST_ABSOLUTE> abs_pidls;
+    uint64_t active_gen = 0;
+
+    void ReleaseMenu() {
+        cm3.Reset();
+        cm2.Reset();
+        cm.Reset();
+        if (hmenu) {
+            DestroyMenu(hmenu);
+            hmenu = nullptr;
+        }
+        for (auto* p : abs_pidls) CoTaskMemFree(p);
+        abs_pidls.clear();
+        active_gen = 0;
+    }
+};
+
+std::wstring ToLowerStr(std::wstring s) {
+    for (auto& ch : s) ch = static_cast<wchar_t>(std::towlower(ch));
+    return s;
+}
+
+std::wstring CleanMenuLabel(const std::wstring& raw) {
+    std::wstring out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == L'\t') break; // Strip accelerator hint after tab
+        if (raw[i] == L'&') {
+            if (i + 1 < raw.size() && raw[i + 1] == L'&') {
+                out.push_back(L'&');
+                ++i;
+            }
+            continue;
+        }
+        out.push_back(raw[i]);
+    }
+    // Strip trailing "(X)" mnemonic left behind by "(&X)" patterns
+    if (out.size() >= 3 && out.back() == L')' && out[out.size() - 3] == L'(' &&
+        iswalnum(out[out.size() - 2])) {
+        out.resize(out.size() - 3);
+    } else if (out.size() >= 6 && out.substr(out.size() - 3) == L"...") {
+        const size_t n = out.size();
+        if (out[n - 4] == L')' && out[n - 6] == L'(' && iswalnum(out[n - 5])) {
+            out.erase(n - 6, 3);
+        }
+    }
+    while (!out.empty() && (out.front() == L' ' || out.front() == L'\t')) out.erase(out.begin());
+    while (!out.empty() && (out.back() == L' ' || out.back() == L'\t')) out.pop_back();
+    return out;
+}
+
+bool IsBuiltInDuplicateVerb(const std::wstring& verb_lower) {
+    if (verb_lower.empty()) return false;
+    static const std::unordered_set<std::wstring> kSkip = {
+        L"open", L"opennewprocess", L"opennewtab", L"explore", L"find",
+        L"cut", L"copy", L"paste", L"pastelink", L"delete", L"rename",
+        L"properties", L"link", L"copyaspath", L"pintohome", L"pintostartscreen",
+        L"windows.share", L"modernshare", L"manage", L"sharing", L"format",
+        L"eject", L"undo", L"redo", L"view", L"arrange", L"refresh",
+        L"customize", L"new", L"groupby", L"sortby", L"selectall",
+        L"copyto", L"moveto", L"restore", L"sendto"
+    };
+    return kSkip.count(verb_lower) > 0;
+}
+
+bool IsBuiltInDuplicateLabel(const std::wstring& label_lower) {
+    static const std::unordered_set<std::wstring> kSkip = {
+        L"打开", L"在新窗口中打开", L"在新标签页中打开", L"剪切", L"复制", L"粘贴",
+        L"粘贴快捷方式", L"删除", L"重命名", L"属性", L"创建快捷方式",
+        L"复制文件地址", L"复制路径", L"固定到快速访问", L"固定到“开始”屏幕",
+        L"共享", L"授予访问权限", L"发送到", L"格式化", L"弹出", L"刷新",
+        L"open", L"cut", L"copy", L"paste", L"delete", L"rename", L"properties",
+        L"create shortcut", L"copy as path", L"pin to quick access", L"send to"
+    };
+    return kSkip.count(label_lower) > 0;
+}
+
+std::wstring QueryMenuVerb(IContextMenu* cm, UINT cmd_offset) {
+    wchar_t buf[128]{};
+    if (SUCCEEDED(cm->GetCommandString(cmd_offset, GCS_VERBW, nullptr,
+                                       reinterpret_cast<LPSTR>(buf),
+                                       static_cast<UINT>(std::size(buf))))) {
+        return ToLowerStr(buf);
+    }
+    char abuf[128]{};
+    if (SUCCEEDED(cm->GetCommandString(cmd_offset, GCS_VERBA, nullptr,
+                                       abuf, static_cast<UINT>(std::size(abuf))))) {
+        std::wstring w;
+        for (size_t i = 0; abuf[i] != '\0' && i < std::size(abuf); ++i) {
+            w.push_back(static_cast<wchar_t>(static_cast<unsigned char>(abuf[i])));
+        }
+        return ToLowerStr(std::move(w));
+    }
+    return {};
+}
+
+LRESULT CALLBACK BridgeWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* sta = reinterpret_cast<BridgeStaState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (sta) {
+        if (sta->cm3) {
+            LRESULT res = 0;
+            if (SUCCEEDED(sta->cm3->HandleMenuMsg2(msg, wp, lp, &res))) return res;
+        } else if (sta->cm2) {
+            if (SUCCEEDED(sta->cm2->HandleMenuMsg(msg, wp, lp))) return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+std::vector<ShellExtSubItem> ExtractSubmenuItems(HMENU sub, HWND bridge_hwnd, int menu_pos) {
+    std::vector<ShellExtSubItem> children;
+    if (!sub) return children;
+
+    // Trigger dynamic shell extensions (e.g. Bandizip / 7-Zip / Git) to populate submenu items
+    SendMessageW(bridge_hwnd, WM_INITMENUPOPUP, reinterpret_cast<WPARAM>(sub), MAKELPARAM(menu_pos, FALSE));
+
+    const int count = GetMenuItemCount(sub);
+    bool last_was_sep = true;
+    for (int i = 0; i < count && children.size() < 24; ++i) {
+        wchar_t text[256]{};
+        MENUITEMINFOW mii{sizeof(mii)};
+        mii.fMask = MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU;
+        mii.dwTypeData = text;
+        mii.cch = static_cast<UINT>(std::size(text));
+        if (!GetMenuItemInfoW(sub, static_cast<UINT>(i), TRUE, &mii)) continue;
+        if (mii.fType & MFT_SEPARATOR) {
+            if (!last_was_sep) {
+                children.push_back({L"", 0, true});
+                last_was_sep = true;
+            }
+            continue;
+        }
+        if (mii.fState & MFS_DISABLED) continue;
+        std::wstring lbl = CleanMenuLabel(text);
+        if (lbl.empty()) continue;
+        if (mii.wID >= 1 && mii.wID <= 0x7FFF && !mii.hSubMenu) {
+            children.push_back({std::move(lbl), mii.wID, false});
+            last_was_sep = false;
+        }
+    }
+    while (!children.empty() && children.back().separator) children.pop_back();
+    return children;
+}
+
+} // namespace
+
+ShellMenuBridge::~ShellMenuBridge() {
+    Shutdown();
+}
+
+void ShellMenuBridge::EnsureStarted() {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (started_) {
+        ready_cv_.wait(lk, [&]() { return ready_ || stopping_; });
+        return;
+    }
+    started_ = true;
+    stopping_ = false;
+    ready_ = false;
+    worker_ = std::thread(&ShellMenuBridge::ThreadMain, this);
+    ready_cv_.wait(lk, [&]() { return ready_ || stopping_; });
+}
+
+void ShellMenuBridge::QueryAsync(uint64_t gen,
+                                 HWND owner_hwnd,
+                                 UINT notify_msg,
+                                 std::vector<std::wstring> paths,
+                                 bool bg_mode,
+                                 bool extended_verbs) {
+    if (paths.empty()) return;
+    latest_gen_.store(gen, std::memory_order_relaxed);
+    EnsureStarted();
+    HWND dst = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stopping_ || !bridge_hwnd_) return;
+        pending_query_ = {gen, owner_hwnd, notify_msg, std::move(paths), bg_mode, extended_verbs};
+        has_pending_query_ = true;
+        dst = bridge_hwnd_;
+    }
+    PostMessageW(dst, kMsgBridgeQuery, 0, 0);
+}
+
+void ShellMenuBridge::InvokeAsync(uint64_t gen, uint32_t cmd_id, POINT screen_pt) {
+    if (cmd_id == 0) return;
+    HWND dst = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!started_ || stopping_ || !bridge_hwnd_) return;
+        pending_invoke_ = {gen, cmd_id, screen_pt};
+        has_pending_invoke_ = true;
+        dst = bridge_hwnd_;
+    }
+    PostMessageW(dst, kMsgBridgeInvoke, 0, 0);
+}
+
+void ShellMenuBridge::CancelActive() {
+    latest_gen_.fetch_add(1, std::memory_order_relaxed);
+    HWND dst = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!started_ || stopping_ || !bridge_hwnd_) return;
+        has_pending_query_ = false;
+        dst = bridge_hwnd_;
+    }
+    PostMessageW(dst, kMsgBridgeCancel, 0, 0);
+}
+
+void ShellMenuBridge::Shutdown() {
+    HWND dst = nullptr;
+    std::thread th;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!started_) return;
+        stopping_ = true;
+        has_pending_query_ = false;
+        has_pending_invoke_ = false;
+        dst = bridge_hwnd_;
+        th = std::move(worker_);
+        started_ = false;
+    }
+    if (dst) PostMessageW(dst, WM_QUIT, 0, 0);
+    if (th.joinable()) th.join();
+}
+
+bool ShellMenuBridge::TakeResults(uint64_t gen, std::vector<ShellExtItem>& out_items) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (result_gen_ != gen) return false;
+    out_items = std::move(result_items_);
+    result_items_.clear();
+    return true;
+}
+
+void ShellMenuBridge::ThreadMain() {
+    const HRESULT hr_ole = OleInitialize(nullptr);
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = BridgeWndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"BlinkShellBridgeStaWnd";
+    RegisterClassW(&wc);
+
+    BridgeStaState sta;
+    HWND hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP,
+        0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr);
+    if (hwnd) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&sta));
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        bridge_hwnd_ = hwnd;
+        ready_ = true;
+    }
+    ready_cv_.notify_all();
+
+    MSG msg{};
+    while (hwnd && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.hwnd == hwnd && msg.message == kMsgBridgeCancel) {
+            sta.ReleaseMenu();
+            continue;
+        }
+        if (msg.hwnd == hwnd && msg.message == kMsgBridgeQuery) {
+            PendingQuery q;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!has_pending_query_) continue;
+                q = std::move(pending_query_);
+                has_pending_query_ = false;
+            }
+            if (q.gen != latest_gen_.load(std::memory_order_relaxed)) continue;
+
+            sta.ReleaseMenu();
+            sta.owner_hwnd = q.owner_hwnd;
+
+            if (q.bg_mode) {
+                PIDLIST_ABSOLUTE dir_pidl = nullptr;
+                if (SUCCEEDED(SHParseDisplayName(q.paths[0].c_str(), nullptr, &dir_pidl, 0, nullptr)) && dir_pidl) {
+                    ComPtr<IShellFolder> desktop, folder;
+                    if (SUCCEEDED(SHGetDesktopFolder(&desktop)) &&
+                        SUCCEEDED(desktop->BindToObject(dir_pidl, nullptr, IID_PPV_ARGS(&folder))) && folder) {
+                        folder->CreateViewObject(hwnd, IID_PPV_ARGS(&sta.cm));
+                    }
+                    CoTaskMemFree(dir_pidl);
+                }
+            } else {
+                std::vector<PCUITEMID_CHILD> child_pidls;
+                ComPtr<IShellFolder> parent_folder;
+                for (const auto& p : q.paths) {
+                    PIDLIST_ABSOLUTE pidl = nullptr;
+                    if (FAILED(SHParseDisplayName(p.c_str(), nullptr, &pidl, 0, nullptr)) || !pidl) continue;
+                    PCUITEMID_CHILD child = nullptr;
+                    ComPtr<IShellFolder> folder;
+                    if (SUCCEEDED(SHBindToParent(pidl, IID_PPV_ARGS(&folder), &child)) && folder && child) {
+                        if (!parent_folder) parent_folder = folder;
+                        sta.abs_pidls.push_back(pidl);
+                        child_pidls.push_back(child);
+                    } else {
+                        CoTaskMemFree(pidl);
+                    }
+                }
+                if (parent_folder && !child_pidls.empty()) {
+                    parent_folder->GetUIObjectOf(
+                        hwnd, static_cast<UINT>(child_pidls.size()), child_pidls.data(),
+                        IID_IContextMenu, nullptr, reinterpret_cast<void**>(sta.cm.GetAddressOf()));
+                }
+            }
+
+            std::vector<ShellExtItem> extracted;
+            if (sta.cm && q.gen == latest_gen_.load(std::memory_order_relaxed)) {
+                sta.cm.As(&sta.cm3);
+                sta.cm.As(&sta.cm2);
+                sta.hmenu = CreatePopupMenu();
+                if (sta.hmenu) {
+                    UINT qflags = CMF_NORMAL | CMF_EXPLORE;
+                    if (q.extended_verbs) qflags |= CMF_EXTENDEDVERBS;
+                    if (SUCCEEDED(sta.cm->QueryContextMenu(sta.hmenu, 0, 1, 0x7FFF, qflags))) {
+                        sta.active_gen = q.gen;
+                        const int count = GetMenuItemCount(sta.hmenu);
+                        for (int i = 0; i < count && extracted.size() < 8; ++i) {
+                            wchar_t text[256]{};
+                            MENUITEMINFOW mii{sizeof(mii)};
+                            mii.fMask = MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU;
+                            mii.dwTypeData = text;
+                            mii.cch = static_cast<UINT>(std::size(text));
+                            if (!GetMenuItemInfoW(sta.hmenu, static_cast<UINT>(i), TRUE, &mii)) continue;
+                            if (mii.fType & MFT_SEPARATOR) continue;
+                            if (mii.fState & MFS_DISABLED) continue;
+
+                            const std::wstring label = CleanMenuLabel(text);
+                            if (label.empty()) continue;
+                            if (IsBuiltInDuplicateLabel(ToLowerStr(label))) continue;
+
+                            std::wstring verb;
+                            if (mii.wID >= 1 && mii.wID <= 0x7FFF) {
+                                verb = QueryMenuVerb(sta.cm.Get(), mii.wID - 1);
+                            }
+                            if (IsBuiltInDuplicateVerb(verb)) continue;
+
+                            if (mii.hSubMenu) {
+                                auto children = ExtractSubmenuItems(mii.hSubMenu, hwnd, i);
+                                if (children.empty()) continue;
+                                ShellExtItem item;
+                                item.label = label;
+                                item.verb = verb;
+                                item.cmd_id = 0;
+                                item.has_submenu = true;
+                                item.children = std::move(children);
+                                extracted.push_back(std::move(item));
+                            } else if (mii.wID >= 1 && mii.wID <= 0x7FFF) {
+                                ShellExtItem item;
+                                item.label = label;
+                                item.verb = verb;
+                                item.cmd_id = mii.wID;
+                                item.has_submenu = false;
+                                extracted.push_back(std::move(item));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (q.gen == latest_gen_.load(std::memory_order_relaxed)) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    result_gen_ = q.gen;
+                    result_items_ = std::move(extracted);
+                }
+                if (q.owner_hwnd) {
+                    PostMessageW(q.owner_hwnd, q.notify_msg, static_cast<WPARAM>(q.gen), 0);
+                }
+            }
+            continue;
+        }
+        if (msg.hwnd == hwnd && msg.message == kMsgBridgeInvoke) {
+            PendingInvoke inv;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!has_pending_invoke_) continue;
+                inv = pending_invoke_;
+                has_pending_invoke_ = false;
+            }
+            if (sta.cm && sta.active_gen == inv.gen && inv.cmd_id >= 1) {
+                CMINVOKECOMMANDINFOEX ici{sizeof(ici)};
+                ici.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+                ici.hwnd = sta.owner_hwnd ? sta.owner_hwnd : hwnd;
+                ici.lpVerb = MAKEINTRESOURCEA(inv.cmd_id - 1);
+                ici.lpVerbW = MAKEINTRESOURCEW(inv.cmd_id - 1);
+                ici.nShow = SW_SHOWNORMAL;
+                ici.ptInvoke = inv.screen_pt;
+                sta.cm->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&ici));
+            }
+            sta.ReleaseMenu();
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    sta.ReleaseMenu();
+    if (hwnd) DestroyWindow(hwnd);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        bridge_hwnd_ = nullptr;
+    }
+    if (SUCCEEDED(hr_ole)) OleUninitialize();
+}
+
+} // namespace blink::app

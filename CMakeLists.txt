@@ -161,6 +161,7 @@ add_executable(Blink WIN32
     src/Blink.App/src/FilePane.cpp
     src/Blink.App/src/PreviewPane.cpp
     src/Blink.App/src/ContextMenu.cpp
+    src/Blink.App/src/ShellMenuBridge.cpp
     src/Blink.App/src/RemoteDialog.cpp
     src/Blink.App/src/FolderPickerDialog.cpp
     src/Blink.App/src/ShareManagerDialog.cpp

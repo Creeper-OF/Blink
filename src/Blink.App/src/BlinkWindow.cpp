@@ -524,6 +524,18 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         case kMsgThumbReady:
             Render();
             return 0;
+        case kMsgShellMenuReady: {
+            const uint64_t gen = static_cast<uint64_t>(wp);
+            std::vector<ShellExtItem> ext_items;
+            if (ctx_menu_.open && ctx_menu_.menu_gen == gen &&
+                shell_menu_bridge_.TakeResults(gen, ext_items)) {
+                if (ctx_menu_.InjectShellExtItems(gen, std::move(ext_items),
+                                                  host_.WidthDip(), host_.HeightDip())) {
+                    Render();
+                }
+            }
+            return 0;
+        }
         case kMsgTrayIcon:
             if (lp == WM_LBUTTONUP) {
                 ShowWindow(hwnd_, SW_SHOW);
@@ -572,6 +584,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             HandleCloseRequest();
             return 0;
         case WM_DESTROY:
+            shell_menu_bridge_.Shutdown();
             ClearRemoteClipboardIfOwned();
             RemoveTrayIcon();
             pane_watchers_[0].Stop();
@@ -829,10 +842,11 @@ void BlinkWindow::OnMouseLeave() {
 
 void BlinkWindow::OnLButtonDown(float x, float y) {
     if (ctx_menu_.open) {
-        if (ctx_menu_.popup_rect.Contains(x, y)) {
+        if (ctx_menu_.ContainsPoint(x, y)) {
             return; // Handled on LButtonUp
         }
         ctx_menu_.Close();
+        shell_menu_bridge_.CancelActive();
         Render();
     }
     if (edit_mode_ != EditOverlayMode::None) {
@@ -951,11 +965,15 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
         return;
     }
     if (ctx_menu_.open) {
-        const CtxAction act = ctx_menu_.HitTestClick(x, y);
+        uint32_t shell_cmd_id = 0;
+        const CtxAction act = ctx_menu_.HitTestClick(x, y, &shell_cmd_id);
         if (act != CtxAction::None) {
-            ExecuteContextAction(act);
-        } else {
+            ExecuteContextAction(act, shell_cmd_id);
+        } else if (!ctx_menu_.ContainsPoint(x, y)) {
             ctx_menu_.Close();
+            shell_menu_bridge_.CancelActive();
+            Render();
+        } else {
             Render();
         }
         return;
@@ -1359,6 +1377,13 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
             } else {
                 const bool is_arch = e ? (!e->is_directory && ops::IsSupportedArchiveExt(e->extension)) : false;
                 ctx_menu_.OpenForItem(h.param2, x, y, W, H, is_dir, is_arch);
+                const uint64_t gen = ++next_shell_menu_gen_;
+                ctx_menu_.menu_gen = gen;
+                auto paths = SelectedPathsOfActivePane();
+                if (!paths.empty()) {
+                    const bool ext_verbs = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    shell_menu_bridge_.QueryAsync(gen, hwnd_, kMsgShellMenuReady, std::move(paths), false, ext_verbs);
+                }
             }
             ctx_anim_.Snap(0.0f);
             ctx_anim_.target = 1.0f;
@@ -1385,6 +1410,12 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
             }
             if (!pane.current_path.empty()) {
                 ctx_menu_.OpenForEmpty(h.param, x, y, W, H);
+                if (!pane.is_search_view) {
+                    const uint64_t gen = ++next_shell_menu_gen_;
+                    ctx_menu_.menu_gen = gen;
+                    const bool ext_verbs = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    shell_menu_bridge_.QueryAsync(gen, hwnd_, kMsgShellMenuReady, {pane.current_path}, true, ext_verbs);
+                }
                 ctx_anim_.Snap(0.0f);
                 ctx_anim_.target = 1.0f;
                 KickAnimation();

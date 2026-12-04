@@ -25,6 +25,8 @@ void CtxMenuState::OpenForItem(int pane_idx, float x, float y, float win_w, floa
     anchor_y = y;
     hovered_quick = -1;
     hovered_item = -1;
+    ResetSubmenu();
+    shell_ext_items.clear();
 
     quick_bar = {
         {L"✂", L"剪切", L"Ctrl+X", CtxAction::Cut, false, false},
@@ -62,6 +64,8 @@ void CtxMenuState::OpenForEmpty(int pane_idx, float x, float y, float win_w, flo
     anchor_y = y;
     hovered_quick = -1;
     hovered_item = -1;
+    ResetSubmenu();
+    shell_ext_items.clear();
     quick_bar.clear();
 
     items = {
@@ -91,6 +95,8 @@ void CtxMenuState::OpenForDrive(int drive_idx, float x, float y, float win_w, fl
     anchor_y = y;
     hovered_quick = -1;
     hovered_item = -1;
+    ResetSubmenu();
+    shell_ext_items.clear();
     quick_bar.clear();
 
     items = {
@@ -111,6 +117,8 @@ void CtxMenuState::OpenForRemote(int remote_idx, float x, float y, float win_w, 
     anchor_y = y;
     hovered_quick = -1;
     hovered_item = -1;
+    ResetSubmenu();
+    shell_ext_items.clear();
     quick_bar.clear();
 
     items = {
@@ -131,6 +139,8 @@ void CtxMenuState::OpenForRemoteItem(int pane_idx, float x, float y, float win_w
     anchor_y = y;
     hovered_quick = -1;
     hovered_item = -1;
+    ResetSubmenu();
+    shell_ext_items.clear();
 
     // Unified Win11 top quick-action bar matching local disks (Cut/Copy/Rename/Delete)
     quick_bar = {
@@ -167,6 +177,8 @@ void CtxMenuState::OpenForRemoteEmpty(int pane_idx, float x, float y, float win_
     anchor_y = y;
     hovered_quick = -1;
     hovered_item = -1;
+    ResetSubmenu();
+    shell_ext_items.clear();
     quick_bar.clear();
 
     items = {
@@ -190,6 +202,8 @@ void CtxMenuState::OpenForViewDropdown(float x, float y, float win_w, float win_
     anchor_y = y;
     hovered_quick = -1;
     hovered_item = -1;
+    ResetSubmenu();
+    shell_ext_items.clear();
     quick_bar.clear();
 
     items = {
@@ -211,6 +225,8 @@ void CtxMenuState::OpenForAppPrefs(float x, float y, float win_w, float win_h, i
     anchor_y = y;
     hovered_quick = -1;
     hovered_item = -1;
+    ResetSubmenu();
+    shell_ext_items.clear();
     quick_bar.clear();
 
     const bool stay_tray = (close_action == 2);
@@ -229,8 +245,129 @@ void CtxMenuState::OpenForAppPrefs(float x, float y, float win_w, float win_h, i
     LayoutPopup(x, y, win_w, win_h);
 }
 
+void CtxMenuState::ResetSubmenu() noexcept {
+    sub_open = false;
+    sub_parent_idx = -1;
+    sub_items.clear();
+    sub_item_rects.clear();
+    sub_hovered_item = -1;
+}
+
+void CtxMenuState::OpenSubmenuForItem(int item_idx) {
+    if (item_idx < 0 || item_idx >= static_cast<int>(items.size())) {
+        ResetSubmenu();
+        return;
+    }
+    const auto& it = items[static_cast<size_t>(item_idx)];
+    if (!it.has_submenu || it.shell_ext_idx < 0 ||
+        it.shell_ext_idx >= static_cast<int>(shell_ext_items.size())) {
+        ResetSubmenu();
+        return;
+    }
+    if (sub_open && sub_parent_idx == item_idx) return;
+
+    const auto& ext = shell_ext_items[static_cast<size_t>(it.shell_ext_idx)];
+    if (ext.children.empty()) {
+        ResetSubmenu();
+        return;
+    }
+
+    sub_open = true;
+    sub_parent_idx = item_idx;
+    sub_hovered_item = -1;
+    sub_items.clear();
+    sub_items.reserve(ext.children.size());
+    for (const auto& ch : ext.children) {
+        if (ch.separator) {
+            sub_items.push_back({L"", L"", L"", CtxAction::None, true});
+        } else {
+            CtxMenuItem sub;
+            sub.icon = L"›";
+            sub.label = ch.label;
+            sub.action = CtxAction::ShellExtCommand;
+            sub.shell_cmd_id = ch.cmd_id;
+            sub_items.push_back(std::move(sub));
+        }
+    }
+    LayoutSubmenu(item_idx);
+}
+
+void CtxMenuState::LayoutSubmenu(int parent_idx) {
+    if (parent_idx < 0 || parent_idx >= static_cast<int>(item_rects.size())) return;
+    const float w = 248.0f;
+    const float pad = 8.0f;
+    float h = pad * 2.0f;
+    for (const auto& it : sub_items) {
+        h += it.separator ? 9.0f : 31.0f;
+    }
+    const auto& pr = item_rects[static_cast<size_t>(parent_idx)];
+    float sx = popup_rect.right + 4.0f;
+    if (sx + w + 8.0f > last_win_w && popup_rect.left - w - 4.0f >= 8.0f) {
+        sx = popup_rect.left - w - 4.0f;
+    }
+    sx = std::clamp(sx, 8.0f, std::max(8.0f, last_win_w - w - 8.0f));
+    const float sy = std::clamp(pr.top - pad, 8.0f, std::max(8.0f, last_win_h - h - 8.0f));
+    sub_popup_rect = {sx, sy, sx + w, sy + h};
+
+    sub_item_rects.clear();
+    sub_item_rects.reserve(sub_items.size());
+    float cy = sy + pad;
+    for (const auto& it : sub_items) {
+        if (it.separator) {
+            sub_item_rects.push_back({sx + pad, cy + 4.0f, sx + w - pad, cy + 5.0f});
+            cy += 9.0f;
+        } else {
+            sub_item_rects.push_back({sx + 6.0f, cy, sx + w - 6.0f, cy + 30.0f});
+            cy += 31.0f;
+        }
+    }
+}
+
+bool CtxMenuState::InjectShellExtItems(uint64_t gen, std::vector<ShellExtItem> ext_items,
+                                       float win_w, float win_h) {
+    if (!open || gen != menu_gen || ext_items.empty()) return false;
+    shell_ext_items = std::move(ext_items);
+
+    size_t insert_pos = items.size();
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (items[i].action == CtxAction::SystemMoreOptions) {
+            insert_pos = i;
+            break;
+        }
+    }
+
+    std::vector<CtxMenuItem> injected;
+    injected.reserve(shell_ext_items.size() + 1);
+    if (insert_pos > 0 && !items[insert_pos - 1].separator) {
+        injected.push_back({L"", L"", L"", CtxAction::None, true});
+    }
+    for (size_t i = 0; i < shell_ext_items.size(); ++i) {
+        const auto& ext = shell_ext_items[i];
+        CtxMenuItem mi;
+        mi.icon = ext.has_submenu ? L"▤" : L"◆";
+        mi.label = ext.label;
+        mi.action = CtxAction::ShellExtCommand;
+        mi.has_submenu = ext.has_submenu;
+        mi.shell_cmd_id = ext.cmd_id;
+        mi.shell_ext_idx = static_cast<int>(i);
+        injected.push_back(std::move(mi));
+    }
+    if (insert_pos < items.size() && !items[insert_pos].separator) {
+        injected.push_back({L"", L"", L"", CtxAction::None, true});
+    }
+
+    items.insert(items.begin() + static_cast<ptrdiff_t>(insert_pos),
+                 std::make_move_iterator(injected.begin()),
+                 std::make_move_iterator(injected.end()));
+    ResetSubmenu();
+    LayoutPopup(anchor_x, anchor_y, win_w, win_h);
+    return true;
+}
+
 void CtxMenuState::LayoutPopup(float x, float y, float win_w, float win_h) {
-    const float w = 258.0f;
+    last_win_w = win_w;
+    last_win_h = win_h;
+    const float w = 266.0f;
     const float pad = 8.0f;
     const float quick_h = quick_bar.empty() ? 0.0f : 44.0f;
 
@@ -269,6 +406,24 @@ void CtxMenuState::LayoutPopup(float x, float y, float win_w, float win_h) {
 
 bool CtxMenuState::UpdateHover(float x, float y) {
     if (!open) return false;
+    if (sub_open && sub_popup_rect.Contains(x, y)) {
+        int shi = -1;
+        for (int i = 0; i < static_cast<int>(sub_item_rects.size()); ++i) {
+            if (!sub_items[static_cast<size_t>(i)].separator &&
+                sub_item_rects[static_cast<size_t>(i)].Contains(x, y)) {
+                shi = i;
+                break;
+            }
+        }
+        if (shi != sub_hovered_item || hovered_item != sub_parent_idx || hovered_quick != -1) {
+            hovered_quick = -1;
+            hovered_item = sub_parent_idx;
+            sub_hovered_item = shi;
+            return true;
+        }
+        return false;
+    }
+
     int hq = -1;
     int hi = -1;
     for (int i = 0; i < static_cast<int>(quick_rects.size()); ++i) {
@@ -286,7 +441,20 @@ bool CtxMenuState::UpdateHover(float x, float y) {
             }
         }
     }
-    if (hq != hovered_quick || hi != hovered_item) {
+
+    const bool old_sub_open = sub_open;
+    const int old_sub_parent = sub_parent_idx;
+    const int old_sub_hov = sub_hovered_item;
+    if (hi >= 0 && items[static_cast<size_t>(hi)].has_submenu) {
+        OpenSubmenuForItem(hi);
+    } else if (popup_rect.Contains(x, y)) {
+        ResetSubmenu();
+    } else if (sub_hovered_item != -1) {
+        sub_hovered_item = -1;
+    }
+
+    if (hq != hovered_quick || hi != hovered_item ||
+        sub_open != old_sub_open || sub_parent_idx != old_sub_parent || sub_hovered_item != old_sub_hov) {
         hovered_quick = hq;
         hovered_item = hi;
         return true;
@@ -294,13 +462,30 @@ bool CtxMenuState::UpdateHover(float x, float y) {
     return false;
 }
 
-CtxAction CtxMenuState::HitTestClick(float x, float y) const {
+CtxAction CtxMenuState::HitTestClick(float x, float y, uint32_t* out_shell_cmd_id) {
+    if (out_shell_cmd_id) *out_shell_cmd_id = 0;
     if (!open) return CtxAction::None;
+    if (sub_open && sub_popup_rect.Contains(x, y)) {
+        for (size_t i = 0; i < sub_item_rects.size(); ++i) {
+            if (!sub_items[i].separator && sub_item_rects[i].Contains(x, y)) {
+                if (out_shell_cmd_id) *out_shell_cmd_id = sub_items[i].shell_cmd_id;
+                return sub_items[i].action;
+            }
+        }
+        return CtxAction::None;
+    }
     for (size_t i = 0; i < quick_rects.size(); ++i) {
         if (quick_rects[i].Contains(x, y)) return quick_bar[i].action;
     }
     for (size_t i = 0; i < item_rects.size(); ++i) {
-        if (!items[i].separator && item_rects[i].Contains(x, y)) return items[i].action;
+        if (!items[i].separator && item_rects[i].Contains(x, y)) {
+            if (items[i].has_submenu) {
+                OpenSubmenuForItem(static_cast<int>(i));
+                return CtxAction::None;
+            }
+            if (out_shell_cmd_id) *out_shell_cmd_id = items[i].shell_cmd_id;
+            return items[i].action;
+        }
     }
     return CtxAction::None;
 }
@@ -371,10 +556,43 @@ void CtxMenuState::Render(ID2D1DeviceContext* dc, ui::DCompHost& host,
         dc->DrawTextW(it.label.c_str(), static_cast<UINT32>(it.label.size()),
                       fmt_body, D2D1::RectF(r.left + 30.0f, r.top, r.right - 72.0f, r.bottom),
                       it.danger ? br_danger.Get() : br_text.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-        if (!it.shortcut.empty()) {
+        if (it.has_submenu) {
+            dc->DrawTextW(L"▸", 1, fmt_small,
+                          D2D1::RectF(r.right - 22.0f, r.top, r.right - 6.0f, r.bottom),
+                          br_muted.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        } else if (!it.shortcut.empty()) {
             dc->DrawTextW(it.shortcut.c_str(), static_cast<UINT32>(it.shortcut.size()),
                           fmt_small, D2D1::RectF(r.right - 84.0f, r.top, r.right - 8.0f, r.bottom),
                           br_muted.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+
+    if (sub_open && !sub_items.empty()) {
+        const ui::RectF ssh{sub_popup_rect.left + 2.0f, sub_popup_rect.top + 4.0f,
+                            sub_popup_rect.right + 2.0f, sub_popup_rect.bottom + 5.0f};
+        dc->FillRoundedRectangle(ToRounded(ssh, 11.0f), br_shadow.Get());
+        dc->FillRoundedRectangle(ToRounded(sub_popup_rect, 10.0f), br_bg.Get());
+        dc->DrawRoundedRectangle(ToRounded(sub_popup_rect, 10.0f), br_border.Get(), 1.0f);
+        dc->DrawLine(D2D1::Point2F(sub_popup_rect.left + 12.0f, sub_popup_rect.top + 0.5f),
+                     D2D1::Point2F(sub_popup_rect.right - 12.0f, sub_popup_rect.top + 0.5f), br_rim.Get(), 1.0f);
+
+        for (size_t i = 0; i < sub_items.size() && i < sub_item_rects.size(); ++i) {
+            const auto& it = sub_items[i];
+            const auto& r = sub_item_rects[i];
+            if (it.separator) {
+                dc->DrawLine(D2D1::Point2F(r.left + 4.0f, r.top),
+                             D2D1::Point2F(r.right - 4.0f, r.top), br_border.Get(), 1.0f);
+                continue;
+            }
+            if (static_cast<int>(i) == sub_hovered_item) {
+                dc->FillRoundedRectangle(ToRounded(r, 6.0f), br_hover.Get());
+            }
+            dc->DrawTextW(it.icon.c_str(), static_cast<UINT32>(it.icon.size()),
+                          fmt_center, D2D1::RectF(r.left + 4.0f, r.top, r.left + 26.0f, r.bottom),
+                          br_muted.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            dc->DrawTextW(it.label.c_str(), static_cast<UINT32>(it.label.size()),
+                          fmt_body, D2D1::RectF(r.left + 28.0f, r.top, r.right - 8.0f, r.bottom),
+                          br_text.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
     }
 }

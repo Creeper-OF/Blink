@@ -219,7 +219,7 @@ private:
     void CreateNewTextFileInActivePane();
     void CopySelectedPathText();
     void OpenTerminalInActivePane();
-    void ExecuteContextAction(CtxAction action);
+    void ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id = 0);
     void BeginRenameSelected();
     void CommitRenameText(const std::wstring& new_name);
     void UndoLastOp();
@@ -264,6 +264,7 @@ private:
     static constexpr UINT kMsgRemoteClipboard = WM_APP + 9;
     static constexpr UINT kMsgThumbReady = WM_APP + 10;
     static constexpr UINT kMsgTrayIcon = WM_APP + 11;
+    static constexpr UINT kMsgShellMenuReady = WM_APP + 12;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr float kTitleBarHeight = 40.0f;
     static constexpr float kToolbarHeight = 44.0f;
@@ -302,6 +303,8 @@ private:
     ops::UndoManager undo_mgr_;
     PreviewData preview_data_;
     CtxMenuState ctx_menu_;
+    ShellMenuBridge shell_menu_bridge_;
+    uint64_t next_shell_menu_gen_ = 1;
     float col_widths_[4] = {300.0f, 134.0f, 96.0f, 84.0f};
     int resizing_col_ = -1;
     float col_drag_start_x_ = 0.0f;
