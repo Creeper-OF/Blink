@@ -12,10 +12,18 @@
 
 namespace blink::app {
 
+struct ShellExtIcon {
+    uint16_t width = 0;
+    uint16_t height = 0;
+    std::vector<uint8_t> bgra; // Premultiplied BGRA pixels
+    bool empty() const noexcept { return width == 0 || height == 0 || bgra.empty(); }
+};
+
 struct ShellExtSubItem {
     std::wstring label;
     uint32_t cmd_id = 0;
     bool separator = false;
+    ShellExtIcon icon;
 };
 
 struct ShellExtItem {
@@ -23,6 +31,7 @@ struct ShellExtItem {
     std::wstring verb;
     uint32_t cmd_id = 0;
     bool has_submenu = false;
+    ShellExtIcon icon;
     std::vector<ShellExtSubItem> children;
 };
 
@@ -37,12 +46,18 @@ public:
     ShellMenuBridge(const ShellMenuBridge&) = delete;
     ShellMenuBridge& operator=(const ShellMenuBridge&) = delete;
 
+    // Pre-warms the STA COM thread in the background so the first right-click is fast.
+    void Prewarm();
+
     void QueryAsync(uint64_t gen,
                     HWND owner_hwnd,
                     UINT notify_msg,
                     std::vector<std::wstring> paths,
                     bool bg_mode,
                     bool extended_verbs);
+
+    // Waits up to wait_ms for results of `gen` so fast queries render in a single frame.
+    bool WaitAndTakeResults(uint64_t gen, uint32_t wait_ms, std::vector<ShellExtItem>& out_items);
 
     void InvokeAsync(uint64_t gen, uint32_t cmd_id, POINT screen_pt);
 
@@ -72,6 +87,7 @@ private:
 
     std::mutex mu_;
     std::condition_variable ready_cv_;
+    std::condition_variable result_cv_;
     bool started_ = false;
     bool ready_ = false;
     bool stopping_ = false;

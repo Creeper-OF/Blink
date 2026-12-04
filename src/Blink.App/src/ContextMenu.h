@@ -68,6 +68,7 @@ struct CtxMenuItem {
     bool has_submenu = false;
     uint32_t shell_cmd_id = 0;
     int shell_ext_idx = -1;
+    ShellExtIcon ext_icon;
 };
 
 struct CtxMenuState {
@@ -95,6 +96,9 @@ struct CtxMenuState {
     std::vector<CtxMenuItem> sub_items;
     std::vector<ui::RectF> sub_item_rects;
     int sub_hovered_item = -1;
+    float last_hover_x = 0.0f;
+    float last_hover_y = 0.0f;
+    uint64_t sub_grace_until_ms = 0;
 
     void Close() noexcept {
         open = false;
@@ -105,6 +109,7 @@ struct CtxMenuState {
         sub_items.clear();
         sub_item_rects.clear();
         sub_hovered_item = -1;
+        sub_grace_until_ms = 0;
         shell_ext_items.clear();
     }
 

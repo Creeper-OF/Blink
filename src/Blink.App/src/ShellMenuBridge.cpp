@@ -7,6 +7,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cstring>
 #include <cwctype>
 #include <unordered_set>
 
@@ -135,6 +136,117 @@ LRESULT CALLBACK BridgeWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+ShellExtIcon ExtractMenuBitmapIcon(HBITMAP hbmp, UINT item_id, ULONG_PTR item_data, HWND bridge_hwnd) {
+    ShellExtIcon icon;
+    if (!hbmp) return icon;
+
+    if (hbmp == HBMMENU_CALLBACK) {
+        constexpr int kSz = 20;
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = kSz;
+        bmi.bmiHeader.biHeight = -kSz;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* bits = nullptr;
+        HDC scr = GetDC(nullptr);
+        HDC mdc = CreateCompatibleDC(scr);
+        HBITMAP dib = CreateDIBSection(mdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (scr) ReleaseDC(nullptr, scr);
+        if (mdc && dib && bits) {
+            std::memset(bits, 0, kSz * kSz * 4);
+            HGDIOBJ old = SelectObject(mdc, dib);
+            DRAWITEMSTRUCT dis{};
+            dis.CtlType = ODT_MENU;
+            dis.itemID = item_id;
+            dis.itemAction = ODA_DRAWENTIRE;
+            dis.hwndItem = reinterpret_cast<HWND>(bridge_hwnd);
+            dis.hDC = mdc;
+            dis.rcItem = {0, 0, kSz, kSz};
+            dis.itemData = item_data;
+            SendMessageW(bridge_hwnd, WM_DRAWITEM, 0, reinterpret_cast<LPARAM>(&dis));
+            GdiFlush();
+            SelectObject(mdc, old);
+
+            const auto* px = static_cast<const uint8_t*>(bits);
+            bool any_nonzero = false;
+            bool any_alpha = false;
+            for (int i = 0; i < kSz * kSz; ++i) {
+                if (px[i * 4 + 0] || px[i * 4 + 1] || px[i * 4 + 2] || px[i * 4 + 3]) any_nonzero = true;
+                if (px[i * 4 + 3] != 0) any_alpha = true;
+            }
+            if (any_nonzero) {
+                icon.width = kSz;
+                icon.height = kSz;
+                icon.bgra.assign(px, px + kSz * kSz * 4);
+                if (!any_alpha) {
+                    for (int i = 0; i < kSz * kSz; ++i) {
+                        if (icon.bgra[i * 4 + 0] || icon.bgra[i * 4 + 1] || icon.bgra[i * 4 + 2]) {
+                            icon.bgra[i * 4 + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+        if (dib) DeleteObject(dib);
+        if (mdc) DeleteDC(mdc);
+        return icon;
+    }
+
+    if (reinterpret_cast<ULONG_PTR>(hbmp) <= 12) return icon;
+
+    BITMAP bm{};
+    if (GetObjectW(hbmp, sizeof(bm), &bm) == 0) return icon;
+    const int w = bm.bmWidth;
+    const int h = (bm.bmHeight < 0) ? -bm.bmHeight : bm.bmHeight;
+    if (w <= 0 || h <= 0 || w > 128 || h > 128) return icon;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    std::vector<uint8_t> buf(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0);
+    HDC hdc = CreateCompatibleDC(nullptr);
+    const int got = hdc ? GetDIBits(hdc, hbmp, 0, static_cast<UINT>(h), buf.data(), &bmi, DIB_RGB_COLORS) : 0;
+    if (hdc) DeleteDC(hdc);
+    if (got <= 0) return icon;
+
+    bool any_alpha = false;
+    bool needs_premul = false;
+    const size_t npx = static_cast<size_t>(w) * static_cast<size_t>(h);
+    for (size_t i = 0; i < npx; ++i) {
+        const uint8_t b = buf[i * 4 + 0];
+        const uint8_t g = buf[i * 4 + 1];
+        const uint8_t r = buf[i * 4 + 2];
+        const uint8_t a = buf[i * 4 + 3];
+        if (a != 0) {
+            any_alpha = true;
+            if (b > a || g > a || r > a) needs_premul = true;
+        }
+    }
+    if (!any_alpha) {
+        for (size_t i = 0; i < npx; ++i) buf[i * 4 + 3] = 255;
+    } else if (needs_premul) {
+        for (size_t i = 0; i < npx; ++i) {
+            const uint8_t a = buf[i * 4 + 3];
+            buf[i * 4 + 0] = static_cast<uint8_t>((static_cast<uint16_t>(buf[i * 4 + 0]) * a + 127) / 255);
+            buf[i * 4 + 1] = static_cast<uint8_t>((static_cast<uint16_t>(buf[i * 4 + 1]) * a + 127) / 255);
+            buf[i * 4 + 2] = static_cast<uint8_t>((static_cast<uint16_t>(buf[i * 4 + 2]) * a + 127) / 255);
+        }
+    }
+
+    icon.width = static_cast<uint16_t>(w);
+    icon.height = static_cast<uint16_t>(h);
+    icon.bgra = std::move(buf);
+    return icon;
+}
+
 std::vector<ShellExtSubItem> ExtractSubmenuItems(HMENU sub, HWND bridge_hwnd, int menu_pos) {
     std::vector<ShellExtSubItem> children;
     if (!sub) return children;
@@ -147,7 +259,7 @@ std::vector<ShellExtSubItem> ExtractSubmenuItems(HMENU sub, HWND bridge_hwnd, in
     for (int i = 0; i < count && children.size() < 24; ++i) {
         wchar_t text[256]{};
         MENUITEMINFOW mii{sizeof(mii)};
-        mii.fMask = MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU;
+        mii.fMask = MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU | MIIM_BITMAP | MIIM_DATA;
         mii.dwTypeData = text;
         mii.cch = static_cast<UINT>(std::size(text));
         if (!GetMenuItemInfoW(sub, static_cast<UINT>(i), TRUE, &mii)) continue;
@@ -162,7 +274,12 @@ std::vector<ShellExtSubItem> ExtractSubmenuItems(HMENU sub, HWND bridge_hwnd, in
         std::wstring lbl = CleanMenuLabel(text);
         if (lbl.empty()) continue;
         if (mii.wID >= 1 && mii.wID <= 0x7FFF && !mii.hSubMenu) {
-            children.push_back({std::move(lbl), mii.wID, false});
+            ShellExtSubItem sub_it;
+            sub_it.label = std::move(lbl);
+            sub_it.cmd_id = mii.wID;
+            sub_it.separator = false;
+            sub_it.icon = ExtractMenuBitmapIcon(mii.hbmpItem, mii.wID, mii.dwItemData, bridge_hwnd);
+            children.push_back(std::move(sub_it));
             last_was_sep = false;
         }
     }
@@ -174,6 +291,27 @@ std::vector<ShellExtSubItem> ExtractSubmenuItems(HMENU sub, HWND bridge_hwnd, in
 
 ShellMenuBridge::~ShellMenuBridge() {
     Shutdown();
+}
+
+void ShellMenuBridge::Prewarm() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (started_ || stopping_) return;
+    started_ = true;
+    ready_ = false;
+    worker_ = std::thread(&ShellMenuBridge::ThreadMain, this);
+}
+
+bool ShellMenuBridge::WaitAndTakeResults(uint64_t gen, uint32_t wait_ms, std::vector<ShellExtItem>& out_items) {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (result_gen_ != gen && wait_ms > 0) {
+        result_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
+            return result_gen_ == gen || stopping_;
+        });
+    }
+    if (result_gen_ != gen) return false;
+    out_items = std::move(result_items_);
+    result_items_.clear();
+    return true;
 }
 
 void ShellMenuBridge::EnsureStarted() {
@@ -349,7 +487,7 @@ void ShellMenuBridge::ThreadMain() {
                         for (int i = 0; i < count && extracted.size() < 8; ++i) {
                             wchar_t text[256]{};
                             MENUITEMINFOW mii{sizeof(mii)};
-                            mii.fMask = MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU;
+                            mii.fMask = MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU | MIIM_BITMAP | MIIM_DATA;
                             mii.dwTypeData = text;
                             mii.cch = static_cast<UINT>(std::size(text));
                             if (!GetMenuItemInfoW(sta.hmenu, static_cast<UINT>(i), TRUE, &mii)) continue;
@@ -374,6 +512,7 @@ void ShellMenuBridge::ThreadMain() {
                                 item.verb = verb;
                                 item.cmd_id = 0;
                                 item.has_submenu = true;
+                                item.icon = ExtractMenuBitmapIcon(mii.hbmpItem, mii.wID, mii.dwItemData, hwnd);
                                 item.children = std::move(children);
                                 extracted.push_back(std::move(item));
                             } else if (mii.wID >= 1 && mii.wID <= 0x7FFF) {
@@ -382,6 +521,7 @@ void ShellMenuBridge::ThreadMain() {
                                 item.verb = verb;
                                 item.cmd_id = mii.wID;
                                 item.has_submenu = false;
+                                item.icon = ExtractMenuBitmapIcon(mii.hbmpItem, mii.wID, mii.dwItemData, hwnd);
                                 extracted.push_back(std::move(item));
                             }
                         }
@@ -395,6 +535,7 @@ void ShellMenuBridge::ThreadMain() {
                     result_gen_ = q.gen;
                     result_items_ = std::move(extracted);
                 }
+                result_cv_.notify_all();
                 if (q.owner_hwnd) {
                     PostMessageW(q.owner_hwnd, q.notify_msg, static_cast<WPARAM>(q.gen), 0);
                 }

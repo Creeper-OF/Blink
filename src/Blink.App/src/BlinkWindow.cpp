@@ -112,6 +112,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     ui::InitThumbnailCache(hwnd_, kMsgThumbReady);
     if (opts_.is_primary_instance && !opts_.measure_startup) InitTrayIcon();
     RegisterOleDropTarget();
+    if (!opts_.measure_startup) shell_menu_bridge_.Prewarm();
     if (opts_.is_primary_instance) {
         AddClipboardFormatListener(hwnd_);
         if (share_cfg_.clipboard_sync_enabled && !opts_.measure_startup) {
@@ -1383,6 +1384,10 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
                 if (!paths.empty()) {
                     const bool ext_verbs = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     shell_menu_bridge_.QueryAsync(gen, hwnd_, kMsgShellMenuReady, std::move(paths), false, ext_verbs);
+                    std::vector<ShellExtItem> ext_items;
+                    if (shell_menu_bridge_.WaitAndTakeResults(gen, 150, ext_items)) {
+                        ctx_menu_.InjectShellExtItems(gen, std::move(ext_items), W, H);
+                    }
                 }
             }
             ctx_anim_.Snap(0.0f);
@@ -1415,6 +1420,10 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
                     ctx_menu_.menu_gen = gen;
                     const bool ext_verbs = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     shell_menu_bridge_.QueryAsync(gen, hwnd_, kMsgShellMenuReady, {pane.current_path}, true, ext_verbs);
+                    std::vector<ShellExtItem> ext_items;
+                    if (shell_menu_bridge_.WaitAndTakeResults(gen, 150, ext_items)) {
+                        ctx_menu_.InjectShellExtItems(gen, std::move(ext_items), W, H);
+                    }
                 }
                 ctx_anim_.Snap(0.0f);
                 ctx_anim_.target = 1.0f;

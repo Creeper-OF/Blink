@@ -251,6 +251,7 @@ void CtxMenuState::ResetSubmenu() noexcept {
     sub_items.clear();
     sub_item_rects.clear();
     sub_hovered_item = -1;
+    sub_grace_until_ms = 0;
 }
 
 void CtxMenuState::OpenSubmenuForItem(int item_idx) {
@@ -286,6 +287,7 @@ void CtxMenuState::OpenSubmenuForItem(int item_idx) {
             sub.label = ch.label;
             sub.action = CtxAction::ShellExtCommand;
             sub.shell_cmd_id = ch.cmd_id;
+            sub.ext_icon = ch.icon;
             sub_items.push_back(std::move(sub));
         }
     }
@@ -301,9 +303,10 @@ void CtxMenuState::LayoutSubmenu(int parent_idx) {
         h += it.separator ? 9.0f : 31.0f;
     }
     const auto& pr = item_rects[static_cast<size_t>(parent_idx)];
-    float sx = popup_rect.right + 4.0f;
-    if (sx + w + 8.0f > last_win_w && popup_rect.left - w - 4.0f >= 8.0f) {
-        sx = popup_rect.left - w - 4.0f;
+    // Overlap by 2 DIP so there is ZERO uncovered gap between main menu and submenu
+    float sx = popup_rect.right - 2.0f;
+    if (sx + w + 8.0f > last_win_w && popup_rect.left - w + 2.0f >= 8.0f) {
+        sx = popup_rect.left - w + 2.0f;
     }
     sx = std::clamp(sx, 8.0f, std::max(8.0f, last_win_w - w - 8.0f));
     const float sy = std::clamp(pr.top - pad, 8.0f, std::max(8.0f, last_win_h - h - 8.0f));
@@ -350,6 +353,7 @@ bool CtxMenuState::InjectShellExtItems(uint64_t gen, std::vector<ShellExtItem> e
         mi.has_submenu = ext.has_submenu;
         mi.shell_cmd_id = ext.cmd_id;
         mi.shell_ext_idx = static_cast<int>(i);
+        mi.ext_icon = ext.icon;
         injected.push_back(std::move(mi));
     }
     if (insert_pos < items.size() && !items[insert_pos].separator) {
@@ -406,7 +410,12 @@ void CtxMenuState::LayoutPopup(float x, float y, float win_w, float win_h) {
 
 bool CtxMenuState::UpdateHover(float x, float y) {
     if (!open) return false;
+    const float dx = x - last_hover_x;
+    last_hover_x = x;
+    last_hover_y = y;
+
     if (sub_open && sub_popup_rect.Contains(x, y)) {
+        sub_grace_until_ms = 0;
         int shi = -1;
         for (int i = 0; i < static_cast<int>(sub_item_rects.size()); ++i) {
             if (!sub_items[static_cast<size_t>(i)].separator &&
@@ -445,12 +454,29 @@ bool CtxMenuState::UpdateHover(float x, float y) {
     const bool old_sub_open = sub_open;
     const int old_sub_parent = sub_parent_idx;
     const int old_sub_hov = sub_hovered_item;
-    if (hi >= 0 && items[static_cast<size_t>(hi)].has_submenu) {
+    const uint64_t now = GetTickCount64();
+
+    if (sub_open) {
+        const bool sub_on_right = (sub_popup_rect.left >= popup_rect.left);
+        const bool moving_toward_sub = sub_on_right ? (dx > 0.5f) : (dx < -0.5f);
+        if (hi == sub_parent_idx) {
+            sub_grace_until_ms = now + 260;
+        } else if (moving_toward_sub) {
+            sub_grace_until_ms = now + 260;
+            if (hi >= 0) hi = sub_parent_idx;
+        } else if (now < sub_grace_until_ms) {
+            if (hi >= 0) hi = sub_parent_idx;
+        } else if (hi >= 0 && items[static_cast<size_t>(hi)].has_submenu) {
+            OpenSubmenuForItem(hi);
+            sub_grace_until_ms = now + 260;
+        } else if (popup_rect.Contains(x, y)) {
+            ResetSubmenu();
+        } else if (sub_hovered_item != -1) {
+            sub_hovered_item = -1;
+        }
+    } else if (hi >= 0 && items[static_cast<size_t>(hi)].has_submenu) {
         OpenSubmenuForItem(hi);
-    } else if (popup_rect.Contains(x, y)) {
-        ResetSubmenu();
-    } else if (sub_hovered_item != -1) {
-        sub_hovered_item = -1;
+        sub_grace_until_ms = now + 260;
     }
 
     if (hq != hovered_quick || hi != hovered_item ||
@@ -497,7 +523,7 @@ void CtxMenuState::Render(ID2D1DeviceContext* dc, ui::DCompHost& host,
     if (!open || !dc) return;
 
     // Sync popup opacity dynamically with the user's Appearance glass/opacity/solid settings
-    const float menu_alpha = std::clamp(pal.sidebar_bg.a * 1.15f, 0.58f, 0.94f);
+    const float menu_alpha = std::clamp(pal.sidebar_bg.a * 1.25f, 0.88f, 0.97f);
     auto br_bg = host.CreateBrush(pal.is_dark
         ? core::ColorRgba{0.11f, 0.12f, 0.16f, menu_alpha}
         : core::ColorRgba{0.97f, 0.98f, 1.00f, menu_alpha});
@@ -550,9 +576,26 @@ void CtxMenuState::Render(ID2D1DeviceContext* dc, ui::DCompHost& host,
         if (static_cast<int>(i) == hovered_item) {
             dc->FillRoundedRectangle(ToRounded(r, 6.0f), br_hover.Get());
         }
-        dc->DrawTextW(it.icon.c_str(), static_cast<UINT32>(it.icon.size()),
-                      fmt_center, D2D1::RectF(r.left + 4.0f, r.top, r.left + 28.0f, r.bottom),
-                      (it.icon == L"✓") ? br_accent.Get() : br_muted.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        bool drew_bmp = false;
+        if (!it.ext_icon.empty()) {
+            ui::ComPtr<ID2D1Bitmap> bmp;
+            const D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            if (SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(it.ext_icon.width, it.ext_icon.height),
+                                           it.ext_icon.bgra.data(),
+                                           static_cast<UINT32>(it.ext_icon.width) * 4u,
+                                           &bp, &bmp)) && bmp) {
+                const float cy_ic = (r.top + r.bottom) * 0.5f;
+                const D2D1_RECT_F ir{r.left + 8.0f, cy_ic - 8.0f, r.left + 24.0f, cy_ic + 8.0f};
+                dc->DrawBitmap(bmp.Get(), ir, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                drew_bmp = true;
+            }
+        }
+        if (!drew_bmp) {
+            dc->DrawTextW(it.icon.c_str(), static_cast<UINT32>(it.icon.size()),
+                          fmt_center, D2D1::RectF(r.left + 4.0f, r.top, r.left + 28.0f, r.bottom),
+                          (it.icon == L"✓") ? br_accent.Get() : br_muted.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
         dc->DrawTextW(it.label.c_str(), static_cast<UINT32>(it.label.size()),
                       fmt_body, D2D1::RectF(r.left + 30.0f, r.top, r.right - 72.0f, r.bottom),
                       it.danger ? br_danger.Get() : br_text.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -587,9 +630,26 @@ void CtxMenuState::Render(ID2D1DeviceContext* dc, ui::DCompHost& host,
             if (static_cast<int>(i) == sub_hovered_item) {
                 dc->FillRoundedRectangle(ToRounded(r, 6.0f), br_hover.Get());
             }
-            dc->DrawTextW(it.icon.c_str(), static_cast<UINT32>(it.icon.size()),
-                          fmt_center, D2D1::RectF(r.left + 4.0f, r.top, r.left + 26.0f, r.bottom),
-                          br_muted.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            bool drew_sub_bmp = false;
+            if (!it.ext_icon.empty()) {
+                ui::ComPtr<ID2D1Bitmap> bmp;
+                const D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                if (SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(it.ext_icon.width, it.ext_icon.height),
+                                               it.ext_icon.bgra.data(),
+                                               static_cast<UINT32>(it.ext_icon.width) * 4u,
+                                               &bp, &bmp)) && bmp) {
+                    const float cy_ic = (r.top + r.bottom) * 0.5f;
+                    const D2D1_RECT_F ir{r.left + 7.0f, cy_ic - 8.0f, r.left + 23.0f, cy_ic + 8.0f};
+                    dc->DrawBitmap(bmp.Get(), ir, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    drew_sub_bmp = true;
+                }
+            }
+            if (!drew_sub_bmp) {
+                dc->DrawTextW(it.icon.c_str(), static_cast<UINT32>(it.icon.size()),
+                              fmt_center, D2D1::RectF(r.left + 4.0f, r.top, r.left + 26.0f, r.bottom),
+                              br_muted.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
             dc->DrawTextW(it.label.c_str(), static_cast<UINT32>(it.label.size()),
                           fmt_body, D2D1::RectF(r.left + 28.0f, r.top, r.right - 8.0f, r.bottom),
                           br_text.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
