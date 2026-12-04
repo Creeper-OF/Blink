@@ -186,13 +186,12 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
 
     if (opts_.start_minimized) {
         ShowWindow(hwnd_, SW_HIDE);
-    } else {
-        // Pre-present first frame & flush DWM BEFORE ShowWindow so Win11 open animation
-        // renders the complete frosted-glass window from frame 0 with zero transparent flash!
+    } else if (opts_.measure_startup) {
         Render();
-        if (!opts_.measure_startup) DwmFlush();
         ShowWindow(hwnd_, cmd_show);
         UpdateWindow(hwnd_);
+    } else {
+        ui::ShowGlassWindow(hwnd_, cmd_show, [this]() { Render(); });
     }
 
     QueryDrivesAsync();
@@ -2642,11 +2641,14 @@ void BlinkWindow::HandleGlobalSummonHotkey() {
         SpawnInProcessWindow();
         return;
     }
-    ShowWindow(hwnd_, SW_SHOW);
-    if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
-    SetForegroundWindow(hwnd_);
-    BringWindowToTop(hwnd_);
-    Render();
+    if (!IsWindowVisible(hwnd_)) {
+        ui::ShowGlassWindow(hwnd_, SW_SHOW, [this]() { Render(); });
+    } else {
+        if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+        SetForegroundWindow(hwnd_);
+        BringWindowToTop(hwnd_);
+        Render();
+    }
 }
 
 void BlinkWindow::SpawnInProcessWindow() {

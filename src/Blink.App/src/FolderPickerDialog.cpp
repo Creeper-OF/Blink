@@ -370,8 +370,7 @@ bool ShowBlinkFolderPicker(HWND owner, const core::ThemeConfig& theme, const cor
 
     SetWindowPos(dlg, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
     if (owner) EnableWindow(owner, FALSE);
-    ShowWindow(dlg, SW_SHOW);
-    RenderFolderPicker(&st);
+    ui::ShowGlassWindow(dlg, SW_SHOW, [&st]() { RenderFolderPicker(&st); });
 
     MSG m{};
     while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {

@@ -52,6 +52,30 @@ void ReleaseSharedDCompDevices() {
     }
 }
 
+void ShowGlassWindow(HWND hwnd, int cmd_show, const std::function<void()>& render_first_frame) {
+    if (!hwnd) return;
+    // Suppress Win11 uDWM's legacy open transition (which strips live Acrylic/Mica blur
+    // until the ~180ms animation finishes) and cloak while activating + presenting Frame 0.
+    BOOL cloak = TRUE;
+    BOOL no_trans = TRUE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &no_trans, sizeof(no_trans));
+
+    ShowWindow(hwnd, cmd_show);
+    if (cmd_show != SW_HIDE && cmd_show != SW_MINIMIZE && cmd_show != SW_SHOWMINNOACTIVE) {
+        SetForegroundWindow(hwnd);
+    }
+    if (render_first_frame) render_first_frame();
+    DwmFlush();
+
+    cloak = FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    DwmFlush();
+
+    no_trans = FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &no_trans, sizeof(no_trans));
+}
+
 bool DCompHost::Initialize(HWND hwnd, uint32_t width_px, uint32_t height_px, float dpi) {
     hwnd_ = hwnd;
     width_px_ = std::max(1u, width_px);

@@ -977,10 +977,7 @@ void OpenModelessShareManagerDialog(
         st->host.Resize(static_cast<uint32_t>(std::max<LONG>(1, nrc.right - nrc.left)),
                         static_cast<uint32_t>(std::max<LONG>(1, nrc.bottom - nrc.top)), dpi);
     }
-    RenderShareDlg(st);
-    DwmFlush();
-    ShowWindow(dlg, SW_SHOW);
-    SetForegroundWindow(dlg);
+    ui::ShowGlassWindow(dlg, SW_SHOW, [st]() { RenderShareDlg(st); });
 }
 
 } // namespace blink::app

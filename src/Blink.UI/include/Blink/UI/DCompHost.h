@@ -3,6 +3,7 @@
 #include "Blink/Core/Theme.h"
 
 #include <cstdint>
+#include <functional>
 #include <d2d1_1.h>
 #include <d3d11_1.h>
 #include <dcomp.h>
@@ -80,5 +81,10 @@ private:
 
 // Releases process-wide shared D3D11/D2D1/DComp/DWrite devices before OleUninitialize().
 void ReleaseSharedDCompDevices();
+
+// Shows a Win11 Acrylic/Mica DirectComposition window via DWMWA_CLOAK + DWMWA_TRANSITIONS_FORCEDISABLED
+// so the live frosted-glass backdrop and first frame are 100% composited before the window becomes visible
+// (eliminates Win11's transparent-during-open-animation blur delay across all Blink windows).
+void ShowGlassWindow(HWND hwnd, int cmd_show, const std::function<void()>& render_first_frame = nullptr);
 
 } // namespace blink::ui

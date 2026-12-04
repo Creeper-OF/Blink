@@ -957,10 +957,7 @@ void OpenModelessSettingsDialog(
         st->host.Resize(static_cast<uint32_t>(std::max<LONG>(1, nrc.right - nrc.left)),
                         static_cast<uint32_t>(std::max<LONG>(1, nrc.bottom - nrc.top)), static_cast<float>(GetDpiForWindow(hwnd)));
     }
-    RenderSettingsDlg(st);
-    DwmFlush();
-    ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
+    ui::ShowGlassWindow(hwnd, SW_SHOW, [st]() { RenderSettingsDlg(st); });
 }
 
 namespace {
@@ -1182,10 +1179,8 @@ bool ShowFirstRunDialog(
         st.host.Resize(static_cast<uint32_t>(std::max<LONG>(1, nrc.right - nrc.left)),
                        static_cast<uint32_t>(std::max<LONG>(1, nrc.bottom - nrc.top)), static_cast<float>(GetDpiForWindow(hwnd)));
     }
-    RenderFirstRunDlg(&st);
-    DwmFlush();
     if (owner) EnableWindow(owner, FALSE);
-    ShowWindow(hwnd, SW_SHOW);
+    ui::ShowGlassWindow(hwnd, SW_SHOW, [&st]() { RenderFirstRunDlg(&st); });
 
     MSG msg{};
     while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {

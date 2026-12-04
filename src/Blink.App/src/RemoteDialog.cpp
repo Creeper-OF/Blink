@@ -666,8 +666,7 @@ bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profil
 
     SetWindowPos(dlg, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
     if (owner) EnableWindow(owner, FALSE);
-    ShowWindow(dlg, SW_SHOW);
-    RenderRemoteDlg(&st);
+    ui::ShowGlassWindow(dlg, SW_SHOW, [&st]() { RenderRemoteDlg(&st); });
 
     MSG m{};
     while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
