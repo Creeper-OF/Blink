@@ -1,4 +1,5 @@
 #include "SettingsDialog.h"
+#include "FolderPickerDialog.h"
 #include "ShellMenuBridge.h"
 #include "Blink/UI/DCompHost.h"
 #include "Blink/UI/IconPainter.h"
@@ -28,6 +29,11 @@ enum class SetHitKind : uint8_t {
     ToggleAutoStart,
     BtnRebuildIndex,
     BtnClearThumbCache,
+    BtnPickRemoteCacheDir,
+    BtnResetRemoteCacheDir,
+    RemoteCacheDays,
+    RemoteCacheMaxMb,
+    BtnClearRemoteFileCache,
     BtnOpenAppearance,
     BtnOpenShare,
     BtnCopyQq,
@@ -79,6 +85,33 @@ ThumbCacheStats MeasureThumbCache() {
     return st;
 }
 
+ThumbCacheStats MeasureDirFiles(const std::wstring& dir) {
+    ThumbCacheStats st;
+    if (dir.empty()) return st;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return st;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        st.files++;
+        st.bytes += (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return st;
+}
+
+void ClearDirFiles(const std::wstring& dir) {
+    if (dir.empty()) return;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        DeleteFileW((dir + L"\\" + fd.cFileName).c_str());
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
 void ClearDiskThumbCache() {
     const std::wstring dir = GetThumbCacheDir();
     if (dir.empty()) return;
@@ -107,6 +140,7 @@ struct SettingsDlgState {
     int hover_idx = -1;
     std::wstring toast;
     ThumbCacheStats thumb_stats;
+    ThumbCacheStats remote_cache_stats;
     std::vector<ManagedContextMenuItem> managed_ctx;
     bool managed_ctx_loaded = false;
     float ctx_scroll_y = 0.0f;
@@ -385,21 +419,51 @@ void RenderSettingsDlg(SettingsDlgState* st) {
     } else if (st->tab == 4) {
         txt(L"全盘索引与缓存管理", D2D1::RectF(cx, 16, cx + cw - 40, 42), st->f_title.Get(), b_txt.Get());
 
-        const D2D1_RECT_F c1{cx, 54, cx + cw, 174};
+        const D2D1_RECT_F c1{cx, 52, cx + cw, 146};
         card(c1);
-        txt(L"BLK6 全盘极速索引", D2D1::RectF(c1.left + 16, c1.top + 14, c1.right - 16, c1.top + 36), st->f_h2.Get(), b_txt.Get());
+        txt(L"BLK6 全盘极速索引", D2D1::RectF(c1.left + 16, c1.top + 10, c1.right - 16, c1.top + 32), st->f_h2.Get(), b_txt.Get());
         const std::wstring idx_txt = st->cbs.index_status_text.empty() ? L"状态未知" : st->cbs.index_status_text;
-        txt(L"当前状态：" + idx_txt, D2D1::RectF(c1.left + 16, c1.top + 42, c1.right - 16, c1.top + 62), st->f_body.Get(), b_mut.Get());
-        pill({c1.left + 16, c1.top + 74, c1.left + 188, c1.top + 104}, L"⚡ 立即重建全盘索引", SetHitKind::BtnRebuildIndex, 0, true);
+        txt(L"当前状态：" + idx_txt, D2D1::RectF(c1.left + 16, c1.top + 34, c1.right - 180, c1.top + 56), st->f_small.Get(), b_mut.Get());
+        pill({c1.left + 16, c1.top + 58, c1.left + 178, c1.top + 84}, L"⚡ 立即重建全盘索引", SetHitKind::BtnRebuildIndex, 0, true);
 
-        const D2D1_RECT_F c2{cx, 188, cx + cw, 314};
+        const D2D1_RECT_F c2{cx, 156, cx + cw, 246};
         card(c2);
-        txt(L"远端视频 / 图片缩略图磁盘缓存", D2D1::RectF(c2.left + 16, c2.top + 14, c2.right - 16, c2.top + 36), st->f_h2.Get(), b_txt.Get());
+        txt(L"缩略图磁盘缓存", D2D1::RectF(c2.left + 16, c2.top + 10, c2.right - 16, c2.top + 32), st->f_h2.Get(), b_txt.Get());
         wchar_t cbuf[128]{};
-        swprintf_s(cbuf, L"已缓存 %u 个缩略图 · 占用 %.2f MB（%%LOCALAPPDATA%%\\BlinkV2\\thumb_cache）",
+        swprintf_s(cbuf, L"已缓存 %u 个缩略图 · 占用 %.2f MB",
                    st->thumb_stats.files, static_cast<double>(st->thumb_stats.bytes) / (1024.0 * 1024.0));
-        txt(cbuf, D2D1::RectF(c2.left + 16, c2.top + 42, c2.right - 16, c2.top + 64), st->f_small.Get(), b_mut.Get());
-        pill({c2.left + 16, c2.top + 76, c2.left + 172, c2.top + 106}, L"清理全部缩略图缓存", SetHitKind::BtnClearThumbCache, 0, false);
+        txt(cbuf, D2D1::RectF(c2.left + 16, c2.top + 34, c2.right - 16, c2.top + 54), st->f_small.Get(), b_mut.Get());
+        pill({c2.left + 16, c2.top + 56, c2.left + 164, c2.top + 82}, L"清理缩略图缓存", SetHitKind::BtnClearThumbCache, 0, false);
+
+        const D2D1_RECT_F c3{cx, 256, cx + cw, foot_y - 12};
+        card(c3);
+        txt(L"远端小文件本地缓存（图片 / 文档秒开）", D2D1::RectF(c3.left + 16, c3.top + 10, c3.right - 16, c3.top + 32), st->f_h2.Get(), b_txt.Get());
+        const std::wstring cur_dir = core::ResolveRemoteFileCacheDir(st->work);
+        txt(L"缓存目录：" + cur_dir, D2D1::RectF(c3.left + 16, c3.top + 36, c3.right - 142, c3.top + 58), st->f_small.Get(), b_mut.Get());
+        pill({c3.right - 134, c3.top + 33, c3.right - 72, c3.top + 59}, L"浏览…", SetHitKind::BtnPickRemoteCacheDir, 0, false);
+        pill({c3.right - 66, c3.top + 33, c3.right - 14, c3.top + 59}, L"默认", SetHitKind::BtnResetRemoteCacheDir, 0, false);
+
+        txt(L"保留天数", D2D1::RectF(c3.left + 16, c3.top + 70, c3.left + 84, c3.top + 94), st->f_small.Get(), b_mut.Get());
+        static constexpr int kDays[] = {1, 3, 7};
+        static constexpr const wchar_t* kDayLbls[] = {L"1 天", L"3 天", L"7 天"};
+        for (int i = 0; i < 3; ++i) {
+            pill({c3.left + 90.0f + i * 66.0f, c3.top + 68, c3.left + 150.0f + i * 66.0f, c3.top + 94},
+                 kDayLbls[i], SetHitKind::RemoteCacheDays, kDays[i], st->work.remote_cache_days == kDays[i]);
+        }
+
+        txt(L"小文件上限", D2D1::RectF(c3.left + 16, c3.top + 106, c3.left + 84, c3.top + 130), st->f_small.Get(), b_mut.Get());
+        static constexpr int kMbs[] = {20, 50, 100};
+        static constexpr const wchar_t* kMbLbls[] = {L"20 MB", L"50 MB", L"100 MB"};
+        for (int i = 0; i < 3; ++i) {
+            pill({c3.left + 90.0f + i * 74.0f, c3.top + 104, c3.left + 158.0f + i * 74.0f, c3.top + 130},
+                 kMbLbls[i], SetHitKind::RemoteCacheMaxMb, kMbs[i], st->work.remote_cache_max_mb == kMbs[i]);
+        }
+
+        wchar_t rbuf[128]{};
+        swprintf_s(rbuf, L"当前已缓存 %u 个远端小文件 · 占用 %.2f MB（超期启动自动清理）",
+                   st->remote_cache_stats.files, static_cast<double>(st->remote_cache_stats.bytes) / (1024.0 * 1024.0));
+        txt(rbuf, D2D1::RectF(c3.left + 16, c3.top + 144, c3.right - 120, c3.top + 166), st->f_small.Get(), b_mut.Get());
+        pill({c3.right - 110, c3.top + 140, c3.right - 14, c3.top + 166}, L"立即清理", SetHitKind::BtnClearRemoteFileCache, 0, false);
     } else {
         txt(L"关于 Blink", D2D1::RectF(cx, 16, cx + cw - 40, 42), st->f_title.Get(), b_txt.Get());
 
@@ -583,6 +647,42 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             ClearDiskThumbCache();
                             st->thumb_stats = MeasureThumbCache();
                             st->toast = L"已清空全部远端与内存缩略图缓存";
+                            RenderSettingsDlg(st);
+                            return 0;
+                        case SetHitKind::BtnPickRemoteCacheDir: {
+                            std::wstring picked;
+                            if (ShowBlinkFolderPicker(hwnd, st->work.theme, st->pal, picked, L"选择远端小文件缓存目录") && !picked.empty()) {
+                                st->work.remote_cache_dir = picked;
+                                st->remote_cache_stats = MeasureDirFiles(picked);
+                                ApplyLive(st);
+                                st->toast = L"已更新远端缓存目录";
+                                RenderSettingsDlg(st);
+                            }
+                            return 0;
+                        }
+                        case SetHitKind::BtnResetRemoteCacheDir:
+                            st->work.remote_cache_dir.clear();
+                            st->remote_cache_stats = MeasureDirFiles(core::ResolveRemoteFileCacheDir(st->work));
+                            ApplyLive(st);
+                            st->toast = L"已恢复默认远端缓存目录";
+                            RenderSettingsDlg(st);
+                            return 0;
+                        case SetHitKind::RemoteCacheDays:
+                            st->work.remote_cache_days = h.param;
+                            ApplyLive(st);
+                            st->toast = L"已设置远端缓存保留 " + std::to_wstring(h.param) + L" 天";
+                            RenderSettingsDlg(st);
+                            return 0;
+                        case SetHitKind::RemoteCacheMaxMb:
+                            st->work.remote_cache_max_mb = h.param;
+                            ApplyLive(st);
+                            st->toast = L"已设置仅缓存 ≤ " + std::to_wstring(h.param) + L" MB 的远端小文件";
+                            RenderSettingsDlg(st);
+                            return 0;
+                        case SetHitKind::BtnClearRemoteFileCache:
+                            ClearDirFiles(core::ResolveRemoteFileCacheDir(st->work));
+                            st->remote_cache_stats = MeasureDirFiles(core::ResolveRemoteFileCacheDir(st->work));
+                            st->toast = L"已清理全部远端小文件缓存";
                             RenderSettingsDlg(st);
                             return 0;
                         case SetHitKind::BtnRebuildIndex:

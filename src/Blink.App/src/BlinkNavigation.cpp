@@ -10,6 +10,7 @@
 #include <fstream>
 #include <psapi.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <shlwapi.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
@@ -670,8 +671,18 @@ void BlinkWindow::BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remot
         return;
     }
 
+    const std::wstring norm_rdir = remote::NormalizeRemotePath(remote_dir);
+    const bool same_remote_dir = (pane.remote_idx == remote_idx &&
+                                  remote::NormalizeRemotePath(pane.remote_dir) == norm_rdir);
+    if (same_remote_dir) {
+        pane.preserve_scroll_next_load = true;
+        pane.saved_scroll_y = pane.scroll_y.target;
+        pane.saved_focused_row = pane.focused_row;
+    } else {
+        pane.preserve_scroll_next_load = false;
+    }
     pane.remote_idx = remote_idx;
-    pane.remote_dir = remote::NormalizeRemotePath(remote_dir);
+    pane.remote_dir = norm_rdir;
     if (push_history) {
         pane.PushHistory(EncodeRemoteHistory(remote_idx, pane.remote_dir));
     }
@@ -829,12 +840,49 @@ void BlinkWindow::DownloadRemoteItem(int remote_idx, const std::wstring& remote_
         return;
     }
 
-    // Non-media files: download to local cache (%TEMP%\BlinkRemoteCache) then open with default app
-    wchar_t temp_buf[MAX_PATH * 2]{};
-    GetTempPathW(static_cast<DWORD>(std::size(temp_buf)), temp_buf);
-    const std::wstring cache_dir = std::wstring(temp_buf) + L"BlinkRemoteCache";
-    CreateDirectoryW(cache_dir.c_str(), nullptr);
-    const std::wstring local_path = core::JoinPath(cache_dir, file_name);
+    // Small files (<= remote_cache_max_mb) use persistent local cache (1..7 days retention) for 0ms re-open!
+    const uint64_t max_cache_bytes = static_cast<uint64_t>(std::clamp(settings_.remote_cache_max_mb, 5, 500)) * 1024ULL * 1024ULL;
+    const bool use_persistent_cache = (known_size == 0 || known_size <= max_cache_bytes);
+    std::wstring local_path;
+    if (use_persistent_cache) {
+        const std::wstring cache_dir = core::ResolveRemoteFileCacheDir(settings_);
+        SHCreateDirectoryExW(nullptr, cache_dir.c_str(), nullptr);
+        const std::wstring key = prof.endpoint + L"|" + remote::NormalizeRemotePath(remote_path);
+        uint64_t h = 14695981039346656037ULL;
+        for (wchar_t ch : key) {
+            h ^= static_cast<uint64_t>(ch);
+            h *= 1099511628211ULL;
+        }
+        wchar_t hex[24]{};
+        swprintf_s(hex, L"%016llx_", static_cast<unsigned long long>(h));
+        local_path = core::JoinPath(cache_dir, std::wstring(hex) + file_name);
+
+        // Instant 0ms cache hit if file exists, size matches, and within retention days
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(local_path.c_str(), GetFileExInfoStandard, &fad) &&
+            (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            const uint64_t disk_sz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+            FILETIME now_ft{};
+            GetSystemTimeAsFileTime(&now_ft);
+            const uint64_t now_100ns = (static_cast<uint64_t>(now_ft.dwHighDateTime) << 32) | now_ft.dwLowDateTime;
+            const uint64_t file_100ns = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime;
+            const uint64_t max_age_100ns = static_cast<uint64_t>(std::clamp(settings_.remote_cache_days, 1, 7)) * 86400ULL * 10000000ULL;
+            const bool fresh = (now_100ns >= file_100ns) && ((now_100ns - file_100ns) <= max_age_100ns);
+            const bool size_ok = (known_size == 0 && disk_sz > 0) || (known_size > 0 && disk_sz == known_size);
+            if (fresh && size_ok) {
+                ShellExecuteW(hwnd_, nullptr, local_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                status_toast_ = L"已从本地缓存秒开：" + file_name;
+                Render();
+                return;
+            }
+        }
+    } else {
+        wchar_t temp_buf[MAX_PATH * 2]{};
+        GetTempPathW(static_cast<DWORD>(std::size(temp_buf)), temp_buf);
+        const std::wstring temp_dir = std::wstring(temp_buf) + L"BlinkRemoteTemp";
+        CreateDirectoryW(temp_dir.c_str(), nullptr);
+        local_path = core::JoinPath(temp_dir, file_name);
+    }
 
     transfer_active_ = true;
     transfer_phase_ = 0.0f;
@@ -870,7 +918,7 @@ void BlinkWindow::DownloadRemoteItem(int remote_idx, const std::wstring& remote_
             std::lock_guard<std::mutex> lock(data_mutex_);
             transfer_result_toast_ = std::move(toast);
         }
-        PostMessageW(target, kMsgTransferDone, 0, 0);
+        PostMessageW(target, kMsgTransferDone, 2, 0);
     });
 }
 
@@ -933,7 +981,7 @@ void BlinkWindow::DownloadSelectedRemoteItemTo() {
             std::lock_guard<std::mutex> lock(data_mutex_);
             transfer_result_toast_ = std::move(toast);
         }
-        PostMessageW(target, kMsgTransferDone, 0, 0);
+        PostMessageW(target, kMsgTransferDone, 2, 0);
     });
 }
 

@@ -131,6 +131,24 @@ void SetSidebarPlaceHidden(AppSettings& s, const std::wstring& label, bool hidde
     if (hidden) s.hidden_places.push_back(label);
 }
 
+std::wstring DefaultRemoteFileCacheDir() {
+    PWSTR local_app_data = nullptr;
+    std::wstring dir;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local_app_data)) &&
+        local_app_data) {
+        dir = local_app_data;
+        CoTaskMemFree(local_app_data);
+    } else {
+        dir = L".";
+    }
+    dir += L"\\BlinkV2\\remote_file_cache";
+    return dir;
+}
+
+std::wstring ResolveRemoteFileCacheDir(const AppSettings& s) {
+    return s.remote_cache_dir.empty() ? DefaultRemoteFileCacheDir() : s.remote_cache_dir;
+}
+
 std::wstring SettingsFilePath() {
     PWSTR local_app_data = nullptr;
     std::wstring dir;
@@ -223,6 +241,12 @@ AppSettings LoadSettings() {
                 if (!hp.empty() && hp != L"主页与磁盘") {
                     SetSidebarPlaceHidden(s, hp, true);
                 }
+            } else if (k == "remote_cache_dir") {
+                s.remote_cache_dir = Utf8ToWide(v);
+            } else if (k == "remote_cache_days") {
+                s.remote_cache_days = std::clamp(std::stoi(v), 1, 7);
+            } else if (k == "remote_cache_max_mb") {
+                s.remote_cache_max_mb = std::clamp(std::stoi(v), 5, 500);
             } else if (k.rfind("shortcut:", 0) == 0) {
                 const std::string id = k.substr(9);
                 int c = 0, sh = 0, a = 0;
@@ -280,6 +304,9 @@ bool SaveSettings(const AppSettings& s) {
     for (const auto& hp : s.hidden_places) {
         out << "hidden_place=" << WideToUtf8(hp) << "\n";
     }
+    out << "remote_cache_dir=" << WideToUtf8(s.remote_cache_dir) << "\n";
+    out << "remote_cache_days=" << s.remote_cache_days << "\n";
+    out << "remote_cache_max_mb=" << s.remote_cache_max_mb << "\n";
     for (const auto& [id, b] : s.shortcuts) {
         out << "shortcut:" << id << "=" << (b.ctrl ? 1 : 0) << "," << (b.shift ? 1 : 0)
             << "," << (b.alt ? 1 : 0) << "," << b.vk << "\n";

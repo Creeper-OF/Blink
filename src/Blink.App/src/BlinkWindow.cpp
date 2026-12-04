@@ -113,7 +113,28 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     ui::InitThumbnailCache(hwnd_, kMsgThumbReady);
     if (opts_.is_primary_instance && !opts_.measure_startup) InitTrayIcon();
     RegisterOleDropTarget();
-    if (!opts_.measure_startup) shell_menu_bridge_.Prewarm();
+    if (!opts_.measure_startup) {
+        shell_menu_bridge_.Prewarm();
+        const std::wstring rcache_dir = core::ResolveRemoteFileCacheDir(settings_);
+        const int rcache_days = std::clamp(settings_.remote_cache_days, 1, 7);
+        pool_.Post(core::TaskLane::BackgroundUi, [rcache_dir, rcache_days]() {
+            WIN32_FIND_DATAW fd{};
+            HANDLE h = FindFirstFileW((rcache_dir + L"\\*").c_str(), &fd);
+            if (h == INVALID_HANDLE_VALUE) return;
+            FILETIME now_ft{};
+            GetSystemTimeAsFileTime(&now_ft);
+            const uint64_t now_100ns = (static_cast<uint64_t>(now_ft.dwHighDateTime) << 32) | now_ft.dwLowDateTime;
+            const uint64_t max_age = static_cast<uint64_t>(rcache_days) * 86400ULL * 10000000ULL;
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                const uint64_t f_100ns = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime;
+                if (now_100ns > f_100ns && (now_100ns - f_100ns) > max_age) {
+                    DeleteFileW((rcache_dir + L"\\" + fd.cFileName).c_str());
+                }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        });
+    }
     if (opts_.is_primary_instance) {
         AddClipboardFormatListener(hwnd_);
         if (share_cfg_.clipboard_sync_enabled && !opts_.measure_startup) {
@@ -434,7 +455,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case kMsgTransferDone: {
-            if (wp == 0) {
+            if (wp == 0 || wp == 2) {
                 transfer_active_ = false;
                 transfer_cancel_.store(false);
                 transfer_done_bytes_.store(0);

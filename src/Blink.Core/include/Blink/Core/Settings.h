@@ -49,6 +49,9 @@ struct AppSettings {
     std::wstring session_split_right_path;
     std::vector<std::wstring> pinned_folders;
     std::vector<std::wstring> hidden_places; // Sidebar quick places hidden by user (e.g. L"音乐", L"视频")
+    std::wstring remote_cache_dir;   // Empty = default %LOCALAPPDATA%\BlinkV2\remote_file_cache
+    int remote_cache_days = 3;       // 1..7 days retention for small remote files
+    int remote_cache_max_mb = 50;    // Only cache remote files <= this size (MB)
     std::unordered_map<std::string, ShortcutBinding> shortcuts;
 };
 
@@ -61,6 +64,8 @@ std::wstring FormatShortcutText(const ShortcutBinding& b);
 bool IsSidebarPlaceHidden(const AppSettings& s, const std::wstring& label);
 void SetSidebarPlaceHidden(AppSettings& s, const std::wstring& label, bool hidden);
 
+std::wstring DefaultRemoteFileCacheDir();
+std::wstring ResolveRemoteFileCacheDir(const AppSettings& s);
 std::wstring SettingsFilePath();
 AppSettings LoadSettings();
 bool SaveSettings(const AppSettings& settings);
