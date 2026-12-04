@@ -84,7 +84,7 @@ void DCompHost::PlayOpenAnimation(float duration_sec) {
         scale_tf->SetCenterY(static_cast<float>(height_px_) * 0.5f);
         scale_tf->SetScaleX(sc_anim.Get());
         scale_tf->SetScaleY(sc_anim.Get());
-        effect_group->SetTransform(scale_tf.Get());
+        dcomp_visual_->SetTransform(scale_tf.Get());
     }
 
     dcomp_visual_->SetEffect(effect_group.Get());
