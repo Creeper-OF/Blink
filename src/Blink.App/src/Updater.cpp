@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -104,7 +105,7 @@ bool HttpGetText(const std::wstring& url, std::string& out_body, std::wstring& o
     HINTERNET hSess = WinHttpOpen(L"Blink-Updater/2.3.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess) { out_err = L"初始化网络会话失败"; return false; }
-    WinHttpSetTimeouts(hSess, 6000, 6000, 10000, 10000);
+    WinHttpSetTimeouts(hSess, 4000, 4000, 5000, 5000);
     DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
     WinHttpSetOption(hSess, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
 
@@ -247,26 +248,128 @@ bool IsNewerVersion(const std::wstring& candidate, const std::wstring& current) 
     return false;
 }
 
+namespace {
+
+struct DiscoveredExe {
+    std::wstring filename;
+    std::wstring version;
+    std::wstring timestamp; // 12-digit YYYYMMDDHHMM
+};
+
+// Scans Nginx autoindex (JSON or HTML) for Blink-<major>.<minor>.<patch>-<YYYYMMDDHHMM>.exe
+bool DiscoverLatestExeInDirListing(const std::string& body, DiscoveredExe& out_best) {
+    bool found = false;
+    size_t pos = 0;
+    while (pos < body.size()) {
+        const size_t idx = body.find("Blink-", pos);
+        if (idx == std::string::npos) break;
+        pos = idx + 6;
+        size_t end = idx;
+        while (end < body.size()) {
+            const char c = body[end];
+            if (c == '"' || c == '\'' || c == '<' || c == '>' || c == ' ' || c == '\t' ||
+                c == '\r' || c == '\n' || c == '/' || c == '\\' || c == '?' || c == '&') break;
+            ++end;
+        }
+        const std::string token = body.substr(idx, end - idx);
+        if (token.size() < 24 || token.size() > 64) continue;
+        if (token.compare(token.size() - 4, 4, ".exe") != 0 &&
+            token.compare(token.size() - 4, 4, ".EXE") != 0) continue;
+        const std::string core = token.substr(6, token.size() - 10);
+        const size_t dash = core.rfind('-');
+        if (dash == std::string::npos || dash == 0) continue;
+        const std::string ver_s = core.substr(0, dash);
+        const std::string ts_s = core.substr(dash + 1);
+        if (ts_s.size() != 12) continue;
+        bool ts_digits = true;
+        for (char c : ts_s) {
+            if (c < '0' || c > '9') { ts_digits = false; break; }
+        }
+        if (!ts_digits) continue;
+        int dots = 0;
+        bool ver_ok = !ver_s.empty();
+        for (char c : ver_s) {
+            if (c == '.') ++dots;
+            else if (c < '0' || c > '9') { ver_ok = false; break; }
+        }
+        if (!ver_ok || dots < 1 || dots > 2) continue;
+
+        const std::wstring wver = Utf8ToWide(ver_s);
+        const std::wstring wts = Utf8ToWide(ts_s);
+        const std::wstring wfn = Utf8ToWide(token);
+        if (!found || IsNewerVersion(wver, out_best.version) ||
+            (!IsNewerVersion(out_best.version, wver) && wts > out_best.timestamp)) {
+            out_best = {wfn, wver, wts};
+            found = true;
+        }
+    }
+    return found;
+}
+
+std::wstring EnsureBaseDirUrl(const std::wstring& url) {
+    if (url.empty()) return L"https://www.cyucloud.cn/OFEOFAGF/Project/Blink/";
+    if (url.size() >= 11 && _wcsicmp(url.c_str() + url.size() - 11, L"latest.json") == 0) {
+        return url.substr(0, url.size() - 11);
+    }
+    return (url.back() == L'/') ? url : (url + L"/");
+}
+
+} // namespace
+
 UpdateCheckResult CheckForUpdateSync(const std::wstring& custom_feed_url) {
     UpdateCheckResult res;
     std::string body;
     std::wstring err;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto timed_out = [&]() {
+        return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count() >= 10;
+    };
 
-    const std::wstring primary_url = custom_feed_url.empty()
-        ? L"https://www.cyucloud.cn/OFEOFAGF/Project/Blink/latest.json"
-        : custom_feed_url;
-    if (HttpGetText(primary_url, body, err)) {
+    const std::wstring base_dir = EnsureBaseDirUrl(custom_feed_url);
+    const std::wstring json_url = base_dir + L"latest.json";
+
+    // 1. Directory auto-discovery (Nginx autoindex on / autoindex_format json)
+    if (!timed_out() && HttpGetText(base_dir, body, err)) {
+        DiscoveredExe best;
+        if (DiscoverLatestExeInDirListing(body, best)) {
+            res.ok = true;
+            res.latest_version = best.version;
+            res.download_url = base_dir + best.filename;
+            res.has_update = IsNewerVersion(best.version, kAppVersion);
+            const std::wstring ts_fmt = best.timestamp.substr(0, 4) + L"-" + best.timestamp.substr(4, 2) + L"-" +
+                                        best.timestamp.substr(6, 2) + L" " + best.timestamp.substr(8, 2) + L":" +
+                                        best.timestamp.substr(10, 2);
+            res.release_notes = L"检测到服务器最新构建：" + best.filename + L"\n发布时间：" + ts_fmt;
+
+            std::string jbody;
+            std::wstring jerr;
+            if (!timed_out() && HttpGetText(json_url, jbody, jerr)) {
+                auto jp = ParseUpdateFeedJson(jbody);
+                if (jp.ok && !IsNewerVersion(jp.latest_version, best.version) && !IsNewerVersion(best.version, jp.latest_version)) {
+                    if (!jp.release_notes.empty()) res.release_notes = jp.release_notes;
+                    if (!jp.sha256.empty() && jp.download_url == res.download_url) res.sha256 = jp.sha256;
+                }
+            }
+            return res;
+        }
+    }
+
+    // 2. Fallback: latest.json on server
+    if (!timed_out() && HttpGetText(json_url, body, err)) {
         auto parsed = ParseUpdateFeedJson(body);
         if (parsed.ok) return parsed;
     }
 
+    // 3. Fallback: GitHub Releases API
     const std::wstring gh_url = L"https://api.github.com/repos/Creeper-OF/Blink/releases/latest";
-    if (HttpGetText(gh_url, body, err)) {
+    if (!timed_out() && HttpGetText(gh_url, body, err)) {
         return ParseUpdateFeedJson(body);
     }
 
     res.ok = false;
-    res.error = err.empty() ? L"检查更新失败，请检查网络连接" : err;
+    res.error = timed_out()
+        ? L"更新失败（10 秒内未收到服务器响应）"
+        : (err.empty() ? L"检查更新失败，请检查网络连接" : err);
     return res;
 }
 
@@ -300,7 +403,7 @@ bool DownloadAndSelfReplaceUpdate(const std::wstring& download_url,
     HINTERNET hSess = WinHttpOpen(L"Blink-Updater/2.3.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess) { out_err = L"初始化下载会话失败"; return false; }
-    WinHttpSetTimeouts(hSess, 8000, 10000, 30000, 30000);
+    WinHttpSetTimeouts(hSess, 5000, 8000, 10000, 10000);
     DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
     WinHttpSetOption(hSess, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
 
@@ -445,12 +548,14 @@ struct UpdHit {
 
 constexpr UINT kMsgUpdProgress = WM_APP + 61;
 constexpr UINT kMsgUpdDone = WM_APP + 62;
+constexpr UINT_PTR kTimerUpdTimeout = 91;
 
 struct UpdateDlgState {
     UpdateCheckResult info;
     core::ThemePalette pal;
     bool no_more_prompt = false;
     bool downloading = false;
+    uint32_t attempt_gen = 0;
     int progress_pct = 0;
     std::wstring status_text;
     UpdatePromptChoice choice = UpdatePromptChoice::Later;
@@ -596,27 +701,46 @@ LRESULT CALLBACK UpdateDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     if (h.kind == UpdHitKind::BtnUpdate) {
                         st->downloading = true;
+                        st->attempt_gen++;
+                        const uint32_t gen = st->attempt_gen;
                         st->progress_pct = 0;
-                        st->status_text = L"正在下载新版本 Blink.exe…";
+                        st->status_text = L"正在连接服务器并下载新版本…";
+                        SetTimer(hwnd, kTimerUpdTimeout, 10000, nullptr); // Strict 10s no-response watchdog
                         RenderUpdateDlg(st);
                         const std::wstring url = st->info.download_url;
                         const std::wstring sha = st->info.sha256;
-                        std::thread([hwnd, st, url, sha]() {
+                        std::thread([hwnd, gen, url, sha]() {
                             std::wstring err;
                             const bool ok = DownloadAndSelfReplaceUpdate(
                                 url, sha,
-                                [hwnd](int pct) { PostMessageW(hwnd, kMsgUpdProgress, static_cast<WPARAM>(pct), 0); },
+                                [hwnd, gen](int pct) {
+                                    PostMessageW(hwnd, kMsgUpdProgress, static_cast<WPARAM>(pct), static_cast<LPARAM>(gen));
+                                },
                                 err);
                             auto* heap_err = new std::wstring(std::move(err));
-                            PostMessageW(hwnd, kMsgUpdDone, ok ? 1 : 0, reinterpret_cast<LPARAM>(heap_err));
+                            const WPARAM code = (static_cast<WPARAM>(gen) << 1) | (ok ? 1u : 0u);
+                            if (!PostMessageW(hwnd, kMsgUpdDone, code, reinterpret_cast<LPARAM>(heap_err))) {
+                                delete heap_err;
+                            }
                         }).detach();
                         return 0;
                     }
                 }
             }
             return 0;
+        case WM_TIMER:
+            if (wp == kTimerUpdTimeout && st && st->downloading) {
+                KillTimer(hwnd, kTimerUpdTimeout);
+                st->attempt_gen++; // Ignore any late result from the timed-out worker
+                st->downloading = false;
+                st->status_text = L"更新失败（10 秒内未连接到服务器或无响应）";
+                RenderUpdateDlg(st);
+                return 0;
+            }
+            break;
         case kMsgUpdProgress:
-            if (st) {
+            if (st && st->downloading && static_cast<uint32_t>(lp) == st->attempt_gen) {
+                SetTimer(hwnd, kTimerUpdTimeout, 10000, nullptr); // Reset 10s stall watchdog on live progress
                 st->progress_pct = static_cast<int>(wp);
                 st->status_text = (st->progress_pct >= 100)
                     ? L"校验并原地替换程序中，即将自动重启…"
@@ -628,8 +752,11 @@ LRESULT CALLBACK UpdateDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             auto* heap_err = reinterpret_cast<std::wstring*>(lp);
             std::wstring err = heap_err ? *heap_err : L"";
             delete heap_err;
-            if (st) {
-                if (wp == 1) {
+            const uint32_t gen = static_cast<uint32_t>(wp >> 1);
+            const bool ok = (wp & 1u) != 0;
+            if (st && st->downloading && gen == st->attempt_gen) {
+                KillTimer(hwnd, kTimerUpdTimeout);
+                if (ok) {
                     st->choice = UpdatePromptChoice::UpdatedAndRestarting;
                     st->done = true;
                     DestroyWindow(hwnd);
