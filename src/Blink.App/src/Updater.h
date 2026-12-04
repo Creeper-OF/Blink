@@ -35,8 +35,11 @@ bool DownloadAndSelfReplaceUpdate(const std::wstring& download_url,
                                   const std::function<void(int percent)>& on_progress,
                                   std::wstring& out_err);
 
-// Waits briefly for old_pid to exit and deletes `<self_exe>.old`.
-void CleanupOldExecutableAfterUpdate(DWORD old_pid);
+// Waits briefly for old_pid to exit and deletes `<self_exe>.old` (or explicit old_path if provided).
+void CleanupOldExecutableAfterUpdate(DWORD old_pid, const std::wstring& explicit_old_path = L"");
+
+// Creates a clean "Blink.lnk" shortcut on the user's Desktop pointing to target_exe_path.
+bool CreateDesktopBlinkShortcut(const std::wstring& target_exe_path, std::wstring* out_err = nullptr);
 
 enum class UpdatePromptChoice : uint8_t {
     Later = 0,

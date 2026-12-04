@@ -1,5 +1,6 @@
 #include "BlinkWindow.h"
 #include "DragDrop.h"
+#include "FolderPickerDialog.h"
 #include "RemoteDialog.h"
 #include "RemoteManagerDialog.h"
 #include "SettingsDialog.h"
@@ -486,7 +487,8 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 core::SaveSettings(settings_);
                 bool want_default_fm = !is_default_fm_;
                 bool want_autostart = !IsBlinkAutoStartEnabled();
-                if (ShowFirstRunDialog(hwnd_, settings_.theme, palette_, want_default_fm, want_autostart)) {
+                bool want_shortcut = true;
+                if (ShowFirstRunDialog(hwnd_, settings_.theme, palette_, want_default_fm, want_autostart, want_shortcut)) {
                     std::wstring msg1, msg2;
                     if (want_default_fm) {
                         SetBlinkDefaultFileManager(true, true, &msg1);
@@ -495,7 +497,12 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                     if (want_autostart) {
                         SetBlinkAutoStart(true, &msg2);
                     }
-                    if (want_default_fm && want_autostart) {
+                    if (want_shortcut && PromptCreateDesktopShortcutAndRelocate()) {
+                        return 0;
+                    }
+                    if (want_shortcut) {
+                        status_toast_ = L"已创建桌面快捷方式 Blink 并应用首次启动设置";
+                    } else if (want_default_fm && want_autostart) {
                         status_toast_ = L"已设为默认文件管理器并开启开机自启（静默托盘）";
                     } else if (!msg1.empty()) {
                         status_toast_ = msg1;
@@ -627,6 +634,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             const bool manual = (wp != 0);
             if (res) {
                 if (res->ok && res->has_update) {
+                    if (manual) SetSettingsDialogToast(L"发现新版本 Blink v" + res->latest_version);
                     if (manual || (settings_.auto_check_update && settings_.ignored_update_version != res->latest_version)) {
                         const auto choice = ShowUpdateAvailableDialog(
                             hwnd_, *res, settings_.theme, core::ResolvePalette(settings_.theme),
@@ -638,9 +646,11 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                         }
                     }
                 } else if (manual) {
-                    status_toast_ = res->ok
+                    const std::wstring msg = res->ok
                         ? (L"当前已是最新版本 Blink v" + std::wstring(kAppVersion))
-                        : (res->error.empty() ? L"检查更新失败" : res->error);
+                        : (res->error.empty() ? L"更新失败，请检查网络连接" : res->error);
+                    status_toast_ = msg;
+                    SetSettingsDialogToast(msg);
                     Render();
                 }
                 delete res;
@@ -2663,6 +2673,9 @@ void BlinkWindow::OpenSettingsCenter() {
     cbs.on_check_update = [this]() {
         CheckForUpdatesAsync(true);
     };
+    cbs.on_create_desktop_shortcut = [this]() {
+        PromptCreateDesktopShortcutAndRelocate();
+    };
     cbs.on_toggle_default_fm = [this](bool enable, std::wstring* out_msg) -> bool {
         SetBlinkDefaultFileManager(enable, enable, out_msg);
         is_default_fm_ = IsBlinkDefaultFileManager();
@@ -2884,6 +2897,65 @@ void BlinkWindow::CheckForUpdatesAsync(bool manual) {
             delete res;
         }
     });
+}
+
+bool BlinkWindow::PromptCreateDesktopShortcutAndRelocate() {
+    wchar_t self_exe[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) == 0) return false;
+    std::wstring final_exe(self_exe);
+    bool relocated = false;
+
+    const int move_ans = MessageBoxW(
+        hwnd_,
+        L"是否将 Blink 程序本体移动到其他固定目录存放？\n\n"
+        L"• 是：选择存放目录，移动本体为 Blink.exe 并在桌面创建干净的「Blink」快捷方式\n"
+        L"• 否：保持本体在当前位置，直接创建桌面快捷方式",
+        L"Blink — 桌面快捷方式与存放位置",
+        MB_YESNO | MB_ICONQUESTION);
+    if (move_ans == IDYES) {
+        std::wstring picked_dir;
+        if (ShowBlinkFolderPicker(hwnd_, settings_.theme, core::ResolvePalette(settings_.theme),
+                                  picked_dir, L"选择 Blink 本体存放目录") &&
+            !picked_dir.empty()) {
+            const std::wstring dst_exe = core::JoinPath(picked_dir, L"Blink.exe");
+            if (_wcsicmp(dst_exe.c_str(), self_exe) != 0) {
+                if (CopyFileW(self_exe, dst_exe.c_str(), FALSE)) {
+                    final_exe = dst_exe;
+                    relocated = true;
+                }
+            }
+        }
+    }
+
+    std::wstring sc_err;
+    if (CreateDesktopBlinkShortcut(final_exe, &sc_err)) {
+        const std::wstring ok_msg = relocated
+            ? (L"已将本体移至 " + final_exe + L" 并创建桌面快捷方式，即将切换启动…")
+            : L"已创建桌面快捷方式「Blink」";
+        status_toast_ = ok_msg;
+        SetSettingsDialogToast(ok_msg);
+        Render();
+    } else {
+        const std::wstring err_msg = sc_err.empty() ? L"创建桌面快捷方式失败" : sc_err;
+        status_toast_ = err_msg;
+        SetSettingsDialogToast(err_msg);
+        Render();
+        return false;
+    }
+
+    if (relocated) {
+        std::wstring cmd = L"\"" + final_exe + L"\" --cleanup-old " +
+                           std::to_wstring(GetCurrentProcessId()) + L" \"" + self_exe + L"\"";
+        STARTUPINFOW si{sizeof(si)};
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(final_exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            CloseAllBlinkInstances();
+            return true;
+        }
+    }
+    return false;
 }
 
 void BlinkWindow::SpawnInProcessWindow() {

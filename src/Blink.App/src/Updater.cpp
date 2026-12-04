@@ -3,6 +3,9 @@
 
 #include <bcrypt.h>
 #include <dwmapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 #include <winhttp.h>
 #include <windowsx.h>
 
@@ -514,21 +517,61 @@ bool DownloadAndSelfReplaceUpdate(const std::wstring& download_url,
     return true;
 }
 
-void CleanupOldExecutableAfterUpdate(DWORD old_pid) {
+void CleanupOldExecutableAfterUpdate(DWORD old_pid, const std::wstring& explicit_old_path) {
     if (old_pid != 0) {
         if (HANDLE hp = OpenProcess(SYNCHRONIZE, FALSE, old_pid)) {
             WaitForSingleObject(hp, 5000);
             CloseHandle(hp);
         }
     }
-    wchar_t self_exe[MAX_PATH]{};
-    if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) > 0) {
-        const std::wstring old_path = std::wstring(self_exe) + L".old";
-        for (int i = 0; i < 10; ++i) {
+    std::wstring old_path = explicit_old_path;
+    if (old_path.empty()) {
+        wchar_t self_exe[MAX_PATH]{};
+        if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) > 0) {
+            old_path = std::wstring(self_exe) + L".old";
+        }
+    }
+    if (!old_path.empty()) {
+        for (int i = 0; i < 12; ++i) {
             if (DeleteFileW(old_path.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND) break;
             Sleep(120);
         }
     }
+}
+
+bool CreateDesktopBlinkShortcut(const std::wstring& target_exe_path, std::wstring* out_err) {
+    if (target_exe_path.empty()) {
+        if (out_err) *out_err = L"目标程序路径为空";
+        return false;
+    }
+    PWSTR desktop_dir = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktop_dir)) || !desktop_dir) {
+        if (out_err) *out_err = L"无法定位桌面目录";
+        return false;
+    }
+    const std::wstring lnk_path = std::wstring(desktop_dir) + L"\\Blink.lnk";
+    CoTaskMemFree(desktop_dir);
+
+    std::wstring work_dir = target_exe_path;
+    const size_t sep = work_dir.find_last_of(L"\\/");
+    if (sep != std::wstring::npos) work_dir.resize(sep);
+
+    Microsoft::WRL::ComPtr<IShellLinkW> link;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) || !link) {
+        if (out_err) *out_err = L"初始化快捷方式组件失败";
+        return false;
+    }
+    link->SetPath(target_exe_path.c_str());
+    link->SetWorkingDirectory(work_dir.c_str());
+    link->SetDescription(L"Blink 文件管理器");
+    link->SetIconLocation(target_exe_path.c_str(), 0);
+
+    Microsoft::WRL::ComPtr<IPersistFile> pf;
+    if (FAILED(link.As(&pf)) || !pf || FAILED(pf->Save(lnk_path.c_str(), TRUE))) {
+        if (out_err) *out_err = L"保存桌面快捷方式失败";
+        return false;
+    }
+    return true;
 }
 
 namespace {

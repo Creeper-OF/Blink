@@ -40,6 +40,7 @@ enum class SetHitKind : uint8_t {
     BtnCopyQq,
     BtnOpenBilibili,
     BtnCheckUpdate,
+    BtnCreateDesktopShortcut,
     ToggleManagedCtx,
     BtnRefreshCtxList,
     ToggleSidebarPlace,
@@ -162,6 +163,7 @@ struct SettingsDlgState {
 };
 
 HWND g_settings_hwnd = nullptr;
+constexpr UINT_PTR kTimerSettingsUpdTimeout = 92;
 
 void ApplyLive(SettingsDlgState* st) {
     if (!st) return;
@@ -284,19 +286,25 @@ void RenderSettingsDlg(SettingsDlgState* st) {
         txt(L"显示隐藏文件与系统隐藏文件夹", D2D1::RectF(c2.left + 16, c2.top + 92, c2.right - 74, c2.top + 116), st->f_body.Get(), b_txt.Get());
         toggle(c2.right - 58, c2.top + 93, st->work.show_hidden, SetHitKind::ToggleHidden);
 
-        // Card 3: Default File Manager + Auto-Start on Login
-        const D2D1_RECT_F c3{cx, 304, cx + cw, 434};
+        // Card 3: Default File Manager + Auto-Start + Desktop Shortcut
+        const D2D1_RECT_F c3{cx, 302, cx + cw, 480};
         card(c3);
-        txt(L"设为 Windows 默认文件管理器", D2D1::RectF(c3.left + 16, c3.top + 10, c3.right - 74, c3.top + 30), st->f_h2.Get(), b_txt.Get());
+        txt(L"设为 Windows 默认文件管理器", D2D1::RectF(c3.left + 16, c3.top + 8, c3.right - 74, c3.top + 28), st->f_h2.Get(), b_txt.Get());
         txt(L"采用易失性内存注册表（REG_OPTION_VOLATILE），删掉程序重启即无痕还原",
-            D2D1::RectF(c3.left + 16, c3.top + 33, c3.right - 74, c3.top + 53), st->f_small.Get(), b_mut.Get());
-        toggle(c3.right - 58, c3.top + 20, st->is_default_fm, SetHitKind::ToggleDefaultFm);
+            D2D1::RectF(c3.left + 16, c3.top + 29, c3.right - 74, c3.top + 48), st->f_small.Get(), b_mut.Get());
+        toggle(c3.right - 58, c3.top + 16, st->is_default_fm, SetHitKind::ToggleDefaultFm);
 
-        dc->DrawLine(D2D1::Point2F(c3.left + 16, c3.top + 64), D2D1::Point2F(c3.right - 16, c3.top + 64), b_bdr.Get(), 0.8f);
-        txt(L"开机自动启动 Blink（静默驻留系统托盘）", D2D1::RectF(c3.left + 16, c3.top + 74, c3.right - 74, c3.top + 94), st->f_h2.Get(), b_txt.Get());
+        dc->DrawLine(D2D1::Point2F(c3.left + 16, c3.top + 56), D2D1::Point2F(c3.right - 16, c3.top + 56), b_bdr.Get(), 0.8f);
+        txt(L"开机自动启动 Blink（静默驻留系统托盘）", D2D1::RectF(c3.left + 16, c3.top + 64, c3.right - 74, c3.top + 84), st->f_h2.Get(), b_txt.Get());
         txt(L"登录后静默驻留右下角托盘，不弹窗打扰，保持局域网共享与秒开体验",
-            D2D1::RectF(c3.left + 16, c3.top + 97, c3.right - 74, c3.top + 117), st->f_small.Get(), b_mut.Get());
-        toggle(c3.right - 58, c3.top + 84, st->is_autostart, SetHitKind::ToggleAutoStart);
+            D2D1::RectF(c3.left + 16, c3.top + 85, c3.right - 74, c3.top + 104), st->f_small.Get(), b_mut.Get());
+        toggle(c3.right - 58, c3.top + 72, st->is_autostart, SetHitKind::ToggleAutoStart);
+
+        dc->DrawLine(D2D1::Point2F(c3.left + 16, c3.top + 114), D2D1::Point2F(c3.right - 16, c3.top + 114), b_bdr.Get(), 0.8f);
+        txt(L"桌面快捷方式与程序本体位置", D2D1::RectF(c3.left + 16, c3.top + 122, c3.right - 156, c3.top + 142), st->f_h2.Get(), b_txt.Get());
+        txt(L"在桌面生成干净的「Blink」快捷方式，并可选把本体移至固定目录",
+            D2D1::RectF(c3.left + 16, c3.top + 144, c3.right - 156, c3.top + 164), st->f_small.Get(), b_mut.Get());
+        pill({c3.right - 148, c3.top + 130, c3.right - 16, c3.top + 160}, L"创建桌面快捷方式…", SetHitKind::BtnCreateDesktopShortcut, 0, false);
     } else if (st->tab == 1) {
         txt(L"系统右键菜单管理", D2D1::RectF(cx, 16, cx + cw - 120, 42), st->f_title.Get(), b_txt.Get());
         pill({cx + cw - 110, 14, cx + cw - 36, 40}, L"↻ 刷新", SetHitKind::BtnRefreshCtxList, 0, false);
@@ -769,8 +777,12 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             return 0;
                         case SetHitKind::BtnCheckUpdate:
                             st->toast = L"正在检查最新版本…";
+                            SetTimer(hwnd, kTimerSettingsUpdTimeout, 10000, nullptr);
                             RenderSettingsDlg(st);
                             if (st->cbs.on_check_update) st->cbs.on_check_update();
+                            return 0;
+                        case SetHitKind::BtnCreateDesktopShortcut:
+                            if (st->cbs.on_create_desktop_shortcut) st->cbs.on_create_desktop_shortcut();
                             return 0;
                         default: break;
                     }
@@ -837,6 +849,14 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (msg == WM_KEYDOWN && wp == VK_ESCAPE && st) { st->done = true; DestroyWindow(hwnd); return 0; }
             break;
+        case WM_TIMER:
+            if (wp == kTimerSettingsUpdTimeout && st) {
+                KillTimer(hwnd, kTimerSettingsUpdTimeout);
+                st->toast = L"更新失败（10 秒内未收到服务器响应）";
+                RenderSettingsDlg(st);
+                return 0;
+            }
+            break;
         case WM_PAINT: {
             PAINTSTRUCT ps{}; BeginPaint(hwnd, &ps);
             if (st) RenderSettingsDlg(st);
@@ -868,6 +888,15 @@ void SyncSettingsDialogTheme(const core::ThemeConfig& theme, const core::ThemePa
         st->pal = palette;
         st->host.ApplyWindowBackdrop(g_settings_hwnd, theme.backdrop, palette.is_dark,
                                      theme.glass_intensity, theme.surface_opacity);
+        RenderSettingsDlg(st);
+    }
+}
+
+void SetSettingsDialogToast(const std::wstring& msg) {
+    if (!g_settings_hwnd || !IsWindow(g_settings_hwnd)) return;
+    KillTimer(g_settings_hwnd, kTimerSettingsUpdTimeout);
+    if (auto* st = reinterpret_cast<SettingsDlgState*>(GetWindowLongPtrW(g_settings_hwnd, GWLP_USERDATA))) {
+        st->toast = msg;
         RenderSettingsDlg(st);
     }
 }
@@ -973,6 +1002,7 @@ struct FirstRunState {
     core::ThemePalette pal;
     bool def_fm = true;
     bool autostart = true;
+    bool create_shortcut = true;
     bool accepted = false;
     bool done = false;
     int hover_idx = -1;
@@ -1050,8 +1080,16 @@ void RenderFirstRunDlg(FirstRunState* st) {
         D2D1::RectF(c2.left + 16, c2.top + 38, c2.right - 76, c2.bottom - 8), st->f_small.Get(), b_mut.Get());
     toggle(c2.right - 60, c2.top + 24, st->autostart, SetHitKind::ToggleAutoStart);
 
+    const D2D1_RECT_F c3{22, 242, W - 22, 314};
+    dc->FillRoundedRectangle(D2D1::RoundedRect(c3, 10, 10), b_card.Get());
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(c3, 10, 10), b_bdr.Get(), 0.9f);
+    txt(L"创建桌面快捷方式（Blink）", D2D1::RectF(c3.left + 16, c3.top + 12, c3.right - 76, c3.top + 34), st->f_h2.Get(), b_txt.Get());
+    txt(L"开启后可选择把程序本体移至固定目录，桌面仅保留干净的 Blink 快捷方式",
+        D2D1::RectF(c3.left + 16, c3.top + 38, c3.right - 76, c3.bottom - 8), st->f_small.Get(), b_mut.Get());
+    toggle(c3.right - 60, c3.top + 24, st->create_shortcut, SetHitKind::BtnCreateDesktopShortcut);
+
     txt(L"提示：后续如果想开启或关闭，随时点击左上角 Blink → 设置中心（或右键托盘图标）调整",
-        D2D1::RectF(22, 244, W - 22, 266), st->f_small.Get(), b_mut.Get());
+        D2D1::RectF(22, 326, W - 22, 348), st->f_small.Get(), b_mut.Get());
 
     pill({W - 216, H - 48, W - 124, H - 16}, L"暂不开启", SetHitKind::BtnCancel, false);
     pill({W - 114, H - 48, W - 22, H - 16}, L"确定", SetHitKind::BtnSave, true);
@@ -1098,6 +1136,7 @@ LRESULT CALLBACK FirstRunDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (x < h.r.left || x > h.r.right || y < h.r.top || y > h.r.bottom) continue;
                     if (h.kind == SetHitKind::ToggleDefaultFm) { st->def_fm = !st->def_fm; RenderFirstRunDlg(st); return 0; }
                     if (h.kind == SetHitKind::ToggleAutoStart) { st->autostart = !st->autostart; RenderFirstRunDlg(st); return 0; }
+                    if (h.kind == SetHitKind::BtnCreateDesktopShortcut) { st->create_shortcut = !st->create_shortcut; RenderFirstRunDlg(st); return 0; }
                     if (h.kind == SetHitKind::BtnSave) { st->accepted = true; st->done = true; DestroyWindow(hwnd); return 0; }
                     if (h.kind == SetHitKind::BtnCancel || h.kind == SetHitKind::CaptionClose) { st->done = true; DestroyWindow(hwnd); return 0; }
                 }
@@ -1129,7 +1168,8 @@ bool ShowFirstRunDialog(
     const core::ThemeConfig& theme,
     const core::ThemePalette& palette,
     bool& out_default_fm,
-    bool& out_autostart) {
+    bool& out_autostart,
+    bool& out_create_shortcut) {
     HINSTANCE inst = GetModuleHandleW(nullptr);
     static bool reg = false;
     if (!reg) {
@@ -1147,11 +1187,12 @@ bool ShowFirstRunDialog(
     st.pal = palette;
     st.def_fm = out_default_fm;
     st.autostart = out_autostart;
+    st.create_shortcut = out_create_shortcut;
 
     const UINT dpi_u = owner ? GetDpiForWindow(owner) : 96u;
     const float sc = static_cast<float>(dpi_u) / 96.0f;
-    const int w = static_cast<int>(536.0f * sc);
-    const int h = static_cast<int>(326.0f * sc);
+    const int w = static_cast<int>(546.0f * sc);
+    const int h = static_cast<int>(408.0f * sc);
     RECT orc{100, 100, 1100, 760};
     if (owner) GetWindowRect(owner, &orc);
     const int x = orc.left + ((orc.right - orc.left) - w) / 2;
@@ -1201,6 +1242,7 @@ bool ShowFirstRunDialog(
     if (st.accepted) {
         out_default_fm = st.def_fm;
         out_autostart = st.autostart;
+        out_create_shortcut = st.create_shortcut;
     }
     return st.accepted;
 }

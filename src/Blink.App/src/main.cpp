@@ -55,7 +55,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
                 explicit_new_window = true;
             } else if (arg == L"--cleanup-old" && i + 1 < argc) {
                 const DWORD old_pid = static_cast<DWORD>(_wtoi(argv[++i]));
-                blink::app::CleanupOldExecutableAfterUpdate(old_pid);
+                std::wstring old_path;
+                if (i + 1 < argc && argv[i + 1][0] != L'-') {
+                    old_path = argv[++i];
+                }
+                blink::app::CleanupOldExecutableAfterUpdate(old_pid, old_path);
             } else if (arg == L"--measure-out" && i + 1 < argc) {
                 opts.measure_out_path = argv[++i];
             } else if (arg == L"--bench-dir" && i + 1 < argc) {

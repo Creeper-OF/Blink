@@ -14,6 +14,7 @@ struct SettingsDialogCallbacks {
     std::function<void()> on_open_share_center;
     std::function<void()> on_rebuild_index;
     std::function<void()> on_check_update;
+    std::function<void()> on_create_desktop_shortcut;
     std::function<bool(bool enable, std::wstring* out_msg)> on_toggle_default_fm;
     std::function<bool(bool enable, std::wstring* out_msg)> on_toggle_autostart;
     std::function<void(const core::AppSettings& updated)> on_apply;
@@ -33,15 +34,17 @@ void OpenModelessSettingsDialog(
     const SettingsDialogCallbacks& cbs);
 
 void SyncSettingsDialogTheme(const core::ThemeConfig& theme, const core::ThemePalette& palette);
+void SetSettingsDialogToast(const std::wstring& msg);
 void CloseSettingsDialogIfOpen();
 
-// Unified glass First-Run Welcome dialog with toggle switches for Default File Manager & Auto-Start.
-// Returns true if user clicked Confirm (out_default_fm / out_autostart carry chosen toggle states).
+// Unified glass First-Run Welcome dialog with toggle switches for Default File Manager, Auto-Start,
+// and creating a clean Desktop shortcut (with optional exe relocation).
 bool ShowFirstRunDialog(
     HWND owner,
     const core::ThemeConfig& theme,
     const core::ThemePalette& palette,
     bool& out_default_fm,
-    bool& out_autostart);
+    bool& out_autostart,
+    bool& out_create_shortcut);
 
 } // namespace blink::app

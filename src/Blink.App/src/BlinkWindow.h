@@ -232,6 +232,7 @@ private:
     void ApplyCustomRemoteOrder();
     void CommitHomeCardReorder(int group, int src_slot, int dst_slot);
     void CheckForUpdatesAsync(bool manual);
+    bool PromptCreateDesktopShortcutAndRelocate();
     void PickWallpaperFile();
     void ReloadWallpaperBitmap();
     void ApplyCustomFolderColor(const std::wstring& color_key);
