@@ -98,7 +98,8 @@ struct CtxMenuState {
     int sub_hovered_item = -1;
     float last_hover_x = 0.0f;
     float last_hover_y = 0.0f;
-    uint64_t sub_grace_until_ms = 0;
+    float sub_anchor_x = 0.0f;
+    float sub_anchor_y = 0.0f;
 
     void Close() noexcept {
         open = false;
@@ -109,7 +110,6 @@ struct CtxMenuState {
         sub_items.clear();
         sub_item_rects.clear();
         sub_hovered_item = -1;
-        sub_grace_until_ms = 0;
         shell_ext_items.clear();
     }
 

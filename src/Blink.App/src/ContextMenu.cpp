@@ -251,7 +251,6 @@ void CtxMenuState::ResetSubmenu() noexcept {
     sub_items.clear();
     sub_item_rects.clear();
     sub_hovered_item = -1;
-    sub_grace_until_ms = 0;
 }
 
 void CtxMenuState::OpenSubmenuForItem(int item_idx) {
@@ -411,12 +410,12 @@ void CtxMenuState::LayoutPopup(float x, float y, float win_w, float win_h) {
 bool CtxMenuState::UpdateHover(float x, float y) {
     if (!open) return false;
     const float dx = x - last_hover_x;
+    const float dy_move = y - last_hover_y;
     last_hover_x = x;
     last_hover_y = y;
 
     if (sub_open && sub_popup_rect.Contains(x, y)) {
-        sub_grace_until_ms = 0;
-        int shi = -1;
+            int shi = -1;
         for (int i = 0; i < static_cast<int>(sub_item_rects.size()); ++i) {
             if (!sub_items[static_cast<size_t>(i)].separator &&
                 sub_item_rects[static_cast<size_t>(i)].Contains(x, y)) {
@@ -451,32 +450,38 @@ bool CtxMenuState::UpdateHover(float x, float y) {
         }
     }
 
+    const float dy = dy_move;
     const bool old_sub_open = sub_open;
     const int old_sub_parent = sub_parent_idx;
     const int old_sub_hov = sub_hovered_item;
-    const uint64_t now = GetTickCount64();
 
     if (sub_open) {
         const bool sub_on_right = (sub_popup_rect.left >= popup_rect.left);
-        const bool moving_toward_sub = sub_on_right ? (dx > 0.5f) : (dx < -0.5f);
+        const bool moving_horizontally_toward_sub = sub_on_right
+            ? (dx > 1.0f && dx > std::abs(dy) * 0.75f)
+            : (dx < -1.0f && -dx > std::abs(dy) * 0.75f);
+        const bool in_sub_y_span = (y >= sub_popup_rect.top - 4.0f && y <= sub_popup_rect.bottom + 4.0f);
+
         if (hi == sub_parent_idx) {
-            sub_grace_until_ms = now + 260;
-        } else if (moving_toward_sub) {
-            sub_grace_until_ms = now + 260;
-            if (hi >= 0) hi = sub_parent_idx;
-        } else if (now < sub_grace_until_ms) {
+            sub_anchor_x = x;
+            sub_anchor_y = y;
+        } else if (moving_horizontally_toward_sub && in_sub_y_span) {
+            // User is sliding horizontally/diagonally into the submenu: preserve submenu
             if (hi >= 0) hi = sub_parent_idx;
         } else if (hi >= 0 && items[static_cast<size_t>(hi)].has_submenu) {
             OpenSubmenuForItem(hi);
-            sub_grace_until_ms = now + 260;
+            sub_anchor_x = x;
+            sub_anchor_y = y;
         } else if (popup_rect.Contains(x, y)) {
+            // Immediate 0ms switch when moving vertically to any other main-menu item
             ResetSubmenu();
         } else if (sub_hovered_item != -1) {
             sub_hovered_item = -1;
         }
     } else if (hi >= 0 && items[static_cast<size_t>(hi)].has_submenu) {
         OpenSubmenuForItem(hi);
-        sub_grace_until_ms = now + 260;
+        sub_anchor_x = x;
+        sub_anchor_y = y;
     }
 
     if (hq != hovered_quick || hi != hovered_item ||

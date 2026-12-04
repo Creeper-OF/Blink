@@ -27,6 +27,8 @@ struct BridgeStaState {
     ComPtr<IContextMenu3> cm3;
     HMENU hmenu = nullptr;
     HWND owner_hwnd = nullptr;
+    std::wstring work_dir_w;
+    std::string work_dir_a;
     std::vector<PIDLIST_ABSOLUTE> abs_pidls;
     uint64_t active_gen = 0;
 
@@ -40,9 +42,29 @@ struct BridgeStaState {
         }
         for (auto* p : abs_pidls) CoTaskMemFree(p);
         abs_pidls.clear();
+        work_dir_w.clear();
+        work_dir_a.clear();
         active_gen = 0;
     }
 };
+
+std::string WideToAnsiLocal(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_ACP, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_ACP, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::wstring ParentDirOfPath(const std::wstring& p) {
+    std::wstring s = p;
+    while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+    const size_t sep = s.find_last_of(L"\\/");
+    if (sep == std::wstring::npos) return {};
+    if (sep <= 2 && s.size() >= 2 && s[1] == L':') return s.substr(0, sep + 1);
+    return s.substr(0, sep);
+}
 
 std::wstring ToLowerStr(std::wstring s) {
     for (auto& ch : s) ch = static_cast<wchar_t>(std::towlower(ch));
@@ -415,6 +437,10 @@ void ShellMenuBridge::ThreadMain() {
     }
 
     {
+        ComPtr<IShellFolder> desktop;
+        SHGetDesktopFolder(&desktop);
+    }
+    {
         std::lock_guard<std::mutex> lk(mu_);
         bridge_hwnd_ = hwnd;
         ready_ = true;
@@ -439,6 +465,8 @@ void ShellMenuBridge::ThreadMain() {
 
             sta.ReleaseMenu();
             sta.owner_hwnd = q.owner_hwnd;
+            sta.work_dir_w = q.bg_mode ? q.paths[0] : ParentDirOfPath(q.paths[0]);
+            sta.work_dir_a = WideToAnsiLocal(sta.work_dir_w);
 
             if (q.bg_mode) {
                 PIDLIST_ABSOLUTE dir_pidl = nullptr;
@@ -551,14 +579,38 @@ void ShellMenuBridge::ThreadMain() {
                 has_pending_invoke_ = false;
             }
             if (sta.cm && sta.active_gen == inv.gen && inv.cmd_id >= 1) {
+                AllowSetForegroundWindow(ASFW_ANY);
+                SetForegroundWindow(hwnd);
                 CMINVOKECOMMANDINFOEX ici{sizeof(ici)};
-                ici.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
-                ici.hwnd = sta.owner_hwnd ? sta.owner_hwnd : hwnd;
+                ici.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE | CMIC_MASK_FLAG_LOG_USAGE;
+                ici.hwnd = hwnd;
                 ici.lpVerb = MAKEINTRESOURCEA(inv.cmd_id - 1);
                 ici.lpVerbW = MAKEINTRESOURCEW(inv.cmd_id - 1);
+                if (!sta.work_dir_a.empty()) ici.lpDirectory = sta.work_dir_a.c_str();
+                if (!sta.work_dir_w.empty()) ici.lpDirectoryW = sta.work_dir_w.c_str();
                 ici.nShow = SW_SHOWNORMAL;
                 ici.ptInvoke = inv.screen_pt;
-                sta.cm->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&ici));
+                HRESULT ihr = sta.cm->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&ici));
+                if (FAILED(ihr)) {
+                    const std::wstring verb = QueryMenuVerb(sta.cm.Get(), inv.cmd_id - 1);
+                    if (!verb.empty()) {
+                        const std::string verba = WideToAnsiLocal(verb);
+                        ici.lpVerb = verba.c_str();
+                        ici.lpVerbW = verb.c_str();
+                        sta.cm->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&ici));
+                    }
+                }
+                // Briefly pump STA COM messages so out-of-proc / MSIX activations complete cleanly
+                const ULONGLONG t0 = GetTickCount64();
+                while (GetTickCount64() - t0 < 120) {
+                    MSG pm{};
+                    while (PeekMessageW(&pm, nullptr, 0, 0, PM_REMOVE)) {
+                        if (pm.message == WM_QUIT) { PostQuitMessage(0); break; }
+                        TranslateMessage(&pm);
+                        DispatchMessageW(&pm);
+                    }
+                    Sleep(15);
+                }
             }
             sta.ReleaseMenu();
             continue;
