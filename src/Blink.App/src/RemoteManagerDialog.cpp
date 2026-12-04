@@ -416,7 +416,7 @@ void OpenModelessRemoteManagerDialog(
     st->f_center = st->host.CreateTextFormat(L"Microsoft YaHei UI", 11.8f, DWRITE_FONT_WEIGHT_MEDIUM,
                                              DWRITE_TEXT_ALIGNMENT_CENTER);
 
-    ui::ShowGlassWindow(hwnd, SW_SHOW, [st]() { RenderRemoteMgr(st); });
+    ui::ShowGlassWindow(hwnd, SW_SHOW, [st]() { RenderRemoteMgr(st); }, &st->host);
 }
 
 void SyncRemoteManagerDialogTheme(const core::ThemeConfig& theme, const core::ThemePalette& palette) {

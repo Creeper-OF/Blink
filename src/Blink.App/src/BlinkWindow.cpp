@@ -191,7 +191,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
         ShowWindow(hwnd_, cmd_show);
         UpdateWindow(hwnd_);
     } else {
-        ui::ShowGlassWindow(hwnd_, cmd_show, [this]() { Render(); });
+        ui::ShowGlassWindow(hwnd_, cmd_show, [this]() { Render(); }, &host_);
     }
 
     QueryDrivesAsync();
@@ -2642,7 +2642,7 @@ void BlinkWindow::HandleGlobalSummonHotkey() {
         return;
     }
     if (!IsWindowVisible(hwnd_)) {
-        ui::ShowGlassWindow(hwnd_, SW_SHOW, [this]() { Render(); });
+        ui::ShowGlassWindow(hwnd_, SW_SHOW, [this]() { Render(); }, &host_);
     } else {
         if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
         SetForegroundWindow(hwnd_);

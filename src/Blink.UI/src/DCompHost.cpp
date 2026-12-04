@@ -52,10 +52,52 @@ void ReleaseSharedDCompDevices() {
     }
 }
 
-void ShowGlassWindow(HWND hwnd, int cmd_show, const std::function<void()>& render_first_frame) {
+void DCompHost::PlayOpenAnimation(float duration_sec) {
+    if (!dcomp_device_ || !dcomp_visual_ || width_px_ == 0 || height_px_ == 0) return;
+    const double T = static_cast<double>(std::clamp(duration_sec, 0.08f, 0.35f));
+
+    ComPtr<IDCompositionEffectGroup> effect_group;
+    if (FAILED(dcomp_device_->CreateEffectGroup(&effect_group)) || !effect_group) return;
+
+    // Ease-out cubic 0 -> 1 opacity
+    ComPtr<IDCompositionAnimation> op_anim;
+    if (SUCCEEDED(dcomp_device_->CreateAnimation(&op_anim)) && op_anim) {
+        op_anim->AddCubic(0.0, 0.0f, static_cast<float>(3.0 / T),
+                          static_cast<float>(-3.0 / (T * T)),
+                          static_cast<float>(1.0 / (T * T * T)));
+        op_anim->End(T, 1.0f);
+        effect_group->SetOpacity(op_anim.Get());
+    }
+
+    // Subtle ease-out cubic scale 0.96 -> 1.00 centered on the window
+    ComPtr<IDCompositionScaleTransform> scale_tf;
+    ComPtr<IDCompositionAnimation> sc_anim;
+    if (SUCCEEDED(dcomp_device_->CreateScaleTransform(&scale_tf)) && scale_tf &&
+        SUCCEEDED(dcomp_device_->CreateAnimation(&sc_anim)) && sc_anim) {
+        const float start_s = 0.96f;
+        const float delta = 1.0f - start_s;
+        sc_anim->AddCubic(0.0, start_s, static_cast<float>(3.0 * delta / T),
+                          static_cast<float>(-3.0 * delta / (T * T)),
+                          static_cast<float>(delta / (T * T * T)));
+        sc_anim->End(T, 1.0f);
+        scale_tf->SetCenterX(static_cast<float>(width_px_) * 0.5f);
+        scale_tf->SetCenterY(static_cast<float>(height_px_) * 0.5f);
+        scale_tf->SetScaleX(sc_anim.Get());
+        scale_tf->SetScaleY(sc_anim.Get());
+        effect_group->SetTransform(scale_tf.Get());
+    }
+
+    dcomp_visual_->SetEffect(effect_group.Get());
+    dcomp_device_->Commit();
+}
+
+void ShowGlassWindow(HWND hwnd, int cmd_show,
+                     const std::function<void()>& render_first_frame,
+                     DCompHost* dcomp_host) {
     if (!hwnd) return;
-    // Suppress Win11 uDWM's legacy open transition (which strips live Acrylic/Mica blur
-    // until the ~180ms animation finishes) and cloak while activating + presenting Frame 0.
+    // Bypass uDWM's legacy open transition (which disables live Acrylic/Mica sampling for ~180ms),
+    // cloak while binding backdrop + presenting Frame 0, then play a 120Hz DirectComposition GPU
+    // ease-out fade+scale animation so both frosted glass AND smooth open animation work together!
     BOOL cloak = TRUE;
     BOOL no_trans = TRUE;
     DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
@@ -66,6 +108,7 @@ void ShowGlassWindow(HWND hwnd, int cmd_show, const std::function<void()>& rende
         SetForegroundWindow(hwnd);
     }
     if (render_first_frame) render_first_frame();
+    if (dcomp_host) dcomp_host->PlayOpenAnimation(0.14f);
     DwmFlush();
 
     cloak = FALSE;

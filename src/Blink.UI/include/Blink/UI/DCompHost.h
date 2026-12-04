@@ -33,6 +33,7 @@ public:
 
     ID2D1DeviceContext* BeginDraw();
     bool EndDraw(bool vsync = true);
+    void PlayOpenAnimation(float duration_sec = 0.14f);
 
     IDWriteFactory* DWrite() const noexcept { return dwrite_factory_.Get(); }
     ID2D1DeviceContext* Context() const noexcept { return d2d_context_.Get(); }
@@ -85,6 +86,8 @@ void ReleaseSharedDCompDevices();
 // Shows a Win11 Acrylic/Mica DirectComposition window via DWMWA_CLOAK + DWMWA_TRANSITIONS_FORCEDISABLED
 // so the live frosted-glass backdrop and first frame are 100% composited before the window becomes visible
 // (eliminates Win11's transparent-during-open-animation blur delay across all Blink windows).
-void ShowGlassWindow(HWND hwnd, int cmd_show, const std::function<void()>& render_first_frame = nullptr);
+void ShowGlassWindow(HWND hwnd, int cmd_show,
+                     const std::function<void()>& render_first_frame = nullptr,
+                     DCompHost* dcomp_host = nullptr);
 
 } // namespace blink::ui
