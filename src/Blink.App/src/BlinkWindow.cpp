@@ -1384,8 +1384,11 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
                 if (!paths.empty()) {
                     const bool ext_verbs = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     shell_menu_bridge_.QueryAsync(gen, hwnd_, kMsgShellMenuReady, std::move(paths), false, ext_verbs);
+                    ctx_menu_.lazy_load_submenu = [this, gen](int menu_pos, std::vector<ShellExtSubItem>& out) {
+                        return shell_menu_bridge_.LoadSubmenuSync(gen, menu_pos, out, 250);
+                    };
                     std::vector<ShellExtItem> ext_items;
-                    if (shell_menu_bridge_.WaitAndTakeResults(gen, 420, ext_items)) {
+                    if (shell_menu_bridge_.WaitAndTakeResults(gen, 650, ext_items)) {
                         ctx_menu_.InjectShellExtItems(gen, std::move(ext_items), W, H);
                     }
                 }
@@ -1420,8 +1423,11 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
                     ctx_menu_.menu_gen = gen;
                     const bool ext_verbs = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     shell_menu_bridge_.QueryAsync(gen, hwnd_, kMsgShellMenuReady, {pane.current_path}, true, ext_verbs);
+                    ctx_menu_.lazy_load_submenu = [this, gen](int menu_pos, std::vector<ShellExtSubItem>& out) {
+                        return shell_menu_bridge_.LoadSubmenuSync(gen, menu_pos, out, 250);
+                    };
                     std::vector<ShellExtItem> ext_items;
-                    if (shell_menu_bridge_.WaitAndTakeResults(gen, 420, ext_items)) {
+                    if (shell_menu_bridge_.WaitAndTakeResults(gen, 650, ext_items)) {
                         ctx_menu_.InjectShellExtItems(gen, std::move(ext_items), W, H);
                     }
                 }

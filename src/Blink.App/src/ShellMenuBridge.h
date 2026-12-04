@@ -30,7 +30,9 @@ struct ShellExtItem {
     std::wstring label;
     std::wstring verb;
     uint32_t cmd_id = 0;
+    int menu_pos = -1;
     bool has_submenu = false;
+    bool submenu_loaded = false;
     ShellExtIcon icon;
     std::vector<ShellExtSubItem> children;
 };
@@ -59,6 +61,9 @@ public:
     // Waits up to wait_ms for results of `gen` so fast queries render in a single frame.
     bool WaitAndTakeResults(uint64_t gen, uint32_t wait_ms, std::vector<ShellExtItem>& out_items);
 
+    // Lazily loads a single submenu's children on demand when the user hovers a submenu item.
+    bool LoadSubmenuSync(uint64_t gen, int menu_pos, std::vector<ShellExtSubItem>& out_children, uint32_t wait_ms = 250);
+
     void InvokeAsync(uint64_t gen, uint32_t cmd_id, POINT screen_pt);
 
     void CancelActive();
@@ -82,6 +87,12 @@ private:
         POINT screen_pt{};
     };
 
+    struct PendingSubmenu {
+        uint64_t gen = 0;
+        int menu_pos = -1;
+        uint64_t req_id = 0;
+    };
+
     void EnsureStarted();
     void ThreadMain();
 
@@ -102,6 +113,13 @@ private:
 
     uint64_t result_gen_ = 0;
     std::vector<ShellExtItem> result_items_;
+
+    std::condition_variable sub_cv_;
+    bool has_pending_sub_ = false;
+    PendingSubmenu pending_sub_;
+    uint64_t next_sub_req_id_ = 1;
+    uint64_t sub_done_req_id_ = 0;
+    std::vector<ShellExtSubItem> sub_result_;
 };
 
 } // namespace blink::app

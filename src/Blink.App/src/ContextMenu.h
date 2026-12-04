@@ -6,6 +6,7 @@
 #include "Blink/UI/DCompHost.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -90,6 +91,7 @@ struct CtxMenuState {
 
     // Synced Windows Explorer third-party shell extensions (Bandizip, 7-Zip, Git, VS Code, etc.)
     std::vector<ShellExtItem> shell_ext_items;
+    std::function<bool(int menu_pos, std::vector<ShellExtSubItem>&)> lazy_load_submenu;
     bool sub_open = false;
     int sub_parent_idx = -1;
     ui::RectF sub_popup_rect{};
@@ -111,6 +113,7 @@ struct CtxMenuState {
         sub_item_rects.clear();
         sub_hovered_item = -1;
         shell_ext_items.clear();
+        lazy_load_submenu = nullptr;
     }
 
     bool ContainsPoint(float x, float y) const noexcept {

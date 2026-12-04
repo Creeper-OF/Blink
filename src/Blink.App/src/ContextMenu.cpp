@@ -266,7 +266,11 @@ void CtxMenuState::OpenSubmenuForItem(int item_idx) {
     }
     if (sub_open && sub_parent_idx == item_idx) return;
 
-    const auto& ext = shell_ext_items[static_cast<size_t>(it.shell_ext_idx)];
+    auto& ext = shell_ext_items[static_cast<size_t>(it.shell_ext_idx)];
+    if (!ext.submenu_loaded && ext.menu_pos >= 0 && lazy_load_submenu) {
+        ext.submenu_loaded = true;
+        lazy_load_submenu(ext.menu_pos, ext.children);
+    }
     if (ext.children.empty()) {
         ResetSubmenu();
         return;

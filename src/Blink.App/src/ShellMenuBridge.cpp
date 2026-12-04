@@ -17,9 +17,11 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-constexpr UINT kMsgBridgeQuery  = WM_APP + 11;
-constexpr UINT kMsgBridgeInvoke = WM_APP + 12;
-constexpr UINT kMsgBridgeCancel = WM_APP + 13;
+constexpr UINT kMsgBridgeQuery   = WM_APP + 11;
+constexpr UINT kMsgBridgeInvoke  = WM_APP + 12;
+constexpr UINT kMsgBridgeCancel  = WM_APP + 13;
+constexpr UINT kMsgBridgeSubmenu = WM_APP + 14;
+constexpr UINT_PTR kWarmupTimerId = 901;
 
 struct BridgeStaState {
     ComPtr<IContextMenu> cm;
@@ -119,9 +121,9 @@ bool IsBuiltInDuplicateLabel(const std::wstring& label_lower) {
         L"打开", L"在新窗口中打开", L"在新标签页中打开", L"剪切", L"复制", L"粘贴",
         L"粘贴快捷方式", L"删除", L"重命名", L"属性", L"创建快捷方式",
         L"复制文件地址", L"复制路径", L"固定到快速访问", L"固定到“开始”屏幕",
-        L"共享", L"授予访问权限", L"发送到", L"格式化", L"弹出", L"刷新",
+        L"共享", L"授予访问权限", L"发送到", L"新建", L"格式化", L"弹出", L"刷新", L"查看", L"排序方式", L"分组依据",
         L"open", L"cut", L"copy", L"paste", L"delete", L"rename", L"properties",
-        L"create shortcut", L"copy as path", L"pin to quick access", L"send to"
+        L"create shortcut", L"copy as path", L"pin to quick access", L"send to", L"new", L"view", L"sort by", L"group by"
     };
     return kSkip.count(label_lower) > 0;
 }
@@ -132,15 +134,6 @@ std::wstring QueryMenuVerb(IContextMenu* cm, UINT cmd_offset) {
                                        reinterpret_cast<LPSTR>(buf),
                                        static_cast<UINT>(std::size(buf))))) {
         return ToLowerStr(buf);
-    }
-    char abuf[128]{};
-    if (SUCCEEDED(cm->GetCommandString(cmd_offset, GCS_VERBA, nullptr,
-                                       abuf, static_cast<UINT>(std::size(abuf))))) {
-        std::wstring w;
-        for (size_t i = 0; abuf[i] != '\0' && i < std::size(abuf); ++i) {
-            w.push_back(static_cast<wchar_t>(static_cast<unsigned char>(abuf[i])));
-        }
-        return ToLowerStr(std::move(w));
     }
     return {};
 }
@@ -336,6 +329,30 @@ bool ShellMenuBridge::WaitAndTakeResults(uint64_t gen, uint32_t wait_ms, std::ve
     return true;
 }
 
+bool ShellMenuBridge::LoadSubmenuSync(uint64_t gen, int menu_pos,
+                                      std::vector<ShellExtSubItem>& out_children, uint32_t wait_ms) {
+    if (menu_pos < 0) return false;
+    HWND dst = nullptr;
+    uint64_t req_id = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!started_ || stopping_ || !bridge_hwnd_) return false;
+        req_id = next_sub_req_id_++;
+        pending_sub_ = {gen, menu_pos, req_id};
+        has_pending_sub_ = true;
+        dst = bridge_hwnd_;
+    }
+    PostMessageW(dst, kMsgBridgeSubmenu, 0, 0);
+    std::unique_lock<std::mutex> lk(mu_);
+    sub_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
+        return sub_done_req_id_ == req_id || stopping_;
+    });
+    if (sub_done_req_id_ != req_id) return false;
+    out_children = std::move(sub_result_);
+    sub_result_.clear();
+    return true;
+}
+
 void ShellMenuBridge::EnsureStarted() {
     std::unique_lock<std::mutex> lk(mu_);
     if (started_) {
@@ -446,9 +463,64 @@ void ShellMenuBridge::ThreadMain() {
         ready_ = true;
     }
     ready_cv_.notify_all();
+    if (hwnd) SetTimer(hwnd, kWarmupTimerId, 300, nullptr);
+
+    auto warmup_path = [&](const std::wstring& path) {
+        if (latest_gen_.load(std::memory_order_relaxed) != 0) return;
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        if (FAILED(SHParseDisplayName(path.c_str(), nullptr, &pidl, 0, nullptr)) || !pidl) return;
+        PCUITEMID_CHILD child = nullptr;
+        ComPtr<IShellFolder> folder;
+        if (SUCCEEDED(SHBindToParent(pidl, IID_PPV_ARGS(&folder), &child)) && folder && child) {
+            ComPtr<IContextMenu> cm;
+            if (SUCCEEDED(folder->GetUIObjectOf(hwnd, 1, &child, IID_IContextMenu, nullptr,
+                                                reinterpret_cast<void**>(cm.GetAddressOf()))) && cm) {
+                if (HMENU hm = CreatePopupMenu()) {
+                    cm->QueryContextMenu(hm, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE);
+                    DestroyMenu(hm);
+                }
+            }
+        }
+        CoTaskMemFree(pidl);
+    };
 
     MSG msg{};
     while (hwnd && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.hwnd == hwnd && msg.message == WM_TIMER && msg.wParam == kWarmupTimerId) {
+            KillTimer(hwnd, kWarmupTimerId);
+            if (latest_gen_.load(std::memory_order_relaxed) == 0) {
+                wchar_t self_exe[MAX_PATH]{};
+                if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) > 0) {
+                    const std::wstring exe_path(self_exe);
+                    warmup_path(exe_path);
+                    const std::wstring parent_dir = ParentDirOfPath(exe_path);
+                    if (!parent_dir.empty()) warmup_path(parent_dir);
+                }
+            }
+            continue;
+        }
+        if (msg.hwnd == hwnd && msg.message == kMsgBridgeSubmenu) {
+            PendingSubmenu req;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!has_pending_sub_) continue;
+                req = pending_sub_;
+                has_pending_sub_ = false;
+            }
+            std::vector<ShellExtSubItem> kids;
+            if (sta.hmenu && sta.active_gen == req.gen && req.menu_pos >= 0) {
+                if (HMENU sub = GetSubMenu(sta.hmenu, req.menu_pos)) {
+                    kids = ExtractSubmenuItems(sub, hwnd, req.menu_pos);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                sub_result_ = std::move(kids);
+                sub_done_req_id_ = req.req_id;
+            }
+            sub_cv_.notify_all();
+            continue;
+        }
         if (msg.hwnd == hwnd && msg.message == kMsgBridgeCancel) {
             sta.ReleaseMenu();
             continue;
@@ -526,24 +598,18 @@ void ShellMenuBridge::ThreadMain() {
                             if (label.empty()) continue;
                             if (IsBuiltInDuplicateLabel(ToLowerStr(label))) continue;
 
-                            std::wstring verb;
-                            if (mii.wID >= 1 && mii.wID <= 0x7FFF) {
-                                verb = QueryMenuVerb(sta.cm.Get(), mii.wID - 1);
-                            }
-                            if (IsBuiltInDuplicateVerb(verb)) continue;
-
                             if (mii.hSubMenu) {
-                                auto children = ExtractSubmenuItems(mii.hSubMenu, hwnd, i);
-                                if (children.empty()) continue;
                                 ShellExtItem item;
                                 item.label = label;
-                                item.verb = verb;
                                 item.cmd_id = 0;
+                                item.menu_pos = i;
                                 item.has_submenu = true;
+                                item.submenu_loaded = false;
                                 item.icon = ExtractMenuBitmapIcon(mii.hbmpItem, mii.wID, mii.dwItemData, hwnd);
-                                item.children = std::move(children);
                                 extracted.push_back(std::move(item));
                             } else if (mii.wID >= 1 && mii.wID <= 0x7FFF) {
+                                const std::wstring verb = QueryMenuVerb(sta.cm.Get(), mii.wID - 1);
+                                if (IsBuiltInDuplicateVerb(verb)) continue;
                                 ShellExtItem item;
                                 item.label = label;
                                 item.verb = verb;
