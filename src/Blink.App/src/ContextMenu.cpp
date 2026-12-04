@@ -183,6 +183,79 @@ void CtxMenuState::OpenForDrive(int drive_idx, float x, float y, float win_w, fl
     LayoutPopup(x, y, win_w, win_h);
 }
 
+void CtxMenuState::OpenForHomeEmpty(int pane_idx, float x, float y, float win_w, float win_h) {
+    open = true;
+    for_items = false;
+    target_pane = pane_idx;
+    anchor_x = x;
+    anchor_y = y;
+    hovered_quick = -1;
+    hovered_item = -1;
+    ResetSubmenu();
+    static_verbs.clear();
+    shell_ext_loaded = false;
+    shell_ext_items.clear();
+    quick_bar.clear();
+
+    items = {
+        {L"＋", L"添加网络位置（WebDAV / SFTP / SMB）", L"", CtxAction::AddRemoteConnection},
+        {L"↻", L"刷新磁盘与网络位置", L"F5", CtxAction::Refresh},
+        {L"", L"", L"", CtxAction::None, true},
+        {L"⇄", L"打开 Blink 共享中心…", L"", CtxAction::PrefShareCenter},
+        {L"⚙", L"Blink 设置中心…", L"", CtxAction::PrefSettingsCenter},
+    };
+
+    LayoutPopup(x, y, win_w, win_h);
+}
+
+void CtxMenuState::OpenForSidebar(int target_idx, bool is_pinned, bool is_home_or_blank,
+                                  float x, float y, float win_w, float win_h,
+                                  std::vector<std::pair<std::wstring, bool>> place_toggles) {
+    open = true;
+    for_items = false;
+    target_pane = target_idx;
+    sidebar_target_is_pinned = is_pinned;
+    sidebar_place_toggles = std::move(place_toggles);
+    anchor_x = x;
+    anchor_y = y;
+    hovered_quick = -1;
+    hovered_item = -1;
+    ResetSubmenu();
+    static_verbs.clear();
+    shell_ext_loaded = false;
+    shell_ext_items.clear();
+    quick_bar.clear();
+
+    items.clear();
+    if (!is_home_or_blank && target_idx >= 0) {
+        items.push_back({L"▶", L"打开", L"", CtxAction::SidebarOpenTarget});
+        items.push_back({L"⊞", L"在新标签页中打开", L"", CtxAction::SidebarOpenTargetNewTab});
+        items.push_back({L"", L"", L"", CtxAction::None, true});
+    }
+
+    CtxMenuItem places_root;
+    places_root.icon = L"☰";
+    places_root.label = L"快捷入口";
+    places_root.action = CtxAction::None;
+    places_root.has_submenu = true;
+    places_root.is_sidebar_places_root = true;
+    items.push_back(std::move(places_root));
+
+    if (is_pinned && target_idx >= 0) {
+        items.push_back({L"✕", L"从固定收藏移除", L"", CtxAction::SidebarRemovePinned, false, true});
+    } else if (!is_home_or_blank && target_idx >= 0) {
+        items.push_back({L"★", L"添加到固定收藏", L"", CtxAction::SidebarPinTarget});
+        items.push_back({L"✕", L"隐藏当前快捷入口", L"", CtxAction::SidebarHideTargetPlace, false, true});
+    } else {
+        items.push_back({L"★", L"固定当前目录到收藏", L"", CtxAction::SidebarPinCurrent});
+    }
+
+    items.push_back({L"", L"", L"", CtxAction::None, true});
+    items.push_back({L"＋", L"添加网络位置…", L"", CtxAction::AddRemoteConnection});
+
+    LayoutPopup(x, y, win_w, win_h);
+}
+
 void CtxMenuState::OpenForRemote(int remote_idx, float x, float y, float win_w, float win_h) {
     open = true;
     for_items = false;
@@ -199,6 +272,7 @@ void CtxMenuState::OpenForRemote(int remote_idx, float x, float y, float win_w, 
 
     items = {
         {L"▶", L"连接 / 打开", L"", CtxAction::RemoteConnect, false, false},
+        {L"★", L"固定到快速访问", L"", CtxAction::RemotePinFavorite, false, false},
         {L"✎", L"编辑连接设置", L"", CtxAction::RemoteEdit, false, false},
         {L"", L"", L"", CtxAction::None, true, false},
         {L"✕", L"删除此连接", L"", CtxAction::RemoteDelete, false, true},
@@ -317,6 +391,7 @@ void CtxMenuState::OpenForAppPrefs(float x, float y, float win_w, float win_h, i
         {L"⚙", L"Blink 设置中心…", L"", CtxAction::PrefSettingsCenter},
         {L"◐", L"外观与个性化设置…", L"", CtxAction::PrefAppearance},
         {L"⇄", L"Blink 共享中心…", L"", CtxAction::PrefShareCenter},
+        {L"＋", L"添加网络位置…", L"", CtxAction::AddRemoteConnection},
         {L"⚡", L"重建全盘索引…", L"", CtxAction::PrefRebuildIndex},
         {L"", L"", L"", CtxAction::None, true},
         {is_default_fm ? L"✓" : L" ", L"设为默认文件管理器", L"", CtxAction::PrefToggleDefaultFm},
@@ -412,6 +487,32 @@ void CtxMenuState::OpenDynamicRootSubmenu(int item_idx) {
             mi.ext_icon = ext.icon;
             sub_items.push_back(std::move(mi));
         }
+    }
+    LayoutSubmenu(item_idx);
+}
+
+void CtxMenuState::OpenSidebarPlacesSubmenu(int item_idx) {
+    if (item_idx < 0 || item_idx >= static_cast<int>(items.size())) {
+        ResetSubmenu();
+        return;
+    }
+    if (sub_open && sub_parent_idx == item_idx) return;
+
+    ResetSub2();
+    sub_open = true;
+    sub_parent_idx = item_idx;
+    sub_hovered_item = -1;
+    sub_items.clear();
+    sub_items.reserve(sidebar_place_toggles.size());
+    for (size_t i = 0; i < sidebar_place_toggles.size(); ++i) {
+        CtxMenuItem mi;
+        const bool enabled = sidebar_place_toggles[i].second;
+        mi.icon = enabled ? L"✓" : L" ";
+        mi.label = sidebar_place_toggles[i].first;
+        mi.action = CtxAction::SidebarTogglePlace;
+        mi.shell_cmd_id = static_cast<uint32_t>(i);
+        mi.highlighted = enabled;
+        sub_items.push_back(std::move(mi));
     }
     LayoutSubmenu(item_idx);
 }
@@ -666,6 +767,8 @@ bool CtxMenuState::UpdateHover(float x, float y) {
             if (hi >= 0) hi = sub_parent_idx;
         } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_dynamic_ext_root) {
             OpenDynamicRootSubmenu(hi);
+        } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_sidebar_places_root) {
+            OpenSidebarPlacesSubmenu(hi);
         } else if (popup_rect.Contains(x, y)) {
             ResetSubmenu();
         } else if (sub_hovered_item != -1) {
@@ -673,6 +776,8 @@ bool CtxMenuState::UpdateHover(float x, float y) {
         }
     } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_dynamic_ext_root) {
         OpenDynamicRootSubmenu(hi);
+    } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_sidebar_places_root) {
+        OpenSidebarPlacesSubmenu(hi);
     }
 
     if (hq != hovered_quick || hi != hovered_item ||
@@ -719,6 +824,10 @@ CtxAction CtxMenuState::HitTestClick(float x, float y, uint32_t* out_shell_cmd_i
         if (!items[i].separator && item_rects[i].Contains(x, y)) {
             if (items[i].is_dynamic_ext_root) {
                 OpenDynamicRootSubmenu(static_cast<int>(i));
+                return CtxAction::None;
+            }
+            if (items[i].is_sidebar_places_root) {
+                OpenSidebarPlacesSubmenu(static_cast<int>(i));
                 return CtxAction::None;
             }
             if (out_shell_cmd_id) *out_shell_cmd_id = items[i].shell_cmd_id;
@@ -770,6 +879,9 @@ void CtxMenuState::Render(ID2D1DeviceContext* dc, ui::DCompHost& host,
             }
             if (static_cast<int>(i) == hov_idx) {
                 dc->FillRoundedRectangle(ToRounded(r, 6.0f), br_hover.Get());
+            } else if (it.highlighted) {
+                auto br_asub = host.CreateBrush(pal.accent_subtle);
+                dc->FillRoundedRectangle(ToRounded(r, 6.0f), br_asub.Get());
             }
             if (!DrawExtIconBitmap(dc, it.ext_icon, r.left + 8.0f, r.top, r.bottom)) {
                 dc->DrawTextW(it.icon.c_str(), static_cast<UINT32>(it.icon.size()),
@@ -778,7 +890,8 @@ void CtxMenuState::Render(ID2D1DeviceContext* dc, ui::DCompHost& host,
             }
             const float right_pad = it.has_submenu ? 24.0f : (show_shortcuts ? 72.0f : 8.0f);
             ID2D1Brush* label_br = it.danger ? br_danger.Get()
-                                 : ((it.action == CtxAction::None && !it.has_submenu) ? br_muted.Get() : br_text.Get());
+                                 : (it.highlighted ? br_accent.Get()
+                                 : ((it.action == CtxAction::None && !it.has_submenu) ? br_muted.Get() : br_text.Get()));
             dc->DrawTextW(it.label.c_str(), static_cast<UINT32>(it.label.size()),
                           fmt_body, D2D1::RectF(r.left + 30.0f, r.top, r.right - right_pad, r.bottom),
                           label_br, D2D1_DRAW_TEXT_OPTIONS_CLIP);

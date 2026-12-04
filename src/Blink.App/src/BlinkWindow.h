@@ -207,6 +207,9 @@ private:
     }
     void ClearRemoteProfileReferences(int removed_idx);
     void AddRemoteConnection();
+    void PinActiveLocationToFavorites();
+    void OpenPinnedFavorite(int pin_idx, int tab_idx, int pane_idx);
+    std::vector<std::pair<std::wstring, bool>> BuildSidebarPlaceToggles() const;
     void BrowseRemoteProfile(int remote_idx, const std::wstring& remote_dir);
     void BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remote_idx, const std::wstring& remote_dir, bool push_history = true);
     std::vector<RemoteTransferItem> SelectedRemoteItemsOfPane(const FilePane& pane) const;
@@ -450,6 +453,10 @@ private:
     // Declared last so worker threads are joined before mutexes, queues, and shared state are destroyed.
     core::ThreadPool pool_;
 };
+
+// Remote pinned favorite encoding ("__BLINK_PIN_REMOTE__:<profile_name>:<remote_dir>").
+std::wstring EncodeRemotePin(const std::wstring& profile_name, const std::wstring& remote_dir);
+bool DecodeRemotePin(const std::wstring& pin, std::wstring& out_profile_name, std::wstring& out_remote_dir);
 
 // Shared remote path helpers (used by DragDrop, Clipboard, and Remote-to-Remote transfers).
 bool IsRemotePathInsideOrEqual(const std::wstring& child_raw, const std::wstring& parent_raw);

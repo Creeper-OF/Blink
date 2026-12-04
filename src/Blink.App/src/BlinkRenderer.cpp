@@ -463,14 +463,15 @@ void BlinkWindow::Render() {
         sy += 32.0f;
     }
 
-    // Pinned Favorites section (user-curated quick shortcuts)
-    if (!settings_.pinned_folders.empty() || (!active_pane.current_path.empty() && !active_pane.is_search_view && !active_is_remote)) {
+    // Pinned Favorites section (supports both local folders and remote storage locations!)
+    const bool can_pin_cur = active_is_remote || (!active_pane.current_path.empty() && !active_pane.is_search_view);
+    if (!settings_.pinned_folders.empty() || can_pin_cur) {
         sy += 6.0f;
         if (in_side(sy - 4.0f, sy + 22.0f)) {
             dc->DrawLine(D2D1::Point2F(16.0f, sy - 3.0f), D2D1::Point2F(kSidebarWidth - 16.0f, sy - 3.0f), br_border.Get(), 1.0f);
             draw_text(L"已固定收藏", {18.0f, sy + 2.0f, kSidebarWidth - 52.0f, sy + 20.0f},
                       fmt_small_.Get(), br_muted.Get());
-            if (!active_pane.current_path.empty() && !active_pane.is_search_view && !active_is_remote) {
+            if (can_pin_cur) {
                 const ui::RectF pin_btn{kSidebarWidth - 54.0f, sy + 1.0f, kSidebarWidth - 12.0f, sy + 20.0f};
                 if (push_hit(pin_btn, HitKind::SidebarPinAdd)) {
                     dc->FillRoundedRectangle(ToRounded(pin_btn, 5.0f), br_hover.Get());
@@ -484,17 +485,33 @@ void BlinkWindow::Render() {
             const ui::RectF pr{10.0f, sy, kSidebarWidth - 10.0f, sy + 27.0f};
             if (in_side(pr.top, pr.bottom)) {
                 const ui::RectF rm_r{pr.right - 22.0f, pr.top + 4.0f, pr.right - 4.0f, pr.bottom - 4.0f};
-                const bool sel = (!active_is_remote && core::ToLowerFast(pf) == cur_lower);
+                std::wstring rname, rdir;
+                const bool is_rpin = DecodeRemotePin(pf, rname, rdir);
+                bool sel = false;
+                if (is_rpin && active_is_remote && active_pane.remote_idx >= 0 &&
+                    active_pane.remote_idx < static_cast<int>(remotes_.size())) {
+                    sel = (remotes_[static_cast<size_t>(active_pane.remote_idx)].name == rname &&
+                           remote::NormalizeRemotePath(active_pane.remote_dir) == rdir);
+                } else if (!is_rpin && !active_is_remote) {
+                    sel = (core::ToLowerFast(pf) == cur_lower);
+                }
                 const bool hov = push_hit(pr, HitKind::SidebarPinnedItem, i);
                 const bool hov_rm = push_hit(rm_r, HitKind::SidebarPinnedRemove, i);
                 if (sel) dc->FillRoundedRectangle(ToRounded(pr, 7.0f), br_accent_sub.Get());
                 else if (hov || hov_rm) dc->FillRoundedRectangle(ToRounded(pr, 7.0f), br_hover.Get());
 
-                const size_t sep = pf.find_last_of(L"\\/");
-                const std::wstring leaf = (sep != std::wstring::npos && sep + 1 < pf.size()) ? pf.substr(sep + 1) : pf;
-                ui::DrawFileIcon(dc, {pr.left + 10.0f, pr.top + 5.5f, pr.left + 26.0f, pr.top + 21.5f},
-                                 core::FileCategory::Folder, false, false, palette_.is_dark);
-                draw_text(leaf, {pr.left + 32.0f, pr.top, pr.right - 24.0f, pr.bottom},
+                std::wstring disp;
+                if (is_rpin) {
+                    disp = (rdir == L"/") ? rname : (rname + L" · " + rdir);
+                    ui::DrawFluentGlyph(dc, {pr.left + 10.0f, pr.top + 6.0f, pr.left + 25.0f, pr.top + 21.0f},
+                                        ui::FluentGlyph::Cloud, palette_.accent);
+                } else {
+                    const size_t sep = pf.find_last_of(L"\\/");
+                    disp = (sep != std::wstring::npos && sep + 1 < pf.size()) ? pf.substr(sep + 1) : pf;
+                    ui::DrawFileIcon(dc, {pr.left + 10.0f, pr.top + 5.5f, pr.left + 26.0f, pr.top + 21.5f},
+                                     core::FileCategory::Folder, false, false, palette_.is_dark);
+                }
+                draw_text(disp, {pr.left + 32.0f, pr.top, pr.right - 24.0f, pr.bottom},
                           sel ? fmt_body_bold_.Get() : fmt_small_.Get(), br_text.Get());
                 if (hov || hov_rm) {
                     draw_text(L"×", rm_r, fmt_center_.Get(), hov_rm ? br_danger.Get() : br_muted.Get());

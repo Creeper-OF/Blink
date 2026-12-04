@@ -286,7 +286,10 @@ void BlinkWindow::OpenTerminalInActivePane() {
 void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) {
     StaticShellVerb chosen_static_verb;
     const bool was_for_items = ctx_menu_.for_items;
+    const bool was_sidebar_pinned = ctx_menu_.sidebar_target_is_pinned;
+    const int saved_target_param = ctx_menu_.target_pane;
     const uint64_t active_menu_gen = ctx_menu_.menu_gen;
+    const auto saved_place_toggles = ctx_menu_.sidebar_place_toggles;
     if (action == CtxAction::StaticShellVerb && shell_cmd_id < ctx_menu_.static_verbs.size()) {
         chosen_static_verb = ctx_menu_.static_verbs[shell_cmd_id];
     }
@@ -427,6 +430,123 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
                 POINT pt{};
                 GetCursorPos(&pt);
                 shell_menu_bridge_.InvokeAsync(active_menu_gen, shell_cmd_id, pt);
+            }
+            break;
+        }
+        case CtxAction::AddRemoteConnection:
+            AddRemoteConnection();
+            break;
+        case CtxAction::RemotePinFavorite: {
+            const int ridx = saved_target_param;
+            if (ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
+                const auto& prof = remotes_[static_cast<size_t>(ridx)];
+                const std::wstring pin = EncodeRemotePin(prof.name, prof.remote_root);
+                const std::wstring pl = core::ToLowerFast(pin);
+                bool exists = false;
+                for (const auto& pf : settings_.pinned_folders) {
+                    if (core::ToLowerFast(pf) == pl) { exists = true; break; }
+                }
+                if (!exists && settings_.pinned_folders.size() < 16) {
+                    settings_.pinned_folders.push_back(pin);
+                    core::SaveSettings(settings_);
+                    status_toast_ = L"已将网络位置固定到快速访问：" + prof.name;
+                } else if (exists) {
+                    status_toast_ = L"该网络位置已在快速访问收藏中";
+                }
+                Render();
+            }
+            break;
+        }
+        case CtxAction::SidebarTogglePlace: {
+            if (shell_cmd_id < saved_place_toggles.size()) {
+                const std::wstring& pname = saved_place_toggles[shell_cmd_id].first;
+                const bool cur_hidden = core::IsSidebarPlaceHidden(settings_, pname);
+                core::SetSidebarPlaceHidden(settings_, pname, !cur_hidden);
+                core::SaveSettings(settings_);
+                status_toast_ = cur_hidden ? (L"已恢复左侧栏快捷入口：" + pname)
+                                           : (L"已隐藏左侧栏快捷入口：" + pname);
+                Render();
+            }
+            break;
+        }
+        case CtxAction::SidebarPinCurrent:
+            PinActiveLocationToFavorites();
+            break;
+        case CtxAction::SidebarOpenTarget:
+        case CtxAction::SidebarOpenTargetNewTab: {
+            int dst_tab = active_tab_;
+            int dst_pane = active_p;
+            if (action == CtxAction::SidebarOpenTargetNewTab && tabs_.size() < 10) {
+                TabWorkspace nw;
+                nw.panes[0].view_mode = settings_.default_view;
+                nw.panes[1].view_mode = settings_.default_view;
+                tabs_.push_back(std::move(nw));
+                active_tab_ = static_cast<int>(tabs_.size()) - 1;
+                dst_tab = active_tab_;
+                dst_pane = 0;
+            }
+            if (was_sidebar_pinned) {
+                OpenPinnedFavorite(saved_target_param, dst_tab, dst_pane);
+            } else {
+                std::wstring target;
+                {
+                    std::lock_guard<std::mutex> lock(data_mutex_);
+                    if (saved_target_param >= 0 && saved_target_param < static_cast<int>(places_.size())) {
+                        target = places_[static_cast<size_t>(saved_target_param)].path;
+                    }
+                }
+                NavigatePane(dst_tab, dst_pane, target, true);
+            }
+            KickAnimation();
+            break;
+        }
+        case CtxAction::SidebarPinTarget: {
+            std::wstring target;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                if (saved_target_param >= 0 && saved_target_param < static_cast<int>(places_.size())) {
+                    target = places_[static_cast<size_t>(saved_target_param)].path;
+                }
+            }
+            if (!target.empty()) {
+                const std::wstring cl = core::ToLowerFast(target);
+                bool exists = false;
+                for (const auto& pf : settings_.pinned_folders) {
+                    if (core::ToLowerFast(pf) == cl) { exists = true; break; }
+                }
+                if (!exists && settings_.pinned_folders.size() < 16) {
+                    settings_.pinned_folders.push_back(target);
+                    core::SaveSettings(settings_);
+                    status_toast_ = L"已添加到固定收藏";
+                } else if (exists) {
+                    status_toast_ = L"该目录已在固定收藏中";
+                }
+                Render();
+            }
+            break;
+        }
+        case CtxAction::SidebarHideTargetPlace: {
+            std::wstring pname;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                if (saved_target_param > 0 && saved_target_param < static_cast<int>(places_.size())) {
+                    pname = places_[static_cast<size_t>(saved_target_param)].name;
+                }
+            }
+            if (!pname.empty()) {
+                core::SetSidebarPlaceHidden(settings_, pname, true);
+                core::SaveSettings(settings_);
+                status_toast_ = L"已隐藏快捷入口（右键「快捷入口」或设置中心可随时恢复）：" + pname;
+                Render();
+            }
+            break;
+        }
+        case CtxAction::SidebarRemovePinned: {
+            if (saved_target_param >= 0 && saved_target_param < static_cast<int>(settings_.pinned_folders.size())) {
+                settings_.pinned_folders.erase(settings_.pinned_folders.begin() + saved_target_param);
+                core::SaveSettings(settings_);
+                status_toast_ = L"已从固定收藏移除";
+                Render();
             }
             break;
         }

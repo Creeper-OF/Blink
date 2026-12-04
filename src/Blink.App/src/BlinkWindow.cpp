@@ -1195,29 +1195,11 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
             case HitKind::SidebarRemoteAdd:
                 AddRemoteConnection();
                 return;
-            case HitKind::SidebarPinAdd: {
-                const std::wstring cur = ws.panes[active_p].current_path;
-                if (!cur.empty() && !ws.panes[active_p].is_search_view) {
-                    const std::wstring cl = core::ToLowerFast(cur);
-                    bool exists = false;
-                    for (const auto& pf : settings_.pinned_folders) {
-                        if (core::ToLowerFast(pf) == cl) { exists = true; break; }
-                    }
-                    if (!exists && settings_.pinned_folders.size() < 12) {
-                        settings_.pinned_folders.push_back(cur);
-                        core::SaveSettings(settings_);
-                        status_toast_ = L"已固定到侧边栏";
-                    } else if (exists) {
-                        status_toast_ = L"该目录已在侧边栏收藏中";
-                    }
-                    Render();
-                }
+            case HitKind::SidebarPinAdd:
+                PinActiveLocationToFavorites();
                 return;
-            }
             case HitKind::SidebarPinnedItem:
-                if (h.param >= 0 && h.param < static_cast<int>(settings_.pinned_folders.size())) {
-                    NavigatePane(active_tab_, active_p, settings_.pinned_folders[static_cast<size_t>(h.param)]);
-                }
+                OpenPinnedFavorite(h.param, active_tab_, active_p);
                 return;
             case HitKind::SidebarPinnedRemove:
                 if (h.param >= 0 && h.param < static_cast<int>(settings_.pinned_folders.size())) {
@@ -1385,6 +1367,37 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
         }
     }
 
+    // 0d. Right-clicked on a sidebar quick place, pinned favorite, or sidebar blank area
+    for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
+        const auto& h = hits_[static_cast<size_t>(i)];
+        if (!h.rect.Contains(x, y)) continue;
+        if (h.kind == HitKind::SidebarPlace && h.param >= 0) {
+            const bool is_home = (h.param == 0);
+            ctx_menu_.OpenForSidebar(h.param, false, is_home, x, y, W, H, BuildSidebarPlaceToggles());
+            ctx_anim_.Snap(0.0f);
+            ctx_anim_.target = 1.0f;
+            KickAnimation();
+            Render();
+            return;
+        }
+        if ((h.kind == HitKind::SidebarPinnedItem || h.kind == HitKind::SidebarPinnedRemove) && h.param >= 0) {
+            ctx_menu_.OpenForSidebar(h.param, true, false, x, y, W, H, BuildSidebarPlaceToggles());
+            ctx_anim_.Snap(0.0f);
+            ctx_anim_.target = 1.0f;
+            KickAnimation();
+            Render();
+            return;
+        }
+    }
+    if (sidebar_rect_.Contains(x, y)) {
+        ctx_menu_.OpenForSidebar(-1, false, true, x, y, W, H, BuildSidebarPlaceToggles());
+        ctx_anim_.Snap(0.0f);
+        ctx_anim_.target = 1.0f;
+        KickAnimation();
+        Render();
+        return;
+    }
+
     // 1. Right-clicked on a specific file or folder
     for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
         const auto& h = hits_[static_cast<size_t>(i)];
@@ -1435,6 +1448,14 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
             auto& pane = ws.panes[h.param];
             if (IsPaneRemote(pane)) {
                 ctx_menu_.OpenForRemoteEmpty(h.param, x, y, W, H);
+                ctx_anim_.Snap(0.0f);
+                ctx_anim_.target = 1.0f;
+                KickAnimation();
+                Render();
+                return;
+            }
+            if (pane.current_path.empty()) {
+                ctx_menu_.OpenForHomeEmpty(h.param, x, y, W, H);
                 ctx_anim_.Snap(0.0f);
                 ctx_anim_.target = 1.0f;
                 KickAnimation();

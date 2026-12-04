@@ -36,9 +36,18 @@ enum class CtxAction : uint8_t {
     SystemMoreOptions,
     StaticShellVerb,
     ShellExtCommand,
+    AddRemoteConnection,
     RemoteConnect,
     RemoteEdit,
+    RemotePinFavorite,
     RemoteDelete,
+    SidebarTogglePlace,
+    SidebarOpenTarget,
+    SidebarOpenTargetNewTab,
+    SidebarPinTarget,
+    SidebarHideTargetPlace,
+    SidebarRemovePinned,
+    SidebarPinCurrent,
     RemoteUploadFiles,
     RemoteDownloadTo,
     RemoteNewFolder,
@@ -69,6 +78,8 @@ struct CtxMenuItem {
     bool danger = false;
     bool has_submenu = false;
     bool is_dynamic_ext_root = false;
+    bool is_sidebar_places_root = false;
+    bool highlighted = false;
     uint32_t shell_cmd_id = 0;
     int shell_ext_idx = -1;
     ShellExtIcon ext_icon;
@@ -93,6 +104,10 @@ struct CtxMenuState {
 
     // Instant cached static registry verbs (0ms, rendered on Frame 0)
     std::vector<StaticShellVerb> static_verbs;
+
+    // Sidebar right-click context state (quick place toggle list & target info)
+    bool sidebar_target_is_pinned = false;
+    std::vector<std::pair<std::wstring, bool>> sidebar_place_toggles;
 
     // Dynamic COM shell extensions (Bandizip, Huorong, Win11 MSIX) loaded in background into "第三方扩展 ▸"
     bool shell_ext_loaded = false;
@@ -148,6 +163,10 @@ struct CtxMenuState {
     void OpenForRemoteItem(int pane_idx, float x, float y, float win_w, float win_h, bool is_dir);
     void OpenForRemoteEmpty(int pane_idx, float x, float y, float win_w, float win_h);
     void OpenForDrive(int drive_idx, float x, float y, float win_w, float win_h);
+    void OpenForHomeEmpty(int pane_idx, float x, float y, float win_w, float win_h);
+    void OpenForSidebar(int target_idx, bool is_pinned, bool is_home_or_blank,
+                        float x, float y, float win_w, float win_h,
+                        std::vector<std::pair<std::wstring, bool>> place_toggles);
     void OpenForViewDropdown(float x, float y, float win_w, float win_h, int view_mode, bool show_hidden);
     void OpenForAppPrefs(float x, float y, float win_w, float win_h, int close_action, bool is_default_fm);
 
@@ -164,6 +183,7 @@ private:
     void ResetSubmenu() noexcept;
     void ResetSub2() noexcept;
     void OpenDynamicRootSubmenu(int item_idx);
+    void OpenSidebarPlacesSubmenu(int item_idx);
     void OpenSub2ForItem(int sub_idx);
     void LayoutPopup(float x, float y, float win_w, float win_h);
     void LayoutSubmenu(int parent_idx);

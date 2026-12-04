@@ -133,6 +133,21 @@ ResolvedMediaPlayer ResolveDefaultMediaPlayer(const std::wstring& file_name) {
 
 } // namespace
 
+std::wstring EncodeRemotePin(const std::wstring& profile_name, const std::wstring& remote_dir) {
+    return L"__BLINK_PIN_REMOTE__:" + profile_name + L":" + remote::NormalizeRemotePath(remote_dir);
+}
+
+bool DecodeRemotePin(const std::wstring& pin, std::wstring& out_profile_name, std::wstring& out_remote_dir) {
+    static constexpr const wchar_t* kPrefix = L"__BLINK_PIN_REMOTE__:";
+    if (!pin.starts_with(kPrefix)) return false;
+    const std::wstring rest = pin.substr(std::wcslen(kPrefix));
+    const size_t colon = rest.find(L':');
+    if (colon == std::wstring::npos || colon == 0) return false;
+    out_profile_name = rest.substr(0, colon);
+    out_remote_dir = remote::NormalizeRemotePath(rest.substr(colon + 1));
+    return true;
+}
+
 bool IsRemotePathInsideOrEqual(const std::wstring& child_raw, const std::wstring& parent_raw) {
     const std::wstring c = remote::NormalizeRemotePath(child_raw);
     const std::wstring p = remote::NormalizeRemotePath(parent_raw);
@@ -746,6 +761,61 @@ void BlinkWindow::RunGlobalSearch(const std::wstring& query) {
     pane.anchor_row = pane.focused_row;
     pane.scroll_y.Snap(0.0f);
     Render();
+}
+
+std::vector<std::pair<std::wstring, bool>> BlinkWindow::BuildSidebarPlaceToggles() const {
+    static constexpr const wchar_t* kDefaults[] = {L"桌面", L"下载", L"文档", L"图片", L"音乐", L"视频", L"OneDrive"};
+    std::vector<std::pair<std::wstring, bool>> out;
+    for (const wchar_t* name : kDefaults) {
+        out.push_back({name, !core::IsSidebarPlaceHidden(settings_, name)});
+    }
+    return out;
+}
+
+void BlinkWindow::PinActiveLocationToFavorites() {
+    if (active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return;
+    const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    std::wstring pin_val;
+    if (IsPaneRemote(pane)) {
+        const auto& prof = remotes_[static_cast<size_t>(pane.remote_idx)];
+        pin_val = EncodeRemotePin(prof.name, pane.remote_dir);
+    } else if (!pane.current_path.empty() && !pane.is_search_view) {
+        pin_val = pane.current_path;
+    } else {
+        return;
+    }
+    const std::wstring pl = core::ToLowerFast(pin_val);
+    for (const auto& pf : settings_.pinned_folders) {
+        if (core::ToLowerFast(pf) == pl) {
+            status_toast_ = L"该位置已在快速访问收藏中";
+            Render();
+            return;
+        }
+    }
+    if (settings_.pinned_folders.size() < 16) {
+        settings_.pinned_folders.push_back(std::move(pin_val));
+        core::SaveSettings(settings_);
+        status_toast_ = L"已固定到快速访问收藏";
+        Render();
+    }
+}
+
+void BlinkWindow::OpenPinnedFavorite(int pin_idx, int tab_idx, int pane_idx) {
+    if (pin_idx < 0 || pin_idx >= static_cast<int>(settings_.pinned_folders.size())) return;
+    const std::wstring& pf = settings_.pinned_folders[static_cast<size_t>(pin_idx)];
+    std::wstring rname, rdir;
+    if (DecodeRemotePin(pf, rname, rdir)) {
+        for (int i = 0; i < static_cast<int>(remotes_.size()); ++i) {
+            if (remotes_[static_cast<size_t>(i)].name == rname) {
+                BrowseRemoteProfileInPane(tab_idx, pane_idx, i, rdir);
+                return;
+            }
+        }
+        status_toast_ = L"未找到对应的远端连接：" + rname;
+        Render();
+        return;
+    }
+    NavigatePane(tab_idx, pane_idx, pf, true);
 }
 
 void BlinkWindow::AddRemoteConnection() {
