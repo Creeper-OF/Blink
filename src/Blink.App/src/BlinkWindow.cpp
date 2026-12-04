@@ -628,6 +628,17 @@ void BlinkWindow::OnMouseMove(float x, float y) {
         return;
     }
 
+    // Theme drawer vertical scrollbar thumb drag
+    if (dragging_drawer_scroll_ && (GetKeyState(VK_LBUTTON) & 0x8000)) {
+        const float track_h = std::max(1.0f, drawer_scroll_track_.Height() - drawer_scroll_thumb_.Height());
+        const float dy = y - drawer_scroll_drag_start_y_;
+        const float ratio = dy / track_h;
+        drawer_scroll_y_ = std::clamp(drawer_scroll_drag_start_off_ + ratio * drawer_max_scroll_,
+                                      0.0f, drawer_max_scroll_);
+        Render();
+        return;
+    }
+
     // Smooth draggable slider updates
     if (dragging_slider_ != 0 && (GetKeyState(VK_LBUTTON) & 0x8000)) {
         ApplySliderDrag(dragging_slider_, x, false);
@@ -772,6 +783,22 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
     }
     SetFocus(hwnd_);
 
+    if (show_theme_drawer_ && drawer_max_scroll_ > 0.5f && drawer_scroll_track_.Contains(x, y)) {
+        if (drawer_scroll_thumb_.Contains(x, y)) {
+            dragging_drawer_scroll_ = true;
+            drawer_scroll_drag_start_y_ = y;
+            drawer_scroll_drag_start_off_ = drawer_scroll_y_;
+            SetCapture(hwnd_);
+        } else {
+            const float thumb_h = drawer_scroll_thumb_.Height();
+            const float track_h = std::max(1.0f, drawer_scroll_track_.Height() - thumb_h);
+            const float rel = std::clamp((y - drawer_scroll_track_.top - thumb_h * 0.5f) / track_h, 0.0f, 1.0f);
+            drawer_scroll_y_ = rel * drawer_max_scroll_;
+            Render();
+        }
+        return;
+    }
+
     for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
         const auto& h = hits_[static_cast<size_t>(i)];
         if (!h.rect.Contains(x, y)) continue;
@@ -874,6 +901,12 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
             ctx_menu_.Close();
             Render();
         }
+        return;
+    }
+    if (dragging_drawer_scroll_) {
+        dragging_drawer_scroll_ = false;
+        ReleaseCapture();
+        Render();
         return;
     }
     if (dragging_slider_ != 0) {
@@ -1320,6 +1353,13 @@ void BlinkWindow::OnMButtonUp(float x, float y) {
 
 void BlinkWindow::OnMouseWheel(int delta, float x, float y) {
     const float step = -static_cast<float>(delta) / 120.0f * 104.0f;
+    if (show_theme_drawer_ && drawer_rect_.Contains(x, y)) {
+        if (drawer_max_scroll_ > 0.5f) {
+            drawer_scroll_y_ = std::clamp(drawer_scroll_y_ + step * 0.65f, 0.0f, drawer_max_scroll_);
+            Render();
+        }
+        return;
+    }
     if (sidebar_rect_.Contains(x, y)) {
         if (sidebar_max_scroll_ > 0.0f) {
             sidebar_scroll_y_ = std::clamp(sidebar_scroll_y_ + step * 0.65f, 0.0f, sidebar_max_scroll_);

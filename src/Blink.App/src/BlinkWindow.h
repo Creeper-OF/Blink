@@ -333,6 +333,14 @@ private:
     ui::RectF opacity_slider_rect_{};
     ui::RectF wp_clarity_slider_rect_{};
     ui::RectF wp_opacity_slider_rect_{};
+    ui::RectF drawer_rect_{};
+    ui::RectF drawer_scroll_track_{};
+    ui::RectF drawer_scroll_thumb_{};
+    float drawer_scroll_y_ = 0.0f;
+    float drawer_max_scroll_ = 0.0f;
+    bool dragging_drawer_scroll_ = false;
+    float drawer_scroll_drag_start_y_ = 0.0f;
+    float drawer_scroll_drag_start_off_ = 0.0f;
 
     void ApplySliderDrag(int slider_id, float x_dip, bool persist);
     bool ResolveDropTarget(float x_dip, float y_dip, std::wstring& out_dir, ui::RectF& out_rect) const;

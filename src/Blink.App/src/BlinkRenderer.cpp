@@ -846,6 +846,7 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
     const float dw = 316.0f;
     const ui::RectF dr{W - dw - 12.0f, kTitleBarHeight + kToolbarHeight + 8.0f,
                        W - 12.0f, H - kStatusBarHeight - 10.0f};
+    drawer_rect_ = dr;
 
     const float drawer_alpha = std::clamp(settings_.theme.surface_opacity * 0.85f, 0.42f, 0.78f);
     auto br_bg = host_.CreateBrush(palette_.is_dark
@@ -881,11 +882,28 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
                       D2D1::RectF(x, y, x + w, y + 20.0f), b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     };
 
-    float y = dr.top + 16.0f;
     const float x = dr.left + 16.0f;
-    const float cw = dw - 32.0f;
-    label(L"外观与个性化", x, y, cw, fmt_title_.Get(), br_text.Get());
-    y += 30.0f;
+    const float cw = dw - 36.0f;
+    label(L"外观与个性化", x, dr.top + 14.0f, cw, fmt_title_.Get(), br_text.Get());
+
+    const ui::RectF clip_rc{dr.left + 1.0f, dr.top + 46.0f, dr.right - 1.0f, dr.bottom - 8.0f};
+    const float start_y = clip_rc.top - std::clamp(drawer_scroll_y_, 0.0f, std::max(0.0f, drawer_max_scroll_));
+    float y = start_y;
+
+    auto push_hit_clipped = [&](const ui::RectF& r, HitKind k, int p = 0) -> bool {
+        const ui::RectF cr{
+            std::max(r.left, clip_rc.left),
+            std::max(r.top, clip_rc.top),
+            std::min(r.right, clip_rc.right - 10.0f),
+            std::min(r.bottom, clip_rc.bottom)
+        };
+        if (cr.right <= cr.left || cr.bottom <= cr.top) return false;
+        const int idx = static_cast<int>(hits_.size());
+        hits_.push_back({cr, k, p, 0});
+        return idx == hovered_hit_;
+    };
+    (void)push_hit;
+    dc->PushAxisAlignedClip(ToD2D(clip_rc), D2D1_ANTIALIAS_MODE_ALIASED);
 
     // Connected Segmented Control helper (gemini-frontend-design: no clusters of separate bordered buttons!)
     auto draw_segmented = [&](const wchar_t* const* titles, int count, int active_idx, HitKind kind) {
@@ -895,7 +913,7 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
         for (int i = 0; i < count; ++i) {
             const ui::RectF sr{x + 3.0f + i * seg_w, y + 3.0f, x + 3.0f + (i + 1) * seg_w, y + 27.0f};
             const bool sel = (i == active_idx);
-            const bool hov = push_hit(sr, kind, i);
+            const bool hov = push_hit_clipped(sr, kind, i);
             if (sel) {
                 dc->FillRoundedRectangle(ToRounded(sr, 6.0f), br_accent.Get());
             } else if (hov) {
@@ -924,7 +942,7 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
         y += 20.0f;
 
         out_track = {x + 2.0f, y - 5.0f, x + cw - 2.0f, y + 15.0f};
-        push_hit(out_track, kind);
+        push_hit_clipped(out_track, kind);
         const ui::RectF bar{out_track.left, y + 3.0f, out_track.right, y + 7.0f};
         dc->FillRoundedRectangle(ToRounded(bar, 2.0f), br_track.Get());
         const float fill_x = bar.left + bar.Width() * std::clamp(norm_val, 0.0f, 1.0f);
@@ -962,7 +980,7 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
     y += 22.0f;
     for (int s = 0; s < static_cast<int>(std::size(kAccentSwatches)); ++s) {
         const ui::RectF r{x + s * 36.0f, y, x + s * 36.0f + 26.0f, y + 26.0f};
-        push_hit(r, HitKind::DrawerAccent, s);
+        push_hit_clipped(r, HitKind::DrawerAccent, s);
         const D2D1_POINT_2F c = D2D1::Point2F(r.left + 13.0f, r.top + 13.0f);
         if (SameColor(settings_.theme.accent, kAccentSwatches[s])) {
             dc->DrawEllipse(D2D1::Ellipse(c, 12.5f, 12.5f), br_text.Get(), 1.6f);
@@ -986,8 +1004,8 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
     y += 22.0f;
     const ui::RectF pick_r{x, y, x + cw * 0.62f, y + 26.0f};
     const ui::RectF clr_r{x + cw * 0.62f + 8.0f, y, x + cw, y + 26.0f};
-    dc->FillRoundedRectangle(ToRounded(pick_r, 6.0f), push_hit(pick_r, HitKind::DrawerWallpaperPick) ? br_hover.Get() : br_card.Get());
-    dc->FillRoundedRectangle(ToRounded(clr_r, 6.0f), push_hit(clr_r, HitKind::DrawerWallpaperClear) ? br_hover.Get() : br_card.Get());
+    dc->FillRoundedRectangle(ToRounded(pick_r, 6.0f), push_hit_clipped(pick_r, HitKind::DrawerWallpaperPick) ? br_hover.Get() : br_card.Get());
+    dc->FillRoundedRectangle(ToRounded(clr_r, 6.0f), push_hit_clipped(clr_r, HitKind::DrawerWallpaperClear) ? br_hover.Get() : br_card.Get());
     dc->DrawTextW(L"选择图片", 4, fmt_center_.Get(), ToD2D(pick_r), br_text.Get());
     dc->DrawTextW(L"清除壁纸", 4, fmt_center_.Get(), ToD2D(clr_r), br_text.Get());
     y += 34.0f;
@@ -1006,31 +1024,55 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
     }
 
     // 6. Custom Folder Color
-    if (y + 50.0f < dr.bottom) {
-        label(L"自定义选中文件夹颜色", x, y, cw, fmt_small_.Get(), br_muted.Get());
-        y += 22.0f;
-        for (int f = 0; f < static_cast<int>(std::size(kFolderColorKeys)); ++f) {
-            const ui::RectF r{x + f * 40.0f, y, x + f * 40.0f + 26.0f, y + 26.0f};
-            push_hit(r, HitKind::DrawerFolderColor, f);
-            ui::DrawFileIcon(dc, r, core::FileCategory::Folder, false, false, palette_.is_dark, kFolderColorKeys[f]);
-        }
-        y += 36.0f;
+    label(L"自定义选中文件夹颜色", x, y, cw, fmt_small_.Get(), br_muted.Get());
+    y += 22.0f;
+    for (int f = 0; f < static_cast<int>(std::size(kFolderColorKeys)); ++f) {
+        const ui::RectF r{x + f * 40.0f, y, x + f * 40.0f + 26.0f, y + 26.0f};
+        push_hit_clipped(r, HitKind::DrawerFolderColor, f);
+        ui::DrawFileIcon(dc, r, core::FileCategory::Folder, false, false, palette_.is_dark, kFolderColorKeys[f]);
     }
+    y += 36.0f;
 
     // 7. Zero-Admin HKCU Default File Manager Toggle
-    if (y + 40.0f < dr.bottom) {
-        dc->DrawLine(D2D1::Point2F(x, y), D2D1::Point2F(x + cw, y), br_border.Get(), 1.0f);
-        y += 10.0f;
-        const ui::RectF fm_r{x, y, x + cw, y + 28.0f};
-        const bool hov = push_hit(fm_r, HitKind::DrawerDefaultFmToggle);
-        dc->FillRoundedRectangle(ToRounded(fm_r, 6.0f),
-                                 is_default_fm_ ? br_accent.Get() : (hov ? br_hover.Get() : br_card.Get()));
-        const std::wstring fm_txt = is_default_fm_
-            ? L"已接管默认文件管理器（点此还原）"
-            : L"设为默认文件管理器（免安装）";
-        dc->DrawTextW(fm_txt.c_str(), static_cast<UINT32>(fm_txt.size()),
-                      fmt_center_.Get(), ToD2D(fm_r),
-                      is_default_fm_ ? br_white.Get() : br_text.Get());
+    dc->DrawLine(D2D1::Point2F(x, y), D2D1::Point2F(x + cw, y), br_border.Get(), 1.0f);
+    y += 10.0f;
+    const ui::RectF fm_r{x, y, x + cw, y + 28.0f};
+    const bool hov = push_hit_clipped(fm_r, HitKind::DrawerDefaultFmToggle);
+    dc->FillRoundedRectangle(ToRounded(fm_r, 6.0f),
+                             is_default_fm_ ? br_accent.Get() : (hov ? br_hover.Get() : br_card.Get()));
+    const std::wstring fm_txt = is_default_fm_
+        ? L"已接管默认文件管理器（点此还原）"
+        : L"设为默认文件管理器（免安装）";
+    dc->DrawTextW(fm_txt.c_str(), static_cast<UINT32>(fm_txt.size()),
+                  fmt_center_.Get(), ToD2D(fm_r),
+                  is_default_fm_ ? br_white.Get() : br_text.Get());
+    y += 34.0f;
+
+    dc->PopAxisAlignedClip();
+
+    // Update scroll metrics & draw slim Fluent scrollbar when drawer content overflows
+    const float content_h = y - start_y;
+    const float view_h = std::max(1.0f, clip_rc.Height());
+    drawer_max_scroll_ = std::max(0.0f, content_h - view_h);
+    drawer_scroll_y_ = std::clamp(drawer_scroll_y_, 0.0f, drawer_max_scroll_);
+
+    if (drawer_max_scroll_ > 0.5f) {
+        const ui::RectF track{dr.right - 9.0f, clip_rc.top + 2.0f, dr.right - 4.0f, clip_rc.bottom - 2.0f};
+        const float ratio = std::clamp(view_h / content_h, 0.12f, 1.0f);
+        const float thumb_h = std::max(24.0f, track.Height() * ratio);
+        const float thumb_y = track.top + (track.Height() - thumb_h) * (drawer_scroll_y_ / drawer_max_scroll_);
+        drawer_scroll_track_ = {track.left - 4.0f, track.top, track.right + 2.0f, track.bottom};
+        drawer_scroll_thumb_ = {track.left, thumb_y, track.right, thumb_y + thumb_h};
+
+        dc->FillRoundedRectangle(ToRounded(track, 2.5f), br_track.Get());
+        auto br_thumb = host_.CreateBrush(dragging_drawer_scroll_
+            ? palette_.accent
+            : (palette_.is_dark ? core::ColorRgba{1.0f, 1.0f, 1.0f, 0.34f}
+                                : core::ColorRgba{0.0f, 0.0f, 0.0f, 0.28f}));
+        dc->FillRoundedRectangle(ToRounded(drawer_scroll_thumb_, 2.5f), br_thumb.Get());
+    } else {
+        drawer_scroll_track_ = {};
+        drawer_scroll_thumb_ = {};
     }
 }
 
