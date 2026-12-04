@@ -442,6 +442,7 @@ void BlinkWindow::Render() {
     const std::wstring cur_lower = core::ToLowerFast(active_pane.current_path);
     for (int i = 0; i < static_cast<int>(local_places.size()); ++i) {
         const auto& pl = local_places[static_cast<size_t>(i)];
+        if (i > 0 && core::IsSidebarPlaceHidden(settings_, pl.name)) continue;
         const ui::RectF nr{10.0f, sy, kSidebarWidth - 10.0f, sy + 30.0f};
         if (in_side(nr.top, nr.bottom)) {
             const bool sel = (!active_is_remote && core::ToLowerFast(pl.path) == cur_lower);

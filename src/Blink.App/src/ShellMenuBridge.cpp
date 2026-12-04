@@ -623,6 +623,235 @@ bool ExecuteStaticShellVerb(const StaticShellVerb& verb, const std::wstring& tar
     return false;
 }
 
+std::vector<ManagedContextMenuItem> EnumerateManagedContextMenuItems() {
+    std::vector<ManagedContextMenuItem> out;
+    std::unordered_set<std::wstring> seen_keys;
+
+    // 1. Static verbs (File / Directory / Background) including currently disabled ones
+    struct ScopeSpec {
+        const wchar_t* reg_path;
+        const wchar_t* category;
+    };
+    static constexpr ScopeSpec kStaticScopes[] = {
+        {L"*\\shell", L"文件"},
+        {L"Directory\\shell", L"文件夹"},
+        {L"Directory\\Background\\shell", L"空白处"},
+    };
+
+    for (const auto& sc : kStaticScopes) {
+        HKEY h_shell = nullptr;
+        if (RegOpenKeyExW(HKEY_CLASSES_ROOT, sc.reg_path, 0, KEY_READ, &h_shell) != ERROR_SUCCESS) continue;
+        wchar_t name_buf[256]{};
+        for (DWORD idx = 0;; ++idx) {
+            DWORD name_len = static_cast<DWORD>(std::size(name_buf));
+            if (RegEnumKeyExW(h_shell, idx, name_buf, &name_len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+                break;
+            }
+            const std::wstring key_name(name_buf, name_len);
+            const std::wstring kl = ToLowerStr(key_name);
+            if (IsIgnoredStaticVerbKey(kl)) continue;
+
+            HKEY h_verb = nullptr;
+            if (RegOpenKeyExW(h_shell, key_name.c_str(), 0, KEY_READ, &h_verb) != ERROR_SUCCESS) continue;
+            if (RegValueExists(h_verb, L"ProgrammaticAccessOnly")) {
+                RegCloseKey(h_verb);
+                continue;
+            }
+            const bool legacy_disabled = RegValueExists(h_verb, L"LegacyDisable");
+
+            std::wstring cmd_tmpl;
+            HKEY h_cmd = nullptr;
+            if (RegOpenKeyExW(h_verb, L"command", 0, KEY_READ, &h_cmd) == ERROR_SUCCESS) {
+                cmd_tmpl = ReadRegSzValue(h_cmd, nullptr);
+                RegCloseKey(h_cmd);
+            }
+            if (cmd_tmpl.empty()) {
+                RegCloseKey(h_verb);
+                continue;
+            }
+
+            std::wstring raw_lbl = ReadRegSzValue(h_verb, L"MUIVerb");
+            if (raw_lbl.empty()) raw_lbl = ReadRegSzValue(h_verb, nullptr);
+            if (raw_lbl.empty()) raw_lbl = key_name;
+            const std::wstring label = CleanMenuLabel(ResolveMuiString(raw_lbl));
+            if (label.empty() || IsBuiltInDuplicateLabel(ToLowerStr(label))) {
+                RegCloseKey(h_verb);
+                continue;
+            }
+
+            const std::wstring full_rel = std::wstring(sc.reg_path) + L"\\" + key_name;
+            const std::wstring dedup = ToLowerStr(full_rel);
+            if (!seen_keys.insert(dedup).second) {
+                RegCloseKey(h_verb);
+                continue;
+            }
+
+            std::wstring icon_spec = ReadRegSzValue(h_verb, L"Icon");
+            if (icon_spec.empty()) icon_spec = ExtractExePathFromCommand(cmd_tmpl);
+            ShellExtIcon icon = ExtractSmallIconFromSpec(icon_spec);
+            RegCloseKey(h_verb);
+
+            ManagedContextMenuItem it;
+            it.label = label;
+            it.category = sc.category;
+            it.reg_key = full_rel;
+            it.is_com_ext = false;
+            it.enabled = !legacy_disabled;
+            it.icon = std::move(icon);
+            out.push_back(std::move(it));
+        }
+        RegCloseKey(h_shell);
+    }
+
+    // 2. Dynamic COM ShellEx handlers (Bandizip, Huorong, 7-Zip, WinRAR, etc.)
+    constexpr const wchar_t* kBlockedSubkey =
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Blocked";
+    HKEY h_blk_cu = nullptr, h_blk_lm = nullptr;
+    RegOpenKeyExW(HKEY_CURRENT_USER, kBlockedSubkey, 0, KEY_READ, &h_blk_cu);
+    RegOpenKeyExW(HKEY_LOCAL_MACHINE, kBlockedSubkey, 0, KEY_READ, &h_blk_lm);
+
+    static const std::unordered_set<std::wstring> kSkipHandlers = {
+        L"openwith", L"sendto", L"sharing", L"workfolders", L"epp",
+        L"modernsharing", L"pintostartscreen", L"pintohome", L"offline files",
+        L"briefcasemenu", L"encryptioncontextmenuhandler", L"copyaspathmenu",
+        L"fileSyncEx"
+    };
+    static constexpr const wchar_t* kComScopes[] = {
+        L"*\\shellex\\ContextMenuHandlers",
+        L"Directory\\shellex\\ContextMenuHandlers",
+        L"Folder\\shellex\\ContextMenuHandlers",
+        L"Directory\\Background\\shellex\\ContextMenuHandlers",
+    };
+
+    for (const wchar_t* scope_path : kComScopes) {
+        HKEY h_sh = nullptr;
+        if (RegOpenKeyExW(HKEY_CLASSES_ROOT, scope_path, 0, KEY_READ, &h_sh) != ERROR_SUCCESS) continue;
+        wchar_t name_buf[256]{};
+        for (DWORD idx = 0;; ++idx) {
+            DWORD name_len = static_cast<DWORD>(std::size(name_buf));
+            if (RegEnumKeyExW(h_sh, idx, name_buf, &name_len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+                break;
+            }
+            const std::wstring hname(name_buf, name_len);
+            const std::wstring hlow = ToLowerStr(hname);
+            if (kSkipHandlers.count(hlow) > 0) continue;
+
+            HKEY h_item = nullptr;
+            if (RegOpenKeyExW(h_sh, hname.c_str(), 0, KEY_READ, &h_item) != ERROR_SUCCESS) continue;
+            std::wstring clsid = ReadRegSzValue(h_item, nullptr);
+            RegCloseKey(h_item);
+            if (clsid.empty() && hname.size() >= 38 && hname.front() == L'{') clsid = hname;
+            if (clsid.size() < 38 || clsid.front() != L'{' || clsid.back() != L'}') continue;
+
+            const std::wstring clsid_low = ToLowerStr(clsid);
+            if (!seen_keys.insert(L"com:" + clsid_low).second) continue;
+
+            std::wstring label = hname;
+            ShellExtIcon icon;
+            HKEY h_clsid = nullptr;
+            if (RegOpenKeyExW(HKEY_CLASSES_ROOT, (L"CLSID\\" + clsid).c_str(), 0, KEY_READ, &h_clsid) == ERROR_SUCCESS) {
+                if (label.front() == L'{') {
+                    const std::wstring friendly = ReadRegSzValue(h_clsid, nullptr);
+                    if (!friendly.empty()) label = friendly;
+                }
+                HKEY h_inproc = nullptr;
+                if (RegOpenKeyExW(h_clsid, L"InprocServer32", 0, KEY_READ, &h_inproc) == ERROR_SUCCESS) {
+                    const std::wstring dll_path = ReadRegSzValue(h_inproc, nullptr);
+                    RegCloseKey(h_inproc);
+                    if (!dll_path.empty()) {
+                        const std::wstring dll_low = ToLowerStr(dll_path);
+                        // Skip pure Windows System32 built-in shell handlers
+                        if (dll_low.find(L"\\windows\\system32\\") != std::wstring::npos ||
+                            dll_low.find(L"\\windows\\syswow64\\") != std::wstring::npos) {
+                            RegCloseKey(h_clsid);
+                            continue;
+                        }
+                        icon = ExtractSmallIconFromSpec(dll_path);
+                    }
+                }
+                RegCloseKey(h_clsid);
+            }
+
+            const bool blocked_cu = h_blk_cu && RegValueExists(h_blk_cu, clsid.c_str());
+            const bool blocked_lm = h_blk_lm && RegValueExists(h_blk_lm, clsid.c_str());
+
+            ManagedContextMenuItem it;
+            it.label = CleanMenuLabel(label);
+            it.category = L"COM 扩展";
+            it.reg_key = clsid;
+            it.is_com_ext = true;
+            it.enabled = !(blocked_cu || blocked_lm);
+            it.icon = std::move(icon);
+            out.push_back(std::move(it));
+        }
+        RegCloseKey(h_sh);
+    }
+
+    if (h_blk_cu) RegCloseKey(h_blk_cu);
+    if (h_blk_lm) RegCloseKey(h_blk_lm);
+    return out;
+}
+
+bool SetManagedContextMenuItemEnabled(const ManagedContextMenuItem& item, bool enable, std::wstring* out_msg) {
+    if (item.reg_key.empty()) return false;
+    bool ok = false;
+    if (item.is_com_ext) {
+        constexpr const wchar_t* kBlockedSubkey =
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Blocked";
+        HKEY hk = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, kBlockedSubkey, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                            KEY_SET_VALUE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+            if (enable) {
+                const LSTATUS r = RegDeleteValueW(hk, item.reg_key.c_str());
+                ok = (r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND);
+            } else {
+                const std::wstring desc = L"Disabled by Blink";
+                ok = (RegSetValueExW(hk, item.reg_key.c_str(), 0, REG_SZ,
+                                     reinterpret_cast<const BYTE*>(desc.c_str()),
+                                     static_cast<DWORD>((desc.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
+            }
+            RegCloseKey(hk);
+        }
+        if (out_msg) {
+            *out_msg = ok
+                ? (enable ? (L"已启用 COM 扩展：" + item.label) : (L"已禁用 COM 扩展（同时对系统资源管理器生效）：" + item.label))
+                : L"修改 COM 扩展开关失败";
+        }
+    } else {
+        const std::wstring cu_path = L"Software\\Classes\\" + item.reg_key;
+        HKEY hk = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, cu_path.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE,
+                            KEY_SET_VALUE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+            if (enable) {
+                const LSTATUS r = RegDeleteValueW(hk, L"LegacyDisable");
+                ok = (r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND);
+                // Best-effort clear HKLM LegacyDisable if present (requires elevation only if set in HKLM)
+                HKEY hlm = nullptr;
+                if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, cu_path.c_str(), 0, KEY_SET_VALUE, &hlm) == ERROR_SUCCESS) {
+                    RegDeleteValueW(hlm, L"LegacyDisable");
+                    RegCloseKey(hlm);
+                }
+            } else {
+                const wchar_t empty[] = L"";
+                ok = (RegSetValueExW(hk, L"LegacyDisable", 0, REG_SZ,
+                                     reinterpret_cast<const BYTE*>(empty), sizeof(empty)) == ERROR_SUCCESS);
+            }
+            RegCloseKey(hk);
+        }
+        if (out_msg) {
+            *out_msg = ok
+                ? (enable ? (L"已恢复显示：" + item.label) : (L"已隐藏（同步生效于原生资源管理器）：" + item.label))
+                : L"写入注册表开关失败（部分系统级项可能需要管理员权限）";
+        }
+    }
+
+    if (ok) {
+        InvalidateStaticShellVerbCache();
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    }
+    return ok;
+}
+
 ShellMenuBridge::~ShellMenuBridge() {
     Shutdown();
 }

@@ -2,7 +2,9 @@
 
 #include "Blink/Core/Theme.h"
 
+#include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace blink::core {
@@ -13,6 +15,23 @@ enum class ViewMode : uint8_t {
     Compact = 2
 };
 
+struct ShortcutBinding {
+    uint32_t vk = 0;
+    bool ctrl = false;
+    bool shift = false;
+    bool alt = false;
+
+    bool operator==(const ShortcutBinding& o) const noexcept {
+        return vk == o.vk && ctrl == o.ctrl && shift == o.shift && alt == o.alt;
+    }
+};
+
+struct ShortcutActionMeta {
+    const char* id;
+    const wchar_t* label;
+    ShortcutBinding def;
+};
+
 struct AppSettings {
     ThemeConfig theme;
     ViewMode default_view = ViewMode::Details;
@@ -20,13 +39,27 @@ struct AppSettings {
     bool split_pane = false;
     float wallpaper_opacity = 0.55f; // 0.10..1.00
     float wallpaper_clarity = 1.00f; // 1.00 = crystal sharp (0 blur), 0.00 = max blur
+    float view_zoom = 1.00f;         // 0.75..1.60 (Ctrl+Wheel view zoom)
+    bool ctrl_wheel_zoom = true;     // Ctrl + Wheel zooms grid/list view
+    bool shift_wheel_view = true;    // Shift + Wheel cycles Details / Grid / Compact
     bool default_fm_prompted = false;
     int close_action = 0; // 0 = ask on first close, 1 = exit directly, 2 = minimize to tray
     std::vector<std::wstring> session_tabs;
     int session_active_tab = 0;
     std::wstring session_split_right_path;
     std::vector<std::wstring> pinned_folders;
+    std::vector<std::wstring> hidden_places; // Sidebar quick places hidden by user (e.g. L"音乐", L"视频")
+    std::unordered_map<std::string, ShortcutBinding> shortcuts;
 };
+
+// Single source of truth for all keyboard shortcuts (auto-synced to Settings -> 快捷键).
+const std::vector<ShortcutActionMeta>& AllShortcutActions();
+ShortcutBinding ResolveShortcut(const AppSettings& s, const char* id);
+bool MatchesShortcut(const AppSettings& s, const char* id, uint32_t vk, bool ctrl, bool shift, bool alt);
+std::wstring FormatShortcutText(const ShortcutBinding& b);
+
+bool IsSidebarPlaceHidden(const AppSettings& s, const std::wstring& label);
+void SetSidebarPlaceHidden(AppSettings& s, const std::wstring& label, bool hidden);
 
 std::wstring SettingsFilePath();
 AppSettings LoadSettings();

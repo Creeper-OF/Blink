@@ -1,4 +1,5 @@
 #include "SettingsDialog.h"
+#include "ShellMenuBridge.h"
 #include "Blink/UI/DCompHost.h"
 #include "Blink/UI/IconPainter.h"
 
@@ -31,6 +32,14 @@ enum class SetHitKind : uint8_t {
     BtnOpenShare,
     BtnCopyQq,
     BtnOpenBilibili,
+    ToggleManagedCtx,
+    BtnRefreshCtxList,
+    ToggleSidebarPlace,
+    BtnResetSidebarPlaces,
+    ToggleCtrlWheelZoom,
+    ToggleShiftWheelView,
+    ShortcutKeycap,
+    BtnResetShortcuts,
     BtnSave,
     BtnCancel
 };
@@ -93,10 +102,17 @@ struct SettingsDlgState {
     bool is_autostart = false;
     bool accepted = false;
     bool done = false;
-    int tab = 0; // 0=常规与托盘, 1=索引与缓存, 2=关于软件
+    int tab = 0; // 0=常规与托盘, 1=右键菜单, 2=左侧栏, 3=快捷键, 4=索引与缓存, 5=关于软件
     int hover_idx = -1;
     std::wstring toast;
     ThumbCacheStats thumb_stats;
+    std::vector<ManagedContextMenuItem> managed_ctx;
+    bool managed_ctx_loaded = false;
+    float ctx_scroll_y = 0.0f;
+    float ctx_max_scroll = 0.0f;
+    float key_scroll_y = 0.0f;
+    float key_max_scroll = 0.0f;
+    int capturing_shortcut_idx = -1;
     std::vector<SetHit> hits;
 
     HWND hwnd = nullptr;
@@ -147,9 +163,9 @@ void RenderSettingsDlg(SettingsDlgState* st) {
         if (!primary) dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 7, 7), b_bdr.Get(), 0.9f);
         txt(lbl, r, st->f_center.Get(), primary ? b_wht.Get() : b_txt.Get());
     };
-    auto toggle = [&](float x, float y, bool on, SetHitKind k) {
+    auto toggle = [&](float x, float y, bool on, SetHitKind k, int param = 0) {
         const D2D1_RECT_F r{x, y, x + 42.0f, y + 22.0f};
-        hit(r, k);
+        hit(r, k, param);
         dc->FillRoundedRectangle(D2D1::RoundedRect(r, 11, 11), on ? b_acc.Get() : b_hov.Get());
         if (!on) dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 11, 11), b_bdr.Get(), 1.0f);
         const float kx = on ? (x + 31.0f) : (x + 11.0f);
@@ -162,9 +178,9 @@ void RenderSettingsDlg(SettingsDlgState* st) {
     dc->DrawLine(D2D1::Point2F(rail_w, 0), D2D1::Point2F(rail_w, H), b_bdr.Get(), 1.0f);
 
     txt(L"Blink 设置中心", D2D1::RectF(18, 16, rail_w - 10, 42), st->f_title.Get(), b_txt.Get());
-    const wchar_t* navs[] = {L"常规与托盘", L"索引与缓存", L"关于软件"};
-    for (int i = 0; i < 3; ++i) {
-        const float ny = 64.0f + i * 42.0f;
+    const wchar_t* navs[] = {L"常规与托盘", L"右键菜单", L"左侧栏", L"快捷键", L"索引与缓存", L"关于软件"};
+    for (int i = 0; i < 6; ++i) {
+        const float ny = 58.0f + i * 38.0f;
         const D2D1_RECT_F nr{12, ny, rail_w - 12, ny + 36.0f};
         const bool sel = (st->tab == i);
         const bool hov = hit(nr, SetHitKind::TabNav, i);
@@ -234,6 +250,130 @@ void RenderSettingsDlg(SettingsDlgState* st) {
             D2D1::RectF(c3.left + 16, c3.top + 97, c3.right - 74, c3.top + 117), st->f_small.Get(), b_mut.Get());
         toggle(c3.right - 58, c3.top + 84, st->is_autostart, SetHitKind::ToggleAutoStart);
     } else if (st->tab == 1) {
+        txt(L"系统右键菜单管理", D2D1::RectF(cx, 16, cx + cw - 120, 42), st->f_title.Get(), b_txt.Get());
+        pill({cx + cw - 110, 14, cx + cw - 36, 40}, L"↻ 刷新", SetHitKind::BtnRefreshCtxList, 0, false);
+        txt(L"直接修改当前用户注册表开关（免管理员权限），同时对 Blink 与原生 Windows 资源管理器生效",
+            D2D1::RectF(cx, 46, cx + cw, 64), st->f_small.Get(), b_mut.Get());
+
+        if (!st->managed_ctx_loaded) {
+            st->managed_ctx = EnumerateManagedContextMenuItems();
+            st->managed_ctx_loaded = true;
+        }
+
+        const D2D1_RECT_F vp{cx, 70, cx + cw, foot_y - 12};
+        card(vp);
+        const float row_h = 40.0f;
+        const float content_h = static_cast<float>(st->managed_ctx.size()) * row_h + 12.0f;
+        const float vp_h = vp.bottom - vp.top;
+        st->ctx_max_scroll = std::max(0.0f, content_h - vp_h);
+        st->ctx_scroll_y = std::clamp(st->ctx_scroll_y, 0.0f, st->ctx_max_scroll);
+
+        dc->PushAxisAlignedClip(vp, D2D1_ANTIALIAS_MODE_ALIASED);
+        if (st->managed_ctx.empty()) {
+            txt(L"未检测到可管理的第三方注册表右键菜单项",
+                D2D1::RectF(vp.left + 16, vp.top + 20, vp.right - 16, vp.top + 48), st->f_body.Get(), b_mut.Get());
+        } else {
+            for (size_t i = 0; i < st->managed_ctx.size(); ++i) {
+                const float ry = vp.top + 6.0f + static_cast<float>(i) * row_h - st->ctx_scroll_y;
+                if (ry + row_h < vp.top || ry > vp.bottom) continue;
+                const auto& item = st->managed_ctx[i];
+                if (i > 0) {
+                    dc->DrawLine(D2D1::Point2F(vp.left + 12, ry), D2D1::Point2F(vp.right - 12, ry), b_bdr.Get(), 0.6f);
+                }
+                bool drew_ic = false;
+                if (!item.icon.empty()) {
+                    ui::ComPtr<ID2D1Bitmap> bmp;
+                    const D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
+                        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                    if (SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(item.icon.width, item.icon.height),
+                                                   item.icon.bgra.data(),
+                                                   static_cast<UINT32>(item.icon.width) * 4u,
+                                                   &bp, &bmp)) && bmp) {
+                        dc->DrawBitmap(bmp.Get(), D2D1::RectF(vp.left + 14, ry + 12, vp.left + 30, ry + 28),
+                                       1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                        drew_ic = true;
+                    }
+                }
+                if (!drew_ic) {
+                    txt(item.is_com_ext ? L"❖" : L"◆", D2D1::RectF(vp.left + 10, ry + 8, vp.left + 32, ry + 32),
+                        st->f_center.Get(), b_mut.Get());
+                }
+                txt(item.label, D2D1::RectF(vp.left + 38, ry + 8, vp.right - 146, ry + 32),
+                    st->f_body.Get(), item.enabled ? b_txt.Get() : b_mut.Get());
+                const D2D1_RECT_F badge{vp.right - 138, ry + 10, vp.right - 74, ry + 30};
+                dc->FillRoundedRectangle(D2D1::RoundedRect(badge, 5, 5), b_hov.Get());
+                txt(item.category, badge, st->f_center.Get(), b_mut.Get());
+                if (ry + 9.0f >= vp.top && ry + 31.0f <= vp.bottom) {
+                    toggle(vp.right - 60, ry + 9.0f, item.enabled, SetHitKind::ToggleManagedCtx, static_cast<int>(i));
+                }
+            }
+        }
+        dc->PopAxisAlignedClip();
+    } else if (st->tab == 2) {
+        txt(L"左侧栏快捷入口管理", D2D1::RectF(cx, 16, cx + cw - 136, 42), st->f_title.Get(), b_txt.Get());
+        pill({cx + cw - 130, 14, cx + cw - 36, 40}, L"恢复全部显示", SetHitKind::BtnResetSidebarPlaces, 0, false);
+        txt(L"控制左侧栏常用位置的显示与隐藏，与左侧栏右键菜单实时双向同步",
+            D2D1::RectF(cx, 46, cx + cw, 64), st->f_small.Get(), b_mut.Get());
+
+        const D2D1_RECT_F c1{cx, 72, cx + cw, foot_y - 14};
+        card(c1);
+        static constexpr const wchar_t* kPlaceNames[] = {L"桌面", L"下载", L"文档", L"图片", L"音乐", L"视频", L"OneDrive"};
+        static constexpr const wchar_t* kPlaceIcons[] = {L"▣", L"↓", L"▤", L"◫", L"♪", L"▶", L"☁"};
+        for (int i = 0; i < 7; ++i) {
+            const float ry = c1.top + 10.0f + i * 44.0f;
+            if (ry + 40.0f > c1.bottom) break;
+            if (i > 0) {
+                dc->DrawLine(D2D1::Point2F(c1.left + 16, ry), D2D1::Point2F(c1.right - 16, ry), b_bdr.Get(), 0.7f);
+            }
+            const bool visible = !core::IsSidebarPlaceHidden(st->work, kPlaceNames[i]);
+            txt(kPlaceIcons[i], D2D1::RectF(c1.left + 14, ry + 9, c1.left + 38, ry + 33), st->f_center.Get(), b_acc.Get());
+            txt(kPlaceNames[i], D2D1::RectF(c1.left + 44, ry + 9, c1.right - 80, ry + 33),
+                st->f_body.Get(), visible ? b_txt.Get() : b_mut.Get());
+            toggle(c1.right - 60, ry + 11.0f, visible, SetHitKind::ToggleSidebarPlace, i);
+        }
+    } else if (st->tab == 3) {
+        txt(L"快捷键与滚轮方案", D2D1::RectF(cx, 16, cx + cw - 136, 42), st->f_title.Get(), b_txt.Get());
+        pill({cx + cw - 130, 14, cx + cw - 36, 40}, L"恢复全部默认", SetHitKind::BtnResetShortcuts, 0, false);
+
+        const D2D1_RECT_F wc_r{cx, 52, cx + cw, 134};
+        card(wc_r);
+        wchar_t zbuf[96]{};
+        swprintf_s(zbuf, L"Ctrl + 滚轮 缩放视图大小（当前 %d%%，Ctrl+0 重置）",
+                   static_cast<int>(st->work.view_zoom * 100.0f + 0.5f));
+        txt(zbuf, D2D1::RectF(wc_r.left + 16, wc_r.top + 10, wc_r.right - 74, wc_r.top + 34), st->f_body.Get(), b_txt.Get());
+        toggle(wc_r.right - 58, wc_r.top + 11, st->work.ctrl_wheel_zoom, SetHitKind::ToggleCtrlWheelZoom);
+        dc->DrawLine(D2D1::Point2F(wc_r.left + 16, wc_r.top + 42), D2D1::Point2F(wc_r.right - 16, wc_r.top + 42), b_bdr.Get(), 0.7f);
+        txt(L"Shift + 上下滚轮 切换查看方式（详细信息 ↔ 网格 ↔ 紧凑）",
+            D2D1::RectF(wc_r.left + 16, wc_r.top + 50, wc_r.right - 74, wc_r.top + 74), st->f_body.Get(), b_txt.Get());
+        toggle(wc_r.right - 58, wc_r.top + 51, st->work.shift_wheel_view, SetHitKind::ToggleShiftWheelView);
+
+        const D2D1_RECT_F vp{cx, 146, cx + cw, foot_y - 12};
+        card(vp);
+        const auto& acts = core::AllShortcutActions();
+        const float row_h = 36.0f;
+        const float content_h = static_cast<float>(acts.size()) * row_h + 10.0f;
+        st->key_max_scroll = std::max(0.0f, content_h - (vp.bottom - vp.top));
+        st->key_scroll_y = std::clamp(st->key_scroll_y, 0.0f, st->key_max_scroll);
+
+        dc->PushAxisAlignedClip(vp, D2D1_ANTIALIAS_MODE_ALIASED);
+        for (size_t i = 0; i < acts.size(); ++i) {
+            const float ry = vp.top + 5.0f + static_cast<float>(i) * row_h - st->key_scroll_y;
+            if (ry + row_h < vp.top || ry > vp.bottom) continue;
+            if (i > 0) {
+                dc->DrawLine(D2D1::Point2F(vp.left + 14, ry), D2D1::Point2F(vp.right - 14, ry), b_bdr.Get(), 0.6f);
+            }
+            txt(acts[i].label, D2D1::RectF(vp.left + 16, ry + 6, vp.right - 164, ry + 30), st->f_body.Get(), b_txt.Get());
+            const bool cap = (st->capturing_shortcut_idx == static_cast<int>(i));
+            const std::wstring key_lbl = cap
+                ? L"请按下快捷键…"
+                : core::FormatShortcutText(core::ResolveShortcut(st->work, acts[i].id));
+            if (ry + 4.0f >= vp.top && ry + 32.0f <= vp.bottom) {
+                pill({vp.right - 154, ry + 4.0f, vp.right - 14, ry + 32.0f}, key_lbl,
+                     SetHitKind::ShortcutKeycap, static_cast<int>(i), cap);
+            }
+        }
+        dc->PopAxisAlignedClip();
+    } else if (st->tab == 4) {
         txt(L"全盘索引与缓存管理", D2D1::RectF(cx, 16, cx + cw - 40, 42), st->f_title.Get(), b_txt.Get());
 
         const D2D1_RECT_F c1{cx, 54, cx + cw, 174};
@@ -266,7 +406,7 @@ void RenderSettingsDlg(SettingsDlgState* st) {
                            1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
         }
         txt(L"Blink 文件管理器", D2D1::RectF(c1.left + 98, c1.top + 18, c1.right - 16, c1.top + 44), st->f_title.Get(), b_txt.Get());
-        txt(L"版本：v2.0.0（x64 原生单文件版）", D2D1::RectF(c1.left + 98, c1.top + 46, c1.right - 16, c1.top + 68), st->f_body.Get(), b_acc.Get());
+        txt(L"版本：v2.2.0（x64 原生单文件版）", D2D1::RectF(c1.left + 98, c1.top + 46, c1.right - 16, c1.top + 68), st->f_body.Get(), b_acc.Get());
         txt(L"C++20 · Win32 · Direct2D 1.1 · DirectComposition · 零运行库依赖",
             D2D1::RectF(c1.left + 98, c1.top + 72, c1.right - 16, c1.top + 92), st->f_small.Get(), b_mut.Get());
 
@@ -345,7 +485,64 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             if (st->out) *st->out = st->work;
                             st->done = true; DestroyWindow(hwnd); return 0;
                         case SetHitKind::TabNav:
+                            st->capturing_shortcut_idx = -1;
                             st->tab = h.param; RenderSettingsDlg(st); return 0;
+                        case SetHitKind::BtnRefreshCtxList:
+                            st->managed_ctx = EnumerateManagedContextMenuItems();
+                            st->managed_ctx_loaded = true;
+                            st->toast = L"已刷新系统右键菜单列表";
+                            RenderSettingsDlg(st);
+                            return 0;
+                        case SetHitKind::ToggleManagedCtx:
+                            if (h.param >= 0 && h.param < static_cast<int>(st->managed_ctx.size())) {
+                                auto& it = st->managed_ctx[static_cast<size_t>(h.param)];
+                                std::wstring ctx_msg;
+                                if (SetManagedContextMenuItemEnabled(it, !it.enabled, &ctx_msg)) {
+                                    it.enabled = !it.enabled;
+                                }
+                                st->toast = ctx_msg;
+                                RenderSettingsDlg(st);
+                            }
+                            return 0;
+                        case SetHitKind::ToggleSidebarPlace: {
+                            static constexpr const wchar_t* kPlaceNames[] = {L"桌面", L"下载", L"文档", L"图片", L"音乐", L"视频", L"OneDrive"};
+                            if (h.param >= 0 && h.param < 7) {
+                                const bool cur_hidden = core::IsSidebarPlaceHidden(st->work, kPlaceNames[h.param]);
+                                core::SetSidebarPlaceHidden(st->work, kPlaceNames[h.param], !cur_hidden);
+                                st->toast = cur_hidden
+                                    ? (L"已显示左侧栏入口：" + std::wstring(kPlaceNames[h.param]))
+                                    : (L"已隐藏左侧栏入口：" + std::wstring(kPlaceNames[h.param]));
+                                RenderSettingsDlg(st);
+                            }
+                            return 0;
+                        }
+                        case SetHitKind::BtnResetSidebarPlaces:
+                            st->work.hidden_places.clear();
+                            st->toast = L"已恢复全部左侧栏快捷入口";
+                            RenderSettingsDlg(st);
+                            return 0;
+                        case SetHitKind::ToggleCtrlWheelZoom:
+                            st->work.ctrl_wheel_zoom = !st->work.ctrl_wheel_zoom;
+                            RenderSettingsDlg(st);
+                            return 0;
+                        case SetHitKind::ToggleShiftWheelView:
+                            st->work.shift_wheel_view = !st->work.shift_wheel_view;
+                            RenderSettingsDlg(st);
+                            return 0;
+                        case SetHitKind::ShortcutKeycap:
+                            st->capturing_shortcut_idx = (st->capturing_shortcut_idx == h.param) ? -1 : h.param;
+                            st->toast = (st->capturing_shortcut_idx >= 0) ? L"请直接按下新的组合键（按 Esc 取消）" : L"";
+                            RenderSettingsDlg(st);
+                            return 0;
+                        case SetHitKind::BtnResetShortcuts:
+                            st->work.shortcuts.clear();
+                            st->work.ctrl_wheel_zoom = true;
+                            st->work.shift_wheel_view = true;
+                            st->work.view_zoom = 1.0f;
+                            st->capturing_shortcut_idx = -1;
+                            st->toast = L"已恢复全部默认快捷键与滚轮方案";
+                            RenderSettingsDlg(st);
+                            return 0;
                         case SetHitKind::CloseAction:
                             st->work.close_action = h.param; RenderSettingsDlg(st); return 0;
                         case SetHitKind::DefaultView:
@@ -420,7 +617,46 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             return 0;
+        case WM_MOUSEWHEEL:
+            if (st) {
+                const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                const float step = -static_cast<float>(delta) / 120.0f * 64.0f;
+                if (st->tab == 1 && st->ctx_max_scroll > 0.0f) {
+                    st->ctx_scroll_y = std::clamp(st->ctx_scroll_y + step, 0.0f, st->ctx_max_scroll);
+                    RenderSettingsDlg(st);
+                } else if (st->tab == 3 && st->key_max_scroll > 0.0f) {
+                    st->key_scroll_y = std::clamp(st->key_scroll_y + step, 0.0f, st->key_max_scroll);
+                    RenderSettingsDlg(st);
+                }
+            }
+            return 0;
         case WM_KEYDOWN:
+            if (st && st->capturing_shortcut_idx >= 0) {
+                if (wp == VK_ESCAPE) {
+                    st->capturing_shortcut_idx = -1;
+                    st->toast = L"已取消快捷键录制";
+                    RenderSettingsDlg(st);
+                    return 0;
+                }
+                if (wp == VK_CONTROL || wp == VK_SHIFT || wp == VK_MENU ||
+                    wp == VK_LCONTROL || wp == VK_RCONTROL || wp == VK_LSHIFT || wp == VK_RSHIFT) {
+                    return 0;
+                }
+                const auto& acts = core::AllShortcutActions();
+                if (st->capturing_shortcut_idx < static_cast<int>(acts.size())) {
+                    core::ShortcutBinding nb;
+                    nb.vk = static_cast<uint32_t>(wp);
+                    nb.ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                    nb.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    nb.alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                    const auto& meta = acts[static_cast<size_t>(st->capturing_shortcut_idx)];
+                    st->work.shortcuts[meta.id] = nb;
+                    st->toast = std::wstring(L"已更新「") + meta.label + L"」为 " + core::FormatShortcutText(nb);
+                }
+                st->capturing_shortcut_idx = -1;
+                RenderSettingsDlg(st);
+                return 0;
+            }
             if (wp == VK_ESCAPE && st) { st->done = true; DestroyWindow(hwnd); return 0; }
             break;
         case WM_PAINT: {

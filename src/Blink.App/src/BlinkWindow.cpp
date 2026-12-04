@@ -1474,6 +1474,30 @@ void BlinkWindow::OnMouseWheel(int delta, float x, float y) {
         else if (ws.panes[1].viewport_rect.Contains(x, y)) target_pane = 1;
     }
     auto& pane = ws.panes[target_pane];
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    if (ctrl && settings_.ctrl_wheel_zoom) {
+        const float dir = (delta > 0) ? 0.10f : -0.10f;
+        const float nz = std::clamp(settings_.view_zoom + dir, 0.75f, 1.60f);
+        if (std::abs(nz - settings_.view_zoom) > 0.005f) {
+            settings_.view_zoom = nz;
+            core::SaveSettings(settings_);
+            status_toast_ = L"视图缩放：" + std::to_wstring(static_cast<int>(nz * 100.0f + 0.5f)) + L"%";
+            Render();
+        }
+        return;
+    }
+    if (shift && settings_.shift_wheel_view) {
+        const int cur = static_cast<int>(pane.view_mode);
+        const int next = (delta > 0) ? ((cur + 2) % 3) : ((cur + 1) % 3);
+        pane.view_mode = static_cast<core::ViewMode>(next);
+        settings_.default_view = pane.view_mode;
+        core::SaveSettings(settings_);
+        const wchar_t* vnames[] = {L"详细信息", L"网格 / 缩略图", L"紧凑列表"};
+        status_toast_ = std::wstring(L"已切换查看方式：") + vnames[next];
+        Render();
+        return;
+    }
     pane.scroll_y.target = std::clamp(pane.scroll_y.target + step, 0.0f, pane.max_scroll);
     KickAnimation();
 }
@@ -1481,66 +1505,80 @@ void BlinkWindow::OnMouseWheel(int delta, float x, float y) {
 void BlinkWindow::OnKeyDown(WPARAM vk) {
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    const uint32_t vku = static_cast<uint32_t>(vk);
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     auto& pane = ws.Active();
     const int active_p = ws.split_mode ? ws.active_pane : 0;
 
-    if (ctrl) {
-        if (vk == 'L') { BeginEditOverlay(EditOverlayMode::AddressBar); return; }
-        if (vk == 'F') { global_search_mode_ = false; BeginEditOverlay(EditOverlayMode::FilterBox); return; }
-        if (vk == 'K') { global_search_mode_ = true; BeginEditOverlay(EditOverlayMode::FilterBox); return; }
-        if (vk == 'A') { pane.SelectAll(); Render(); return; }
-        if (vk == 'C') { CopySelected(false); return; }
-        if (vk == 'X') { CopySelected(true); return; }
-        if (vk == 'V') { PasteIntoActivePane(); return; }
-        if (vk == 'Z') { UndoLastOp(); return; }
-        if (vk == 'Y') { RedoLastOp(); return; }
-        if (vk == 'N' && shift) { CreateNewFolderInActivePane(); return; }
-        if (vk == 'T' && tabs_.size() < 10) {
-            TabWorkspace nw;
-            nw.panes[0].view_mode = settings_.default_view;
-            tabs_.push_back(std::move(nw));
-            active_tab_ = static_cast<int>(tabs_.size()) - 1;
-            KickAnimation();
-            Render();
-            return;
-        }
-        if (vk == 'W' && tabs_.size() > 1) {
-            tabs_.erase(tabs_.begin() + active_tab_);
-            active_tab_ = std::min(active_tab_, static_cast<int>(tabs_.size()) - 1);
-            KickAnimation();
-            Render();
-            return;
-        }
-        if (vk == VK_TAB && tabs_.size() > 1) {
-            active_tab_ = (active_tab_ + (shift ? static_cast<int>(tabs_.size()) - 1 : 1)) %
-                          static_cast<int>(tabs_.size());
-            KickAnimation();
-            Render();
-            return;
-        }
-        if (vk == VK_OEM_5) { // Ctrl+\ toggle dual pane
-            ws.split_mode = !ws.split_mode;
-            Render();
-            return;
-        }
+    auto match = [&](const char* id) {
+        return core::MatchesShortcut(settings_, id, vku, ctrl, shift, alt);
+    };
+
+    if (match("address_bar")) { BeginEditOverlay(EditOverlayMode::AddressBar); return; }
+    if (match("filter")) { global_search_mode_ = false; BeginEditOverlay(EditOverlayMode::FilterBox); return; }
+    if (match("global_search")) { global_search_mode_ = true; BeginEditOverlay(EditOverlayMode::FilterBox); return; }
+    if (match("select_all")) { pane.SelectAll(); Render(); return; }
+    if (match("copy")) { CopySelected(false); return; }
+    if (match("cut")) { CopySelected(true); return; }
+    if (match("paste")) { PasteIntoActivePane(); return; }
+    if (match("undo")) { UndoLastOp(); return; }
+    if (match("redo")) { RedoLastOp(); return; }
+    if (match("new_folder")) { CreateNewFolderInActivePane(); return; }
+    if (match("rename")) { BeginRenameSelected(); return; }
+    if (match("delete_item")) { DeleteSelected(false); return; }
+    if (vku == VK_DELETE && shift && !ctrl && !alt) { DeleteSelected(true); return; }
+    if (match("quick_preview")) {
+        show_preview_pane_ = !show_preview_pane_;
+        preview_anim_.target = show_preview_pane_ ? 1.0f : 0.0f;
+        RefreshPreviewForSelection();
+        KickAnimation();
+        Render();
         return;
     }
+    if (match("refresh")) { RefreshActivePane(); return; }
+    if (match("split_pane") || (ctrl && !shift && !alt && vku == VK_OEM_5)) {
+        ws.split_mode = !ws.split_mode;
+        SyncPaneWatchers();
+        Render();
+        return;
+    }
+    if (match("go_up")) { GoUp(); return; }
+    if (match("zoom_reset")) {
+        settings_.view_zoom = 1.0f;
+        core::SaveSettings(settings_);
+        status_toast_ = L"视图缩放已重置为 100%";
+        Render();
+        return;
+    }
+    if (match("new_tab") && tabs_.size() < 10) {
+        TabWorkspace nw;
+        nw.panes[0].view_mode = settings_.default_view;
+        tabs_.push_back(std::move(nw));
+        active_tab_ = static_cast<int>(tabs_.size()) - 1;
+        KickAnimation();
+        Render();
+        return;
+    }
+    if (match("close_tab") && tabs_.size() > 1) {
+        tabs_.erase(tabs_.begin() + active_tab_);
+        active_tab_ = std::min(active_tab_, static_cast<int>(tabs_.size()) - 1);
+        KickAnimation();
+        Render();
+        return;
+    }
+    if (ctrl && vku == VK_TAB && tabs_.size() > 1) {
+        active_tab_ = (active_tab_ + (shift ? static_cast<int>(tabs_.size()) - 1 : 1)) %
+                      static_cast<int>(tabs_.size());
+        KickAnimation();
+        Render();
+        return;
+    }
+    if (ctrl || alt) return;
 
-    const float row_h = (pane.view_mode == core::ViewMode::Compact) ? 26.0f : 32.0f;
+    const float row_h = ((pane.view_mode == core::ViewMode::Compact) ? 26.0f : 32.0f) *
+                        std::clamp(settings_.view_zoom, 0.75f, 1.60f);
     switch (vk) {
-        case VK_F2: BeginRenameSelected(); break;
-        case VK_DELETE: DeleteSelected(shift); break;
-        case VK_SPACE:
-            show_preview_pane_ = !show_preview_pane_;
-            preview_anim_.target = show_preview_pane_ ? 1.0f : 0.0f;
-            RefreshPreviewForSelection();
-            KickAnimation();
-            Render();
-            break;
-        case VK_F5: RefreshActivePane(); break;
-        case VK_F3: ws.split_mode = !ws.split_mode; SyncPaneWatchers(); Render(); break;
-        case VK_BACK: GoUp(); break;
         case VK_RETURN:
             if (pane.focused_row >= 0) ActivateVisibleItem(active_p, pane.focused_row);
             break;

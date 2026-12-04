@@ -57,6 +57,20 @@ std::vector<StaticShellVerb> GetCachedStaticShellVerbs(StaticVerbScope scope, bo
 void InvalidateStaticShellVerbCache();
 bool ExecuteStaticShellVerb(const StaticShellVerb& verb, const std::wstring& target_path, bool is_bg);
 
+struct ManagedContextMenuItem {
+    std::wstring label;
+    std::wstring category; // L"文件" / L"文件夹" / L"空白处" / L"COM 扩展"
+    std::wstring reg_key;  // Static: relative path under Software\Classes (e.g. "*\shell\VSCode"); COM: "{CLSID}"
+    bool is_com_ext = false;
+    bool enabled = true;
+    ShellExtIcon icon;
+};
+
+// Enumerates third-party static verbs & COM ShellEx handlers for Blink Settings -> 右键菜单.
+std::vector<ManagedContextMenuItem> EnumerateManagedContextMenuItems();
+// Zero-admin HKCU toggle affecting BOTH Blink and native Windows Explorer!
+bool SetManagedContextMenuItemEnabled(const ManagedContextMenuItem& item, bool enable, std::wstring* out_msg = nullptr);
+
 // Dedicated STA COM worker thread that queries Windows Explorer IContextMenu
 // dynamic shell extensions (Bandizip, Huorong, Win11 MSIX extensions) purely in the
 // background without EVER blocking or jumping Blink's instant Fluent context menu.

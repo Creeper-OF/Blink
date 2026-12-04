@@ -33,7 +33,103 @@ std::wstring Utf8ToWide(const std::string& s) {
     return out;
 }
 
+std::wstring VkToDisplayName(uint32_t vk) {
+    if (vk >= 'A' && vk <= 'Z') return std::wstring(1, static_cast<wchar_t>(vk));
+    if (vk >= '0' && vk <= '9') return std::wstring(1, static_cast<wchar_t>(vk));
+    if (vk >= VK_F1 && vk <= VK_F12) return L"F" + std::to_wstring(vk - VK_F1 + 1);
+    switch (vk) {
+        case VK_SPACE: return L"Space";
+        case VK_RETURN: return L"Enter";
+        case VK_BACK: return L"Backspace";
+        case VK_DELETE: return L"Del";
+        case VK_TAB: return L"Tab";
+        case VK_ESCAPE: return L"Esc";
+        case VK_OEM_5: return L"\\";
+        case VK_OEM_PLUS: return L"+";
+        case VK_OEM_MINUS: return L"-";
+        case VK_UP: return L"↑";
+        case VK_DOWN: return L"↓";
+        case VK_LEFT: return L"←";
+        case VK_RIGHT: return L"→";
+        default: {
+            const UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+            wchar_t buf[32]{};
+            if (sc != 0 && GetKeyNameTextW(static_cast<LONG>(sc << 16), buf, static_cast<int>(std::size(buf))) > 0) {
+                return buf;
+            }
+            return L"Key(" + std::to_wstring(vk) + L")";
+        }
+    }
+}
+
 } // namespace
+
+const std::vector<ShortcutActionMeta>& AllShortcutActions() {
+    static const std::vector<ShortcutActionMeta> kActions = {
+        {"address_bar",   L"聚焦地址栏",       {'L', true, false, false}},
+        {"filter",        L"筛选当前目录",     {'F', true, false, false}},
+        {"global_search", L"全盘秒搜 (BLK6)",  {'K', true, false, false}},
+        {"new_folder",    L"新建文件夹",       {'N', true, true, false}},
+        {"rename",        L"重命名选中项",     {VK_F2, false, false, false}},
+        {"delete_item",   L"删除（移入回收站）",{VK_DELETE, false, false, false}},
+        {"quick_preview", L"开关快速预览",     {VK_SPACE, false, false, false}},
+        {"refresh",       L"刷新当前目录",     {VK_F5, false, false, false}},
+        {"split_pane",    L"切换左右分屏",     {VK_F3, false, false, false}},
+        {"new_tab",       L"新建标签页",       {'T', true, false, false}},
+        {"close_tab",     L"关闭当前标签页",   {'W', true, false, false}},
+        {"go_up",         L"返回上一级目录",   {VK_BACK, false, false, false}},
+        {"select_all",    L"全选当前列表",     {'A', true, false, false}},
+        {"copy",          L"复制选中项",       {'C', true, false, false}},
+        {"cut",           L"剪切选中项",       {'X', true, false, false}},
+        {"paste",         L"粘贴到当前目录",   {'V', true, false, false}},
+        {"undo",          L"撤销文件操作",     {'Z', true, false, false}},
+        {"redo",          L"重做文件操作",     {'Y', true, false, false}},
+        {"zoom_reset",    L"重置视图缩放 100%",{'0', true, false, false}},
+    };
+    return kActions;
+}
+
+ShortcutBinding ResolveShortcut(const AppSettings& s, const char* id) {
+    if (!id) return {};
+    const auto it = s.shortcuts.find(id);
+    if (it != s.shortcuts.end() && it->second.vk != 0) {
+        return it->second;
+    }
+    for (const auto& meta : AllShortcutActions()) {
+        if (std::string(meta.id) == id) return meta.def;
+    }
+    return {};
+}
+
+bool MatchesShortcut(const AppSettings& s, const char* id, uint32_t vk, bool ctrl, bool shift, bool alt) {
+    const ShortcutBinding b = ResolveShortcut(s, id);
+    if (b.vk == 0) return false;
+    return b.vk == vk && b.ctrl == ctrl && b.shift == shift && b.alt == alt;
+}
+
+std::wstring FormatShortcutText(const ShortcutBinding& b) {
+    if (b.vk == 0) return L"未绑定";
+    std::wstring out;
+    if (b.ctrl) out += L"Ctrl+";
+    if (b.alt) out += L"Alt+";
+    if (b.shift) out += L"Shift+";
+    out += VkToDisplayName(b.vk);
+    return out;
+}
+
+bool IsSidebarPlaceHidden(const AppSettings& s, const std::wstring& label) {
+    for (const auto& h : s.hidden_places) {
+        if (h == label) return true;
+    }
+    return false;
+}
+
+void SetSidebarPlaceHidden(AppSettings& s, const std::wstring& label, bool hidden) {
+    if (label.empty() || label == L"主页与磁盘") return;
+    s.hidden_places.erase(std::remove(s.hidden_places.begin(), s.hidden_places.end(), label),
+                          s.hidden_places.end());
+    if (hidden) s.hidden_places.push_back(label);
+}
 
 std::wstring SettingsFilePath() {
     PWSTR local_app_data = nullptr;
@@ -90,6 +186,12 @@ AppSettings LoadSettings() {
                 s.wallpaper_opacity = std::clamp(std::stof(v), 0.10f, 1.0f);
             } else if (k == "wallpaper_clarity") {
                 s.wallpaper_clarity = std::clamp(std::stof(v), 0.0f, 1.0f);
+            } else if (k == "view_zoom") {
+                s.view_zoom = std::clamp(std::stof(v), 0.75f, 1.60f);
+            } else if (k == "ctrl_wheel_zoom") {
+                s.ctrl_wheel_zoom = (v != "0");
+            } else if (k == "shift_wheel_view") {
+                s.shift_wheel_view = (v != "0");
             } else if (k == "wallpaper_path") {
                 s.theme.background_image_path = Utf8ToWide(v);
             } else if (k == "default_view") {
@@ -113,8 +215,20 @@ AppSettings LoadSettings() {
                 }
             } else if (k == "pinned_folder") {
                 const std::wstring pf = Utf8ToWide(v);
-                if (!pf.empty() && s.pinned_folders.size() < 12) {
+                if (!pf.empty() && s.pinned_folders.size() < 16) {
                     s.pinned_folders.push_back(pf);
+                }
+            } else if (k == "hidden_place") {
+                const std::wstring hp = Utf8ToWide(v);
+                if (!hp.empty() && hp != L"主页与磁盘") {
+                    SetSidebarPlaceHidden(s, hp, true);
+                }
+            } else if (k.rfind("shortcut:", 0) == 0) {
+                const std::string id = k.substr(9);
+                int c = 0, sh = 0, a = 0;
+                unsigned int vk = 0;
+                if (!id.empty() && sscanf_s(v.c_str(), "%d,%d,%d,%u", &c, &sh, &a, &vk) == 4 && vk > 0) {
+                    s.shortcuts[id] = {static_cast<uint32_t>(vk), c != 0, sh != 0, a != 0};
                 }
             } else if (k.rfind("folder_icon:", 0) == 0) {
                 const std::wstring fpath = Utf8ToWide(k.substr(12));
@@ -146,6 +260,9 @@ bool SaveSettings(const AppSettings& s) {
     out << "surface_opacity=" << s.theme.surface_opacity << "\n";
     out << "wallpaper_opacity=" << s.wallpaper_opacity << "\n";
     out << "wallpaper_clarity=" << s.wallpaper_clarity << "\n";
+    out << "view_zoom=" << s.view_zoom << "\n";
+    out << "ctrl_wheel_zoom=" << (s.ctrl_wheel_zoom ? 1 : 0) << "\n";
+    out << "shift_wheel_view=" << (s.shift_wheel_view ? 1 : 0) << "\n";
     out << "wallpaper_path=" << WideToUtf8(s.theme.background_image_path) << "\n";
     out << "default_view=" << static_cast<int>(s.default_view) << "\n";
     out << "show_hidden=" << (s.show_hidden ? 1 : 0) << "\n";
@@ -159,6 +276,13 @@ bool SaveSettings(const AppSettings& s) {
     }
     for (const auto& pf : s.pinned_folders) {
         out << "pinned_folder=" << WideToUtf8(pf) << "\n";
+    }
+    for (const auto& hp : s.hidden_places) {
+        out << "hidden_place=" << WideToUtf8(hp) << "\n";
+    }
+    for (const auto& [id, b] : s.shortcuts) {
+        out << "shortcut:" << id << "=" << (b.ctrl ? 1 : 0) << "," << (b.shift ? 1 : 0)
+            << "," << (b.alt ? 1 : 0) << "," << b.vk << "\n";
     }
     for (const auto& [fpath, icon_val] : s.theme.folder_icons) {
         out << "folder_icon:" << WideToUtf8(fpath) << "=" << WideToUtf8(icon_val) << "\n";

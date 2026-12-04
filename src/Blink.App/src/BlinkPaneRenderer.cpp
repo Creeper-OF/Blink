@@ -331,9 +331,10 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
     const size_t total = pane.visible_indices.size();
     dc->PushAxisAlignedClip(ToD2D(vp), D2D1_ANTIALIAS_MODE_ALIASED);
 
+    const float zoom = std::clamp(settings_.view_zoom, 0.75f, 1.60f);
     if (pane.view_mode == core::ViewMode::Grid) {
-        const float cell_w = 114.0f;
-        const float cell_h = 98.0f;
+        const float cell_w = 114.0f * zoom;
+        const float cell_h = 98.0f * zoom;
         const int cols = std::max(1, static_cast<int>(vp.Width() / cell_w));
         const int total_rows = static_cast<int>((total + static_cast<size_t>(cols) - 1) / static_cast<size_t>(cols));
         const float content_h = static_cast<float>(total_rows) * cell_h;
@@ -357,20 +358,24 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                 if (vi == pane.focused_row) dc->DrawRoundedRectangle(ToRounded(cr, 8.0f), br_accent.Get(), 1.0f);
 
                 const std::wstring full_path = pane.FullPathAtVisible(vi);
-                const ui::RectF thumb_rc{cr.left + 8.0f, cr.top + 6.0f, cr.right - 8.0f, cr.top + 56.0f};
+                const float thumb_b = cr.top + (cell_h - 42.0f);
+                const ui::RectF thumb_rc{cr.left + 8.0f, cr.top + 6.0f, cr.right - 8.0f, thumb_b};
                 if (!TryDrawEntryThumbnail(dc, thumb_rc, full_path, e.name, e.category,
                                            e.size_bytes, e.is_cloud_offline, 6.0f, pane.remote_idx)) {
-                    ui::DrawSystemFileIcon(dc, {cr.left + 26.0f, cr.top + 8.0f, cr.right - 26.0f, cr.top + 54.0f},
+                    const float ic_s = std::clamp(46.0f * zoom, 32.0f, 76.0f);
+                    const float ic_l = (cr.left + cr.right - ic_s) * 0.5f;
+                    const float ic_t = cr.top + std::max(4.0f, (thumb_b - cr.top - ic_s) * 0.5f);
+                    ui::DrawSystemFileIcon(dc, {ic_l, ic_t, ic_l + ic_s, ic_t + ic_s},
                                            full_path, e.extension, e.category,
                                            e.is_directory, e.is_reparse, e.is_cloud_offline,
                                            IsPaneRemote(pane), palette_.is_dark, folder_preset_for(e));
                 }
-                draw_text(e.name, {cr.left + 4.0f, cr.top + 56.0f, cr.right - 4.0f, cr.bottom - 4.0f},
+                draw_text(e.name, {cr.left + 4.0f, thumb_b + 2.0f, cr.right - 4.0f, cr.bottom - 4.0f},
                           fmt_center_.Get(), br_text.Get());
             }
         }
     } else {
-        const float row_h = (pane.view_mode == core::ViewMode::Compact) ? 26.0f : 32.0f;
+        const float row_h = ((pane.view_mode == core::ViewMode::Compact) ? 26.0f : 32.0f) * zoom;
         // Add 64px tail blank space at bottom so user can always right-click empty area!
         const float content_h = static_cast<float>(total) * row_h + 64.0f;
         pane.max_scroll = std::max(0.0f, content_h - vp_h);
@@ -392,7 +397,7 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
             else if (hidx == hovered_hit_) dc->FillRoundedRectangle(ToRounded(rr, 6.0f), br_hover.Get());
             if (vi == pane.focused_row) dc->DrawRoundedRectangle(ToRounded(rr, 6.0f), br_accent.Get(), 1.0f);
 
-            const float icon_s = (pane.view_mode == core::ViewMode::Compact) ? 18.0f : 24.0f;
+            const float icon_s = std::clamp(((pane.view_mode == core::ViewMode::Compact) ? 18.0f : 24.0f) * zoom, 14.0f, 40.0f);
             const float iy = ry + (row_h - icon_s) * 0.5f;
             const ui::RectF icon_rc{rr.left + 8.0f, iy, rr.left + 8.0f + icon_s, iy + icon_s};
             const std::wstring full_path = pane.FullPathAtVisible(vi);
