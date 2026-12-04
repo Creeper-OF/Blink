@@ -252,11 +252,12 @@ UpdateCheckResult CheckForUpdateSync(const std::wstring& custom_feed_url) {
     std::string body;
     std::wstring err;
 
-    if (!custom_feed_url.empty()) {
-        if (HttpGetText(custom_feed_url, body, err)) {
-            auto parsed = ParseUpdateFeedJson(body);
-            if (parsed.ok) return parsed;
-        }
+    const std::wstring primary_url = custom_feed_url.empty()
+        ? L"https://www.cyucloud.cn/OFEOFAGF/Project/Blink/latest.json"
+        : custom_feed_url;
+    if (HttpGetText(primary_url, body, err)) {
+        auto parsed = ParseUpdateFeedJson(body);
+        if (parsed.ok) return parsed;
     }
 
     const std::wstring gh_url = L"https://api.github.com/repos/Creeper-OF/Blink/releases/latest";
