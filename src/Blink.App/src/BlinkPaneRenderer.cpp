@@ -392,12 +392,17 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
             else if (hidx == hovered_hit_) dc->FillRoundedRectangle(ToRounded(rr, 6.0f), br_hover.Get());
             if (vi == pane.focused_row) dc->DrawRoundedRectangle(ToRounded(rr, 6.0f), br_accent.Get(), 1.0f);
 
-            const float icon_s = (pane.view_mode == core::ViewMode::Compact) ? 16.0f : 20.0f;
+            const float icon_s = (pane.view_mode == core::ViewMode::Compact) ? 18.0f : 24.0f;
             const float iy = ry + (row_h - icon_s) * 0.5f;
-            ui::DrawSystemFileIcon(dc, {rr.left + 8.0f, iy, rr.left + 8.0f + icon_s, iy + icon_s},
-                                   pane.FullPathAtVisible(vi), e.extension, e.category,
-                                   e.is_directory, e.is_reparse, e.is_cloud_offline,
-                                   IsPaneRemote(pane), palette_.is_dark, folder_preset_for(e));
+            const ui::RectF icon_rc{rr.left + 8.0f, iy, rr.left + 8.0f + icon_s, iy + icon_s};
+            const std::wstring full_path = pane.FullPathAtVisible(vi);
+            if (!TryDrawEntryThumbnail(dc, icon_rc, full_path, e.name, e.category,
+                                       e.size_bytes, e.is_cloud_offline, 4.0f, pane.remote_idx)) {
+                ui::DrawSystemFileIcon(dc, icon_rc,
+                                       full_path, e.extension, e.category,
+                                       e.is_directory, e.is_reparse, e.is_cloud_offline,
+                                       IsPaneRemote(pane), palette_.is_dark, folder_preset_for(e));
+            }
 
             const float name_r = show_cols ? std::min(col0_r - 6.0f, row_r) : (rr.right - 90.0f);
             draw_text(e.name, {rr.left + icon_s + 16.0f, rr.top, name_r, rr.bottom},
