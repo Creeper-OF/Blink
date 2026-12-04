@@ -247,6 +247,14 @@ AppSettings LoadSettings() {
                 s.remote_cache_days = std::clamp(std::stoi(v), 1, 7);
             } else if (k == "remote_cache_max_mb") {
                 s.remote_cache_max_mb = std::clamp(std::stoi(v), 5, 500);
+            } else if (k == "global_summon_enabled") {
+                s.global_summon_enabled = (v != "0");
+            } else if (k == "global_summon_hotkey") {
+                int c = 0, sh = 0, a = 0;
+                unsigned int vk = 0;
+                if (sscanf_s(v.c_str(), "%d,%d,%d,%u", &c, &sh, &a, &vk) == 4 && vk > 0 && (c || sh || a)) {
+                    s.global_summon_hotkey = {static_cast<uint32_t>(vk), c != 0, sh != 0, a != 0};
+                }
             } else if (k.rfind("shortcut:", 0) == 0) {
                 const std::string id = k.substr(9);
                 int c = 0, sh = 0, a = 0;
@@ -307,6 +315,11 @@ bool SaveSettings(const AppSettings& s) {
     out << "remote_cache_dir=" << WideToUtf8(s.remote_cache_dir) << "\n";
     out << "remote_cache_days=" << s.remote_cache_days << "\n";
     out << "remote_cache_max_mb=" << s.remote_cache_max_mb << "\n";
+    out << "global_summon_enabled=" << (s.global_summon_enabled ? 1 : 0) << "\n";
+    out << "global_summon_hotkey=" << (s.global_summon_hotkey.ctrl ? 1 : 0) << ","
+        << (s.global_summon_hotkey.shift ? 1 : 0) << ","
+        << (s.global_summon_hotkey.alt ? 1 : 0) << ","
+        << s.global_summon_hotkey.vk << "\n";
     for (const auto& [id, b] : s.shortcuts) {
         out << "shortcut:" << id << "=" << (b.ctrl ? 1 : 0) << "," << (b.shift ? 1 : 0)
             << "," << (b.alt ? 1 : 0) << "," << b.vk << "\n";

@@ -51,6 +51,10 @@ BlinkWindow::BlinkWindow(StartupOptions opts)
 }
 
 BlinkWindow::~BlinkWindow() {
+    if (global_hotkey_registered_ && hwnd_) {
+        UnregisterHotKey(hwnd_, kGlobalSummonHotkeyId);
+        global_hotkey_registered_ = false;
+    }
     RemoveTrayIcon();
     remote::StopClipboardSync();
     remote::StopShareServer();
@@ -111,7 +115,10 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
 
     if (!host_.Initialize(hwnd_, w, h, dpi)) return false;
     ui::InitThumbnailCache(hwnd_, kMsgThumbReady);
-    if (opts_.is_primary_instance && !opts_.measure_startup) InitTrayIcon();
+    if (opts_.is_primary_instance && !opts_.measure_startup) {
+        InitTrayIcon();
+        SyncGlobalSummonHotkey();
+    }
     RegisterOleDropTarget();
     if (!opts_.measure_startup) {
         shell_menu_bridge_.Prewarm();
@@ -388,6 +395,12 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             return DefWindowProcW(hwnd_, msg, wp, lp);
+        case WM_HOTKEY:
+            if (static_cast<int>(wp) == kGlobalSummonHotkeyId) {
+                HandleGlobalSummonHotkey();
+                return 0;
+            }
+            break;
         case WM_TIMER:
             OnTimer(wp);
             return 0;
@@ -609,6 +622,10 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             HandleCloseRequest();
             return 0;
         case WM_DESTROY:
+            if (global_hotkey_registered_ && hwnd_) {
+                UnregisterHotKey(hwnd_, kGlobalSummonHotkeyId);
+                global_hotkey_registered_ = false;
+            }
             CloseSettingsDialogIfOpen();
             CloseShareManagerDialogIfOpen();
             shell_menu_bridge_.Shutdown();
@@ -2457,8 +2474,14 @@ void BlinkWindow::OpenSettingsCenter() {
     cbs.on_apply = [this](const core::AppSettings& updated) {
         const bool old_hidden = settings_.show_hidden;
         const auto old_view = settings_.default_view;
+        const bool hotkey_changed =
+            (settings_.global_summon_enabled != updated.global_summon_enabled) ||
+            !(settings_.global_summon_hotkey == updated.global_summon_hotkey);
         settings_ = updated;
         core::SaveSettings(settings_);
+        if (hotkey_changed) {
+            SyncGlobalSummonHotkey();
+        }
         if (settings_.default_view != old_view && active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
             tabs_[static_cast<size_t>(active_tab_)].Active().view_mode = settings_.default_view;
         }
@@ -2469,6 +2492,40 @@ void BlinkWindow::OpenSettingsCenter() {
         }
     };
     OpenModelessSettingsDialog(hwnd_, settings_, palette_, cbs);
+}
+
+void BlinkWindow::SyncGlobalSummonHotkey() {
+    if (!hwnd_ || !opts_.is_primary_instance || opts_.measure_startup) return;
+    if (global_hotkey_registered_) {
+        UnregisterHotKey(hwnd_, kGlobalSummonHotkeyId);
+        global_hotkey_registered_ = false;
+    }
+    if (!settings_.global_summon_enabled || settings_.global_summon_hotkey.vk == 0) return;
+    UINT mods = MOD_NOREPEAT;
+    if (settings_.global_summon_hotkey.ctrl) mods |= MOD_CONTROL;
+    if (settings_.global_summon_hotkey.shift) mods |= MOD_SHIFT;
+    if (settings_.global_summon_hotkey.alt) mods |= MOD_ALT;
+    if (mods == MOD_NOREPEAT) return; // Require at least one modifier for global hotkey safety
+    if (RegisterHotKey(hwnd_, kGlobalSummonHotkeyId, mods, settings_.global_summon_hotkey.vk)) {
+        global_hotkey_registered_ = true;
+    }
+}
+
+void BlinkWindow::HandleGlobalSummonHotkey() {
+    if (!hwnd_) return;
+    const bool visible_and_front = IsWindowVisible(hwnd_) && !IsIconic(hwnd_) && (GetForegroundWindow() == hwnd_);
+    if (visible_and_front) {
+        wchar_t self_exe[MAX_PATH]{};
+        if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) > 0) {
+            ShellExecuteW(nullptr, L"open", self_exe, nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        return;
+    }
+    ShowWindow(hwnd_, SW_SHOW);
+    if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+    SetForegroundWindow(hwnd_);
+    BringWindowToTop(hwnd_);
+    Render();
 }
 
 } // namespace blink::app

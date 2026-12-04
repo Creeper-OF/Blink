@@ -52,6 +52,8 @@ struct AppSettings {
     std::wstring remote_cache_dir;   // Empty = default %LOCALAPPDATA%\BlinkV2\remote_file_cache
     int remote_cache_days = 3;       // 1..7 days retention for small remote files
     int remote_cache_max_mb = 50;    // Only cache remote files <= this size (MB)
+    bool global_summon_enabled = true;
+    ShortcutBinding global_summon_hotkey = {'E', false, true, true}; // Default: Alt+Shift+E (conflict-free with Windows & media players)
     std::unordered_map<std::string, ShortcutBinding> shortcuts;
 };
 

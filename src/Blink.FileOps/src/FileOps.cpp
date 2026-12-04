@@ -79,7 +79,20 @@ OpResult CopyOrMovePaths(HWND owner, const std::vector<std::wstring>& sources,
         return res;
     }
 
+    bool same_dir_copy = false;
+    if (!is_move) {
+        const std::wstring norm_dest = core::ToLowerFast(core::NormalizeDirectoryPath(dest_dir));
+        for (const auto& s : sources) {
+            const std::wstring norm_parent = core::ToLowerFast(core::NormalizeDirectoryPath(core::ParentDirectoryPath(s)));
+            if (!norm_parent.empty() && norm_parent == norm_dest) {
+                same_dir_copy = true;
+                break;
+            }
+        }
+    }
+
     DWORD flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOFX_SHOWELEVATIONPROMPT;
+    if (same_dir_copy) flags |= FOF_RENAMEONCOLLISION;
     if (!owner) flags |= FOF_SILENT | FOF_NOCONFIRMATION;
     op->SetOperationFlags(flags);
     if (owner) op->SetOwnerWindow(owner);
@@ -258,21 +271,31 @@ bool SetClipboardFiles(HWND owner, const std::vector<std::wstring>& paths, bool 
 
     HGLOBAL heff = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
     if (heff) {
-        *static_cast<DWORD*>(GlobalLock(heff)) = is_cut ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+        // Match Windows Explorer's Preferred DropEffect mask (COPY|LINK for copy, MOVE for cut).
+        *static_cast<DWORD*>(GlobalLock(heff)) = is_cut ? DROPEFFECT_MOVE : (DROPEFFECT_COPY | DROPEFFECT_LINK);
         GlobalUnlock(heff);
     }
 
-    if (!OpenClipboard(owner)) {
+    bool opened = false;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        if (OpenClipboard(owner)) { opened = true; break; }
+        Sleep(12);
+    }
+    if (!opened) {
         GlobalFree(hdrop);
         if (heff) GlobalFree(heff);
         return false;
     }
     EmptyClipboard();
-    SetClipboardData(CF_HDROP, hdrop);
+    if (!SetClipboardData(CF_HDROP, hdrop)) {
+        GlobalFree(hdrop);
+        if (heff) GlobalFree(heff);
+        CloseClipboard();
+        return false;
+    }
     if (heff) {
         const UINT fmt = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
-        if (fmt) SetClipboardData(fmt, heff);
-        else GlobalFree(heff);
+        if (!fmt || !SetClipboardData(fmt, heff)) GlobalFree(heff);
     }
     CloseClipboard();
     return true;
@@ -280,7 +303,12 @@ bool SetClipboardFiles(HWND owner, const std::vector<std::wstring>& paths, bool 
 
 ClipboardPayload ReadClipboardFiles(HWND owner) {
     ClipboardPayload out;
-    if (!OpenClipboard(owner)) return out;
+    bool opened = false;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        if (OpenClipboard(owner)) { opened = true; break; }
+        Sleep(12);
+    }
+    if (!opened) return out;
 
     HANDLE hdrop = GetClipboardData(CF_HDROP);
     if (hdrop) {
@@ -293,6 +321,31 @@ ClipboardPayload ReadClipboardFiles(HWND owner) {
             std::wstring p(len, L'\0');
             DragQueryFileW(static_cast<HDROP>(hdrop), i, p.data(), len + 1);
             out.paths.push_back(std::move(p));
+        }
+    }
+
+    // Fallback: resolve CFSTR_SHELLIDLIST (e.g. Explorer Libraries / Search Results / virtual folders).
+    if (out.paths.empty()) {
+        const UINT cida_fmt = RegisterClipboardFormatW(CFSTR_SHELLIDLIST);
+        if (cida_fmt) {
+            if (HANDLE hcida = GetClipboardData(cida_fmt)) {
+                if (const auto* cida = static_cast<const CIDA*>(GlobalLock(hcida))) {
+                    const auto* base = reinterpret_cast<const uint8_t*>(cida);
+                    const auto* parent_pidl = reinterpret_cast<PCIDLIST_ABSOLUTE>(base + cida->aoffset[0]);
+                    for (UINT i = 1; i <= cida->cidl; ++i) {
+                        const auto* child_pidl = reinterpret_cast<PCUIDLIST_RELATIVE>(base + cida->aoffset[i]);
+                        PIDLIST_ABSOLUTE full = ILCombine(parent_pidl, child_pidl);
+                        if (full) {
+                            wchar_t path_buf[MAX_PATH]{};
+                            if (SHGetPathFromIDListW(full, path_buf) && path_buf[0] != L'\0') {
+                                out.paths.emplace_back(path_buf);
+                            }
+                            ILFree(full);
+                        }
+                    }
+                    GlobalUnlock(hcida);
+                }
+            }
         }
     }
 

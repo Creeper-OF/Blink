@@ -88,8 +88,12 @@ void BlinkWindow::CopySelected(bool is_cut) {
     remote_clipboard_.active = false;
     const auto paths = SelectedPathsOfActivePane();
     if (paths.empty()) return;
+    ClearRemoteClipboardIfOwned();
     if (ops::SetClipboardFiles(hwnd_, paths, is_cut)) {
         status_toast_ = (is_cut ? L"已剪切 " : L"已复制 ") + std::to_wstring(paths.size()) + L" 项到剪贴板";
+        Render();
+    } else {
+        status_toast_ = L"写入系统剪贴板失败，请重试";
         Render();
     }
 }
@@ -134,7 +138,19 @@ void BlinkWindow::PasteIntoActivePane() {
     }
 
     if (pane.current_path.empty() || pane.is_search_view) return;
+    const bool was_busy = transfer_active_;
+    const DWORD clip_seq = GetClipboardSequenceNumber();
     StartAsyncTransfer(payload.paths, pane.current_path, payload.is_cut);
+    if (!was_busy && payload.is_cut && GetClipboardSequenceNumber() == clip_seq) {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            if (OpenClipboard(hwnd_)) {
+                EmptyClipboard();
+                CloseClipboard();
+                break;
+            }
+            Sleep(10);
+        }
+    }
 }
 
 void BlinkWindow::StartAsyncTransfer(std::vector<std::wstring> sources, std::wstring dest_dir, bool is_move) {

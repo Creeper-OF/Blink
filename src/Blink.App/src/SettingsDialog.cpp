@@ -42,6 +42,8 @@ enum class SetHitKind : uint8_t {
     BtnRefreshCtxList,
     ToggleSidebarPlace,
     BtnResetSidebarPlaces,
+    ToggleGlobalSummon,
+    GlobalSummonKeycap,
     ToggleCtrlWheelZoom,
     ToggleShiftWheelView,
     ShortcutKeycap,
@@ -148,6 +150,7 @@ struct SettingsDlgState {
     float key_scroll_y = 0.0f;
     float key_max_scroll = 0.0f;
     int capturing_shortcut_idx = -1;
+    bool capturing_global_summon = false;
     std::vector<SetHit> hits;
 
     HWND hwnd = nullptr;
@@ -378,19 +381,32 @@ void RenderSettingsDlg(SettingsDlgState* st) {
         txt(L"快捷键与滚轮方案", D2D1::RectF(cx, 16, cx + cw - 136, 42), st->f_title.Get(), b_txt.Get());
         pill({cx + cw - 130, 14, cx + cw - 36, 40}, L"恢复全部默认", SetHitKind::BtnResetShortcuts, 0, false);
 
-        const D2D1_RECT_F wc_r{cx, 52, cx + cw, 134};
+        // Top unique Global Summon Hotkey card
+        const D2D1_RECT_F gh_r{cx, 50, cx + cw, 122};
+        card(gh_r);
+        txt(L"全局呼出 Blink 窗口（唯一全局快捷键）", D2D1::RectF(gh_r.left + 16, gh_r.top + 10, gh_r.right - 210, gh_r.top + 34), st->f_h2.Get(), b_txt.Get());
+        txt(L"Blink 运行时（含后台托盘）任意界面一键唤出或新开窗口，避开系统与播放器热键",
+            D2D1::RectF(gh_r.left + 16, gh_r.top + 38, gh_r.right - 210, gh_r.top + 60), st->f_small.Get(), b_mut.Get());
+        const std::wstring gh_lbl = st->capturing_global_summon
+            ? L"请按下组合键…"
+            : core::FormatShortcutText(st->work.global_summon_hotkey);
+        pill({gh_r.right - 202, gh_r.top + 22, gh_r.right - 68, gh_r.top + 50}, gh_lbl,
+             SetHitKind::GlobalSummonKeycap, 0, st->capturing_global_summon);
+        toggle(gh_r.right - 58, gh_r.top + 25, st->work.global_summon_enabled, SetHitKind::ToggleGlobalSummon);
+
+        const D2D1_RECT_F wc_r{cx, 130, cx + cw, 208};
         card(wc_r);
         wchar_t zbuf[96]{};
         swprintf_s(zbuf, L"Ctrl + 滚轮 缩放视图大小（当前 %d%%，Ctrl+0 重置）",
                    static_cast<int>(st->work.view_zoom * 100.0f + 0.5f));
-        txt(zbuf, D2D1::RectF(wc_r.left + 16, wc_r.top + 10, wc_r.right - 74, wc_r.top + 34), st->f_body.Get(), b_txt.Get());
-        toggle(wc_r.right - 58, wc_r.top + 11, st->work.ctrl_wheel_zoom, SetHitKind::ToggleCtrlWheelZoom);
-        dc->DrawLine(D2D1::Point2F(wc_r.left + 16, wc_r.top + 42), D2D1::Point2F(wc_r.right - 16, wc_r.top + 42), b_bdr.Get(), 0.7f);
+        txt(zbuf, D2D1::RectF(wc_r.left + 16, wc_r.top + 8, wc_r.right - 74, wc_r.top + 32), st->f_body.Get(), b_txt.Get());
+        toggle(wc_r.right - 58, wc_r.top + 9, st->work.ctrl_wheel_zoom, SetHitKind::ToggleCtrlWheelZoom);
+        dc->DrawLine(D2D1::Point2F(wc_r.left + 16, wc_r.top + 39), D2D1::Point2F(wc_r.right - 16, wc_r.top + 39), b_bdr.Get(), 0.7f);
         txt(L"Shift + 上下滚轮 切换查看方式（详细信息 ↔ 网格 ↔ 紧凑）",
-            D2D1::RectF(wc_r.left + 16, wc_r.top + 50, wc_r.right - 74, wc_r.top + 74), st->f_body.Get(), b_txt.Get());
-        toggle(wc_r.right - 58, wc_r.top + 51, st->work.shift_wheel_view, SetHitKind::ToggleShiftWheelView);
+            D2D1::RectF(wc_r.left + 16, wc_r.top + 46, wc_r.right - 74, wc_r.top + 70), st->f_body.Get(), b_txt.Get());
+        toggle(wc_r.right - 58, wc_r.top + 47, st->work.shift_wheel_view, SetHitKind::ToggleShiftWheelView);
 
-        const D2D1_RECT_F vp{cx, 146, cx + cw, foot_y - 12};
+        const D2D1_RECT_F vp{cx, 216, cx + cw, foot_y - 12};
         card(vp);
         const auto& acts = core::AllShortcutActions();
         const float row_h = 36.0f;
@@ -559,6 +575,7 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             st->done = true; DestroyWindow(hwnd); return 0;
                         case SetHitKind::TabNav:
                             st->capturing_shortcut_idx = -1;
+                            st->capturing_global_summon = false;
                             st->tab = h.param; RenderSettingsDlg(st); return 0;
                         case SetHitKind::BtnRefreshCtxList:
                             st->managed_ctx = EnumerateManagedContextMenuItems();
@@ -596,6 +613,23 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             st->toast = L"已恢复全部左侧栏快捷入口";
                             RenderSettingsDlg(st);
                             return 0;
+                        case SetHitKind::ToggleGlobalSummon:
+                            st->work.global_summon_enabled = !st->work.global_summon_enabled;
+                            st->capturing_global_summon = false;
+                            ApplyLive(st);
+                            st->toast = st->work.global_summon_enabled
+                                ? (L"已开启全局呼出快捷键：" + core::FormatShortcutText(st->work.global_summon_hotkey))
+                                : L"已关闭全局呼出快捷键";
+                            RenderSettingsDlg(st);
+                            return 0;
+                        case SetHitKind::GlobalSummonKeycap:
+                            st->capturing_shortcut_idx = -1;
+                            st->capturing_global_summon = !st->capturing_global_summon;
+                            st->toast = st->capturing_global_summon
+                                ? L"请按下包含 Ctrl/Alt/Shift 的全局组合键（按 Esc 取消）"
+                                : L"";
+                            RenderSettingsDlg(st);
+                            return 0;
                         case SetHitKind::ToggleCtrlWheelZoom:
                             st->work.ctrl_wheel_zoom = !st->work.ctrl_wheel_zoom;
                             ApplyLive(st);
@@ -607,18 +641,22 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             RenderSettingsDlg(st);
                             return 0;
                         case SetHitKind::ShortcutKeycap:
+                            st->capturing_global_summon = false;
                             st->capturing_shortcut_idx = (st->capturing_shortcut_idx == h.param) ? -1 : h.param;
                             st->toast = (st->capturing_shortcut_idx >= 0) ? L"请直接按下新的组合键（按 Esc 取消）" : L"";
                             RenderSettingsDlg(st);
                             return 0;
                         case SetHitKind::BtnResetShortcuts:
                             st->work.shortcuts.clear();
+                            st->work.global_summon_enabled = true;
+                            st->work.global_summon_hotkey = {'E', false, true, true};
                             st->work.ctrl_wheel_zoom = true;
                             st->work.shift_wheel_view = true;
                             st->work.view_zoom = 1.0f;
                             ApplyLive(st);
                             st->capturing_shortcut_idx = -1;
-                            st->toast = L"已恢复全部默认快捷键与滚轮方案";
+                            st->capturing_global_summon = false;
+                            st->toast = L"已恢复全部默认快捷键与滚轮方案（全局呼出 Alt+Shift+E）";
                             RenderSettingsDlg(st);
                             return 0;
                         case SetHitKind::CloseAction:
@@ -744,25 +782,42 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             return 0;
+        case WM_SYSKEYDOWN:
         case WM_KEYDOWN:
-            if (st && st->capturing_shortcut_idx >= 0) {
+            if (st && (st->capturing_global_summon || st->capturing_shortcut_idx >= 0)) {
                 if (wp == VK_ESCAPE) {
                     st->capturing_shortcut_idx = -1;
+                    st->capturing_global_summon = false;
                     st->toast = L"已取消快捷键录制";
                     RenderSettingsDlg(st);
                     return 0;
                 }
                 if (wp == VK_CONTROL || wp == VK_SHIFT || wp == VK_MENU ||
-                    wp == VK_LCONTROL || wp == VK_RCONTROL || wp == VK_LSHIFT || wp == VK_RSHIFT) {
+                    wp == VK_LCONTROL || wp == VK_RCONTROL || wp == VK_LSHIFT || wp == VK_RSHIFT ||
+                    wp == VK_LMENU || wp == VK_RMENU || wp == VK_LWIN || wp == VK_RWIN) {
+                    return 0;
+                }
+                core::ShortcutBinding nb;
+                nb.vk = static_cast<uint32_t>(wp);
+                nb.ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                nb.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                nb.alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                if (st->capturing_global_summon) {
+                    if (!nb.ctrl && !nb.shift && !nb.alt) {
+                        st->toast = L"全局快捷键必须至少包含 Ctrl / Alt / Shift 之一";
+                        RenderSettingsDlg(st);
+                        return 0;
+                    }
+                    st->work.global_summon_hotkey = nb;
+                    st->work.global_summon_enabled = true;
+                    st->capturing_global_summon = false;
+                    ApplyLive(st);
+                    st->toast = L"已更新全局呼出快捷键为 " + core::FormatShortcutText(nb);
+                    RenderSettingsDlg(st);
                     return 0;
                 }
                 const auto& acts = core::AllShortcutActions();
                 if (st->capturing_shortcut_idx < static_cast<int>(acts.size())) {
-                    core::ShortcutBinding nb;
-                    nb.vk = static_cast<uint32_t>(wp);
-                    nb.ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-                    nb.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-                    nb.alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
                     const auto& meta = acts[static_cast<size_t>(st->capturing_shortcut_idx)];
                     st->work.shortcuts[meta.id] = nb;
                     ApplyLive(st);
@@ -772,7 +827,7 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 RenderSettingsDlg(st);
                 return 0;
             }
-            if (wp == VK_ESCAPE && st) { st->done = true; DestroyWindow(hwnd); return 0; }
+            if (msg == WM_KEYDOWN && wp == VK_ESCAPE && st) { st->done = true; DestroyWindow(hwnd); return 0; }
             break;
         case WM_PAINT: {
             PAINTSTRUCT ps{}; BeginPaint(hwnd, &ps);

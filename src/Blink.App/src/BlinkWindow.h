@@ -248,6 +248,8 @@ private:
     void LaunchShellHost(const std::vector<std::wstring>& paths, bool properties, POINT screen_pt, bool bg_mode = false);
     void OpenShareManager(const std::wstring& add_path = L"");
     void OpenSettingsCenter();
+    void SyncGlobalSummonHotkey();
+    void HandleGlobalSummonHotkey();
     void OpenBlinkPropertiesForPath(const std::wstring& path);
     void ScanLanPeersAsync();
     void ConnectToLanPeer(int peer_idx);
@@ -288,6 +290,7 @@ private:
     static constexpr UINT kMsgShellMenuReady = WM_APP + 12;
     static constexpr UINT kMsgRemoteMutated = WM_APP + 13;
     static constexpr UINT_PTR kAnimTimerId = 1;
+    static constexpr int kGlobalSummonHotkeyId = 0x424C;
     static constexpr float kTitleBarHeight = 40.0f;
     static constexpr float kToolbarHeight = 44.0f;
     static constexpr float kStatusBarHeight = 28.0f;
@@ -383,6 +386,7 @@ private:
     void CloseAllBlinkInstances();
 
     bool tray_added_ = false;
+    bool global_hotkey_registered_ = false;
     bool force_exit_ = false;
 
     core::DirWatcher pane_watchers_[2];
