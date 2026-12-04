@@ -452,6 +452,26 @@ RemoteOpResult SftpDelete(const RemoteProfile& prof, const std::wstring& remote_
     return out;
 }
 
+RemoteOpResult SftpRename(const RemoteProfile& prof, const std::wstring& src_remote_path,
+                          const std::wstring& dst_remote_path) {
+    RemoteOpResult out;
+    const std::string src_utf8 = WideToUtf8(NormalizeRemotePath(src_remote_path));
+    const std::string dst_utf8 = WideToUtf8(NormalizeRemotePath(dst_remote_path));
+    std::lock_guard<std::mutex> lock(g_sftp_mu);
+    std::wstring err;
+    bool disc = false;
+    if (!EnsureSftpSessionLocked(prof, err, disc)) {
+        out.message = err;
+        out.disconnected = disc;
+        return out;
+    }
+    const int rc = libssh2_sftp_rename(g_sftp.sftp, src_utf8.c_str(), dst_utf8.c_str());
+    out.ok = (rc == 0);
+    out.status_code = out.ok ? 0u : static_cast<uint32_t>(libssh2_sftp_last_error(g_sftp.sftp));
+    out.message = out.ok ? L"SFTP 重命名/移动完成" : L"远端重命名/移动失败（目标可能已存在或无权限）";
+    return out;
+}
+
 bool SmbConnectShare(const RemoteProfile& prof, std::wstring& out_unc, std::wstring* out_err) {
     std::wstring host = prof.endpoint;
     while (!host.empty() && (host.front() == L'\\' || host.front() == L'/')) host.erase(host.begin());
@@ -513,6 +533,71 @@ RemoteOpResult RemoteMakeDir(const RemoteProfile& prof, const std::wstring& remo
 RemoteOpResult RemoteDelete(const RemoteProfile& prof, const std::wstring& remote_path, bool is_dir) {
     return (prof.protocol == RemoteProtocol::WebDav)
         ? WebDavDelete(prof, remote_path) : SftpDelete(prof, remote_path, is_dir);
+}
+
+RemoteOpResult RemoteDeleteRecursive(const RemoteProfile& prof, const std::wstring& remote_path, bool is_dir) {
+    if (!is_dir || prof.protocol == RemoteProtocol::WebDav) {
+        return RemoteDelete(prof, remote_path, is_dir);
+    }
+    const std::wstring norm = NormalizeRemotePath(remote_path);
+    const auto listed = SftpList(prof, norm, true);
+    if (!listed.ok) return listed;
+    for (const auto& entry : listed.entries) {
+        const std::wstring child = (norm == L"/") ? (L"/" + entry.name) : (norm + L"/" + entry.name);
+        const auto cr = RemoteDeleteRecursive(prof, child, entry.is_directory);
+        if (!cr.ok) return cr;
+    }
+    return SftpDelete(prof, norm, true);
+}
+
+RemoteOpResult RemoteMove(const RemoteProfile& prof, const std::wstring& src_remote_path,
+                          const std::wstring& dst_remote_path, bool allow_overwrite) {
+    return (prof.protocol == RemoteProtocol::WebDav)
+        ? WebDavMove(prof, src_remote_path, dst_remote_path, allow_overwrite)
+        : SftpRename(prof, src_remote_path, dst_remote_path);
+}
+
+RemoteOpResult RemoteCopy(const RemoteProfile& prof, const std::wstring& src_remote_path,
+                          const std::wstring& dst_remote_path, bool is_dir,
+                          bool allow_overwrite, RemoteProgressCallback progress) {
+    if (prof.protocol == RemoteProtocol::WebDav) {
+        return WebDavCopy(prof, src_remote_path, dst_remote_path, allow_overwrite);
+    }
+    const std::wstring src_norm = NormalizeRemotePath(src_remote_path);
+    const std::wstring dst_norm = NormalizeRemotePath(dst_remote_path);
+    if (is_dir) {
+        auto mk = SftpMakeDir(prof, dst_norm);
+        if (!mk.ok && mk.status_code != LIBSSH2_FX_FILE_ALREADY_EXISTS) {
+            return mk;
+        }
+        const auto listed = SftpList(prof, src_norm, true);
+        if (!listed.ok) return listed;
+        for (const auto& entry : listed.entries) {
+            const std::wstring csrc = (src_norm == L"/") ? (L"/" + entry.name) : (src_norm + L"/" + entry.name);
+            const std::wstring cdst = (dst_norm == L"/") ? (L"/" + entry.name) : (dst_norm + L"/" + entry.name);
+            const auto cr = RemoteCopy(prof, csrc, cdst, entry.is_directory, allow_overwrite, progress);
+            if (!cr.ok) return cr;
+        }
+        RemoteOpResult ok_res;
+        ok_res.ok = true;
+        ok_res.message = L"SFTP 目录复制完成";
+        return ok_res;
+    }
+
+    wchar_t temp_dir[MAX_PATH * 2]{};
+    GetTempPathW(static_cast<DWORD>(std::size(temp_dir)), temp_dir);
+    const std::wstring scratch_dir = std::wstring(temp_dir) + L"BlinkRemoteCopy";
+    CreateDirectoryW(scratch_dir.c_str(), nullptr);
+    const std::wstring tmp_file = scratch_dir + L"\\tmp_" + std::to_wstring(GetTickCount64()) + L".bin";
+
+    auto dl = SftpDownload(prof, src_norm, tmp_file, progress);
+    if (!dl.ok) {
+        DeleteFileW(tmp_file.c_str());
+        return dl;
+    }
+    auto ul = SftpUpload(prof, tmp_file, dst_norm, progress);
+    DeleteFileW(tmp_file.c_str());
+    return ul;
 }
 
 std::wstring CredentialKeyForProfile(const RemoteProfile& p) {

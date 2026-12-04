@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <ole2.h>
 #include <string>
@@ -7,10 +8,27 @@
 
 namespace blink::app {
 
+// Sentinel path emitted to DropTargetCallbacks when an internal Blink remote drag hovers/drops.
+inline constexpr const wchar_t* kInternalRemoteDragSentinel = L"__BLINK_INTERNAL_REMOTE_DRAG__";
+
+struct RemoteDragItem {
+    std::wstring name;          // Leaf or relative path (backslash-separated for Explorer)
+    std::wstring remote_path;   // Full normalized remote path (e.g. L"/Movies/demo.mp4")
+    bool is_directory = false;
+    uint64_t size_bytes = 0;
+};
+
+using RemoteFetchToTempFn = std::function<bool(const RemoteDragItem& item, const std::wstring& temp_file_path)>;
+
 // Initiates a standard Windows OLE CF_HDROP drag operation (supports cross-process
 // drag to Explorer/Desktop/WeChat/other Blink windows, plus intra-window dual-pane drag).
 // Returns the resulting DROPEFFECT (DROPEFFECT_NONE, DROPEFFECT_COPY, or DROPEFFECT_MOVE).
 DWORD StartFileDragDrop(const std::vector<std::wstring>& paths);
+
+// Initiates a driver-free OLE virtual file drag operation using CFSTR_FILEDESCRIPTORW +
+// CFSTR_FILECONTENTS (native Windows Explorer / Desktop support) plus an internal Blink
+// format so intra-window dual-pane drops run asynchronously with Blink's progress bar.
+DWORD StartRemoteFileDragDrop(const std::vector<RemoteDragItem>& items, RemoteFetchToTempFn fetch_fn);
 
 // Callbacks invoked on the UI thread when external or internal files are dragged over Blink.
 struct DropTargetCallbacks {

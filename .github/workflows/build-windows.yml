@@ -1,0 +1,49 @@
+name: Windows MSVC Build
+
+on:
+  push:
+    branches: [ main, v2-native, "feat/**" ]
+  pull_request:
+    branches: [ main, v2-native ]
+  workflow_dispatch:
+
+jobs:
+  build-win64:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Blink
+        uses: actions/checkout@v4
+
+      - name: Fetch WinFsp headers
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path ".build/v2/deps" | Out-Null
+          git clone --depth 1 https://github.com/winfsp/winfsp.git .build/v2/deps/winfsp
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure & Build (Release / Ninja)
+        shell: cmd
+        run: |
+          chcp 65001 >nul
+          cmake -S . -B .build/v2/Release -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build .build/v2/Release --parallel
+
+      - name: Run BlinkTests
+        shell: pwsh
+        run: |
+          .\.build\v2\Release\bin\BlinkTests.exe
+
+      - name: Upload Windows Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Blink-win64-Release
+          path: |
+            .build/v2/Release/bin/Blink.exe
+            .build/v2/Release/bin/BlinkIndexService.exe
+            .build/v2/Release/bin/blinkctl.exe
+            .build/v2/Release/bin/BlinkShellHost.exe

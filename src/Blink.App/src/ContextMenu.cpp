@@ -125,26 +125,38 @@ void CtxMenuState::OpenForRemote(int remote_idx, float x, float y, float win_w, 
 
 void CtxMenuState::OpenForRemoteItem(int pane_idx, float x, float y, float win_w, float win_h, bool is_dir) {
     open = true;
-    for_items = false;
+    for_items = true;
     target_pane = pane_idx;
     anchor_x = x;
     anchor_y = y;
     hovered_quick = -1;
     hovered_item = -1;
-    quick_bar.clear();
+
+    // Unified Win11 top quick-action bar matching local disks (Cut/Copy/Rename/Delete)
+    quick_bar = {
+        {L"✂", L"剪切", L"Ctrl+X", CtxAction::Cut, false, false},
+        {L"❐", L"复制", L"Ctrl+C", CtxAction::Copy, false, false},
+        {L"✎", L"重命名", L"F2", CtxAction::Rename, false, false},
+        {L"✕", L"删除", L"Del", CtxAction::DeleteRecycle, false, true},
+    };
 
     items.clear();
-    items.push_back({L"▶", is_dir ? L"打开远端目录" : L"打开 / 播放", L"Enter", CtxAction::Open});
-    if (!is_dir) {
-        items.push_back({L"⬇", L"下载到本地...", L"", CtxAction::RemoteDownloadTo});
+    items.push_back({L"▶", is_dir ? L"打开" : L"打开 / 播放", L"Enter", CtxAction::Open});
+    if (is_dir) {
+        items.push_back({L"⊞", L"在新标签页中打开", L"", CtxAction::OpenInNewTab});
     }
-    items.push_back({L"⌘", L"复制远端路径", L"", CtxAction::CopyPath});
+    items.push_back({L"⌘", L"复制文件地址", L"", CtxAction::CopyPath});
+    if (!is_dir) {
+        items.push_back({L"⬇", L"另存到本地...", L"", CtxAction::RemoteDownloadTo});
+    }
     items.push_back({L"", L"", L"", CtxAction::None, true});
-    items.push_back({L"⬆", L"上传本地文件到当前目录...", L"", CtxAction::RemoteUploadFiles});
-    items.push_back({L"＋", L"新建远端文件夹", L"", CtxAction::RemoteNewFolder});
-    items.push_back({L"↻", L"刷新远端目录", L"F5", CtxAction::Refresh});
+    items.push_back({L"📋", L"粘贴", L"Ctrl+V", CtxAction::Paste});
+    items.push_back({L"＋", L"新建文件夹", L"Ctrl+Shift+N", CtxAction::NewFolder});
+    items.push_back({L"⬆", L"上传本地文件到此处...", L"", CtxAction::RemoteUploadFiles});
     items.push_back({L"", L"", L"", CtxAction::None, true});
-    items.push_back({L"✕", is_dir ? L"删除远端空目录" : L"删除远端文件", L"", CtxAction::RemoteDeleteItem, false, true});
+    items.push_back({L"↻", L"刷新", L"F5", CtxAction::Refresh});
+    items.push_back({L"☰", L"切换视图模式", L"", CtxAction::ToggleView});
+    items.push_back({L"◫", L"切换左右分屏", L"F3", CtxAction::ToggleSplit});
 
     LayoutPopup(x, y, win_w, win_h);
 }
@@ -160,10 +172,13 @@ void CtxMenuState::OpenForRemoteEmpty(int pane_idx, float x, float y, float win_
     quick_bar.clear();
 
     items = {
+        {L"＋", L"新建文件夹", L"Ctrl+Shift+N", CtxAction::NewFolder},
+        {L"📋", L"粘贴", L"Ctrl+V", CtxAction::Paste},
         {L"⬆", L"上传本地文件到此处...", L"", CtxAction::RemoteUploadFiles},
-        {L"＋", L"新建远端文件夹", L"", CtxAction::RemoteNewFolder},
         {L"", L"", L"", CtxAction::None, true},
-        {L"↻", L"刷新远端目录", L"F5", CtxAction::Refresh},
+        {L"↻", L"刷新", L"F5", CtxAction::Refresh},
+        {L"☰", L"切换视图模式", L"", CtxAction::ToggleView},
+        {L"◫", L"切换左右分屏", L"F3", CtxAction::ToggleSplit},
     };
 
     LayoutPopup(x, y, win_w, win_h);

@@ -260,7 +260,8 @@ void BlinkWindow::Render() {
         ui::DrawFluentGlyph(dc, {r.left + 7.0f, r.top + 7.0f, r.right - 7.0f, r.bottom - 7.0f}, g, col, 1.4f);
         bx += 32.0f;
     };
-    const bool remote_can_up = (active_remote_idx_ >= 0 && active_remote_dir_.size() > 1);
+    const bool active_is_remote = IsPaneRemote(active_pane);
+    const bool remote_can_up = (active_is_remote && active_pane.remote_dir.size() > 1);
     nav_icon_btn(ui::FluentGlyph::Back, HitKind::NavBack, active_pane.CanGoBack() || remote_can_up);
     nav_icon_btn(ui::FluentGlyph::Forward, HitKind::NavForward, active_pane.CanGoForward());
     nav_icon_btn(ui::FluentGlyph::Up, HitKind::NavUp, active_pane.CanGoUp() || remote_can_up);
@@ -283,13 +284,13 @@ void BlinkWindow::Render() {
                              addr_editing ? 1.5f : 0.8f);
     push_hit(addr_bar_rect_, HitKind::AddressEdit);
 
-    if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
+    if (active_is_remote) {
         active_crumbs_.clear();
         active_crumbs_.push_back({L"主页", L""});
-        const auto& rp = remotes_[static_cast<size_t>(active_remote_idx_)];
+        const auto& rp = remotes_[static_cast<size_t>(active_pane.remote_idx)];
         const std::wstring root_lbl = rp.name.empty() ? rp.endpoint : rp.name;
         active_crumbs_.push_back({root_lbl, L"/"});
-        const std::wstring norm_r = remote::NormalizeRemotePath(active_remote_dir_);
+        const std::wstring norm_r = remote::NormalizeRemotePath(active_pane.remote_dir);
         size_t pos = 1;
         while (pos < norm_r.size()) {
             const size_t next = norm_r.find(L'/', pos);
@@ -443,7 +444,7 @@ void BlinkWindow::Render() {
         const auto& pl = local_places[static_cast<size_t>(i)];
         const ui::RectF nr{10.0f, sy, kSidebarWidth - 10.0f, sy + 30.0f};
         if (in_side(nr.top, nr.bottom)) {
-            const bool sel = (active_remote_idx_ < 0 && core::ToLowerFast(pl.path) == cur_lower);
+            const bool sel = (!active_is_remote && core::ToLowerFast(pl.path) == cur_lower);
             const bool hov = push_hit(nr, HitKind::SidebarPlace, i);
             if (sel) {
                 dc->FillRoundedRectangle(ToRounded(nr, 7.0f), br_accent_sub.Get());
@@ -462,13 +463,13 @@ void BlinkWindow::Render() {
     }
 
     // Pinned Favorites section (user-curated quick shortcuts)
-    if (!settings_.pinned_folders.empty() || (!active_pane.current_path.empty() && !active_pane.is_search_view && active_remote_idx_ < 0)) {
+    if (!settings_.pinned_folders.empty() || (!active_pane.current_path.empty() && !active_pane.is_search_view && !active_is_remote)) {
         sy += 6.0f;
         if (in_side(sy - 4.0f, sy + 22.0f)) {
             dc->DrawLine(D2D1::Point2F(16.0f, sy - 3.0f), D2D1::Point2F(kSidebarWidth - 16.0f, sy - 3.0f), br_border.Get(), 1.0f);
             draw_text(L"已固定收藏", {18.0f, sy + 2.0f, kSidebarWidth - 52.0f, sy + 20.0f},
                       fmt_small_.Get(), br_muted.Get());
-            if (!active_pane.current_path.empty() && !active_pane.is_search_view && active_remote_idx_ < 0) {
+            if (!active_pane.current_path.empty() && !active_pane.is_search_view && !active_is_remote) {
                 const ui::RectF pin_btn{kSidebarWidth - 54.0f, sy + 1.0f, kSidebarWidth - 12.0f, sy + 20.0f};
                 if (push_hit(pin_btn, HitKind::SidebarPinAdd)) {
                     dc->FillRoundedRectangle(ToRounded(pin_btn, 5.0f), br_hover.Get());
@@ -482,7 +483,7 @@ void BlinkWindow::Render() {
             const ui::RectF pr{10.0f, sy, kSidebarWidth - 10.0f, sy + 27.0f};
             if (in_side(pr.top, pr.bottom)) {
                 const ui::RectF rm_r{pr.right - 22.0f, pr.top + 4.0f, pr.right - 4.0f, pr.bottom - 4.0f};
-                const bool sel = (active_remote_idx_ < 0 && core::ToLowerFast(pf) == cur_lower);
+                const bool sel = (!active_is_remote && core::ToLowerFast(pf) == cur_lower);
                 const bool hov = push_hit(pr, HitKind::SidebarPinnedItem, i);
                 const bool hov_rm = push_hit(rm_r, HitKind::SidebarPinnedRemove, i);
                 if (sel) dc->FillRoundedRectangle(ToRounded(pr, 7.0f), br_accent_sub.Get());
@@ -515,7 +516,7 @@ void BlinkWindow::Render() {
         const auto& d = local_drives[static_cast<size_t>(i)];
         const ui::RectF dr{10.0f, sy, kSidebarWidth - 10.0f, sy + 33.0f};
         if (in_side(dr.top, dr.bottom)) {
-            const bool sel = (active_remote_idx_ < 0 && core::ToLowerFast(d.root) == cur_lower);
+            const bool sel = (!active_is_remote && core::ToLowerFast(d.root) == cur_lower);
             const bool hov = push_hit(dr, HitKind::SidebarDrive, i);
             if (sel) dc->FillRoundedRectangle(ToRounded(dr, 7.0f), br_accent_sub.Get());
             else if (hov) dc->FillRoundedRectangle(ToRounded(dr, 7.0f), br_hover.Get());
@@ -564,7 +565,7 @@ void BlinkWindow::Render() {
         const ui::RectF rr{10.0f, sy, kSidebarWidth - 10.0f, sy + 26.0f};
         if (in_side(rr.top, rr.bottom)) {
             const ui::RectF rm_r{rr.right - 22.0f, rr.top + 3.0f, rr.right - 4.0f, rr.bottom - 3.0f};
-            const bool sel = (i == active_remote_idx_);
+            const bool sel = (active_is_remote && i == active_pane.remote_idx);
             const bool hov = push_hit(rr, HitKind::SidebarRemoteItem, i);
             const bool hov_rm = push_hit(rm_r, HitKind::SidebarRemoteRemove, i);
             if (sel) dc->FillRoundedRectangle(ToRounded(rr, 7.0f), br_accent_sub.Get());
@@ -722,7 +723,7 @@ void BlinkWindow::Render() {
     const ui::RectF stat_r{12.0f, H - kStatusBarHeight - 1.0f, W - 12.0f, H - 2.0f};
     const size_t sel_cnt = active_pane.SelectedCount();
     wchar_t stat_left[256]{};
-    if (active_pane.is_search_view && active_remote_idx_ < 0) {
+    if (active_pane.is_search_view && !active_is_remote) {
         std::swprintf(stat_left, std::size(stat_left), L"全盘秒搜命中 %u 项（展示 %zu 项 · %.2f ms）",
                       active_pane.total_search_matches, active_pane.visible_indices.size(), active_pane.last_load_ms);
     } else if (active_pane.current_path.empty()) {

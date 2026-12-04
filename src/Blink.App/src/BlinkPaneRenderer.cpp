@@ -359,11 +359,11 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                 const std::wstring full_path = pane.FullPathAtVisible(vi);
                 const ui::RectF thumb_rc{cr.left + 8.0f, cr.top + 6.0f, cr.right - 8.0f, cr.top + 56.0f};
                 if (!TryDrawEntryThumbnail(dc, thumb_rc, full_path, e.name, e.category,
-                                           e.size_bytes, e.is_cloud_offline, 6.0f)) {
+                                           e.size_bytes, e.is_cloud_offline, 6.0f, pane.remote_idx)) {
                     ui::DrawSystemFileIcon(dc, {cr.left + 26.0f, cr.top + 8.0f, cr.right - 26.0f, cr.top + 54.0f},
                                            full_path, e.extension, e.category,
                                            e.is_directory, e.is_reparse, e.is_cloud_offline,
-                                           active_remote_idx_ >= 0, palette_.is_dark, folder_preset_for(e));
+                                           IsPaneRemote(pane), palette_.is_dark, folder_preset_for(e));
                 }
                 draw_text(e.name, {cr.left + 4.0f, cr.top + 56.0f, cr.right - 4.0f, cr.bottom - 4.0f},
                           fmt_center_.Get(), br_text.Get());
@@ -397,7 +397,7 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
             ui::DrawSystemFileIcon(dc, {rr.left + 8.0f, iy, rr.left + 8.0f + icon_s, iy + icon_s},
                                    pane.FullPathAtVisible(vi), e.extension, e.category,
                                    e.is_directory, e.is_reparse, e.is_cloud_offline,
-                                   active_remote_idx_ >= 0, palette_.is_dark, folder_preset_for(e));
+                                   IsPaneRemote(pane), palette_.is_dark, folder_preset_for(e));
 
             const float name_r = show_cols ? std::min(col0_r - 6.0f, row_r) : (rr.right - 90.0f);
             draw_text(e.name, {rr.left + icon_s + 16.0f, rr.top, name_r, rr.bottom},

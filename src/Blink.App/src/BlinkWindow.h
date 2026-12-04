@@ -121,6 +121,22 @@ struct AsyncListingResult {
     core::DirectoryListing listing;
 };
 
+struct RemoteTransferItem {
+    std::wstring name;
+    std::wstring remote_path;
+    bool is_directory = false;
+    uint64_t size_bytes = 0;
+};
+
+struct RemoteClipboardState {
+    bool active = false;
+    bool is_cut = false;
+    int remote_idx = -1;
+    remote::RemoteProfile profile;
+    std::vector<RemoteTransferItem> items;
+    DWORD clipboard_seq = 0;
+};
+
 class BlinkWindow final {
 public:
     explicit BlinkWindow(StartupOptions opts);
@@ -163,12 +179,27 @@ private:
     void LoadIndexAsync();
     void RebuildIndexAsync();
     void RunGlobalSearch(const std::wstring& query);
+    bool IsPaneRemote(const FilePane& pane) const noexcept {
+        return pane.remote_idx >= 0 && pane.remote_idx < static_cast<int>(remotes_.size());
+    }
+    bool IsActivePaneRemote() const noexcept {
+        if (active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return false;
+        return IsPaneRemote(tabs_[static_cast<size_t>(active_tab_)].Active());
+    }
+    void ClearRemoteProfileReferences(int removed_idx);
     void AddRemoteConnection();
     void BrowseRemoteProfile(int remote_idx, const std::wstring& remote_dir);
-    void DownloadRemoteItem(const std::wstring& remote_path, const std::wstring& file_name, uint64_t known_size = 0);
+    void BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remote_idx, const std::wstring& remote_dir, bool push_history = true);
+    std::vector<RemoteTransferItem> SelectedRemoteItemsOfPane(const FilePane& pane) const;
+    void DownloadRemoteItem(int remote_idx, const std::wstring& remote_path, const std::wstring& file_name, uint64_t known_size = 0);
     void DownloadSelectedRemoteItemTo();
     void PickAndUploadRemoteFiles();
-    void UploadLocalFilesToRemote(std::vector<std::wstring> local_files, std::wstring target_remote_dir);
+    void UploadLocalFilesToRemote(std::vector<std::wstring> local_files, std::wstring target_remote_dir,
+                                  int target_remote_idx = -1, bool delete_source_after = false);
+    void StartRemoteToLocalTransfer(const remote::RemoteProfile& prof, std::vector<RemoteTransferItem> items,
+                                    std::wstring local_dest_dir, bool delete_source_after);
+    void StartRemoteToRemoteTransfer(const remote::RemoteProfile& src_prof, std::vector<RemoteTransferItem> items,
+                                     const remote::RemoteProfile& dst_prof, std::wstring dst_remote_dir, bool is_move);
     void CommitRemoteNewFolder(const std::wstring& folder_name);
     void DeleteSelectedRemoteItem();
     void QueryDrivesAsync();
@@ -205,7 +236,8 @@ private:
     bool TryDrawEntryThumbnail(ID2D1DeviceContext* dc, const ui::RectF& bounds,
                                const std::wstring& full_path, const std::wstring& file_name,
                                core::FileCategory category, uint64_t size_bytes,
-                               bool is_cloud_offline, float corner_radius = 6.0f);
+                               bool is_cloud_offline, float corner_radius = 6.0f,
+                               int pane_remote_idx = -1);
 
     // Theme & Animation
     void RefreshTheme(bool persist = false);
@@ -274,6 +306,7 @@ private:
     float col_drag_start_x_ = 0.0f;
     float col_drag_start_w_ = 0.0f;
     std::wstring rename_target_path_;
+    int rename_target_remote_idx_ = -1;
     std::vector<remote::RemoteProfile> remotes_;
     std::unordered_map<int, remote::RemoteConnState> remote_states_;
     remote::ShareConfig share_cfg_;
@@ -281,8 +314,11 @@ private:
     bool lan_scanning_ = false;
     std::wstring pending_remote_clip_sender_;
     std::wstring pending_remote_clip_text_;
-    int active_remote_idx_ = -1;
-    std::wstring active_remote_dir_;
+    RemoteClipboardState remote_clipboard_;
+    bool internal_remote_drag_active_ = false;
+    int internal_remote_drag_src_idx_ = -1;
+    remote::RemoteProfile internal_remote_drag_profile_;
+    std::vector<RemoteTransferItem> internal_remote_drag_items_;
     std::wstring status_toast_;
     std::wstring index_status_text_;
     int hovered_hit_ = -1;

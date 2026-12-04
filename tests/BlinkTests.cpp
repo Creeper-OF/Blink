@@ -396,6 +396,65 @@ int wmain(int argc, wchar_t** argv) {
         // Verify stopping share server makes device invisible on LAN
         blink::remote::StopShareServer();
         Check(!blink::remote::IsShareServerRunning(), "StopShareServer cleanly shuts down server and beacon");
+
+        // 9b. Built-in WinCNG SFTP Server end-to-end test with Blink's native libssh2 SFTP client!
+        {
+            SetEnvironmentVariableW(L"BLINK_SKIP_HOSTKEY_PROMPT", L"1");
+            const std::wstring sftp_rw_dir = blink::core::JoinPath(root, L"sftp_rw");
+            const std::wstring sftp_ro_dir = blink::core::JoinPath(root, L"sftp_ro");
+            CreateDirectoryW(sftp_rw_dir.c_str(), nullptr);
+            CreateDirectoryW(sftp_ro_dir.c_str(), nullptr);
+            TouchFile(blink::core::JoinPath(sftp_rw_dir, L"hello.txt"), "blink-sftp-ok-12345");
+            TouchFile(blink::core::JoinPath(sftp_ro_dir, L"locked.txt"), "readonly-content");
+
+            blink::remote::ShareConfig sftp_cfg;
+            sftp_cfg.enabled = true;
+            sftp_cfg.enable_webdav = false;
+            sftp_cfg.enable_sftp = true;
+            sftp_cfg.sftp_port = 22229;
+            sftp_cfg.require_auth = true;
+            sftp_cfg.username = L"blink_sftp";
+            sftp_cfg.password = L"SftpPass!2026";
+            sftp_cfg.shares.push_back({L"RWShare", sftp_rw_dir, false, true});
+            sftp_cfg.shares.push_back({L"ROShare", sftp_ro_dir, true, true});
+
+            std::wstring serr;
+            Check(blink::remote::StartOrUpdateShareServer(sftp_cfg, &serr), "StartOrUpdateShareServer starts built-in SFTP server");
+
+            blink::remote::RemoteProfile sp;
+            sp.protocol = blink::remote::RemoteProtocol::Sftp;
+            sp.endpoint = L"127.0.0.1";
+            sp.port = 22229;
+            sp.username = L"blink_sftp";
+            sp.password = L"SftpPass!2026";
+
+            auto root_ls = blink::remote::SftpList(sp, L"/", true);
+            Check(root_ls.ok && root_ls.entries.size() == 2, "Built-in SFTP lists root shared folders");
+
+            auto rw_ls = blink::remote::SftpList(sp, L"/RWShare", true);
+            Check(rw_ls.ok && rw_ls.entries.size() == 1 && rw_ls.entries[0].name == L"hello.txt",
+                  "Built-in SFTP lists files inside shared folder");
+
+            const std::wstring dl_local = blink::core::JoinPath(root, L"sftp_downloaded.txt");
+            auto dl_res = blink::remote::SftpDownload(sp, L"/RWShare/hello.txt", dl_local);
+            Check(dl_res.ok, "Built-in SFTP downloads file via libssh2");
+            {
+                std::ifstream fin(dl_local, std::ios::binary);
+                std::string body((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
+                Check(body == "blink-sftp-ok-12345", "Built-in SFTP downloaded content matches byte-for-byte");
+            }
+
+            const std::wstring up_local = blink::core::JoinPath(root, L"sftp_upload_src.txt");
+            TouchFile(up_local, "uploaded-over-blink-sftp-v3");
+            Check(blink::remote::SftpUpload(sp, up_local, L"/RWShare/up.txt").ok, "Built-in SFTP uploads file to writable share");
+            Check(!blink::remote::SftpUpload(sp, up_local, L"/ROShare/deny.txt").ok, "Built-in SFTP blocks upload to read-only share");
+            Check(blink::remote::SftpMakeDir(sp, L"/RWShare/newdir").ok, "Built-in SFTP creates directory");
+            Check(blink::remote::SftpRename(sp, L"/RWShare/up.txt", L"/RWShare/newdir/moved.txt").ok, "Built-in SFTP renames/moves file");
+            Check(blink::remote::RemoteDeleteRecursive(sp, L"/RWShare/newdir", true).ok, "Built-in SFTP recursively deletes non-empty dir");
+
+            blink::remote::ShutdownRemoteSessions();
+            blink::remote::StopShareServer();
+        }
     }
 
     // 10. Stage D: Clipboard Sync Anti-Broadcast-Storm 4-Layer Guard

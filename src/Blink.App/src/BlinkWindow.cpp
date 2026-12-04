@@ -411,10 +411,9 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             return 1;
         case kMsgDirChanged: {
             const int p = static_cast<int>(wp);
-            if (active_remote_idx_ < 0 && active_tab_ >= 0 &&
-                active_tab_ < static_cast<int>(tabs_.size()) && p >= 0 && p <= 1) {
+            if (active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size()) && p >= 0 && p <= 1) {
                 const auto& pane = tabs_[static_cast<size_t>(active_tab_)].panes[p];
-                if (!pane.current_path.empty() && !pane.is_search_view && !pane.is_loading) {
+                if (!pane.IsRemote() && !pane.current_path.empty() && !pane.is_search_view && !pane.is_loading) {
                     NavigatePane(active_tab_, p, pane.current_path, false);
                 }
             }
@@ -432,15 +431,13 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 status_toast_ = transfer_result_toast_;
                 transfer_result_toast_.clear();
             }
-            if (wp == 0) {
-                if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
-                    BrowseRemoteProfile(active_remote_idx_, active_remote_dir_);
-                } else {
-                    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
-                    for (int p = 0; p < (ws.split_mode ? 2 : 1); ++p) {
-                        if (!ws.panes[p].current_path.empty() && !ws.panes[p].is_search_view) {
-                            NavigatePane(active_tab_, p, ws.panes[p].current_path, false);
-                        }
+            if (wp == 0 && active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
+                auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+                for (int p = 0; p < (ws.split_mode ? 2 : 1); ++p) {
+                    if (IsPaneRemote(ws.panes[p])) {
+                        BrowseRemoteProfileInPane(active_tab_, p, ws.panes[p].remote_idx, ws.panes[p].remote_dir, false);
+                    } else if (!ws.panes[p].current_path.empty() && !ws.panes[p].is_search_view) {
+                        NavigatePane(active_tab_, p, ws.panes[p].current_path, false);
                     }
                 }
             }
@@ -513,8 +510,6 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 ShowWindow(hwnd_, SW_SHOW);
                 if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
                 SetForegroundWindow(hwnd_);
-                active_remote_idx_ = -1;
-                active_remote_dir_.clear();
                 NavigatePane(active_tab_, 0, L"", true);
                 Render();
             } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
@@ -542,8 +537,6 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     NavigatePane(active_tab_, 0, req_path, true);
                 } else {
-                    active_remote_idx_ = -1;
-                    active_remote_dir_.clear();
                     NavigatePane(active_tab_, 0, L"", true);
                 }
                 Render();
@@ -658,7 +651,33 @@ void BlinkWindow::OnMouseMove(float x, float y) {
             pending_file_drag_ = false;
             auto& ws = tabs_[static_cast<size_t>(active_tab_)];
             const auto& pane = ws.panes[file_drag_pane_];
-            if (active_remote_idx_ < 0) {
+            if (IsPaneRemote(pane)) {
+                auto items = SelectedRemoteItemsOfPane(pane);
+                if (!items.empty()) {
+                    const auto prof = remotes_[static_cast<size_t>(pane.remote_idx)];
+                    std::vector<RemoteDragItem> drag_items;
+                    drag_items.reserve(items.size());
+                    for (const auto& it : items) {
+                        drag_items.push_back({it.name, it.remote_path, it.is_directory, it.size_bytes});
+                    }
+                    internal_remote_drag_active_ = true;
+                    internal_remote_drag_src_idx_ = pane.remote_idx;
+                    internal_remote_drag_profile_ = prof;
+                    internal_remote_drag_items_ = std::move(items);
+
+                    StartRemoteFileDragDrop(
+                        drag_items,
+                        [prof](const RemoteDragItem& item, const std::wstring& temp_file) -> bool {
+                            return remote::RemoteDownload(prof, item.remote_path, temp_file).ok;
+                        });
+
+                    internal_remote_drag_active_ = false;
+                    internal_remote_drag_src_idx_ = -1;
+                    internal_remote_drag_items_.clear();
+                    drop_hover_active_ = false;
+                    Render();
+                }
+            } else {
                 std::vector<std::wstring> paths;
                 for (size_t v = 0; v < pane.visible_indices.size() && v < pane.selected.size(); ++v) {
                     if (!pane.selected[v]) continue;
@@ -676,7 +695,9 @@ void BlinkWindow::OnMouseMove(float x, float y) {
                         RefreshActivePane();
                         if (ws.split_mode) {
                             const int other = (ws.active_pane == 0) ? 1 : 0;
-                            if (!ws.panes[other].current_path.empty()) {
+                            if (IsPaneRemote(ws.panes[other])) {
+                                BrowseRemoteProfileInPane(active_tab_, other, ws.panes[other].remote_idx, ws.panes[other].remote_dir, false);
+                            } else if (!ws.panes[other].current_path.empty()) {
                                 NavigatePane(active_tab_, other, ws.panes[other].current_path, false);
                             }
                         }
@@ -755,6 +776,7 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
         const auto& h = hits_[static_cast<size_t>(i)];
         if (!h.rect.Contains(x, y)) continue;
         if (h.kind == HitKind::None) return; // Swallow clicks on overlay drawer background!
+        if (h.kind == HitKind::TransferCancelBtn) return; // Prevent PaneActivate marquee from swallowing single-click cancel!
         if (h.kind == HitKind::ColResizeGrip && h.param >= 0 && h.param < 4) {
             resizing_col_ = h.param;
             col_drag_start_x_ = x;
@@ -797,7 +819,7 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
             if (!already_selected) {
                 pane.ClickRow(h.param, ctrl, shift);
             }
-            pending_file_drag_ = (active_remote_idx_ < 0);
+            pending_file_drag_ = true;
             file_drag_pane_ = h.param2;
             file_drag_start_x_ = x;
             file_drag_start_y_ = y;
@@ -916,8 +938,8 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
             case HitKind::CrumbClick:
                 if (h.param >= 0 && h.param < static_cast<int>(active_crumbs_.size())) {
                     const std::wstring& target = active_crumbs_[static_cast<size_t>(h.param)].full_path;
-                    if (active_remote_idx_ >= 0 && h.param > 0) {
-                        BrowseRemoteProfile(active_remote_idx_, target);
+                    if (IsPaneRemote(ws.panes[active_p]) && h.param > 0) {
+                        BrowseRemoteProfileInPane(active_tab_, active_p, ws.panes[active_p].remote_idx, target);
                     } else {
                         NavigatePane(active_tab_, active_p, target);
                     }
@@ -1080,12 +1102,7 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                     const auto prof = remotes_[static_cast<size_t>(h.param)];
                     remote::DeleteRemoteCredential(L"BlinkV2:Remote:" + prof.endpoint + L"|" + prof.username);
                     remotes_.erase(remotes_.begin() + h.param);
-                    if (active_remote_idx_ == h.param) {
-                        active_remote_idx_ = -1;
-                        active_remote_dir_.clear();
-                    } else if (active_remote_idx_ > h.param) {
-                        --active_remote_idx_;
-                    }
+                    ClearRemoteProfileReferences(h.param);
                     remote::SaveRemoteProfiles(remotes_);
                     status_toast_ = L"已删除远端连接：" + prof.name;
                     Render();
@@ -1247,7 +1264,7 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
             }
             const auto* e = pane.EntryAtVisible(h.param);
             const bool is_dir = e ? e->is_directory : false;
-            if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
+            if (IsPaneRemote(pane)) {
                 ctx_menu_.OpenForRemoteItem(h.param2, x, y, W, H, is_dir);
             } else {
                 const bool is_arch = e ? (!e->is_directory && ops::IsSupportedArchiveExt(e->extension)) : false;
@@ -1268,7 +1285,7 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
             auto& ws = tabs_[static_cast<size_t>(active_tab_)];
             ws.active_pane = h.param;
             auto& pane = ws.panes[h.param];
-            if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
+            if (IsPaneRemote(pane)) {
                 ctx_menu_.OpenForRemoteEmpty(h.param, x, y, W, H);
                 ctx_anim_.Snap(0.0f);
                 ctx_anim_.target = 1.0f;
@@ -1487,11 +1504,11 @@ void BlinkWindow::BeginEditOverlay(EditOverlayMode mode) {
 
     std::wstring init_text;
     if (mode == EditOverlayMode::AddressBar) {
-        if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
-            const auto& rp = remotes_[static_cast<size_t>(active_remote_idx_)];
+        if (IsPaneRemote(pane)) {
+            const auto& rp = remotes_[static_cast<size_t>(pane.remote_idx)];
             const std::wstring scheme = (rp.protocol == remote::RemoteProtocol::Sftp) ? L"sftp://" : L"webdav://";
             const std::wstring rname = rp.name.empty() ? rp.endpoint : rp.name;
-            init_text = scheme + rname + remote::NormalizeRemotePath(active_remote_dir_);
+            init_text = scheme + rname + remote::NormalizeRemotePath(pane.remote_dir);
         } else {
             init_text = pane.current_path;
         }
@@ -1559,18 +1576,18 @@ void BlinkWindow::CommitEditOverlay(bool apply) {
                         break;
                     }
                 }
-                if (matched < 0 && active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
-                    matched = active_remote_idx_;
+                if (matched < 0 && IsPaneRemote(ws.panes[active_p])) {
+                    matched = ws.panes[active_p].remote_idx;
                 }
                 if (matched >= 0) {
-                    BrowseRemoteProfile(matched, remote::NormalizeRemotePath(rdir));
+                    BrowseRemoteProfileInPane(active_tab_, active_p, matched, remote::NormalizeRemotePath(rdir));
                 } else {
                     status_toast_ = L"未找到匹配的远端连接：" + prof_key;
                     Render();
                 }
-            } else if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size()) &&
+            } else if (IsPaneRemote(ws.panes[active_p]) &&
                        !addr.empty() && addr.front() == L'/') {
-                BrowseRemoteProfile(active_remote_idx_, remote::NormalizeRemotePath(addr));
+                BrowseRemoteProfileInPane(active_tab_, active_p, ws.panes[active_p].remote_idx, remote::NormalizeRemotePath(addr));
             } else {
                 NavigatePane(active_tab_, active_p, addr, true);
             }
@@ -1714,34 +1731,7 @@ bool BlinkWindow::ResolveDropTarget(float x_dip, float y_dip, std::wstring& out_
     if (active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return false;
     const auto& ws = tabs_[static_cast<size_t>(active_tab_)];
 
-    if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
-        for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
-            const auto& h = hits_[static_cast<size_t>(i)];
-            if (!h.rect.Contains(x_dip, y_dip)) continue;
-            if (h.kind == HitKind::FileItem && h.param2 >= 0 && h.param2 < 2) {
-                const auto& pane = ws.panes[h.param2];
-                if (h.param >= 0 && h.param < static_cast<int>(pane.visible_indices.size())) {
-                    const uint32_t eidx = pane.visible_indices[static_cast<size_t>(h.param)];
-                    if (eidx < pane.entries.size() && pane.entries[eidx].is_directory) {
-                        const std::wstring base = remote::NormalizeRemotePath(active_remote_dir_);
-                        const std::wstring joined = (base == L"/") ? (L"/" + pane.entries[eidx].name)
-                                                                   : (base + L"/" + pane.entries[eidx].name);
-                        out_dir = L"__BLINK_REMOTE__:" + remote::NormalizeRemotePath(joined);
-                        out_rect = h.rect;
-                        return true;
-                    }
-                }
-            }
-            if (h.kind == HitKind::PaneActivate && h.param >= 0 && h.param < 2) {
-                out_dir = L"__BLINK_REMOTE__:" + remote::NormalizeRemotePath(active_remote_dir_);
-                out_rect = h.rect;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // 1. Check if hovering directly over a subfolder row/tile in any visible pane
+    // Check per-pane hit targets so dual-pane Local <-> Remote drops resolve accurately
     for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
         const auto& h = hits_[static_cast<size_t>(i)];
         if (!h.rect.Contains(x_dip, y_dip)) continue;
@@ -1750,6 +1740,15 @@ bool BlinkWindow::ResolveDropTarget(float x_dip, float y_dip, std::wstring& out_
             if (h.param >= 0 && h.param < static_cast<int>(pane.visible_indices.size())) {
                 const uint32_t eidx = pane.visible_indices[static_cast<size_t>(h.param)];
                 if (eidx < pane.entries.size() && pane.entries[eidx].is_directory) {
+                    if (IsPaneRemote(pane)) {
+                        const std::wstring base = remote::NormalizeRemotePath(pane.remote_dir);
+                        const std::wstring joined = (base == L"/") ? (L"/" + pane.entries[eidx].name)
+                                                                   : (base + L"/" + pane.entries[eidx].name);
+                        out_dir = L"__BLINK_REMOTE__:" + std::to_wstring(pane.remote_idx) +
+                                  L":" + remote::NormalizeRemotePath(joined);
+                        out_rect = h.rect;
+                        return true;
+                    }
                     std::wstring p = (eidx < pane.entry_full_paths.size())
                         ? pane.entry_full_paths[eidx]
                         : core::JoinPath(pane.current_path, pane.entries[eidx].name);
@@ -1763,6 +1762,12 @@ bool BlinkWindow::ResolveDropTarget(float x_dip, float y_dip, std::wstring& out_
         }
         if (h.kind == HitKind::PaneActivate && h.param >= 0 && h.param < 2) {
             const auto& pane = ws.panes[h.param];
+            if (IsPaneRemote(pane)) {
+                out_dir = L"__BLINK_REMOTE__:" + std::to_wstring(pane.remote_idx) +
+                          L":" + remote::NormalizeRemotePath(pane.remote_dir);
+                out_rect = h.rect;
+                return true;
+            }
             if (!pane.is_search_view && !pane.current_path.empty()) {
                 out_dir = pane.current_path;
                 out_rect = h.rect;
@@ -1799,8 +1804,23 @@ void BlinkWindow::RegisterOleDropTarget() {
         return (allowed & DROPEFFECT_MOVE) ? DROPEFFECT_MOVE : DROPEFFECT_NONE;
     };
 
-    cb.on_over = [this, screen_to_dip, pick_effect](POINT spt, DWORD ks, DWORD allowed,
-                                                    const std::vector<std::wstring>& paths) -> DWORD {
+    auto parse_remote_dest = [](const std::wstring& dest, int& out_ridx, std::wstring& out_rdir) -> bool {
+        static constexpr wchar_t kPrefix[] = L"__BLINK_REMOTE__:";
+        if (!dest.starts_with(kPrefix)) return false;
+        const std::wstring rest = dest.substr(std::wcslen(kPrefix));
+        const size_t colon = rest.find(L':');
+        if (colon == std::wstring::npos) return false;
+        try {
+            out_ridx = std::stoi(rest.substr(0, colon));
+        } catch (...) {
+            return false;
+        }
+        out_rdir = rest.substr(colon + 1);
+        return true;
+    };
+
+    cb.on_over = [this, screen_to_dip, pick_effect, parse_remote_dest](POINT spt, DWORD ks, DWORD allowed,
+                                                                       const std::vector<std::wstring>& paths) -> DWORD {
         const auto [x, y] = screen_to_dip(spt);
         std::wstring dest;
         ui::RectF rect{};
@@ -1811,18 +1831,39 @@ void BlinkWindow::RegisterOleDropTarget() {
             }
             return DROPEFFECT_NONE;
         }
-        static constexpr wchar_t kRemoteDropPrefix[] = L"__BLINK_REMOTE__:";
-        const bool is_remote_drop = dest.starts_with(kRemoteDropPrefix);
-        const DWORD eff = is_remote_drop ? DROPEFFECT_COPY : pick_effect(ks, allowed, paths, dest);
+        const bool is_internal_remote =
+            (!paths.empty() && paths[0] == kInternalRemoteDragSentinel && internal_remote_drag_active_);
+        int dst_ridx = -1;
+        std::wstring dst_rdir;
+        const bool is_remote_drop = parse_remote_dest(dest, dst_ridx, dst_rdir);
+        const bool ctrl = (ks & MK_CONTROL) != 0;
+        const bool shift = (ks & MK_SHIFT) != 0;
+
+        DWORD eff = DROPEFFECT_COPY;
         std::wstring label;
-        if (is_remote_drop) {
-            const std::wstring rdir = dest.substr(std::wcslen(kRemoteDropPrefix));
-            label = L"上传到 " + rdir;
+        if (is_internal_remote) {
+            if (is_remote_drop) {
+                const bool same_remote = (dst_ridx == internal_remote_drag_src_idx_);
+                if (ctrl) eff = DROPEFFECT_COPY;
+                else if (shift || same_remote) eff = DROPEFFECT_MOVE;
+                else eff = DROPEFFECT_COPY;
+                label = (eff == DROPEFFECT_MOVE ? L"移动到 " : L"复制到 ") + dst_rdir;
+            } else {
+                eff = shift ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+                const size_t sep = dest.find_last_of(L"\\/");
+                const std::wstring leaf = (sep != std::wstring::npos && sep + 1 < dest.size()) ? dest.substr(sep + 1) : dest;
+                label = (eff == DROPEFFECT_MOVE ? L"移动到 " : L"复制到 ") + leaf;
+            }
+        } else if (is_remote_drop) {
+            eff = shift ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+            label = (eff == DROPEFFECT_MOVE ? L"移动到 " : L"上传到 ") + dst_rdir;
         } else {
+            eff = pick_effect(ks, allowed, paths, dest);
             const size_t sep = dest.find_last_of(L"\\/");
             const std::wstring leaf = (sep != std::wstring::npos && sep + 1 < dest.size()) ? dest.substr(sep + 1) : dest;
             label = (eff == DROPEFFECT_MOVE ? L"移动到 " : L"复制到 ") + leaf;
         }
+
         const bool changed = !drop_hover_active_ || drop_hover_label_ != label ||
                              std::abs(drop_hover_rect_.left - rect.left) > 0.5f ||
                              std::abs(drop_hover_rect_.top - rect.top) > 0.5f;
@@ -1840,8 +1881,8 @@ void BlinkWindow::RegisterOleDropTarget() {
         }
     };
 
-    cb.on_drop = [this, screen_to_dip, pick_effect](POINT spt, DWORD ks, DWORD allowed,
-                                                    const std::vector<std::wstring>& paths) -> DWORD {
+    cb.on_drop = [this, screen_to_dip, pick_effect, parse_remote_dest](POINT spt, DWORD ks, DWORD allowed,
+                                                                       const std::vector<std::wstring>& paths) -> DWORD {
         drop_hover_active_ = false;
         const auto [x, y] = screen_to_dip(spt);
         std::wstring dest;
@@ -1850,12 +1891,39 @@ void BlinkWindow::RegisterOleDropTarget() {
             Render();
             return DROPEFFECT_NONE;
         }
-        static constexpr wchar_t kRemoteDropPrefix[] = L"__BLINK_REMOTE__:";
-        if (dest.starts_with(kRemoteDropPrefix)) {
-            const std::wstring rdir = dest.substr(std::wcslen(kRemoteDropPrefix));
-            UploadLocalFilesToRemote(paths, rdir);
-            return DROPEFFECT_COPY;
+        const bool is_internal_remote =
+            (!paths.empty() && paths[0] == kInternalRemoteDragSentinel && internal_remote_drag_active_);
+        int dst_ridx = -1;
+        std::wstring dst_rdir;
+        const bool is_remote_drop = parse_remote_dest(dest, dst_ridx, dst_rdir);
+        const bool ctrl = (ks & MK_CONTROL) != 0;
+        const bool shift = (ks & MK_SHIFT) != 0;
+
+        if (is_internal_remote) {
+            auto items = internal_remote_drag_items_;
+            const auto src_prof = internal_remote_drag_profile_;
+            if (is_remote_drop) {
+                if (dst_ridx < 0 || dst_ridx >= static_cast<int>(remotes_.size())) {
+                    Render();
+                    return DROPEFFECT_NONE;
+                }
+                const bool same_remote = (dst_ridx == internal_remote_drag_src_idx_);
+                const bool is_move = ctrl ? false : (shift || same_remote);
+                StartRemoteToRemoteTransfer(src_prof, std::move(items),
+                                            remotes_[static_cast<size_t>(dst_ridx)], dst_rdir, is_move);
+                return is_move ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+            }
+            const bool is_move = shift;
+            StartRemoteToLocalTransfer(src_prof, std::move(items), dest, is_move);
+            return is_move ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
         }
+
+        if (is_remote_drop) {
+            const bool is_move = shift;
+            UploadLocalFilesToRemote(paths, dst_rdir, dst_ridx, is_move);
+            return is_move ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+        }
+
         const DWORD eff = pick_effect(ks, allowed, paths, dest);
         if (eff == DROPEFFECT_NONE) {
             Render();
@@ -1893,7 +1961,7 @@ void BlinkWindow::SyncPaneWatchers() {
     for (int p = 0; p < 2; ++p) {
         const bool active_pane_visible = (p == 0) || ws.split_mode;
         const auto& pane = ws.panes[p];
-        if (active_pane_visible && active_remote_idx_ < 0 &&
+        if (active_pane_visible && !pane.IsRemote() &&
             !pane.current_path.empty() && !pane.is_search_view) {
             pane_watchers_[p].Watch(pane.current_path, [target, p]() {
                 PostMessageW(target, kMsgDirChanged, static_cast<WPARAM>(p), 0);

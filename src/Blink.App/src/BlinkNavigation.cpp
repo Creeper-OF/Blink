@@ -136,8 +136,8 @@ void BlinkWindow::NavigatePane(int tab_idx, int pane_idx, const std::wstring& ra
 
     auto& pane = tabs_[static_cast<size_t>(tab_idx)].panes[pane_idx];
     const std::wstring norm = core::NormalizeDirectoryPath(raw_path);
-    active_remote_idx_ = -1;
-    active_remote_dir_.clear();
+    pane.remote_idx = -1;
+    pane.remote_dir.clear();
     const bool same_dir = (!norm.empty() && !pane.is_search_view &&
                            core::ToLowerFast(pane.current_path) == core::ToLowerFast(norm));
     if (same_dir) {
@@ -192,21 +192,73 @@ void BlinkWindow::NavigatePane(int tab_idx, int pane_idx, const std::wstring& ra
     Render();
 }
 
-void BlinkWindow::GoBack() {
-    if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
-        std::wstring d = active_remote_dir_;
-        while (d.size() > 1 && d.back() == L'/') d.pop_back();
-        if (d.size() > 1) {
-            GoUp();
-            return;
+void BlinkWindow::ClearRemoteProfileReferences(int removed_idx) {
+    for (auto& ws : tabs_) {
+        for (int p = 0; p < 2; ++p) {
+            if (ws.panes[p].remote_idx == removed_idx) {
+                ws.panes[p].remote_idx = -1;
+                ws.panes[p].remote_dir.clear();
+            } else if (ws.panes[p].remote_idx > removed_idx) {
+                --ws.panes[p].remote_idx;
+            }
         }
     }
+    if (remote_clipboard_.remote_idx == removed_idx) {
+        remote_clipboard_ = {};
+    } else if (remote_clipboard_.remote_idx > removed_idx) {
+        --remote_clipboard_.remote_idx;
+    }
+}
+
+namespace {
+
+constexpr const wchar_t* kHistRemotePrefix = L"__BLINK_HIST_REMOTE__:";
+
+std::wstring EncodeRemoteHistory(int remote_idx, const std::wstring& remote_dir) {
+    return std::wstring(kHistRemotePrefix) + std::to_wstring(remote_idx) + L":" +
+           remote::NormalizeRemotePath(remote_dir);
+}
+
+bool DecodeRemoteHistory(const std::wstring& entry, int& out_ridx, std::wstring& out_rdir) {
+    if (!entry.starts_with(kHistRemotePrefix)) return false;
+    const std::wstring rest = entry.substr(std::wcslen(kHistRemotePrefix));
+    const size_t colon = rest.find(L':');
+    if (colon == std::wstring::npos) return false;
+    try {
+        out_ridx = std::stoi(rest.substr(0, colon));
+    } catch (...) {
+        return false;
+    }
+    out_rdir = rest.substr(colon + 1);
+    return true;
+}
+
+} // namespace
+
+void BlinkWindow::GoBack() {
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     const int p = ws.split_mode ? ws.active_pane : 0;
     auto& pane = ws.panes[p];
-    if (!pane.CanGoBack()) return;
+    if (!pane.CanGoBack()) {
+        if (IsPaneRemote(pane)) {
+            std::wstring d = pane.remote_dir;
+            while (d.size() > 1 && d.back() == L'/') d.pop_back();
+            if (d.size() > 1) {
+                GoUp();
+                return;
+            }
+        }
+        return;
+    }
     pane.history_index--;
-    NavigatePane(active_tab_, p, pane.history[static_cast<size_t>(pane.history_index)], false);
+    const std::wstring target = pane.history[static_cast<size_t>(pane.history_index)];
+    int ridx = -1;
+    std::wstring rdir;
+    if (DecodeRemoteHistory(target, ridx, rdir) && ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
+        BrowseRemoteProfileInPane(active_tab_, p, ridx, rdir, false);
+    } else {
+        NavigatePane(active_tab_, p, target, false);
+    }
 }
 
 void BlinkWindow::GoForward() {
@@ -215,37 +267,45 @@ void BlinkWindow::GoForward() {
     auto& pane = ws.panes[p];
     if (!pane.CanGoForward()) return;
     pane.history_index++;
-    NavigatePane(active_tab_, p, pane.history[static_cast<size_t>(pane.history_index)], false);
+    const std::wstring target = pane.history[static_cast<size_t>(pane.history_index)];
+    int ridx = -1;
+    std::wstring rdir;
+    if (DecodeRemoteHistory(target, ridx, rdir) && ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
+        BrowseRemoteProfileInPane(active_tab_, p, ridx, rdir, false);
+    } else {
+        NavigatePane(active_tab_, p, target, false);
+    }
 }
 
 void BlinkWindow::GoUp() {
-    if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
-        std::wstring d = active_remote_dir_;
-        while (d.size() > 1 && d.back() == L'/') d.pop_back();
-        const size_t slash = d.find_last_of(L'/');
-        const std::wstring parent = (slash == std::wstring::npos || slash == 0) ? L"/" : d.substr(0, slash);
-        BrowseRemoteProfile(active_remote_idx_, parent);
-        return;
-    }
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     const int p = ws.split_mode ? ws.active_pane : 0;
     auto& pane = ws.panes[p];
+    if (IsPaneRemote(pane)) {
+        std::wstring d = pane.remote_dir;
+        while (d.size() > 1 && d.back() == L'/') d.pop_back();
+        const size_t slash = d.find_last_of(L'/');
+        const std::wstring parent = (slash == std::wstring::npos || slash == 0) ? L"/" : d.substr(0, slash);
+        BrowseRemoteProfileInPane(active_tab_, p, pane.remote_idx, parent);
+        return;
+    }
     if (!pane.CanGoUp()) return;
     NavigatePane(active_tab_, p, core::ParentDirectoryPath(pane.current_path), true);
 }
 
 void BlinkWindow::RefreshActivePane() {
-    if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
-        remote::ClearRemoteListCache();
-        BrowseRemoteProfile(active_remote_idx_, active_remote_dir_);
-        return;
-    }
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     const int p = ws.split_mode ? ws.active_pane : 0;
-    if (ws.panes[p].current_path.empty()) {
+    auto& pane = ws.panes[p];
+    if (IsPaneRemote(pane)) {
+        remote::ClearRemoteListCache();
+        BrowseRemoteProfileInPane(active_tab_, p, pane.remote_idx, pane.remote_dir, false);
+        return;
+    }
+    if (pane.current_path.empty()) {
         QueryDrivesAsync();
     } else {
-        NavigatePane(active_tab_, p, ws.panes[p].current_path, false);
+        NavigatePane(active_tab_, p, pane.current_path, false);
     }
 }
 
@@ -257,11 +317,11 @@ void BlinkWindow::ActivateVisibleItem(int pane_idx, int vis_idx) {
     if (!entry) return;
 
     const std::wstring full = pane.FullPathAtVisible(vis_idx);
-    if (active_remote_idx_ >= 0 && active_remote_idx_ < static_cast<int>(remotes_.size())) {
+    if (IsPaneRemote(pane)) {
         if (entry->is_directory) {
-            BrowseRemoteProfile(active_remote_idx_, full);
+            BrowseRemoteProfileInPane(active_tab_, pane_idx, pane.remote_idx, full);
         } else {
-            DownloadRemoteItem(full, entry->name, entry->size_bytes);
+            DownloadRemoteItem(pane.remote_idx, full, entry->name, entry->size_bytes);
         }
         return;
     }
@@ -297,7 +357,7 @@ void BlinkWindow::DrainListingResults() {
                 target_pane.saved_focused_row = target_pane.focused_row;
             }
             target_pane.ApplyListing(std::move(item.listing), item.generation);
-            if (gen_match && active_remote_idx_ >= 0 && target_pane.is_search_view) {
+            if (gen_match && target_pane.IsRemote() && target_pane.is_search_view) {
                 target_pane.entry_full_paths.clear();
                 target_pane.entry_full_paths.reserve(target_pane.entries.size());
                 std::wstring base = remote::NormalizeRemotePath(listing_path);
@@ -540,16 +600,24 @@ void BlinkWindow::AddRemoteConnection() {
 }
 
 void BlinkWindow::BrowseRemoteProfile(int remote_idx, const std::wstring& remote_dir) {
-    if (remote_idx < 0 || remote_idx >= static_cast<int>(remotes_.size())) return;
-    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    if (active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return;
+    const auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     const int p = ws.split_mode ? ws.active_pane : 0;
-    auto& pane = ws.panes[p];
+    BrowseRemoteProfileInPane(active_tab_, p, remote_idx, remote_dir);
+}
+
+void BlinkWindow::BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remote_idx, const std::wstring& remote_dir, bool push_history) {
+    if (tab_idx < 0 || tab_idx >= static_cast<int>(tabs_.size())) return;
+    if (pane_idx < 0 || pane_idx > 1) return;
+    if (remote_idx < 0 || remote_idx >= static_cast<int>(remotes_.size())) return;
+    auto& pane = tabs_[static_cast<size_t>(tab_idx)].panes[pane_idx];
+    const int p = pane_idx;
 
     const auto prof = remotes_[static_cast<size_t>(remote_idx)];
     if (prof.protocol == remote::RemoteProtocol::Smb) {
         std::wstring unc, err;
         if (remote::SmbConnectShare(prof, unc, &err)) {
-            NavigatePane(active_tab_, p, unc, true);
+            NavigatePane(tab_idx, p, unc, push_history);
         } else {
             status_toast_ = err.empty() ? L"SMB 连接失败" : err;
             Render();
@@ -557,19 +625,22 @@ void BlinkWindow::BrowseRemoteProfile(int remote_idx, const std::wstring& remote
         return;
     }
 
-    active_remote_idx_ = remote_idx;
-    active_remote_dir_ = remote::NormalizeRemotePath(remote_dir);
+    pane.remote_idx = remote_idx;
+    pane.remote_dir = remote::NormalizeRemotePath(remote_dir);
+    if (push_history) {
+        pane.PushHistory(EncodeRemoteHistory(remote_idx, pane.remote_dir));
+    }
     remote_states_[remote_idx] = remote::RemoteConnState::Syncing;
-    SyncPaneWatchers();
+    if (tab_idx == active_tab_) SyncPaneWatchers();
 
     pane.current_path = (prof.protocol == remote::RemoteProtocol::Sftp ? L"sftp://" : L"webdav://") +
-                        prof.name + L" " + active_remote_dir_;
+                        prof.name + L" " + pane.remote_dir;
     pane.is_search_view = true; // Reuse entry_full_paths for remote paths
     pane.error_message.clear();
     pane.load_generation++;
     const uint64_t gen = pane.load_generation;
-    const int t = active_tab_;
-    const std::wstring dir_copy = active_remote_dir_;
+    const int t = tab_idx;
+    const std::wstring dir_copy = pane.remote_dir;
     HWND target = hwnd_;
 
     // Instant 0 ms paint from persistent disk cache if available
@@ -655,9 +726,30 @@ void BlinkWindow::BrowseRemoteProfile(int remote_idx, const std::wstring& remote
     });
 }
 
-void BlinkWindow::DownloadRemoteItem(const std::wstring& remote_path, const std::wstring& file_name, uint64_t known_size) {
-    if (active_remote_idx_ < 0 || active_remote_idx_ >= static_cast<int>(remotes_.size())) return;
-    const auto prof = remotes_[static_cast<size_t>(active_remote_idx_)];
+std::vector<RemoteTransferItem> BlinkWindow::SelectedRemoteItemsOfPane(const FilePane& pane) const {
+    std::vector<RemoteTransferItem> out;
+    if (!IsPaneRemote(pane)) return out;
+    for (size_t v = 0; v < pane.selected.size() && v < pane.visible_indices.size(); ++v) {
+        if (!pane.selected[v]) continue;
+        const auto* e = pane.EntryAtVisible(static_cast<int>(v));
+        const std::wstring rp = pane.FullPathAtVisible(static_cast<int>(v));
+        if (e && !rp.empty()) {
+            out.push_back({e->name, rp, e->is_directory, e->size_bytes});
+        }
+    }
+    if (out.empty() && pane.focused_row >= 0) {
+        const auto* e = pane.EntryAtVisible(pane.focused_row);
+        const std::wstring rp = pane.FullPathAtVisible(pane.focused_row);
+        if (e && !rp.empty()) {
+            out.push_back({e->name, rp, e->is_directory, e->size_bytes});
+        }
+    }
+    return out;
+}
+
+void BlinkWindow::DownloadRemoteItem(int remote_idx, const std::wstring& remote_path, const std::wstring& file_name, uint64_t known_size) {
+    if (remote_idx < 0 || remote_idx >= static_cast<int>(remotes_.size())) return;
+    const auto prof = remotes_[static_cast<size_t>(remote_idx)];
 
     // Priority 1: WinFsp on-demand chunk-streaming virtual mount (ZERO 127.0.0.1 port,
     // 100% native Windows default app compatibility for BOTH UWP Media Player & PotPlayer/VLC/Photos!)
@@ -738,9 +830,9 @@ void BlinkWindow::DownloadRemoteItem(const std::wstring& remote_path, const std:
 }
 
 void BlinkWindow::DownloadSelectedRemoteItemTo() {
-    if (active_remote_idx_ < 0 || active_remote_idx_ >= static_cast<int>(remotes_.size())) return;
-    if (transfer_active_) { status_toast_ = L"当前已有传输任务正在进行，请稍候…"; Render(); return; }
     const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (!IsPaneRemote(pane)) return;
+    if (transfer_active_) { status_toast_ = L"当前已有传输任务正在进行，请稍候…"; Render(); return; }
     if (pane.focused_row < 0) return;
     const auto* e = pane.EntryAtVisible(pane.focused_row);
     if (!e || e->is_directory) return;
@@ -756,7 +848,7 @@ void BlinkWindow::DownloadSelectedRemoteItemTo() {
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
     if (!GetSaveFileNameW(&ofn)) return;
 
-    const auto prof = remotes_[static_cast<size_t>(active_remote_idx_)];
+    const auto prof = remotes_[static_cast<size_t>(pane.remote_idx)];
     const std::wstring local_path(save_buf);
     const std::wstring fname = e->name;
     transfer_active_ = true;
@@ -791,7 +883,8 @@ void BlinkWindow::DownloadSelectedRemoteItemTo() {
 }
 
 void BlinkWindow::PickAndUploadRemoteFiles() {
-    if (active_remote_idx_ < 0 || active_remote_idx_ >= static_cast<int>(remotes_.size())) return;
+    const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (!IsPaneRemote(pane)) return;
     std::vector<wchar_t> buf(32768, L'\0');
     OPENFILENAMEW ofn{sizeof(ofn)};
     ofn.hwndOwner = hwnd_;
@@ -814,32 +907,73 @@ void BlinkWindow::PickAndUploadRemoteFiles() {
             p += name.size() + 1;
         }
     }
-    UploadLocalFilesToRemote(std::move(files), active_remote_dir_);
+    UploadLocalFilesToRemote(std::move(files), pane.remote_dir, pane.remote_idx, false);
 }
 
-void BlinkWindow::UploadLocalFilesToRemote(std::vector<std::wstring> local_files, std::wstring target_remote_dir) {
-    if (local_files.empty() || active_remote_idx_ < 0 || active_remote_idx_ >= static_cast<int>(remotes_.size())) return;
+void BlinkWindow::UploadLocalFilesToRemote(std::vector<std::wstring> local_files, std::wstring target_remote_dir,
+                                           int target_remote_idx, bool delete_source_after) {
+    if (local_files.empty()) return;
+    int ridx = target_remote_idx;
+    if (ridx < 0) {
+        const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+        ridx = pane.remote_idx;
+    }
+    if (ridx < 0 || ridx >= static_cast<int>(remotes_.size())) return;
     if (transfer_active_) { status_toast_ = L"当前已有传输任务正在进行，请稍候…"; Render(); return; }
 
-    // Filter out directories for single-level file upload and sum total bytes
-    std::vector<std::wstring> valid_files;
+    struct UploadTask {
+        std::wstring local_path;
+        std::wstring remote_path;
+        uint64_t size_bytes = 0;
+    };
+    const std::wstring base_dir = remote::NormalizeRemotePath(target_remote_dir);
+    auto join_remote = [](const std::wstring& dir, const std::wstring& leaf) -> std::wstring {
+        const std::wstring d = remote::NormalizeRemotePath(dir);
+        return (d == L"/") ? (L"/" + leaf) : (d + L"/" + leaf);
+    };
+
+    std::vector<std::wstring> dirs_to_create;
+    std::vector<UploadTask> file_tasks;
     uint64_t total_bytes = 0;
+
+    std::function<void(const std::wstring&, const std::wstring&)> collect =
+        [&](const std::wstring& local_path, const std::wstring& remote_parent) {
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (!GetFileAttributesExW(local_path.c_str(), GetFileExInfoStandard, &fad)) return;
+            std::wstring cleaned = local_path;
+            while (cleaned.size() > 3 && (cleaned.back() == L'\\' || cleaned.back() == L'/')) cleaned.pop_back();
+            const size_t sep = cleaned.find_last_of(L"\\/");
+            const std::wstring leaf = (sep != std::wstring::npos) ? cleaned.substr(sep + 1) : cleaned;
+            const std::wstring rdst = join_remote(remote_parent, leaf);
+
+            if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                dirs_to_create.push_back(rdst);
+                WIN32_FIND_DATAW fd{};
+                HANDLE h = FindFirstFileW((cleaned + L"\\*").c_str(), &fd);
+                if (h != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                        collect(core::JoinPath(cleaned, fd.cFileName), rdst);
+                    } while (FindNextFileW(h, &fd));
+                    FindClose(h);
+                }
+            } else {
+                const uint64_t fsz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+                file_tasks.push_back({cleaned, rdst, fsz});
+                total_bytes += fsz;
+            }
+        };
+
     for (const auto& f : local_files) {
-        WIN32_FILE_ATTRIBUTE_DATA fad{};
-        if (GetFileAttributesExW(f.c_str(), GetFileExInfoStandard, &fad) &&
-            !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-            valid_files.push_back(f);
-            total_bytes += (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-        }
+        collect(f, base_dir);
     }
-    if (valid_files.empty()) {
-        status_toast_ = L"当前仅支持直接上传文件到远端目录";
+    if (file_tasks.empty() && dirs_to_create.empty()) {
+        status_toast_ = L"没有可上传的本地文件或文件夹";
         Render();
         return;
     }
 
-    const auto prof = remotes_[static_cast<size_t>(active_remote_idx_)];
-    const std::wstring base_dir = remote::NormalizeRemotePath(target_remote_dir);
+    const auto prof = remotes_[static_cast<size_t>(ridx)];
     transfer_active_ = true;
     transfer_phase_ = 0.0f;
     transfer_cancel_.store(false, std::memory_order_relaxed);
@@ -848,43 +982,313 @@ void BlinkWindow::UploadLocalFilesToRemote(std::vector<std::wstring> local_files
     LARGE_INTEGER qpc{};
     QueryPerformanceCounter(&qpc);
     transfer_start_qpc_ = qpc.QuadPart;
-    transfer_label_ = L"正在上传 " + std::to_wstring(valid_files.size()) + L" 个文件";
+    transfer_label_ = (delete_source_after ? L"正在移动到远端 (" : L"正在上传 ") +
+                      std::to_wstring(local_files.size()) + (delete_source_after ? L" 项)" : L" 项");
     status_toast_ = transfer_label_;
     KickAnimation();
     Render();
 
     HWND target = hwnd_;
-    pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, valid_files = std::move(valid_files), base_dir]() {
+    pool_.Post(core::TaskLane::HeavyIo, [this, target, prof,
+                                        dirs_to_create = std::move(dirs_to_create),
+                                        file_tasks = std::move(file_tasks),
+                                        orig_sources = std::move(local_files),
+                                        delete_source_after]() {
         uint64_t done_prev = 0;
         size_t ok_cnt = 0;
         std::wstring last_err;
-        for (const auto& lf : valid_files) {
-            if (transfer_cancel_.load(std::memory_order_relaxed)) { last_err = L"上传已取消"; break; }
-            const size_t sep = lf.find_last_of(L"\\/");
-            const std::wstring leaf = (sep != std::wstring::npos) ? lf.substr(sep + 1) : lf;
-            const std::wstring rdst = (base_dir == L"/") ? (L"/" + leaf) : (base_dir + L"/" + leaf);
-            WIN32_FILE_ATTRIBUTE_DATA fad{};
-            uint64_t fsz = 0;
-            if (GetFileAttributesExW(lf.c_str(), GetFileExInfoStandard, &fad)) {
-                fsz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        bool all_ok = true;
+
+        for (const auto& rdir : dirs_to_create) {
+            if (transfer_cancel_.load(std::memory_order_relaxed)) {
+                last_err = L"传输已取消";
+                all_ok = false;
+                break;
             }
-            auto prog = [this, done_prev](uint64_t done, uint64_t) -> bool {
-                transfer_done_bytes_.store(done_prev + done, std::memory_order_relaxed);
-                return !transfer_cancel_.load(std::memory_order_relaxed);
-            };
-            const auto r = remote::RemoteUpload(prof, lf, rdst, prog);
-            if (r.ok) {
-                ++ok_cnt;
+            // Ignore already-exists error when creating nested remote folders
+            remote::RemoteMakeDir(prof, rdir);
+        }
+
+        if (all_ok) {
+            for (const auto& task : file_tasks) {
+                if (transfer_cancel_.load(std::memory_order_relaxed)) {
+                    last_err = L"上传已取消";
+                    all_ok = false;
+                    break;
+                }
+                auto prog = [this, done_prev](uint64_t done, uint64_t) -> bool {
+                    transfer_done_bytes_.store(done_prev + done, std::memory_order_relaxed);
+                    return !transfer_cancel_.load(std::memory_order_relaxed);
+                };
+                const auto r = remote::RemoteUpload(prof, task.local_path, task.remote_path, prog);
+                if (r.ok) {
+                    ++ok_cnt;
+                    done_prev += task.size_bytes;
+                    transfer_done_bytes_.store(done_prev, std::memory_order_relaxed);
+                } else {
+                    last_err = r.message;
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+
+        if (all_ok && delete_source_after && !orig_sources.empty()) {
+            const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            ops::DeletePathsPermanently(nullptr, orig_sources, true);
+            if (SUCCEEDED(hr_com)) CoUninitialize();
+        }
+
+        std::wstring toast;
+        if (all_ok) {
+            toast = delete_source_after
+                ? (L"已移动到远端 (" + std::to_wstring(orig_sources.size()) + L" 项)")
+                : (L"上传完成 (" + std::to_wstring(ok_cnt) + L" 个文件" +
+                   (dirs_to_create.empty() ? L")" : (L" · " + std::to_wstring(dirs_to_create.size()) + L" 个文件夹)")));
+        } else {
+            toast = last_err.empty() ? L"远端上传未全部完成" : last_err;
+        }
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            transfer_result_toast_ = std::move(toast);
+        }
+        PostMessageW(target, kMsgTransferDone, 0, 0);
+    });
+}
+
+void BlinkWindow::StartRemoteToLocalTransfer(const remote::RemoteProfile& prof, std::vector<RemoteTransferItem> items,
+                                             std::wstring local_dest_dir, bool delete_source_after) {
+    if (items.empty() || local_dest_dir.empty()) return;
+    if (transfer_active_) { status_toast_ = L"当前已有传输任务正在进行，请稍候…"; Render(); return; }
+
+    uint64_t est_bytes = 0;
+    for (const auto& it : items) est_bytes += it.size_bytes;
+
+    transfer_active_ = true;
+    transfer_phase_ = 0.0f;
+    transfer_cancel_.store(false, std::memory_order_relaxed);
+    transfer_done_bytes_.store(0, std::memory_order_relaxed);
+    transfer_total_bytes_.store(est_bytes, std::memory_order_relaxed);
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    transfer_start_qpc_ = qpc.QuadPart;
+    transfer_label_ = (delete_source_after ? L"正在从远端移动 " : L"正在从远端复制 ") +
+                      std::to_wstring(items.size()) + L" 项…";
+    status_toast_ = transfer_label_;
+    KickAnimation();
+    Render();
+
+    HWND target = hwnd_;
+    pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, items = std::move(items),
+                                        local_dest_dir = std::move(local_dest_dir),
+                                        delete_source_after]() {
+        uint64_t done_prev = 0;
+        std::wstring last_err;
+        bool all_ok = true;
+
+        std::function<bool(const std::wstring&, const std::wstring&, bool, uint64_t)> download_item =
+            [&](const std::wstring& rpath, const std::wstring& lpath, bool is_dir, uint64_t fsz) -> bool {
+                if (transfer_cancel_.load(std::memory_order_relaxed)) {
+                    last_err = L"传输已取消";
+                    return false;
+                }
+                if (is_dir) {
+                    CreateDirectoryW(lpath.c_str(), nullptr);
+                    const auto listed = remote::RemoteList(prof, rpath, true);
+                    if (!listed.ok) {
+                        last_err = listed.message.empty() ? L"读取远端目录失败" : listed.message;
+                        return false;
+                    }
+                    const std::wstring rbase = remote::NormalizeRemotePath(rpath);
+                    for (const auto& child : listed.entries) {
+                        const std::wstring child_r = (rbase == L"/") ? (L"/" + child.name) : (rbase + L"/" + child.name);
+                        const std::wstring child_l = core::JoinPath(lpath, child.name);
+                        if (!child.is_directory && child.size_bytes > 0) {
+                            transfer_total_bytes_.fetch_add(child.size_bytes, std::memory_order_relaxed);
+                        }
+                        if (!download_item(child_r, child_l, child.is_directory, child.size_bytes)) return false;
+                    }
+                    return true;
+                }
+                auto prog = [this, done_prev](uint64_t done, uint64_t) -> bool {
+                    transfer_done_bytes_.store(done_prev + done, std::memory_order_relaxed);
+                    return !transfer_cancel_.load(std::memory_order_relaxed);
+                };
+                const auto r = remote::RemoteDownload(prof, rpath, lpath, prog);
+                if (!r.ok) {
+                    last_err = r.message.empty() ? L"远端下载失败" : r.message;
+                    return false;
+                }
                 done_prev += fsz;
                 transfer_done_bytes_.store(done_prev, std::memory_order_relaxed);
-            } else {
-                last_err = r.message;
+                return true;
+            };
+
+        for (const auto& it : items) {
+            const std::wstring dst = core::JoinPath(local_dest_dir, it.name);
+            if (!download_item(it.remote_path, dst, it.is_directory, it.size_bytes)) {
+                all_ok = false;
                 break;
             }
         }
-        std::wstring toast = (ok_cnt == valid_files.size())
-            ? (L"上传完成 (" + std::to_wstring(ok_cnt) + L" 个文件)")
-            : (last_err.empty() ? L"远端上传未全部完成" : last_err);
+
+        if (all_ok && delete_source_after) {
+            for (const auto& it : items) {
+                const auto dr = remote::RemoteDeleteRecursive(prof, it.remote_path, it.is_directory);
+                if (!dr.ok) {
+                    last_err = L"已下载到本地，但删除远端源文件失败：" + dr.message;
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+
+        std::wstring toast;
+        if (all_ok) {
+            toast = (delete_source_after ? L"已从远端移动到本地 (" : L"已从远端复制到本地 (") +
+                    std::to_wstring(items.size()) + L" 项)";
+        } else {
+            toast = last_err.empty() ? L"远端到本地传输失败" : last_err;
+        }
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            transfer_result_toast_ = std::move(toast);
+        }
+        PostMessageW(target, kMsgTransferDone, 0, 0);
+    });
+}
+
+void BlinkWindow::StartRemoteToRemoteTransfer(const remote::RemoteProfile& src_prof, std::vector<RemoteTransferItem> items,
+                                              const remote::RemoteProfile& dst_prof, std::wstring dst_remote_dir, bool is_move) {
+    if (items.empty()) return;
+    if (transfer_active_) { status_toast_ = L"当前已有传输任务正在进行，请稍候…"; Render(); return; }
+
+    const std::wstring dst_base = remote::NormalizeRemotePath(dst_remote_dir);
+    const bool same_server = (src_prof.protocol == dst_prof.protocol &&
+                              src_prof.endpoint == dst_prof.endpoint &&
+                              src_prof.port == dst_prof.port &&
+                              src_prof.username == dst_prof.username);
+
+    transfer_active_ = true;
+    transfer_phase_ = 0.0f;
+    transfer_cancel_.store(false, std::memory_order_relaxed);
+    transfer_done_bytes_.store(0, std::memory_order_relaxed);
+    transfer_total_bytes_.store(0, std::memory_order_relaxed);
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    transfer_start_qpc_ = qpc.QuadPart;
+    transfer_label_ = (is_move ? L"正在远端移动 " : L"正在远端复制 ") +
+                      std::to_wstring(items.size()) + L" 项…";
+    status_toast_ = transfer_label_;
+    KickAnimation();
+    Render();
+
+    HWND target = hwnd_;
+    pool_.Post(core::TaskLane::HeavyIo, [this, target, src_prof, dst_prof,
+                                        items = std::move(items), dst_base, is_move, same_server]() {
+        auto join_remote = [](const std::wstring& dir, const std::wstring& leaf) -> std::wstring {
+            const std::wstring d = remote::NormalizeRemotePath(dir);
+            return (d == L"/") ? (L"/" + leaf) : (d + L"/" + leaf);
+        };
+        auto make_copy_name = [](const std::wstring& name, bool is_dir) -> std::wstring {
+            if (is_dir) return name + L" - 副本";
+            const size_t dot = name.find_last_of(L'.');
+            if (dot != std::wstring::npos && dot > 0) {
+                return name.substr(0, dot) + L" - 副本" + name.substr(dot);
+            }
+            return name + L" - 副本";
+        };
+
+        std::wstring last_err;
+        bool all_ok = true;
+        size_t done_cnt = 0;
+
+        for (const auto& it : items) {
+            if (transfer_cancel_.load(std::memory_order_relaxed)) {
+                last_err = L"传输已取消";
+                all_ok = false;
+                break;
+            }
+            const std::wstring src_norm = remote::NormalizeRemotePath(it.remote_path);
+            std::wstring dst_path = join_remote(dst_base, it.name);
+            if (same_server && src_norm == dst_path) {
+                if (is_move) {
+                    ++done_cnt;
+                    continue;
+                }
+                dst_path = join_remote(dst_base, make_copy_name(it.name, it.is_directory));
+            }
+
+            if (same_server) {
+                auto prog = [this](uint64_t done, uint64_t total) -> bool {
+                    transfer_done_bytes_.store(done, std::memory_order_relaxed);
+                    if (total > 0) transfer_total_bytes_.store(total, std::memory_order_relaxed);
+                    return !transfer_cancel_.load(std::memory_order_relaxed);
+                };
+                const auto r = is_move
+                    ? remote::RemoteMove(src_prof, src_norm, dst_path, true)
+                    : remote::RemoteCopy(src_prof, src_norm, dst_path, it.is_directory, true, prog);
+                if (!r.ok) {
+                    last_err = r.message.empty() ? L"远端操作失败" : r.message;
+                    all_ok = false;
+                    break;
+                }
+                ++done_cnt;
+            } else {
+                // Cross-server transfer via temporary staging file/dir
+                wchar_t temp_buf[MAX_PATH * 2]{};
+                GetTempPathW(static_cast<DWORD>(std::size(temp_buf)), temp_buf);
+                const std::wstring stage = std::wstring(temp_buf) + L"BlinkCrossRemote_" + std::to_wstring(GetTickCount64());
+                CreateDirectoryW(stage.c_str(), nullptr);
+
+                std::function<bool(const std::wstring&, const std::wstring&, bool)> bridge =
+                    [&](const std::wstring& sr, const std::wstring& dr, bool is_d) -> bool {
+                        if (transfer_cancel_.load(std::memory_order_relaxed)) { last_err = L"传输已取消"; return false; }
+                        if (is_d) {
+                            remote::RemoteMakeDir(dst_prof, dr);
+                            const auto listed = remote::RemoteList(src_prof, sr, true);
+                            if (!listed.ok) { last_err = listed.message; return false; }
+                            for (const auto& c : listed.entries) {
+                                if (!bridge(join_remote(sr, c.name), join_remote(dr, c.name), c.is_directory)) return false;
+                            }
+                            return true;
+                        }
+                        const std::wstring tmpf = stage + L"\\f_" + std::to_wstring(GetTickCount64()) + L".tmp";
+                        auto prog = [this](uint64_t done, uint64_t total) -> bool {
+                            transfer_done_bytes_.store(done, std::memory_order_relaxed);
+                            if (total > 0) transfer_total_bytes_.store(total, std::memory_order_relaxed);
+                            return !transfer_cancel_.load(std::memory_order_relaxed);
+                        };
+                        const auto dl = remote::RemoteDownload(src_prof, sr, tmpf, prog);
+                        if (!dl.ok) { DeleteFileW(tmpf.c_str()); last_err = dl.message; return false; }
+                        const auto ul = remote::RemoteUpload(dst_prof, tmpf, dr, prog);
+                        DeleteFileW(tmpf.c_str());
+                        if (!ul.ok) { last_err = ul.message; return false; }
+                        return true;
+                    };
+
+                const bool ok = bridge(src_norm, dst_path, it.is_directory);
+                RemoveDirectoryW(stage.c_str());
+                if (!ok) {
+                    all_ok = false;
+                    break;
+                }
+                if (is_move) {
+                    const auto dr = remote::RemoteDeleteRecursive(src_prof, src_norm, it.is_directory);
+                    if (!dr.ok) {
+                        last_err = L"已复制到目标远端，但删除源远端项失败：" + dr.message;
+                        all_ok = false;
+                        break;
+                    }
+                }
+                ++done_cnt;
+            }
+        }
+
+        remote::ClearRemoteListCache();
+        std::wstring toast = all_ok
+            ? ((is_move ? L"远端移动完成 (" : L"远端复制完成 (") + std::to_wstring(done_cnt) + L" 项)")
+            : (last_err.empty() ? L"远端传输失败" : last_err);
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             transfer_result_toast_ = std::move(toast);
@@ -894,14 +1298,15 @@ void BlinkWindow::UploadLocalFilesToRemote(std::vector<std::wstring> local_files
 }
 
 void BlinkWindow::CommitRemoteNewFolder(const std::wstring& folder_name) {
-    if (folder_name.empty() || active_remote_idx_ < 0 || active_remote_idx_ >= static_cast<int>(remotes_.size())) return;
+    const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (folder_name.empty() || !IsPaneRemote(pane)) return;
     if (folder_name.find_first_of(L"\\/") != std::wstring::npos) {
         status_toast_ = L"文件夹名称不能包含斜杠";
         Render();
         return;
     }
-    const auto prof = remotes_[static_cast<size_t>(active_remote_idx_)];
-    const std::wstring base = remote::NormalizeRemotePath(active_remote_dir_);
+    const auto prof = remotes_[static_cast<size_t>(pane.remote_idx)];
+    const std::wstring base = remote::NormalizeRemotePath(pane.remote_dir);
     const std::wstring target_dir = (base == L"/") ? (L"/" + folder_name) : (base + L"/" + folder_name);
     HWND target = hwnd_;
     pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, target_dir, folder_name]() {
@@ -917,25 +1322,36 @@ void BlinkWindow::CommitRemoteNewFolder(const std::wstring& folder_name) {
 }
 
 void BlinkWindow::DeleteSelectedRemoteItem() {
-    if (active_remote_idx_ < 0 || active_remote_idx_ >= static_cast<int>(remotes_.size())) return;
     const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
-    if (pane.focused_row < 0) return;
-    const auto* e = pane.EntryAtVisible(pane.focused_row);
-    if (!e) return;
-    const std::wstring rpath = pane.FullPathAtVisible(pane.focused_row);
-    const std::wstring prompt = L"确定要从远端服务器永久删除「" + e->name + L"」吗？\n\n远端删除不可恢复。";
+    if (!IsPaneRemote(pane)) return;
+    auto items = SelectedRemoteItemsOfPane(pane);
+    if (items.empty()) return;
+
+    const std::wstring prompt = (items.size() == 1)
+        ? (L"确定要从远端服务器永久删除「" + items[0].name + L"」吗？\n\n远端删除不可恢复。")
+        : (L"确定要从远端服务器永久删除这 " + std::to_wstring(items.size()) + L" 个项目吗？\n\n远端删除不可恢复。");
     if (MessageBoxW(hwnd_, prompt.c_str(), L"Blink - 确认删除远端项",
                     MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
         return;
     }
-    const auto prof = remotes_[static_cast<size_t>(active_remote_idx_)];
-    const bool is_dir = e->is_directory;
-    const std::wstring name = e->name;
+    const auto prof = remotes_[static_cast<size_t>(pane.remote_idx)];
     HWND target = hwnd_;
-    pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, rpath, is_dir, name]() {
-        const auto r = remote::RemoteDelete(prof, rpath, is_dir);
-        std::wstring toast = r.ok ? (L"已删除远端项：" + name)
-                                  : (r.message.empty() ? L"删除远端项失败" : r.message);
+    pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, items = std::move(items)]() {
+        size_t ok_cnt = 0;
+        std::wstring last_err;
+        for (const auto& it : items) {
+            const auto r = remote::RemoteDeleteRecursive(prof, it.remote_path, it.is_directory);
+            if (r.ok) {
+                ++ok_cnt;
+            } else {
+                last_err = r.message;
+                break;
+            }
+        }
+        remote::ClearRemoteListCache();
+        std::wstring toast = (ok_cnt == items.size())
+            ? (L"已删除远端项 (" + std::to_wstring(ok_cnt) + L" 项)")
+            : (last_err.empty() ? L"删除远端项失败" : last_err);
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             transfer_result_toast_ = std::move(toast);

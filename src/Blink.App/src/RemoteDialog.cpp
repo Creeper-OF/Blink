@@ -43,6 +43,9 @@ struct RemoteDlgState {
     bool use_https = false;
     bool allow_self_signed = false;
     std::wstring name, host, port_str, path, user, pass, key_path, err_toast;
+    // Independent per-protocol port & path slots (0=WebDav, 1=Sftp, 2=Smb) so switching tabs never leaks ports
+    std::wstring port_by_proto[3] = {L"52440", L"22", L"445"};
+    std::wstring path_by_proto[3] = {L"/", L"/", L"share"};
     int active_field = 0; // 1=name,2=host,3=port,4=path,5=user,6=pass,7=key
     int hover_idx = -1;
     bool accepted = false;
@@ -109,17 +112,17 @@ void BeginEdit(RemoteDlgState* st, int f) {
 
 void SwitchProtocol(RemoteDlgState* st, remote::RemoteProtocol np) {
     if (st->proto == np) return;
+    const size_t old_idx = static_cast<size_t>(st->proto);
+    const size_t new_idx = static_cast<size_t>(np);
+    if (old_idx < 3) {
+        st->port_by_proto[old_idx] = st->port_str;
+        st->path_by_proto[old_idx] = st->path;
+    }
     st->proto = np;
     st->err_toast.clear();
-    if (np == remote::RemoteProtocol::Sftp) {
-        if (st->port_str.empty() || st->port_str == L"80" || st->port_str == L"443" || st->port_str == L"445") st->port_str = L"22";
-        if (st->path.empty() || st->path == L"/dav" || st->path == L"share") st->path = L"/";
-    } else if (np == remote::RemoteProtocol::WebDav) {
-        if (st->port_str.empty() || st->port_str == L"22" || st->port_str == L"445") st->port_str = st->use_https ? L"443" : L"52440";
-        if (st->path.empty() || st->path == L"/" || st->path == L"share") st->path = L"/dav";
-    } else {
-        st->port_str = L"445";
-        if (st->path.empty() || st->path == L"/" || st->path == L"/dav") st->path = L"share";
+    if (new_idx < 3) {
+        st->port_str = st->port_by_proto[new_idx];
+        st->path = st->path_by_proto[new_idx];
     }
 }
 
@@ -222,7 +225,7 @@ void RenderRemoteDlg(RemoteDlgState* st) {
     y += 40.0f;
     txt(is_dav ? L"远端路径" : (is_sftp ? L"起始目录" : L"共享目录"), D2D1::RectF(lx, y, ix - 6, y + 30), st->f_small.Get(), b_mut.Get());
     if (is_dav) {
-        input({ix, y, rx - 118, y + 30}, 4, RemHitKind::FieldPath, st->path, L"/dav");
+        input({ix, y, rx - 118, y + 30}, 4, RemHitKind::FieldPath, st->path, L"/");
         pill({rx - 110, y + 1, rx, y + 29}, st->use_https ? L"✓ HTTPS" : L"HTTP 明文", RemHitKind::ToggleHttps, 0, st->use_https);
     } else {
         input({ix, y, rx, y + 30}, 4, RemHitKind::FieldPath, st->path, is_sftp ? L"/" : L"share");
@@ -468,7 +471,8 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profile,
                                    bool is_edit, const core::ThemeConfig& theme,
-                                   const core::ThemePalette& palette) {
+                                   const core::ThemePalette& palette,
+                                   const remote::LanPeerInfo* lan_peer) {
     static bool reg = false;
     if (!reg) {
         WNDCLASSEXW wc{sizeof(wc)};
@@ -485,11 +489,17 @@ bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profil
     st.is_edit = is_edit;
     st.theme = theme;
     st.pal = palette;
+    // Seed per-protocol port slots with the selected LAN peer's advertised ports when available
+    if (lan_peer) {
+        if (lan_peer->port > 0) st.port_by_proto[static_cast<size_t>(remote::RemoteProtocol::WebDav)] = std::to_wstring(lan_peer->port);
+        if (lan_peer->sftp_port > 0) st.port_by_proto[static_cast<size_t>(remote::RemoteProtocol::Sftp)] = std::to_wstring(lan_peer->sftp_port);
+        st.port_by_proto[static_cast<size_t>(remote::RemoteProtocol::Smb)] = L"445";
+    }
     if (is_edit || !out_profile.endpoint.empty()) {
         st.proto = out_profile.protocol;
         st.name = out_profile.name;
         st.host = out_profile.endpoint;
-        st.port_str = (out_profile.port > 0) ? std::to_wstring(out_profile.port) : L"";
+        st.port_str = (out_profile.port > 0) ? std::to_wstring(out_profile.port) : st.port_by_proto[static_cast<size_t>(st.proto)];
         st.path = out_profile.remote_root;
         st.user = out_profile.username;
         st.pass = out_profile.password;
@@ -498,10 +508,34 @@ bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profil
         st.use_https = (out_profile.protocol == remote::RemoteProtocol::WebDav) &&
                        !out_profile.allow_http &&
                        (_wcsnicmp(out_profile.endpoint.c_str(), L"http://", 7) != 0);
+        if (out_profile.protocol == remote::RemoteProtocol::WebDav) {
+            std::wstring raw = StripSchemePrefix(out_profile.endpoint);
+            const size_t sl = raw.find(L'/');
+            std::wstring authority = (sl == std::wstring::npos) ? raw : raw.substr(0, sl);
+            std::wstring url_path = (sl == std::wstring::npos) ? L"" : raw.substr(sl);
+            const size_t colon = authority.rfind(L':');
+            if (colon != std::wstring::npos && authority.find(L']') == std::wstring::npos) {
+                const std::wstring pstr = authority.substr(colon + 1);
+                if (!pstr.empty() && out_profile.port == 0) st.port_str = pstr;
+                authority = authority.substr(0, colon);
+            }
+            st.host = authority;
+            if (!url_path.empty() && url_path != L"/" && _wcsicmp(url_path.c_str(), L"/dav") != 0 &&
+                _wcsicmp(url_path.c_str(), L"/dav/") != 0) {
+                st.path = url_path;
+            } else if (st.path.empty()) {
+                st.path = L"/";
+            }
+        }
+        const size_t cur_idx = static_cast<size_t>(st.proto);
+        if (cur_idx < 3) {
+            st.port_by_proto[cur_idx] = st.port_str;
+            st.path_by_proto[cur_idx] = st.path;
+        }
     } else {
         st.proto = remote::RemoteProtocol::Sftp;
-        st.port_str = L"22";
-        st.path = L"/";
+        st.port_str = st.port_by_proto[static_cast<size_t>(remote::RemoteProtocol::Sftp)];
+        st.path = st.path_by_proto[static_cast<size_t>(remote::RemoteProtocol::Sftp)];
     }
 
     const float dpi = static_cast<float>(owner ? GetDpiForWindow(owner) : 96);
