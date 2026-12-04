@@ -592,16 +592,31 @@ void BlinkWindow::CommitRenameText(const std::wstring& new_name) {
         if (dst_path == src_path) return;
         const auto prof = remotes_[static_cast<size_t>(ridx)];
         HWND target = hwnd_;
-        pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, src_path, dst_path, new_name]() {
+        pool_.Post(core::TaskLane::HeavyIo, [this, target, ridx, parent, prof, src_path, dst_path, new_name]() {
             const auto r = remote::RemoteMove(prof, src_path, dst_path, false);
-            remote::ClearRemoteListCache();
-            std::wstring toast = r.ok ? (L"已重命名为 " + new_name)
-                                      : (r.message.empty() ? L"远端重命名失败" : r.message);
+            if (r.ok) {
+                remote::RemoveCachedRemoteDir(prof, src_path);
+                RemotePaneMutation mut;
+                mut.kind = RemoteMutationKind::RenamePath;
+                mut.remote_idx = ridx;
+                mut.remote_dir = parent;
+                mut.old_path = src_path;
+                mut.new_path = dst_path;
+                mut.new_name = new_name;
+                mut.toast = L"已重命名为 " + new_name;
+                {
+                    std::lock_guard<std::mutex> lock(data_mutex_);
+                    remote_mutation_queue_.push(std::move(mut));
+                }
+                PostMessageW(target, kMsgRemoteMutated, 0, 0);
+                return;
+            }
+            std::wstring toast = r.message.empty() ? L"远端重命名失败" : r.message;
             {
                 std::lock_guard<std::mutex> lock(data_mutex_);
                 transfer_result_toast_ = std::move(toast);
             }
-            PostMessageW(target, kMsgTransferDone, 0, 0);
+            PostMessageW(target, kMsgTransferDone, 2, 0);
         });
         return;
     }

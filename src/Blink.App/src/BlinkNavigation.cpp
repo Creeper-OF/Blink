@@ -222,7 +222,7 @@ void BlinkWindow::NavigatePane(int tab_idx, int pane_idx, const std::wstring& ra
 
     if (tab_idx == active_tab_) SyncPaneWatchers();
 
-    pane.is_loading = true;
+    pane.is_loading = !(same_dir && !pane.entries.empty());
     const uint64_t gen = pane.load_generation;
     const bool show_hidden = settings_.show_hidden;
     HWND target = hwnd_;
@@ -437,6 +437,118 @@ void BlinkWindow::DrainListingResults() {
             }
         }
     }
+}
+
+void BlinkWindow::ApplyRemoteMutations() {
+    std::queue<RemotePaneMutation> q;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        std::swap(q, remote_mutation_queue_);
+    }
+    bool changed = false;
+    while (!q.empty()) {
+        auto m = std::move(q.front());
+        q.pop();
+        if (!m.toast.empty()) status_toast_ = m.toast;
+        const std::wstring target_dir = remote::NormalizeRemotePath(m.remote_dir);
+        bool synced_cache = false;
+
+        for (auto& ws : tabs_) {
+            for (int p = 0; p < 2; ++p) {
+                auto& pane = ws.panes[p];
+                if (!IsPaneRemote(pane) || pane.remote_idx != m.remote_idx) continue;
+                if (remote::NormalizeRemotePath(pane.remote_dir) != target_dir) continue;
+
+                const float saved_scroll = pane.scroll_y.target;
+                const int saved_focus = pane.focused_row;
+
+                if (m.kind == RemoteMutationKind::RemovePaths) {
+                    std::unordered_set<std::wstring> drop;
+                    for (const auto& rp : m.removed_paths) drop.insert(remote::NormalizeRemotePath(rp));
+                    std::vector<core::FileEntry> kept_entries;
+                    std::vector<std::wstring> kept_paths;
+                    kept_entries.reserve(pane.entries.size());
+                    kept_paths.reserve(pane.entries.size());
+                    for (size_t i = 0; i < pane.entries.size(); ++i) {
+                        const std::wstring ep = (i < pane.entry_full_paths.size())
+                            ? remote::NormalizeRemotePath(pane.entry_full_paths[i])
+                            : remote::NormalizeRemotePath((target_dir == L"/" ? L"/" : target_dir + L"/") + pane.entries[i].name);
+                        if (drop.count(ep) > 0) continue;
+                        kept_entries.push_back(std::move(pane.entries[i]));
+                        kept_paths.push_back(std::move(ep));
+                    }
+                    pane.entries = std::move(kept_entries);
+                    pane.entry_full_paths = std::move(kept_paths);
+                } else if (m.kind == RemoteMutationKind::RenamePath) {
+                    const std::wstring old_norm = remote::NormalizeRemotePath(m.old_path);
+                    const std::wstring new_norm = remote::NormalizeRemotePath(m.new_path);
+                    for (size_t i = 0; i < pane.entries.size(); ++i) {
+                        const std::wstring ep = (i < pane.entry_full_paths.size())
+                            ? remote::NormalizeRemotePath(pane.entry_full_paths[i])
+                            : remote::NormalizeRemotePath((target_dir == L"/" ? L"/" : target_dir + L"/") + pane.entries[i].name);
+                        if (ep == old_norm) {
+                            auto& e = pane.entries[i];
+                            e.name = m.new_name;
+                            e.name_lower = core::ToLowerFast(m.new_name);
+                            e.extension.clear();
+                            if (!e.is_directory) {
+                                const size_t dot = e.name_lower.find_last_of(L'.');
+                                if (dot != std::wstring::npos && dot > 0 && dot + 1 < e.name_lower.size()) {
+                                    e.extension = e.name_lower.substr(dot + 1);
+                                }
+                            }
+                            e.category = core::ClassifyExtension(e.extension, e.is_directory);
+                            break;
+                        }
+                    }
+                    core::SortEntries(pane.entries, pane.sort_field, pane.sort_asc);
+                    pane.entry_full_paths.clear();
+                    pane.entry_full_paths.reserve(pane.entries.size());
+                    const std::wstring base = (target_dir == L"/") ? L"/" : (target_dir + L"/");
+                    for (const auto& e : pane.entries) pane.entry_full_paths.push_back(base + e.name);
+                    (void)new_norm;
+                } else if (m.kind == RemoteMutationKind::AddFolder) {
+                    bool exists = false;
+                    for (const auto& e : pane.entries) {
+                        if (e.name == m.new_name) { exists = true; break; }
+                    }
+                    if (!exists) {
+                        core::FileEntry e;
+                        e.name = m.new_name;
+                        e.name_lower = core::ToLowerFast(m.new_name);
+                        e.is_directory = true;
+                        e.category = core::ClassifyExtension(L"", true);
+                        pane.entries.push_back(std::move(e));
+                        core::SortEntries(pane.entries, pane.sort_field, pane.sort_asc);
+                        pane.entry_full_paths.clear();
+                        pane.entry_full_paths.reserve(pane.entries.size());
+                        const std::wstring base = (target_dir == L"/") ? L"/" : (target_dir + L"/");
+                        for (const auto& en : pane.entries) pane.entry_full_paths.push_back(base + en.name);
+                    }
+                }
+
+                pane.RebuildVisible();
+                pane.scroll_y.Snap(std::max(0.0f, saved_scroll));
+                if (saved_focus >= 0 && !pane.visible_indices.empty()) {
+                    pane.focused_row = std::clamp(saved_focus, 0, static_cast<int>(pane.visible_indices.size()) - 1);
+                    pane.anchor_row = pane.focused_row;
+                }
+                if (!synced_cache && m.remote_idx >= 0 && m.remote_idx < static_cast<int>(remotes_.size())) {
+                    std::vector<remote::RemoteEntry> cache_list;
+                    cache_list.reserve(pane.entries.size());
+                    const std::wstring base = (target_dir == L"/") ? L"/" : (target_dir + L"/");
+                    for (const auto& e : pane.entries) {
+                        cache_list.push_back({e.name, base + e.name, e.is_directory, e.size_bytes, L""});
+                    }
+                    remote::SaveCachedRemoteDir(remotes_[static_cast<size_t>(m.remote_idx)], target_dir, cache_list);
+                    synced_cache = true;
+                }
+                changed = true;
+            }
+        }
+        changed = true;
+    }
+    if (changed) Render();
 }
 
 void BlinkWindow::LoadIndexAsync() {
@@ -732,7 +844,7 @@ void BlinkWindow::BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remot
         pane.saved_scroll_y = pane.scroll_y.target;
         pane.saved_focused_row = pane.focused_row;
     } else {
-        pane.is_loading = true;
+        pane.is_loading = !(same_remote_dir && !pane.entries.empty());
     }
     Render();
 
@@ -1414,20 +1526,34 @@ void BlinkWindow::CommitRemoteNewFolder(const std::wstring& folder_name) {
         Render();
         return;
     }
-    const auto prof = remotes_[static_cast<size_t>(pane.remote_idx)];
+    const int ridx = pane.remote_idx;
+    const auto prof = remotes_[static_cast<size_t>(ridx)];
     const std::wstring base = remote::NormalizeRemotePath(pane.remote_dir);
     const std::wstring target_dir = (base == L"/") ? (L"/" + folder_name) : (base + L"/" + folder_name);
     HWND target = hwnd_;
-    pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, target_dir, folder_name]() {
+    pool_.Post(core::TaskLane::HeavyIo, [this, target, ridx, prof, base, target_dir, folder_name]() {
         const auto r = remote::RemoteMakeDir(prof, target_dir);
-        if (r.ok) remote::ClearRemoteListCache();
-        std::wstring toast = r.ok ? (L"已新建远端文件夹：" + folder_name)
-                                  : (r.message.empty() ? L"新建远端文件夹失败" : r.message);
+        if (r.ok) {
+            RemotePaneMutation mut;
+            mut.kind = RemoteMutationKind::AddFolder;
+            mut.remote_idx = ridx;
+            mut.remote_dir = base;
+            mut.new_path = target_dir;
+            mut.new_name = folder_name;
+            mut.toast = L"已新建远端文件夹：" + folder_name;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                remote_mutation_queue_.push(std::move(mut));
+            }
+            PostMessageW(target, kMsgRemoteMutated, 0, 0);
+            return;
+        }
+        std::wstring toast = r.message.empty() ? L"新建远端文件夹失败" : r.message;
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             transfer_result_toast_ = std::move(toast);
         }
-        PostMessageW(target, kMsgTransferDone, 0, 0);
+        PostMessageW(target, kMsgTransferDone, 2, 0);
     });
 }
 
@@ -1444,29 +1570,44 @@ void BlinkWindow::DeleteSelectedRemoteItem() {
                     MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
         return;
     }
-    const auto prof = remotes_[static_cast<size_t>(pane.remote_idx)];
+    const int ridx = pane.remote_idx;
+    const std::wstring cur_rdir = remote::NormalizeRemotePath(pane.remote_dir);
+    const auto prof = remotes_[static_cast<size_t>(ridx)];
     HWND target = hwnd_;
-    pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, items = std::move(items)]() {
-        size_t ok_cnt = 0;
+    pool_.Post(core::TaskLane::HeavyIo, [this, target, ridx, cur_rdir, prof, items = std::move(items)]() {
+        std::vector<std::wstring> removed;
         std::wstring last_err;
         for (const auto& it : items) {
             const auto r = remote::RemoteDeleteRecursive(prof, it.remote_path, it.is_directory);
             if (r.ok) {
-                ++ok_cnt;
+                removed.push_back(it.remote_path);
+                if (it.is_directory) remote::RemoveCachedRemoteDir(prof, it.remote_path);
             } else {
                 last_err = r.message;
                 break;
             }
         }
+        if (!removed.empty() && removed.size() == items.size()) {
+            RemotePaneMutation mut;
+            mut.kind = RemoteMutationKind::RemovePaths;
+            mut.remote_idx = ridx;
+            mut.remote_dir = cur_rdir;
+            mut.removed_paths = std::move(removed);
+            mut.toast = L"已删除远端项 (" + std::to_wstring(items.size()) + L" 项)";
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                remote_mutation_queue_.push(std::move(mut));
+            }
+            PostMessageW(target, kMsgRemoteMutated, 0, 0);
+            return;
+        }
         remote::ClearRemoteListCache();
-        std::wstring toast = (ok_cnt == items.size())
-            ? (L"已删除远端项 (" + std::to_wstring(ok_cnt) + L" 项)")
-            : (last_err.empty() ? L"删除远端项失败" : last_err);
+        std::wstring toast = last_err.empty() ? L"删除远端项失败" : last_err;
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             transfer_result_toast_ = std::move(toast);
         }
-        PostMessageW(target, kMsgTransferDone, 0, 0);
+        PostMessageW(target, kMsgTransferDone, removed.empty() ? 2 : 0, 0);
     });
 }
 

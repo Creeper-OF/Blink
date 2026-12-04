@@ -129,6 +129,23 @@ struct RemoteTransferItem {
     uint64_t size_bytes = 0;
 };
 
+enum class RemoteMutationKind : uint8_t {
+    RemovePaths = 0,
+    RenamePath,
+    AddFolder
+};
+
+struct RemotePaneMutation {
+    RemoteMutationKind kind = RemoteMutationKind::RemovePaths;
+    int remote_idx = -1;
+    std::wstring remote_dir;
+    std::vector<std::wstring> removed_paths;
+    std::wstring old_path;
+    std::wstring new_path;
+    std::wstring new_name;
+    std::wstring toast;
+};
+
 struct RemoteClipboardState {
     bool active = false;
     bool is_cut = false;
@@ -177,6 +194,7 @@ private:
     void RefreshActivePane();
     void ActivateVisibleItem(int pane_idx, int vis_idx);
     void DrainListingResults();
+    void ApplyRemoteMutations();
     void LoadIndexAsync();
     void RebuildIndexAsync();
     void RunGlobalSearch(const std::wstring& query);
@@ -265,6 +283,7 @@ private:
     static constexpr UINT kMsgThumbReady = WM_APP + 10;
     static constexpr UINT kMsgTrayIcon = WM_APP + 11;
     static constexpr UINT kMsgShellMenuReady = WM_APP + 12;
+    static constexpr UINT kMsgRemoteMutated = WM_APP + 13;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr float kTitleBarHeight = 40.0f;
     static constexpr float kToolbarHeight = 44.0f;
@@ -418,6 +437,7 @@ private:
     std::vector<core::DriveInfo> drives_;
     std::vector<core::KnownPlace> places_;
     std::queue<AsyncListingResult> listing_queue_;
+    std::queue<RemotePaneMutation> remote_mutation_queue_;
 
     // Cached D2D text formats
     ui::ComPtr<IDWriteTextFormat> fmt_title_;

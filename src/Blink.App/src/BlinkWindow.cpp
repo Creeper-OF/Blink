@@ -547,6 +547,9 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         case kMsgThumbReady:
             Render();
             return 0;
+        case kMsgRemoteMutated:
+            ApplyRemoteMutations();
+            return 0;
         case kMsgShellMenuReady: {
             const uint64_t gen = static_cast<uint64_t>(wp);
             std::vector<ShellExtItem> ext_items;
