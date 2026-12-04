@@ -853,6 +853,17 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 } // namespace
 
+void SyncSettingsDialogTheme(const core::ThemeConfig& theme, const core::ThemePalette& palette) {
+    if (!g_settings_hwnd || !IsWindow(g_settings_hwnd)) return;
+    if (auto* st = reinterpret_cast<SettingsDlgState*>(GetWindowLongPtrW(g_settings_hwnd, GWLP_USERDATA))) {
+        st->work.theme = theme;
+        st->pal = palette;
+        st->host.ApplyWindowBackdrop(g_settings_hwnd, theme.backdrop, palette.is_dark,
+                                     theme.glass_intensity, theme.surface_opacity);
+        RenderSettingsDlg(st);
+    }
+}
+
 void CloseSettingsDialogIfOpen() {
     if (g_settings_hwnd && IsWindow(g_settings_hwnd)) {
         DestroyWindow(g_settings_hwnd);
@@ -909,7 +920,8 @@ void OpenModelessSettingsDialog(
     const int y = orc.top + ((orc.bottom - orc.top) - h) / 2 + 20;
 
     // Independent top-level window (hWndParent = nullptr) so Blink stays 100% interactive!
-    const DWORD style = (WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME) | WS_CLIPCHILDREN;
+    // Strip WS_SYSMENU so Win11 DWM never draws duplicate native _ / □ / × over our custom close button!
+    const DWORD style = (WS_OVERLAPPEDWINDOW & ~WS_SYSMENU & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME) | WS_CLIPCHILDREN;
     HWND hwnd = CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP,
         L"BlinkV2SettingsGlassDlg", L"Blink 设置中心",

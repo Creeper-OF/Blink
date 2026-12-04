@@ -65,6 +65,7 @@ enum class CtxAction : uint8_t {
     PrefAppearance,
     PrefSettingsCenter,
     PrefShareCenter,
+    PrefRemoteManager,
     PrefRebuildIndex,
     PrefToggleCloseTray,
     PrefToggleDefaultFm,

@@ -31,6 +31,7 @@ void OpenModelessSettingsDialog(
     const core::ThemePalette& palette,
     const SettingsDialogCallbacks& cbs);
 
+void SyncSettingsDialogTheme(const core::ThemeConfig& theme, const core::ThemePalette& palette);
 void CloseSettingsDialogIfOpen();
 
 // Unified glass First-Run Welcome dialog with toggle switches for Default File Manager & Auto-Start.

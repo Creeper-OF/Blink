@@ -249,6 +249,8 @@ private:
     void LaunchShellHost(const std::vector<std::wstring>& paths, bool properties, POINT screen_pt, bool bg_mode = false);
     void OpenShareManager(const std::wstring& add_path = L"");
     void OpenSettingsCenter();
+    void OpenRemoteManager();
+    void ToggleMountRemoteProfile(int remote_idx);
     void SyncGlobalSummonHotkey();
     void HandleGlobalSummonHotkey();
     void SpawnInProcessWindow();

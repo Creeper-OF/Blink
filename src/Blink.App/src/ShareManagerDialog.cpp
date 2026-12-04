@@ -846,6 +846,17 @@ LRESULT CALLBACK ShareDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 } // namespace
 
+void SyncShareManagerDialogTheme(const core::ThemeConfig& theme, const core::ThemePalette& palette) {
+    if (!g_share_hwnd || !IsWindow(g_share_hwnd)) return;
+    if (auto* st = reinterpret_cast<ShareDlgState*>(GetWindowLongPtrW(g_share_hwnd, GWLP_USERDATA))) {
+        st->theme = theme;
+        st->pal = palette;
+        st->host.ApplyWindowBackdrop(g_share_hwnd, theme.backdrop, palette.is_dark,
+                                     theme.glass_intensity, theme.surface_opacity);
+        RenderShareDlg(st);
+    }
+}
+
 void CloseShareManagerDialogIfOpen() {
     if (g_share_hwnd && IsWindow(g_share_hwnd)) {
         DestroyWindow(g_share_hwnd);
@@ -924,7 +935,8 @@ void OpenModelessShareManagerDialog(
     const int wx = owner ? (orc.left + (orc.right - orc.left - win_w) / 2 + 24) : CW_USEDEFAULT;
     const int wy = owner ? (orc.top + (orc.bottom - orc.top - win_h) / 2 + 20) : CW_USEDEFAULT;
 
-    const DWORD style = (WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME) | WS_CLIPCHILDREN;
+    // Strip WS_SYSMENU so Win11 DWM never draws duplicate native _ / □ / × over our custom close button!
+    const DWORD style = (WS_OVERLAPPEDWINDOW & ~WS_SYSMENU & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME) | WS_CLIPCHILDREN;
     HWND dlg = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, L"BlinkShareGlassDlg", L"Blink 共享中心", style,
                                wx, wy, win_w, win_h, nullptr, nullptr, inst, st);
     if (!dlg) {

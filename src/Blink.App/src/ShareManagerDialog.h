@@ -20,6 +20,7 @@ void OpenModelessShareManagerDialog(
     std::function<void(const remote::ShareConfig& updated)> on_save,
     const std::wstring& initial_add_path = L"");
 
+void SyncShareManagerDialogTheme(const core::ThemeConfig& theme, const core::ThemePalette& palette);
 void CloseShareManagerDialogIfOpen();
 
 } // namespace blink::app

@@ -399,6 +399,7 @@ void CtxMenuState::OpenForAppPrefs(float x, float y, float win_w, float win_h, i
         {L"⚙", L"Blink 设置中心…", L"", CtxAction::PrefSettingsCenter},
         {L"◐", L"外观与个性化设置…", L"", CtxAction::PrefAppearance},
         {L"⇄", L"Blink 共享中心…", L"", CtxAction::PrefShareCenter},
+        {L"☁", L"远端存储与挂载管理…", L"", CtxAction::PrefRemoteManager},
         {L"＋", L"添加网络位置…", L"", CtxAction::AddRemoteConnection},
         {L"⚡", L"重建全盘索引…", L"", CtxAction::PrefRebuildIndex},
         {L"", L"", L"", CtxAction::None, true},
