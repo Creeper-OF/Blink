@@ -3,6 +3,7 @@
 #include "DragDrop.h"
 #include "PropertiesDialog.h"
 #include "RemoteDialog.h"
+#include "RemoteManagerDialog.h"
 #include "ShareManagerDialog.h"
 
 #include "Blink/UI/IconPainter.h"
@@ -583,39 +584,9 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
             }
             break;
         }
-        case CtxAction::RemoteToggleMount: {
-            const int ridx = ctx_menu_.target_pane;
-            if (ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
-                const auto prof = remotes_[static_cast<size_t>(ridx)];
-                const std::wstring cur_drv = remote::GetMountedRemoteDriveLetter(prof.name);
-                if (!cur_drv.empty()) {
-                    remote::UnmountRemoteDrive(prof.name);
-                    status_toast_ = L"已卸载本地磁盘 " + cur_drv + L"（" + prof.name + L"）";
-                    QueryDrivesAsync();
-                    Render();
-                } else if (!remote::IsWinFspAvailable()) {
-                    status_toast_ = L"未检测到 WinFsp，请先安装 WinFsp 后再挂载为本地磁盘";
-                    Render();
-                } else {
-                    status_toast_ = L"正在挂载「" + prof.name + L"」为本地磁盘…";
-                    Render();
-                    HWND target = hwnd_;
-                    pool_.Post(core::TaskLane::BackgroundUi, [this, target, prof]() {
-                        std::wstring drv, err;
-                        const bool ok = remote::MountRemoteDrive(prof, drv, &err);
-                        {
-                            std::lock_guard<std::mutex> lock(data_mutex_);
-                            transfer_result_toast_ = ok
-                                ? (L"已将「" + prof.name + L"」挂载到本地磁盘 " + drv + L"\\")
-                                : (err.empty() ? L"挂载本地磁盘失败" : err);
-                        }
-                        if (ok) QueryDrivesAsync();
-                        PostMessageW(target, kMsgTransferDone, 2, 0);
-                    });
-                }
-            }
+        case CtxAction::RemoteToggleMount:
+            ToggleMountRemoteProfile(ctx_menu_.target_pane);
             break;
-        }
         case CtxAction::RemoteEdit: {
             const int ridx = ctx_menu_.target_pane;
             if (ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
@@ -689,6 +660,9 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
             break;
         case CtxAction::PrefShareCenter:
             OpenShareManager();
+            break;
+        case CtxAction::PrefRemoteManager:
+            OpenRemoteManager();
             break;
         case CtxAction::PrefRebuildIndex:
             RebuildIndexAsync();
@@ -867,6 +841,42 @@ void BlinkWindow::LaunchShellHost(const std::vector<std::wstring>& paths, bool p
         CloseHandle(rd);
         CloseHandle(wr);
     }
+}
+
+void BlinkWindow::ToggleMountRemoteProfile(int ridx) {
+    if (ridx < 0 || ridx >= static_cast<int>(remotes_.size())) return;
+    const auto prof = remotes_[static_cast<size_t>(ridx)];
+    const std::wstring cur_drv = remote::GetMountedRemoteDriveLetter(prof.name);
+    if (!cur_drv.empty()) {
+        remote::UnmountRemoteDrive(prof.name);
+        status_toast_ = L"已卸载本地磁盘 " + cur_drv + L"（" + prof.name + L"）";
+        QueryDrivesAsync();
+        RefreshRemoteManagerDialogIfOpen(status_toast_);
+        Render();
+        return;
+    }
+    if (!remote::IsWinFspAvailable()) {
+        status_toast_ = L"未检测到 WinFsp，请先安装 WinFsp 后再挂载为本地磁盘";
+        RefreshRemoteManagerDialogIfOpen(status_toast_);
+        Render();
+        return;
+    }
+    status_toast_ = L"正在挂载「" + prof.name + L"」为本地磁盘…";
+    RefreshRemoteManagerDialogIfOpen(status_toast_);
+    Render();
+    HWND target = hwnd_;
+    pool_.Post(core::TaskLane::BackgroundUi, [this, target, prof]() {
+        std::wstring drv, err;
+        const bool ok = remote::MountRemoteDrive(prof, drv, &err);
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            transfer_result_toast_ = ok
+                ? (L"已将「" + prof.name + L"」挂载到本地磁盘 " + drv + L"\\")
+                : (err.empty() ? L"挂载本地磁盘失败" : err);
+        }
+        if (ok) QueryDrivesAsync();
+        PostMessageW(target, kMsgTransferDone, 2, 0);
+    });
 }
 
 void BlinkWindow::OpenShareManager(const std::wstring& add_path) {

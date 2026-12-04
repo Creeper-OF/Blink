@@ -700,6 +700,45 @@ struct MountedRemoteFs {
 
     std::mutex cache_mu;
     std::unordered_map<std::wstring, MountDirCacheEntry> dir_cache; // lower remote_dir -> entries
+    std::unordered_map<std::wstring, std::shared_ptr<VirtualFileNode>> file_nodes; // lower remote_path -> warm node
+    std::deque<std::wstring> file_node_lru;
+
+    static bool IsShellJunkProbe(const std::wstring& leaf_lower) {
+        return leaf_lower == L"desktop.ini" || leaf_lower == L"autorun.inf" ||
+               leaf_lower == L"thumbs.db" || leaf_lower == L"folder.jpg" ||
+               leaf_lower == L"folder.gif" || leaf_lower == L"$recycle.bin" ||
+               leaf_lower == L"system volume information";
+    }
+
+    std::shared_ptr<VirtualFileNode> GetOrCreateReadNode(const std::wstring& rpath,
+                                                         const std::wstring& name,
+                                                         uint64_t size_bytes,
+                                                         uint64_t ts) {
+        const std::wstring key = LowerWide(NormalizeRemotePath(rpath));
+        std::lock_guard<std::mutex> lock(cache_mu);
+        auto it = file_nodes.find(key);
+        if (it != file_nodes.end() && it->second && it->second->file_size == size_bytes) {
+            return it->second;
+        }
+        auto node = std::make_shared<VirtualFileNode>();
+        node->profile = profile;
+        node->remote_path = NormalizeRemotePath(rpath);
+        node->file_name = name;
+        node->file_size = size_bytes;
+        node->created_ft = ts;
+        if (file_nodes.size() >= 24 && !file_node_lru.empty()) {
+            file_nodes.erase(file_node_lru.front());
+            file_node_lru.pop_front();
+        }
+        file_node_lru.push_back(key);
+        file_nodes[key] = node;
+        return node;
+    }
+
+    void InvalidateFileNode(const std::wstring& rpath) {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        file_nodes.erase(LowerWide(NormalizeRemotePath(rpath)));
+    }
 
     std::wstring WinPathToRemote(PCWSTR win_path) const {
         std::wstring base = NormalizeRemotePath(profile.remote_root.empty() ? L"/" : profile.remote_root);
@@ -741,12 +780,12 @@ struct MountedRemoteFs {
             std::lock_guard<std::mutex> lock(cache_mu);
             auto it = dir_cache.find(key);
             if (it != dir_cache.end() &&
-                std::chrono::duration_cast<std::chrono::seconds>(now - it->second.fetched_at).count() < 5) {
+                std::chrono::duration_cast<std::chrono::seconds>(now - it->second.fetched_at).count() < 30) {
                 out_entries = it->second.entries;
                 return true;
             }
         }
-        const auto res = RemoteList(profile, norm, true);
+        const auto res = RemoteList(profile, norm, false);
         if (!res.ok) return false;
         {
             std::lock_guard<std::mutex> lock(cache_mu);
@@ -769,6 +808,20 @@ struct MountedRemoteFs {
         }
         const std::wstring parent = ParentRemotePath(out_remote_path);
         const std::wstring leaf_l = LowerWide(LeafRemoteName(out_remote_path));
+        if (IsShellJunkProbe(leaf_l)) {
+            std::lock_guard<std::mutex> lock(cache_mu);
+            auto it = dir_cache.find(LowerWide(NormalizeRemotePath(parent)));
+            if (it == dir_cache.end()) return false;
+            for (const auto& e : it->second.entries) {
+                if (LowerWide(e.name) == leaf_l) {
+                    out_is_dir = e.is_directory;
+                    out_entry = e;
+                    out_remote_path = NormalizeRemotePath(e.remote_path.empty() ? out_remote_path : e.remote_path);
+                    return true;
+                }
+            }
+            return false;
+        }
         std::vector<RemoteEntry> list;
         if (!GetDirEntries(parent, list)) return false;
         for (const auto& e : list) {
@@ -860,6 +913,7 @@ void FlushStagingUploadLocked(MountedRemoteFs* mfs, MountOpenCtx* ctx) {
     if (up.ok) {
         ctx->uploaded = true;
         ctx->dirty = false;
+        mfs->InvalidateFileNode(ctx->remote_path);
         mfs->InvalidateDir(MountedRemoteFs::ParentRemotePath(ctx->remote_path));
     }
 }
@@ -974,13 +1028,7 @@ NTSTATUS NTAPI MntOpen(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32, UINT32,
     GetSystemTimeAsFileTime(&ft);
     ctx->timestamp = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
     if (!is_dir) {
-        auto node = std::make_shared<VirtualFileNode>();
-        node->profile = mfs->profile;
-        node->remote_path = rpath;
-        node->file_name = entry.name;
-        node->file_size = entry.size_bytes;
-        node->created_ft = ctx->timestamp;
-        ctx->read_node = std::move(node);
+        ctx->read_node = mfs->GetOrCreateReadNode(rpath, entry.name, entry.size_bytes, ctx->timestamp);
     }
     FillMountFileInfo(ctx, info);
     *out_ctx = ctx;
@@ -1012,6 +1060,7 @@ VOID NTAPI MntCleanup(FSP_FILE_SYSTEM* fs, PVOID file_ctx, PWSTR, ULONG flags) {
     if (!mfs || !ctx) return;
     if (flags & FspCleanupDelete) {
         RemoteDeleteRecursive(mfs->profile, ctx->remote_path, ctx->is_dir);
+        mfs->InvalidateFileNode(ctx->remote_path);
         mfs->InvalidateDir(MountedRemoteFs::ParentRemotePath(ctx->remote_path));
         if (ctx->is_dir) mfs->InvalidateDir(ctx->remote_path);
         ctx->dirty = false;
@@ -1158,6 +1207,8 @@ NTSTATUS NTAPI MntRename(FSP_FILE_SYSTEM* fs, PVOID, PWSTR file_name,
     const std::wstring new_rp = mfs->WinPathToRemote(new_file_name);
     const auto res = RemoteMove(mfs->profile, old_rp, new_rp, replace_if_exists != FALSE);
     if (!res.ok) return STATUS_ACCESS_DENIED;
+    mfs->InvalidateFileNode(old_rp);
+    mfs->InvalidateFileNode(new_rp);
     mfs->InvalidateDir(MountedRemoteFs::ParentRemotePath(old_rp));
     mfs->InvalidateDir(MountedRemoteFs::ParentRemotePath(new_rp));
     return STATUS_SUCCESS;
@@ -1307,7 +1358,7 @@ bool MountRemoteDrive(const RemoteProfile& prof, std::wstring& out_drive_letter,
     vp.MaxComponentLength = 255;
     vp.VolumeCreationTime = kDefaultWinFileTime;
     vp.VolumeSerialNumber = 0x424C4E50u + static_cast<UINT32>(std::hash<std::wstring>{}(key) & 0xFFFFu);
-    vp.FileInfoTimeout = 1500;
+    vp.FileInfoTimeout = 5000;
     vp.CaseSensitiveSearch = 0;
     vp.CasePreservedNames = 1;
     vp.UnicodeOnDisk = 1;

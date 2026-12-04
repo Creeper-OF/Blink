@@ -1,5 +1,7 @@
 #include "BlinkWindow.h"
 #include "DragDrop.h"
+#include "RemoteDialog.h"
+#include "RemoteManagerDialog.h"
 #include "SettingsDialog.h"
 #include "ShareManagerDialog.h"
 #include "Blink/UI/IconPainter.h"
@@ -505,6 +507,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 status_toast_ = transfer_result_toast_;
                 transfer_result_toast_.clear();
             }
+            RefreshRemoteManagerDialogIfOpen(status_toast_);
             if (wp == 0 && active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
                 auto& ws = tabs_[static_cast<size_t>(active_tab_)];
                 for (int p = 0; p < (ws.split_mode ? 2 : 1); ++p) {
@@ -663,6 +666,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             if (!opts_.is_inprocess_child) {
                 CloseSettingsDialogIfOpen();
                 CloseShareManagerDialogIfOpen();
+                CloseRemoteManagerDialogIfOpen();
                 ClearRemoteClipboardIfOwned();
                 RemoveTrayIcon();
                 SaveTabSession();
@@ -1966,6 +1970,12 @@ void BlinkWindow::RefreshTheme(bool persist) {
     host_.ApplyWindowBackdrop(hwnd_, effective_backdrop, palette_.is_dark,
                               settings_.theme.glass_intensity, settings_.theme.surface_opacity,
                               inactive_opaque_);
+    if (opts_.is_primary_instance) {
+        const auto live_pal = core::ResolvePalette(settings_.theme);
+        SyncSettingsDialogTheme(settings_.theme, live_pal);
+        SyncShareManagerDialogTheme(settings_.theme, live_pal);
+        SyncRemoteManagerDialogTheme(settings_.theme, live_pal);
+    }
     if (persist) {
         core::SaveSettings(settings_);
     }
@@ -2535,6 +2545,64 @@ void BlinkWindow::OpenSettingsCenter() {
         }
     };
     OpenModelessSettingsDialog(hwnd_, settings_, palette_, cbs);
+}
+
+void BlinkWindow::OpenRemoteManager() {
+    RemoteManagerCallbacks cbs;
+    cbs.get_profiles = [this]() { return remotes_; };
+    cbs.on_add_remote = [this]() { AddRemoteConnection(); };
+    cbs.on_open_remote = [this](int ridx) {
+        if (ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
+            ShowWindow(hwnd_, SW_SHOW);
+            if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+            SetForegroundWindow(hwnd_);
+            BrowseRemoteProfile(ridx, remotes_[static_cast<size_t>(ridx)].remote_root);
+        }
+    };
+    cbs.on_open_mounted_drive = [this](const std::wstring& drv) {
+        if (!drv.empty() && active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
+            ShowWindow(hwnd_, SW_SHOW);
+            if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+            SetForegroundWindow(hwnd_);
+            auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+            const int active_p = ws.split_mode ? ws.active_pane : 0;
+            NavigatePane(active_tab_, active_p, drv + L"\\", true);
+        }
+    };
+    cbs.on_edit_remote = [this](int ridx) {
+        if (ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
+            const auto old_prof = remotes_[static_cast<size_t>(ridx)];
+            auto edited = old_prof;
+            if (ShowAddRemoteConnectionDialog(hwnd_, edited, true, settings_.theme, palette_)) {
+                if (old_prof.endpoint != edited.endpoint || old_prof.username != edited.username) {
+                    remote::DeleteRemoteCredential(remote::CredentialKeyForProfile(old_prof));
+                }
+                remotes_[static_cast<size_t>(ridx)] = edited;
+                remote::SaveRemoteProfiles(remotes_);
+                status_toast_ = L"已更新远端连接：" + edited.name;
+                RefreshRemoteManagerDialogIfOpen(status_toast_);
+                Render();
+            }
+        }
+    };
+    cbs.on_delete_remote = [this](int ridx) {
+        if (ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
+            const auto prof = remotes_[static_cast<size_t>(ridx)];
+            remote::UnmountRemoteDrive(prof.name);
+            remote::DeleteRemoteCredential(remote::CredentialKeyForProfile(prof));
+            remotes_.erase(remotes_.begin() + ridx);
+            ClearRemoteProfileReferences(ridx);
+            remote::SaveRemoteProfiles(remotes_);
+            status_toast_ = L"已删除远端连接：" + prof.name;
+            QueryDrivesAsync();
+            RefreshRemoteManagerDialogIfOpen(status_toast_);
+            Render();
+        }
+    };
+    cbs.on_toggle_mount = [this](int ridx) {
+        ToggleMountRemoteProfile(ridx);
+    };
+    OpenModelessRemoteManagerDialog(hwnd_, settings_.theme, core::ResolvePalette(settings_.theme), cbs);
 }
 
 void BlinkWindow::SyncGlobalSummonHotkey() {
