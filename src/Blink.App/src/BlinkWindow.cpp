@@ -1389,7 +1389,11 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
         if (h.rect.Contains(x, y) &&
             (h.kind == HitKind::SidebarRemoteItem || h.kind == HitKind::SidebarRemoteRemove) &&
             h.param >= 0 && h.param < static_cast<int>(remotes_.size())) {
-            ctx_menu_.OpenForRemote(h.param, x, y, W, H);
+            const auto& rprof = remotes_[static_cast<size_t>(h.param)];
+            const bool can_mount = (rprof.protocol == remote::RemoteProtocol::WebDav ||
+                                    rprof.protocol == remote::RemoteProtocol::Sftp);
+            const std::wstring mdrv = can_mount ? remote::GetMountedRemoteDriveLetter(rprof.name) : L"";
+            ctx_menu_.OpenForRemote(h.param, x, y, W, H, can_mount, mdrv);
             ctx_anim_.Snap(0.0f);
             ctx_anim_.target = 1.0f;
             KickAnimation();

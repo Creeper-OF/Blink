@@ -13,6 +13,7 @@ typedef LONG NTSTATUS, *PNTSTATUS;
 #pragma warning(pop)
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -652,6 +653,7 @@ std::wstring RegisterWinFspVirtualFile(const RemoteProfile& prof, const std::wst
 }
 
 void ShutdownWinFspMount() {
+    UnmountAllRemoteDrives();
     FSP_FILE_SYSTEM* fs = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_vfs_mu);
@@ -674,6 +676,753 @@ void ShutdownWinFspMount() {
         LocalFree(g_vfs_sd);
         g_vfs_sd = nullptr;
         g_vfs_sd_size = 0;
+    }
+}
+
+// ============================================================================
+// Optional Full-Tree WinFsp Local Drive Mount (WebDAV / SFTP -> Z:\, Y:\, ...)
+// ============================================================================
+namespace {
+
+constexpr uint64_t kDefaultWinFileTime = 133500000000000000ULL;
+
+struct MountDirCacheEntry {
+    std::vector<RemoteEntry> entries;
+    std::chrono::steady_clock::time_point fetched_at{};
+};
+
+struct MountedRemoteFs {
+    RemoteProfile profile;
+    std::wstring drive_letter; // e.g. L"Z:"
+    FSP_FILE_SYSTEM* fs = nullptr;
+    PSECURITY_DESCRIPTOR rw_sd = nullptr;
+    ULONG rw_sd_size = 0;
+
+    std::mutex cache_mu;
+    std::unordered_map<std::wstring, MountDirCacheEntry> dir_cache; // lower remote_dir -> entries
+
+    std::wstring WinPathToRemote(PCWSTR win_path) const {
+        std::wstring base = NormalizeRemotePath(profile.remote_root.empty() ? L"/" : profile.remote_root);
+        std::wstring rel = win_path ? win_path : L"\\";
+        for (auto& ch : rel) {
+            if (ch == L'\\') ch = L'/';
+        }
+        rel = NormalizeRemotePath(rel);
+        if (rel == L"/") return base;
+        if (base == L"/") return rel;
+        return NormalizeRemotePath(base + rel);
+    }
+
+    static std::wstring ParentRemotePath(const std::wstring& rp) {
+        const std::wstring n = NormalizeRemotePath(rp);
+        if (n == L"/") return L"/";
+        const size_t pos = n.find_last_of(L'/');
+        if (pos == std::wstring::npos || pos == 0) return L"/";
+        return n.substr(0, pos);
+    }
+
+    static std::wstring LeafRemoteName(const std::wstring& rp) {
+        const std::wstring n = NormalizeRemotePath(rp);
+        if (n == L"/") return {};
+        const size_t pos = n.find_last_of(L'/');
+        return (pos == std::wstring::npos) ? n : n.substr(pos + 1);
+    }
+
+    void InvalidateDir(const std::wstring& remote_dir) {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        dir_cache.erase(LowerWide(NormalizeRemotePath(remote_dir)));
+    }
+
+    bool GetDirEntries(const std::wstring& remote_dir, std::vector<RemoteEntry>& out_entries) {
+        const std::wstring norm = NormalizeRemotePath(remote_dir);
+        const std::wstring key = LowerWide(norm);
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lock(cache_mu);
+            auto it = dir_cache.find(key);
+            if (it != dir_cache.end() &&
+                std::chrono::duration_cast<std::chrono::seconds>(now - it->second.fetched_at).count() < 5) {
+                out_entries = it->second.entries;
+                return true;
+            }
+        }
+        const auto res = RemoteList(profile, norm, true);
+        if (!res.ok) return false;
+        {
+            std::lock_guard<std::mutex> lock(cache_mu);
+            if (dir_cache.size() > 128) dir_cache.clear();
+            dir_cache[key] = {res.entries, std::chrono::steady_clock::now()};
+        }
+        out_entries = res.entries;
+        return true;
+    }
+
+    bool ResolveRemote(PCWSTR win_path, bool& out_is_dir, RemoteEntry& out_entry, std::wstring& out_remote_path) {
+        out_remote_path = WinPathToRemote(win_path);
+        const std::wstring root = NormalizeRemotePath(profile.remote_root.empty() ? L"/" : profile.remote_root);
+        if (LowerWide(out_remote_path) == LowerWide(root)) {
+            out_is_dir = true;
+            out_entry = {};
+            out_entry.is_directory = true;
+            out_entry.remote_path = root;
+            return true;
+        }
+        const std::wstring parent = ParentRemotePath(out_remote_path);
+        const std::wstring leaf_l = LowerWide(LeafRemoteName(out_remote_path));
+        std::vector<RemoteEntry> list;
+        if (!GetDirEntries(parent, list)) return false;
+        for (const auto& e : list) {
+            if (LowerWide(e.name) == leaf_l) {
+                out_is_dir = e.is_directory;
+                out_entry = e;
+                out_remote_path = NormalizeRemotePath(e.remote_path.empty() ? out_remote_path : e.remote_path);
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+struct MountOpenCtx {
+    bool is_dir = false;
+    std::wstring remote_path;
+    uint64_t file_size = 0;
+    uint64_t timestamp = kDefaultWinFileTime;
+    std::shared_ptr<VirtualFileNode> read_node;
+
+    // Copy-on-write local staging file for write/create/overwrite/resize
+    std::mutex stage_mu;
+    HANDLE stage_handle = INVALID_HANDLE_VALUE;
+    std::wstring stage_path;
+    bool dirty = false;
+    bool uploaded = false;
+
+    void CloseStageHandle() {
+        if (stage_handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(stage_handle);
+            stage_handle = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    ~MountOpenCtx() {
+        CloseStageHandle();
+        if (!stage_path.empty()) {
+            DeleteFileW(stage_path.c_str());
+        }
+    }
+};
+
+std::wstring MakeMountStageTempPath() {
+    wchar_t tmp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring dir = std::wstring(tmp) + L"BlinkMountStage";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::random_device rd;
+    wchar_t name[48]{};
+    swprintf_s(name, L"\\stg_%08x_%08x.tmp", rd(), GetTickCount());
+    return dir + name;
+}
+
+bool EnsureStagingFileLocked(MountedRemoteFs* mfs, MountOpenCtx* ctx, bool preload_remote) {
+    if (ctx->stage_handle != INVALID_HANDLE_VALUE) return true;
+    ctx->stage_path = MakeMountStageTempPath();
+    if (preload_remote && ctx->file_size > 0) {
+        const auto dl = RemoteDownload(mfs->profile, ctx->remote_path, ctx->stage_path);
+        if (!dl.ok) {
+            DeleteFileW(ctx->stage_path.c_str());
+            ctx->stage_path.clear();
+            return false;
+        }
+    }
+    ctx->stage_handle = CreateFileW(
+        ctx->stage_path.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_TEMPORARY,
+        nullptr);
+    if (ctx->stage_handle == INVALID_HANDLE_VALUE) {
+        DeleteFileW(ctx->stage_path.c_str());
+        ctx->stage_path.clear();
+        return false;
+    }
+    return true;
+}
+
+void FlushStagingUploadLocked(MountedRemoteFs* mfs, MountOpenCtx* ctx) {
+    if (!ctx->dirty || ctx->uploaded || ctx->stage_path.empty()) return;
+    if (ctx->stage_handle != INVALID_HANDLE_VALUE) {
+        FlushFileBuffers(ctx->stage_handle);
+        ctx->CloseStageHandle();
+    }
+    const auto up = RemoteUpload(mfs->profile, ctx->stage_path, ctx->remote_path);
+    if (up.ok) {
+        ctx->uploaded = true;
+        ctx->dirty = false;
+        mfs->InvalidateDir(MountedRemoteFs::ParentRemotePath(ctx->remote_path));
+    }
+}
+
+void FillMountFileInfo(const MountOpenCtx* ctx, FSP_FSCTL_FILE_INFO* info) {
+    std::memset(info, 0, sizeof(*info));
+    info->FileAttributes = ctx->is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE;
+    info->FileSize = ctx->is_dir ? 0 : ctx->file_size;
+    info->AllocationSize = ctx->is_dir ? 0 : ((ctx->file_size + 4095ULL) & ~4095ULL);
+    info->CreationTime = ctx->timestamp;
+    info->LastAccessTime = ctx->timestamp;
+    info->LastWriteTime = ctx->timestamp;
+    info->ChangeTime = ctx->timestamp;
+}
+
+NTSTATUS NTAPI MntGetVolumeInfo(FSP_FILE_SYSTEM* fs, FSP_FSCTL_VOLUME_INFO* info) {
+    auto* mfs = static_cast<MountedRemoteFs*>(fs->UserContext);
+    std::memset(info, 0, sizeof(*info));
+    info->TotalSize = 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+    info->FreeSize = 512ULL * 1024ULL * 1024ULL * 1024ULL;
+    std::wstring lbl = (mfs && !mfs->profile.name.empty()) ? mfs->profile.name : L"BlinkNet";
+    if (lbl.size() > 31) lbl.resize(31);
+    info->VolumeLabelLength = static_cast<UINT16>(lbl.size() * sizeof(wchar_t));
+    std::memcpy(info->VolumeLabel, lbl.data(), info->VolumeLabelLength);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI MntGetSecurityByName(FSP_FILE_SYSTEM* fs, PWSTR file_name, PUINT32 file_attrs,
+                                    PSECURITY_DESCRIPTOR sd, SIZE_T* sd_size) {
+    auto* mfs = static_cast<MountedRemoteFs*>(fs->UserContext);
+    if (!mfs) return STATUS_INVALID_DEVICE_REQUEST;
+    bool is_dir = false;
+    RemoteEntry entry;
+    std::wstring rpath;
+    if (!mfs->ResolveRemote(file_name, is_dir, entry, rpath)) {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    if (file_attrs) *file_attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE;
+    if (sd_size) {
+        if (mfs->rw_sd && mfs->rw_sd_size > 0) {
+            if (sd && *sd_size < mfs->rw_sd_size) {
+                *sd_size = mfs->rw_sd_size;
+                return STATUS_BUFFER_OVERFLOW;
+            }
+            if (sd) std::memcpy(sd, mfs->rw_sd, mfs->rw_sd_size);
+            *sd_size = mfs->rw_sd_size;
+        } else {
+            *sd_size = 0;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI MntCreate(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options,
+                         UINT32, UINT32, PSECURITY_DESCRIPTOR, UINT64,
+                         PVOID* out_ctx, FSP_FSCTL_FILE_INFO* info) {
+    auto* mfs = static_cast<MountedRemoteFs*>(fs->UserContext);
+    if (!mfs) return STATUS_INVALID_DEVICE_REQUEST;
+    const std::wstring rpath = mfs->WinPathToRemote(file_name);
+    const bool is_dir = (create_options & FILE_DIRECTORY_FILE) != 0;
+
+    if (is_dir) {
+        const auto res = RemoteMakeDir(mfs->profile, rpath);
+        if (!res.ok) return STATUS_ACCESS_DENIED;
+        mfs->InvalidateDir(MountedRemoteFs::ParentRemotePath(rpath));
+        auto* ctx = new MountOpenCtx();
+        ctx->is_dir = true;
+        ctx->remote_path = rpath;
+        FILETIME ft{};
+        GetSystemTimeAsFileTime(&ft);
+        ctx->timestamp = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+        FillMountFileInfo(ctx, info);
+        *out_ctx = ctx;
+        return STATUS_SUCCESS;
+    }
+
+    auto* ctx = new MountOpenCtx();
+    ctx->is_dir = false;
+    ctx->remote_path = rpath;
+    ctx->file_size = 0;
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    ctx->timestamp = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    {
+        std::lock_guard<std::mutex> lock(ctx->stage_mu);
+        if (!EnsureStagingFileLocked(mfs, ctx, false)) {
+            delete ctx;
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        ctx->dirty = true;
+    }
+    FillMountFileInfo(ctx, info);
+    *out_ctx = ctx;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI MntOpen(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32, UINT32,
+                       PVOID* out_ctx, FSP_FSCTL_FILE_INFO* info) {
+    auto* mfs = static_cast<MountedRemoteFs*>(fs->UserContext);
+    if (!mfs) return STATUS_INVALID_DEVICE_REQUEST;
+    bool is_dir = false;
+    RemoteEntry entry;
+    std::wstring rpath;
+    if (!mfs->ResolveRemote(file_name, is_dir, entry, rpath)) {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    auto* ctx = new MountOpenCtx();
+    ctx->is_dir = is_dir;
+    ctx->remote_path = rpath;
+    ctx->file_size = is_dir ? 0 : entry.size_bytes;
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    ctx->timestamp = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    if (!is_dir) {
+        auto node = std::make_shared<VirtualFileNode>();
+        node->profile = mfs->profile;
+        node->remote_path = rpath;
+        node->file_name = entry.name;
+        node->file_size = entry.size_bytes;
+        node->created_ft = ctx->timestamp;
+        ctx->read_node = std::move(node);
+    }
+    FillMountFileInfo(ctx, info);
+    *out_ctx = ctx;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI MntOverwrite(FSP_FILE_SYSTEM* fs, PVOID file_ctx, UINT32, BOOLEAN,
+                            UINT64, FSP_FSCTL_FILE_INFO* info) {
+    auto* mfs = static_cast<MountedRemoteFs*>(fs->UserContext);
+    auto* ctx = static_cast<MountOpenCtx*>(file_ctx);
+    if (!mfs || !ctx || ctx->is_dir) return STATUS_INVALID_DEVICE_REQUEST;
+    std::lock_guard<std::mutex> lock(ctx->stage_mu);
+    ctx->CloseStageHandle();
+    if (!ctx->stage_path.empty()) {
+        DeleteFileW(ctx->stage_path.c_str());
+        ctx->stage_path.clear();
+    }
+    ctx->file_size = 0;
+    ctx->uploaded = false;
+    if (!EnsureStagingFileLocked(mfs, ctx, false)) return STATUS_INSUFFICIENT_RESOURCES;
+    ctx->dirty = true;
+    FillMountFileInfo(ctx, info);
+    return STATUS_SUCCESS;
+}
+
+VOID NTAPI MntCleanup(FSP_FILE_SYSTEM* fs, PVOID file_ctx, PWSTR, ULONG flags) {
+    auto* mfs = static_cast<MountedRemoteFs*>(fs->UserContext);
+    auto* ctx = static_cast<MountOpenCtx*>(file_ctx);
+    if (!mfs || !ctx) return;
+    if (flags & FspCleanupDelete) {
+        RemoteDeleteRecursive(mfs->profile, ctx->remote_path, ctx->is_dir);
+        mfs->InvalidateDir(MountedRemoteFs::ParentRemotePath(ctx->remote_path));
+        if (ctx->is_dir) mfs->InvalidateDir(ctx->remote_path);
+        ctx->dirty = false;
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ctx->stage_mu);
+    FlushStagingUploadLocked(mfs, ctx);
+}
+
+VOID NTAPI MntClose(FSP_FILE_SYSTEM* fs, PVOID file_ctx) {
+    auto* mfs = static_cast<MountedRemoteFs*>(fs->UserContext);
+    auto* ctx = static_cast<MountOpenCtx*>(file_ctx);
+    if (mfs && ctx && ctx->dirty) {
+        std::lock_guard<std::mutex> lock(ctx->stage_mu);
+        FlushStagingUploadLocked(mfs, ctx);
+    }
+    delete ctx;
+}
+
+NTSTATUS NTAPI MntRead(FSP_FILE_SYSTEM*, PVOID file_ctx, PVOID buffer,
+                       UINT64 offset, ULONG length, PULONG bytes_transferred) {
+    auto* ctx = static_cast<MountOpenCtx*>(file_ctx);
+    if (!ctx || ctx->is_dir) return STATUS_INVALID_DEVICE_REQUEST;
+    {
+        std::lock_guard<std::mutex> lock(ctx->stage_mu);
+        if (ctx->stage_handle != INVALID_HANDLE_VALUE) {
+            if (offset >= ctx->file_size) {
+                *bytes_transferred = 0;
+                return STATUS_END_OF_FILE;
+            }
+            LARGE_INTEGER li{};
+            li.QuadPart = static_cast<LONGLONG>(offset);
+            SetFilePointerEx(ctx->stage_handle, li, nullptr, FILE_BEGIN);
+            DWORD got = 0;
+            if (!ReadFile(ctx->stage_handle, buffer, length, &got, nullptr)) {
+                return STATUS_UNSUCCESSFUL;
+            }
+            *bytes_transferred = got;
+            return (got > 0 || length == 0) ? STATUS_SUCCESS : STATUS_END_OF_FILE;
+        }
+    }
+    if (!ctx->read_node) return STATUS_END_OF_FILE;
+    if (offset >= ctx->read_node->file_size) {
+        *bytes_transferred = 0;
+        return STATUS_END_OF_FILE;
+    }
+    const size_t got = ctx->read_node->ReadRange(offset, static_cast<uint8_t*>(buffer), length);
+    *bytes_transferred = static_cast<ULONG>(got);
+    return (got > 0 || length == 0) ? STATUS_SUCCESS : STATUS_END_OF_FILE;
+}
+
+NTSTATUS NTAPI MntWrite(FSP_FILE_SYSTEM* fs, PVOID file_ctx, PVOID buffer,
+                        UINT64 offset, ULONG length, BOOLEAN write_to_eof, BOOLEAN constrained_io,
+                        PULONG bytes_transferred, FSP_FSCTL_FILE_INFO* info) {
+    auto* mfs = static_cast<MountedRemoteFs*>(fs->UserContext);
+    auto* ctx = static_cast<MountOpenCtx*>(file_ctx);
+    if (!mfs || !ctx || ctx->is_dir) return STATUS_INVALID_DEVICE_REQUEST;
+
+    std::lock_guard<std::mutex> lock(ctx->stage_mu);
+    if (!EnsureStagingFileLocked(mfs, ctx, true)) return STATUS_INSUFFICIENT_RESOURCES;
+
+    uint64_t pos = write_to_eof ? ctx->file_size : offset;
+    if (constrained_io) {
+        if (pos >= ctx->file_size) {
+            *bytes_transferred = 0;
+            FillMountFileInfo(ctx, info);
+            return STATUS_SUCCESS;
+        }
+        if (pos + length > ctx->file_size) {
+            length = static_cast<ULONG>(ctx->file_size - pos);
+        }
+    }
+    LARGE_INTEGER li{};
+    li.QuadPart = static_cast<LONGLONG>(pos);
+    if (!SetFilePointerEx(ctx->stage_handle, li, nullptr, FILE_BEGIN)) return STATUS_UNSUCCESSFUL;
+    DWORD written = 0;
+    if (!WriteFile(ctx->stage_handle, buffer, length, &written, nullptr)) return STATUS_UNSUCCESSFUL;
+    *bytes_transferred = written;
+    if (pos + written > ctx->file_size) ctx->file_size = pos + written;
+    ctx->dirty = true;
+    ctx->uploaded = false;
+    FillMountFileInfo(ctx, info);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI MntFlush(FSP_FILE_SYSTEM* fs, PVOID file_ctx, FSP_FSCTL_FILE_INFO* info) {
+    auto* mfs = static_cast<MountedRemoteFs*>(fs->UserContext);
+    auto* ctx = static_cast<MountOpenCtx*>(file_ctx);
+    if (mfs && ctx && ctx->stage_handle != INVALID_HANDLE_VALUE) {
+        std::lock_guard<std::mutex> lock(ctx->stage_mu);
+        FlushFileBuffers(ctx->stage_handle);
+    }
+    if (ctx && info) FillMountFileInfo(ctx, info);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI MntGetFileInfo(FSP_FILE_SYSTEM*, PVOID file_ctx, FSP_FSCTL_FILE_INFO* info) {
+    auto* ctx = static_cast<MountOpenCtx*>(file_ctx);
+    if (!ctx) return STATUS_INVALID_HANDLE;
+    FillMountFileInfo(ctx, info);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI MntSetBasicInfo(FSP_FILE_SYSTEM*, PVOID file_ctx, UINT32,
+                               UINT64, UINT64, UINT64 last_write, UINT64,
+                               FSP_FSCTL_FILE_INFO* info) {
+    auto* ctx = static_cast<MountOpenCtx*>(file_ctx);
+    if (!ctx) return STATUS_INVALID_HANDLE;
+    if (last_write != 0 && last_write != static_cast<UINT64>(-1)) ctx->timestamp = last_write;
+    FillMountFileInfo(ctx, info);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI MntSetFileSize(FSP_FILE_SYSTEM* fs, PVOID file_ctx, UINT64 new_size,
+                              BOOLEAN set_alloc, FSP_FSCTL_FILE_INFO* info) {
+    auto* mfs = static_cast<MountedRemoteFs*>(fs->UserContext);
+    auto* ctx = static_cast<MountOpenCtx*>(file_ctx);
+    if (!mfs || !ctx || ctx->is_dir) return STATUS_INVALID_DEVICE_REQUEST;
+    if (!set_alloc) {
+        std::lock_guard<std::mutex> lock(ctx->stage_mu);
+        if (!EnsureStagingFileLocked(mfs, ctx, new_size > 0)) return STATUS_INSUFFICIENT_RESOURCES;
+        LARGE_INTEGER li{};
+        li.QuadPart = static_cast<LONGLONG>(new_size);
+        if (SetFilePointerEx(ctx->stage_handle, li, nullptr, FILE_BEGIN)) {
+            SetEndOfFile(ctx->stage_handle);
+        }
+        ctx->file_size = new_size;
+        ctx->dirty = true;
+        ctx->uploaded = false;
+    }
+    FillMountFileInfo(ctx, info);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI MntCanDelete(FSP_FILE_SYSTEM*, PVOID file_ctx, PWSTR) {
+    return file_ctx ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+NTSTATUS NTAPI MntRename(FSP_FILE_SYSTEM* fs, PVOID, PWSTR file_name,
+                         PWSTR new_file_name, BOOLEAN replace_if_exists) {
+    auto* mfs = static_cast<MountedRemoteFs*>(fs->UserContext);
+    if (!mfs) return STATUS_INVALID_DEVICE_REQUEST;
+    const std::wstring old_rp = mfs->WinPathToRemote(file_name);
+    const std::wstring new_rp = mfs->WinPathToRemote(new_file_name);
+    const auto res = RemoteMove(mfs->profile, old_rp, new_rp, replace_if_exists != FALSE);
+    if (!res.ok) return STATUS_ACCESS_DENIED;
+    mfs->InvalidateDir(MountedRemoteFs::ParentRemotePath(old_rp));
+    mfs->InvalidateDir(MountedRemoteFs::ParentRemotePath(new_rp));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI MntGetSecurity(FSP_FILE_SYSTEM* fs, PVOID, PSECURITY_DESCRIPTOR sd, SIZE_T* sd_size) {
+    auto* mfs = static_cast<MountedRemoteFs*>(fs->UserContext);
+    if (sd_size) {
+        if (mfs && mfs->rw_sd && mfs->rw_sd_size > 0) {
+            if (sd && *sd_size < mfs->rw_sd_size) {
+                *sd_size = mfs->rw_sd_size;
+                return STATUS_BUFFER_OVERFLOW;
+            }
+            if (sd) std::memcpy(sd, mfs->rw_sd, mfs->rw_sd_size);
+            *sd_size = mfs->rw_sd_size;
+        } else {
+            *sd_size = 0;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NTAPI MntReadDirectory(FSP_FILE_SYSTEM* fs, PVOID file_ctx, PWSTR, PWSTR marker,
+                                PVOID buffer, ULONG length, PULONG bytes_transferred) {
+    auto* mfs = static_cast<MountedRemoteFs*>(fs->UserContext);
+    auto* ctx = static_cast<MountOpenCtx*>(file_ctx);
+    if (!mfs || !ctx || !ctx->is_dir) return STATUS_NOT_A_DIRECTORY;
+    auto& api = GetWinFspApi();
+    *bytes_transferred = 0;
+
+    std::vector<RemoteEntry> entries;
+    if (!mfs->GetDirEntries(ctx->remote_path, entries)) {
+        return STATUS_SUCCESS;
+    }
+
+    bool past_marker = (marker == nullptr);
+    std::vector<uint8_t> entry_buf(sizeof(FSP_FSCTL_DIR_INFO) + 1024);
+    for (const auto& e : entries) {
+        if (e.name.empty()) continue;
+        if (!past_marker) {
+            if (_wcsicmp(e.name.c_str(), marker) == 0) past_marker = true;
+            continue;
+        }
+        auto* di = reinterpret_cast<FSP_FSCTL_DIR_INFO*>(entry_buf.data());
+        std::memset(di, 0, sizeof(FSP_FSCTL_DIR_INFO));
+        const size_t nbytes = e.name.size() * sizeof(wchar_t);
+        if (nbytes > 1000) continue;
+        di->Size = static_cast<UINT16>(sizeof(FSP_FSCTL_DIR_INFO) + nbytes);
+        di->FileInfo.FileAttributes = e.is_directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE;
+        di->FileInfo.FileSize = e.is_directory ? 0 : e.size_bytes;
+        di->FileInfo.AllocationSize = e.is_directory ? 0 : ((e.size_bytes + 4095ULL) & ~4095ULL);
+        di->FileInfo.CreationTime = kDefaultWinFileTime;
+        di->FileInfo.LastAccessTime = kDefaultWinFileTime;
+        di->FileInfo.LastWriteTime = kDefaultWinFileTime;
+        di->FileInfo.ChangeTime = kDefaultWinFileTime;
+        std::memcpy(di->FileNameBuf, e.name.data(), nbytes);
+        if (!api.AddDirInfo(di, buffer, length, bytes_transferred)) break;
+    }
+    api.AddDirInfo(nullptr, buffer, length, bytes_transferred);
+    return STATUS_SUCCESS;
+}
+
+FSP_FILE_SYSTEM_INTERFACE g_mnt_iface = []() {
+    FSP_FILE_SYSTEM_INTERFACE iface{};
+    iface.GetVolumeInfo = MntGetVolumeInfo;
+    iface.GetSecurityByName = MntGetSecurityByName;
+    iface.Create = MntCreate;
+    iface.Open = MntOpen;
+    iface.Overwrite = MntOverwrite;
+    iface.Cleanup = MntCleanup;
+    iface.Close = MntClose;
+    iface.Read = MntRead;
+    iface.Write = MntWrite;
+    iface.Flush = MntFlush;
+    iface.GetFileInfo = MntGetFileInfo;
+    iface.SetBasicInfo = MntSetBasicInfo;
+    iface.SetFileSize = MntSetFileSize;
+    iface.CanDelete = MntCanDelete;
+    iface.Rename = MntRename;
+    iface.GetSecurity = MntGetSecurity;
+    iface.ReadDirectory = MntReadDirectory;
+    return iface;
+}();
+
+std::mutex g_mnt_mu;
+std::unordered_map<std::wstring, std::unique_ptr<MountedRemoteFs>> g_mounted_drives; // lower profile name -> fs
+
+std::wstring PickFreeDriveLetter() {
+    const DWORD mask = GetLogicalDrives();
+    for (int idx = 25; idx >= 12; --idx) { // Z: down to M:
+        if ((mask & (1u << idx)) == 0) {
+            wchar_t drv[3] = {static_cast<wchar_t>(L'A' + idx), L':', L'\0'};
+            return drv;
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+bool MountRemoteDrive(const RemoteProfile& prof, std::wstring& out_drive_letter, std::wstring* out_err) {
+    out_drive_letter.clear();
+    if (prof.protocol != RemoteProtocol::WebDav && prof.protocol != RemoteProtocol::Sftp) {
+        if (out_err) *out_err = L"仅 WebDAV 与 SFTP 远端支持 WinFsp 本地磁盘挂载";
+        return false;
+    }
+    auto& api = GetWinFspApi();
+    if (!api.loaded) {
+        if (out_err) *out_err = L"未检测到 WinFsp，请先安装 WinFsp 后再挂载为本地磁盘";
+        return false;
+    }
+    if (!EnsureNetStackInit()) {
+        if (out_err) *out_err = L"网络栈初始化失败";
+        return false;
+    }
+
+    const std::wstring key = LowerWide(prof.name);
+    {
+        std::lock_guard<std::mutex> lock(g_mnt_mu);
+        auto it = g_mounted_drives.find(key);
+        if (it != g_mounted_drives.end() && it->second && it->second->fs) {
+            out_drive_letter = it->second->drive_letter;
+            return true;
+        }
+    }
+
+    // Verify connectivity before allocating a drive letter
+    const auto probe = RemoteList(prof, prof.remote_root.empty() ? L"/" : prof.remote_root, true);
+    if (!probe.ok) {
+        if (out_err) *out_err = probe.message.empty() ? L"无法连接远端服务器，挂载取消" : probe.message;
+        return false;
+    }
+
+    auto mfs = std::make_unique<MountedRemoteFs>();
+    mfs->profile = prof;
+    {
+        const std::wstring norm_root = NormalizeRemotePath(prof.remote_root.empty() ? L"/" : prof.remote_root);
+        mfs->dir_cache[LowerWide(norm_root)] = {probe.entries, std::chrono::steady_clock::now()};
+    }
+    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"O:BAG:BAD:P(A;;FA;;;WD)(A;;FA;;;AC)", SDDL_REVISION_1, &mfs->rw_sd, &mfs->rw_sd_size);
+
+    FSP_FSCTL_VOLUME_PARAMS vp{};
+    vp.Version = 0;
+    vp.SectorSize = 4096;
+    vp.SectorsPerAllocationUnit = 1;
+    vp.MaxComponentLength = 255;
+    vp.VolumeCreationTime = kDefaultWinFileTime;
+    vp.VolumeSerialNumber = 0x424C4E50u + static_cast<UINT32>(std::hash<std::wstring>{}(key) & 0xFFFFu);
+    vp.FileInfoTimeout = 1500;
+    vp.CaseSensitiveSearch = 0;
+    vp.CasePreservedNames = 1;
+    vp.UnicodeOnDisk = 1;
+    vp.PersistentAcls = 0;
+    vp.ReadOnlyVolume = 0;
+    vp.PostCleanupWhenModifiedOnly = 1;
+    vp.UmFileContextIsUserContext2 = 1;
+    wcscpy_s(vp.FileSystemName, L"BlinkNet");
+
+    FSP_FILE_SYSTEM* fs = nullptr;
+    NTSTATUS st = api.Create(const_cast<PWSTR>(L"" FSP_FSCTL_DISK_DEVICE_NAME), &vp, &g_mnt_iface, &fs);
+    if (!NT_SUCCESS(st) || !fs) {
+        if (mfs->rw_sd) LocalFree(mfs->rw_sd);
+        if (out_err) *out_err = L"创建 WinFsp 虚拟磁盘失败";
+        return false;
+    }
+    fs->UserContext = mfs.get();
+
+    std::wstring wanted_drive = PickFreeDriveLetter();
+    st = api.SetMountPoint(fs, wanted_drive.empty() ? nullptr : const_cast<PWSTR>(wanted_drive.c_str()));
+    if (!NT_SUCCESS(st) && !wanted_drive.empty()) {
+        st = api.SetMountPoint(fs, nullptr);
+    }
+    if (!NT_SUCCESS(st) || !fs->MountPoint) {
+        api.Delete(fs);
+        if (mfs->rw_sd) LocalFree(mfs->rw_sd);
+        if (out_err) *out_err = L"分配本地盘符失败（可能所有盘符已被占用）";
+        return false;
+    }
+
+    std::wstring actual = fs->MountPoint;
+    while (actual.size() > 2 && actual.back() == L'\\') actual.pop_back();
+
+    st = api.StartDispatcher(fs, 0);
+    if (!NT_SUCCESS(st)) {
+        api.Delete(fs);
+        if (mfs->rw_sd) LocalFree(mfs->rw_sd);
+        if (out_err) *out_err = L"启动 WinFsp 虚拟盘调度线程失败";
+        return false;
+    }
+
+    mfs->fs = fs;
+    mfs->drive_letter = actual;
+    out_drive_letter = actual;
+
+    std::lock_guard<std::mutex> lock(g_mnt_mu);
+    g_mounted_drives[key] = std::move(mfs);
+    return true;
+}
+
+bool UnmountRemoteDrive(const std::wstring& profile_name) {
+    std::unique_ptr<MountedRemoteFs> mfs;
+    {
+        std::lock_guard<std::mutex> lock(g_mnt_mu);
+        auto it = g_mounted_drives.find(LowerWide(profile_name));
+        if (it == g_mounted_drives.end()) return false;
+        mfs = std::move(it->second);
+        g_mounted_drives.erase(it);
+    }
+    if (mfs) {
+        auto& api = GetWinFspApi();
+        if (mfs->fs && api.loaded) {
+            api.StopDispatcher(mfs->fs);
+            api.Delete(mfs->fs);
+            mfs->fs = nullptr;
+        }
+        if (mfs->rw_sd) {
+            LocalFree(mfs->rw_sd);
+            mfs->rw_sd = nullptr;
+        }
+    }
+    return true;
+}
+
+std::wstring GetMountedRemoteDriveLetter(const std::wstring& profile_name) {
+    std::lock_guard<std::mutex> lock(g_mnt_mu);
+    auto it = g_mounted_drives.find(LowerWide(profile_name));
+    if (it != g_mounted_drives.end() && it->second && it->second->fs) {
+        return it->second->drive_letter;
+    }
+    return {};
+}
+
+std::vector<MountedDriveInfo> ListMountedRemoteDrives() {
+    std::vector<MountedDriveInfo> out;
+    std::lock_guard<std::mutex> lock(g_mnt_mu);
+    for (const auto& [k, mfs] : g_mounted_drives) {
+        if (mfs && mfs->fs) {
+            out.push_back({mfs->profile.name, mfs->drive_letter});
+        }
+    }
+    return out;
+}
+
+void UnmountAllRemoteDrives() {
+    std::vector<std::unique_ptr<MountedRemoteFs>> to_close;
+    {
+        std::lock_guard<std::mutex> lock(g_mnt_mu);
+        for (auto& [k, mfs] : g_mounted_drives) {
+            to_close.push_back(std::move(mfs));
+        }
+        g_mounted_drives.clear();
+    }
+    auto& api = GetWinFspApi();
+    for (auto& mfs : to_close) {
+        if (!mfs) continue;
+        if (mfs->fs && api.loaded) {
+            api.StopDispatcher(mfs->fs);
+            api.Delete(mfs->fs);
+            mfs->fs = nullptr;
+        }
+        if (mfs->rw_sd) {
+            LocalFree(mfs->rw_sd);
+            mfs->rw_sd = nullptr;
+        }
     }
 }
 

@@ -91,6 +91,19 @@ std::wstring RegisterWinFspVirtualFile(const RemoteProfile& prof, const std::wst
                                        const std::wstring& file_name, uint64_t known_size = 0);
 void ShutdownWinFspMount();
 
+// Optional full-tree WinFsp local drive mount (RaiDrive-style) for WebDAV / SFTP profiles.
+// Mounts the remote directory tree onto an available Windows drive letter (e.g. "Z:") with
+// streaming chunked reads and copy-on-write staging uploads on file save/create/rename/delete.
+struct MountedDriveInfo {
+    std::wstring profile_name;
+    std::wstring drive_letter; // e.g. L"Z:"
+};
+bool MountRemoteDrive(const RemoteProfile& prof, std::wstring& out_drive_letter, std::wstring* out_err = nullptr);
+bool UnmountRemoteDrive(const std::wstring& profile_name);
+std::wstring GetMountedRemoteDriveLetter(const std::wstring& profile_name);
+std::vector<MountedDriveInfo> ListMountedRemoteDrives();
+void UnmountAllRemoteDrives();
+
 // Local loopback HTTP/1.1 Range streaming proxy fallback (used when WinFsp is not installed)
 bool IsStreamableMediaExtension(const std::wstring& file_name);
 std::wstring RegisterRemoteStreamUrl(const RemoteProfile& prof, const std::wstring& remote_path,

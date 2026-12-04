@@ -38,6 +38,8 @@ enum class CtxAction : uint8_t {
     ShellExtCommand,
     AddRemoteConnection,
     RemoteConnect,
+    RemoteToggleMount,
+    RemoteOpenMountedDrive,
     RemoteEdit,
     RemotePinFavorite,
     RemoteDelete,
@@ -159,7 +161,8 @@ struct CtxMenuState {
     void OpenForEmpty(int pane_idx, float x, float y, float win_w, float win_h,
                       std::vector<StaticShellVerb> static_ext = {},
                       bool include_dynamic_ext_entry = true);
-    void OpenForRemote(int remote_idx, float x, float y, float win_w, float win_h);
+    void OpenForRemote(int remote_idx, float x, float y, float win_w, float win_h,
+                       bool can_mount = false, const std::wstring& mounted_drive = L"");
     void OpenForRemoteItem(int pane_idx, float x, float y, float win_w, float win_h, bool is_dir);
     void OpenForRemoteEmpty(int pane_idx, float x, float y, float win_w, float win_h);
     void OpenForDrive(int drive_idx, float x, float y, float win_w, float win_h);

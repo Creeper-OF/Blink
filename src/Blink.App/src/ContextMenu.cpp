@@ -256,7 +256,8 @@ void CtxMenuState::OpenForSidebar(int target_idx, bool is_pinned, bool is_home_o
     LayoutPopup(x, y, win_w, win_h);
 }
 
-void CtxMenuState::OpenForRemote(int remote_idx, float x, float y, float win_w, float win_h) {
+void CtxMenuState::OpenForRemote(int remote_idx, float x, float y, float win_w, float win_h,
+                                 bool can_mount, const std::wstring& mounted_drive) {
     open = true;
     for_items = false;
     target_pane = remote_idx;
@@ -270,13 +271,20 @@ void CtxMenuState::OpenForRemote(int remote_idx, float x, float y, float win_w, 
     shell_ext_items.clear();
     quick_bar.clear();
 
-    items = {
-        {L"▶", L"连接 / 打开", L"", CtxAction::RemoteConnect, false, false},
-        {L"★", L"固定到快速访问", L"", CtxAction::RemotePinFavorite, false, false},
-        {L"✎", L"编辑连接设置", L"", CtxAction::RemoteEdit, false, false},
-        {L"", L"", L"", CtxAction::None, true, false},
-        {L"✕", L"删除此连接", L"", CtxAction::RemoteDelete, false, true},
-    };
+    items.clear();
+    items.push_back({L"▶", L"连接 / 打开", L"", CtxAction::RemoteConnect, false, false});
+    if (can_mount) {
+        if (!mounted_drive.empty()) {
+            items.push_back({L"▤", L"打开本地挂载盘 (" + mounted_drive + L")", L"", CtxAction::RemoteOpenMountedDrive, false, false});
+            items.push_back({L"⏏", L"卸载本地磁盘 (" + mounted_drive + L")", L"", CtxAction::RemoteToggleMount, false, false});
+        } else {
+            items.push_back({L"▤", L"挂载为本地磁盘 (WinFsp)", L"", CtxAction::RemoteToggleMount, false, false});
+        }
+    }
+    items.push_back({L"★", L"固定到快速访问", L"", CtxAction::RemotePinFavorite, false, false});
+    items.push_back({L"✎", L"编辑连接设置", L"", CtxAction::RemoteEdit, false, false});
+    items.push_back({L"", L"", L"", CtxAction::None, true, false});
+    items.push_back({L"✕", L"删除此连接", L"", CtxAction::RemoteDelete, false, true});
 
     LayoutPopup(x, y, win_w, win_h);
 }

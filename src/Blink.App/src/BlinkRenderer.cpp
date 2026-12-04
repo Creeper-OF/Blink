@@ -606,9 +606,16 @@ void BlinkWindow::Render() {
                 dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rr.left + 22.5f, rr.bottom - 6.0f), 3.0f, 3.0f),
                                 br_dot.Get());
             }
+            const std::wstring mdrv = remote::GetMountedRemoteDriveLetter(remotes_[static_cast<size_t>(i)].name);
+            const float badge_space = (!mdrv.empty() && !hov && !hov_rm) ? 34.0f : 24.0f;
             draw_text(remotes_[static_cast<size_t>(i)].name,
-                      {rr.left + 32.0f, rr.top, rr.right - 24.0f, rr.bottom},
+                      {rr.left + 32.0f, rr.top, rr.right - badge_space, rr.bottom},
                       fmt_small_.Get(), br_text.Get());
+            if (!mdrv.empty() && !hov && !hov_rm) {
+                const ui::RectF mb{rr.right - 30.0f, rr.top + 4.0f, rr.right - 4.0f, rr.bottom - 4.0f};
+                dc->FillRoundedRectangle(ToRounded(mb, 4.0f), br_accent_sub.Get());
+                draw_text(mdrv, mb, fmt_center_.Get(), br_accent.Get());
+            }
             if (hov || hov_rm) {
                 draw_text(L"×", rm_r, fmt_center_.Get(), hov_rm ? br_danger.Get() : br_muted.Get());
             }
