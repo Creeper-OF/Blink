@@ -4,6 +4,7 @@
 #include "RemoteManagerDialog.h"
 #include "SettingsDialog.h"
 #include "ShareManagerDialog.h"
+#include "Updater.h"
 #include "Blink/UI/IconPainter.h"
 
 #include <algorithm>
@@ -34,6 +35,7 @@ BlinkWindow::BlinkWindow(StartupOptions opts)
     : opts_(std::move(opts)) {
     settings_ = core::LoadSettings();
     remotes_ = remote::LoadRemoteProfiles();
+    ApplyCustomRemoteOrder();
     share_cfg_ = remote::LoadShareConfig();
     if (share_cfg_.enabled && opts_.is_primary_instance && !opts_.measure_startup) {
         remote::StartOrUpdateShareServer(share_cfg_);
@@ -116,7 +118,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
         L"Blink",
         win_style,
         win_x, win_y,
-        1260, 780,
+        1320, 800,
         nullptr, nullptr, instance, this);
     if (!hwnd_) return false;
 
@@ -171,6 +173,27 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
             } while (FindNextFileW(h, &fd));
             FindClose(h);
         });
+        if (!settings_.auto_mount_remotes.empty() && remote::IsWinFspAvailable()) {
+            const auto saved_mounts = settings_.auto_mount_remotes;
+            const auto saved_remotes = remotes_;
+            pool_.Post(core::TaskLane::BackgroundUi, [this, saved_mounts, saved_remotes]() {
+                bool any_ok = false;
+                for (const auto& [pname, pref_drv] : saved_mounts) {
+                    for (const auto& prof : saved_remotes) {
+                        if (prof.name == pname &&
+                            (prof.protocol == remote::RemoteProtocol::WebDav ||
+                             prof.protocol == remote::RemoteProtocol::Sftp)) {
+                            std::wstring actual_drv;
+                            if (remote::MountRemoteDrive(prof, actual_drv, nullptr, pref_drv)) {
+                                any_ok = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (any_ok) QueryDrivesAsync();
+            });
+        }
         }
     }
     if (opts_.is_primary_instance) {
@@ -206,6 +229,9 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     }
     if (!settings_.default_fm_prompted && !opts_.measure_startup && opts_.bench_dir.empty() && !is_default_fm_) {
         PostMessageW(hwnd_, kMsgFirstRunPrompt, 0, 0);
+    }
+    if (opts_.is_primary_instance && !opts_.measure_startup && opts_.bench_dir.empty() && settings_.auto_check_update) {
+        CheckForUpdatesAsync(false);
     }
     return true;
 }
@@ -596,6 +622,31 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         case kMsgRemoteMutated:
             ApplyRemoteMutations();
             return 0;
+        case kMsgUpdateReady: {
+            auto* res = reinterpret_cast<UpdateCheckResult*>(lp);
+            const bool manual = (wp != 0);
+            if (res) {
+                if (res->ok && res->has_update) {
+                    if (manual || (settings_.auto_check_update && settings_.ignored_update_version != res->latest_version)) {
+                        const auto choice = ShowUpdateAvailableDialog(
+                            hwnd_, *res, settings_.theme, core::ResolvePalette(settings_.theme),
+                            [this]() { CloseAllBlinkInstances(); });
+                        if (choice == UpdatePromptChoice::DisableAutoCheck) {
+                            settings_.auto_check_update = false;
+                            settings_.ignored_update_version = res->latest_version;
+                            core::SaveSettings(settings_);
+                        }
+                    }
+                } else if (manual) {
+                    status_toast_ = res->ok
+                        ? (L"当前已是最新版本 Blink v" + std::wstring(kAppVersion))
+                        : (res->error.empty() ? L"检查更新失败" : res->error);
+                    Render();
+                }
+                delete res;
+            }
+            return 0;
+        }
         case kMsgShellMenuReady: {
             const uint64_t gen = static_cast<uint64_t>(wp);
             std::vector<ShellExtItem> ext_items;
@@ -749,6 +800,50 @@ void BlinkWindow::OnMouseMove(float x, float y) {
         TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd_, 0};
         TrackMouseEvent(&tme);
         tracking_mouse_ = true;
+    }
+
+    // Home card mobile-style drag-reorder with spring slot shifting
+    if (home_drag_group_ != 0 && (GetKeyState(VK_LBUTTON) & 0x8000)) {
+        home_drag_cur_x_ = x;
+        home_drag_cur_y_ = y;
+        const float dist = std::hypot(x - home_drag_start_x_, y - home_drag_start_y_);
+        if (!home_drag_active_ && dist >= 6.0f) {
+            home_drag_active_ = true;
+            SetCapture(hwnd_);
+            const size_t n = home_slot_rects_[home_drag_group_ - 1].size();
+            home_shift_x_.assign(n, ui::SpringFloat{});
+            home_shift_y_.assign(n, ui::SpringFloat{});
+            for (size_t k = 0; k < n; ++k) {
+                home_shift_x_[k].Snap(0.0f);
+                home_shift_y_[k].Snap(0.0f);
+            }
+        }
+        if (home_drag_active_) {
+            const auto& slots = home_slot_rects_[home_drag_group_ - 1];
+            int best_slot = home_drag_target_slot_;
+            float best_d2 = 1e30f;
+            for (int k = 0; k < static_cast<int>(slots.size()); ++k) {
+                const float cx_s = (slots[static_cast<size_t>(k)].left + slots[static_cast<size_t>(k)].right) * 0.5f;
+                const float cy_s = (slots[static_cast<size_t>(k)].top + slots[static_cast<size_t>(k)].bottom) * 0.5f;
+                const float d2 = (x - cx_s) * (x - cx_s) + (y - cy_s) * (y - cy_s);
+                if (d2 < best_d2) { best_d2 = d2; best_slot = k; }
+            }
+            if (best_slot != home_drag_target_slot_ && best_slot >= 0 && best_slot < static_cast<int>(slots.size())) {
+                home_drag_target_slot_ = best_slot;
+                const int src = home_drag_src_slot_;
+                for (int k = 0; k < static_cast<int>(slots.size()); ++k) {
+                    if (k == src) continue;
+                    int dst = k;
+                    if (src < best_slot && k > src && k <= best_slot) dst = k - 1;
+                    else if (src > best_slot && k >= best_slot && k < src) dst = k + 1;
+                    home_shift_x_[static_cast<size_t>(k)].target = slots[static_cast<size_t>(dst)].left - slots[static_cast<size_t>(k)].left;
+                    home_shift_y_[static_cast<size_t>(k)].target = slots[static_cast<size_t>(dst)].top - slots[static_cast<size_t>(k)].top;
+                }
+                KickAnimation();
+            }
+            Render();
+            return;
+        }
     }
 
     // Column width drag-resizing
@@ -969,7 +1064,18 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
         if (!h.rect.Contains(x, y)) continue;
         if (h.kind == HitKind::None) return; // Swallow clicks on overlay drawer background!
         if (h.kind == HitKind::TransferCancelBtn) return; // Prevent PaneActivate marquee from swallowing single-click cancel!
-        if (h.kind == HitKind::ColResizeGrip && h.param >= 0 && h.param < 4) {
+        if (h.kind == HitKind::HomePlaceCard || h.kind == HitKind::HomeDriveCard || h.kind == HitKind::HomeRemoteCard) {
+            home_drag_group_ = (h.kind == HitKind::HomePlaceCard) ? 1 : (h.kind == HitKind::HomeDriveCard ? 2 : 3);
+            home_drag_src_slot_ = (h.kind == HitKind::HomePlaceCard) ? (h.param - 1) : h.param;
+            home_drag_target_slot_ = home_drag_src_slot_;
+            home_drag_active_ = false;
+            home_drag_start_x_ = home_drag_cur_x_ = x;
+            home_drag_start_y_ = home_drag_cur_y_ = y;
+            home_drag_grab_dx_ = x - h.rect.left;
+            home_drag_grab_dy_ = y - h.rect.top;
+            return;
+        }
+        if (h.kind == HitKind::ColResizeGrip && h.param >= 0 && h.param < 7) {
             resizing_col_ = h.param;
             col_drag_start_x_ = x;
             col_drag_start_w_ = col_widths_[h.param];
@@ -1051,6 +1157,22 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
         RefreshPreviewForSelection();
         Render();
         return;
+    }
+    if (home_drag_group_ != 0) {
+        const bool was_active = home_drag_active_;
+        const int grp = home_drag_group_;
+        const int src = home_drag_src_slot_;
+        const int dst = home_drag_target_slot_;
+        home_drag_group_ = 0;
+        home_drag_active_ = false;
+        home_shift_x_.clear();
+        home_shift_y_.clear();
+        if (was_active) {
+            ReleaseCapture();
+            if (src != dst) CommitHomeCardReorder(grp, src, dst);
+            Render();
+            return;
+        }
     }
     if (resizing_col_ >= 0) {
         resizing_col_ = -1;
@@ -1276,6 +1398,7 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                     Render();
                 }
                 return;
+            case HitKind::HomeRemoteCard:
             case HitKind::SidebarRemoteItem:
                 if (h.param >= 0 && h.param < static_cast<int>(remotes_.size())) {
                     BrowseRemoteProfile(h.param, remotes_[static_cast<size_t>(h.param)].remote_root);
@@ -1395,13 +1518,28 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
     for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
         const auto& h = hits_[static_cast<size_t>(i)];
         if (h.rect.Contains(x, y) &&
-            (h.kind == HitKind::SidebarRemoteItem || h.kind == HitKind::SidebarRemoteRemove) &&
+            (h.kind == HitKind::SidebarRemoteItem || h.kind == HitKind::SidebarRemoteRemove || h.kind == HitKind::HomeRemoteCard) &&
             h.param >= 0 && h.param < static_cast<int>(remotes_.size())) {
             const auto& rprof = remotes_[static_cast<size_t>(h.param)];
             const bool can_mount = (rprof.protocol == remote::RemoteProtocol::WebDav ||
                                     rprof.protocol == remote::RemoteProtocol::Sftp);
             const std::wstring mdrv = can_mount ? remote::GetMountedRemoteDriveLetter(rprof.name) : L"";
             ctx_menu_.OpenForRemote(h.param, x, y, W, H, can_mount, mdrv);
+            ctx_anim_.Snap(0.0f);
+            ctx_anim_.target = 1.0f;
+            KickAnimation();
+            Render();
+            return;
+        }
+    }
+
+    // 0a2. Right-clicked on Details column header bar (including trailing blank) -> toggle columns
+    for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
+        const auto& h = hits_[static_cast<size_t>(i)];
+        if (h.rect.Contains(x, y) &&
+            (h.kind == HitKind::ColHeaderBar || h.kind == HitKind::SortHeader || h.kind == HitKind::ColResizeGrip)) {
+            const int target_p = (h.kind == HitKind::ColHeaderBar) ? h.param : h.param2;
+            ctx_menu_.OpenForColumnHeader(target_p, x, y, W, H, settings_.detail_columns_mask);
             ctx_anim_.Snap(0.0f);
             ctx_anim_.target = 1.0f;
             KickAnimation();
@@ -1772,6 +1910,10 @@ void BlinkWindow::OnTimer(UINT_PTR timer_id) {
     moving |= ws.panes[0].scroll_y.Step(dt, settings_.theme.animation);
     if (ws.split_mode) {
         moving |= ws.panes[1].scroll_y.Step(dt, settings_.theme.animation);
+    }
+    if (home_drag_active_) {
+        for (auto& sx : home_shift_x_) moving |= sx.Step(dt, settings_.theme.animation);
+        for (auto& sy_s : home_shift_y_) moving |= sy_s.Step(dt, settings_.theme.animation);
     }
     if (transfer_active_) {
         transfer_phase_ = std::fmod(transfer_phase_ + dt * 1.15f, 1.0f);
@@ -2518,6 +2660,9 @@ void BlinkWindow::OpenSettingsCenter() {
     cbs.on_rebuild_index = [this]() {
         RebuildIndexAsync();
     };
+    cbs.on_check_update = [this]() {
+        CheckForUpdatesAsync(true);
+    };
     cbs.on_toggle_default_fm = [this](bool enable, std::wstring* out_msg) -> bool {
         SetBlinkDefaultFileManager(enable, enable, out_msg);
         is_default_fm_ = IsBlinkDefaultFileManager();
@@ -2649,6 +2794,96 @@ void BlinkWindow::HandleGlobalSummonHotkey() {
         BringWindowToTop(hwnd_);
         Render();
     }
+}
+
+void BlinkWindow::ApplyCustomHomeOrdersLocked() {
+    if (!settings_.place_order.empty() && places_.size() > 2) {
+        auto rank = [&](const std::wstring& name) -> size_t {
+            for (size_t i = 0; i < settings_.place_order.size(); ++i) {
+                if (settings_.place_order[i] == name) return i;
+            }
+            return settings_.place_order.size() + 1000;
+        };
+        std::stable_sort(places_.begin() + 1, places_.end(),
+                         [&](const core::KnownPlace& a, const core::KnownPlace& b) {
+                             return rank(a.name) < rank(b.name);
+                         });
+    }
+    if (!settings_.drive_order.empty() && drives_.size() > 1) {
+        auto rank = [&](const std::wstring& root) -> size_t {
+            for (size_t i = 0; i < settings_.drive_order.size(); ++i) {
+                if (_wcsicmp(settings_.drive_order[i].c_str(), root.c_str()) == 0) return i;
+            }
+            return settings_.drive_order.size() + 1000;
+        };
+        std::stable_sort(drives_.begin(), drives_.end(),
+                         [&](const core::DriveInfo& a, const core::DriveInfo& b) {
+                             return rank(a.root) < rank(b.root);
+                         });
+    }
+}
+
+void BlinkWindow::ApplyCustomRemoteOrder() {
+    if (settings_.remote_order.empty() || remotes_.size() <= 1) return;
+    auto rank = [&](const std::wstring& name) -> size_t {
+        for (size_t i = 0; i < settings_.remote_order.size(); ++i) {
+            if (settings_.remote_order[i] == name) return i;
+        }
+        return settings_.remote_order.size() + 1000;
+    };
+    std::stable_sort(remotes_.begin(), remotes_.end(),
+                     [&](const remote::RemoteProfile& a, const remote::RemoteProfile& b) {
+                         return rank(a.name) < rank(b.name);
+                     });
+}
+
+void BlinkWindow::CommitHomeCardReorder(int group, int src_slot, int dst_slot) {
+    if (group == 1) {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        const int s = src_slot + 1, d = dst_slot + 1;
+        if (s >= 1 && d >= 1 && s < static_cast<int>(places_.size()) && d < static_cast<int>(places_.size())) {
+            auto item = places_[static_cast<size_t>(s)];
+            places_.erase(places_.begin() + s);
+            places_.insert(places_.begin() + d, std::move(item));
+            settings_.place_order.clear();
+            for (size_t i = 1; i < places_.size(); ++i) settings_.place_order.push_back(places_[i].name);
+            core::SaveSettings(settings_);
+        }
+    } else if (group == 2) {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        if (src_slot >= 0 && dst_slot >= 0 &&
+            src_slot < static_cast<int>(drives_.size()) && dst_slot < static_cast<int>(drives_.size())) {
+            auto item = drives_[static_cast<size_t>(src_slot)];
+            drives_.erase(drives_.begin() + src_slot);
+            drives_.insert(drives_.begin() + dst_slot, std::move(item));
+            settings_.drive_order.clear();
+            for (const auto& dr : drives_) settings_.drive_order.push_back(dr.root);
+            core::SaveSettings(settings_);
+        }
+    } else if (group == 3) {
+        if (src_slot >= 0 && dst_slot >= 0 &&
+            src_slot < static_cast<int>(remotes_.size()) && dst_slot < static_cast<int>(remotes_.size())) {
+            auto item = remotes_[static_cast<size_t>(src_slot)];
+            remotes_.erase(remotes_.begin() + src_slot);
+            remotes_.insert(remotes_.begin() + dst_slot, std::move(item));
+            settings_.remote_order.clear();
+            for (const auto& rp : remotes_) settings_.remote_order.push_back(rp.name);
+            remote::SaveRemoteProfiles(remotes_);
+            core::SaveSettings(settings_);
+        }
+    }
+}
+
+void BlinkWindow::CheckForUpdatesAsync(bool manual) {
+    HWND target = hwnd_;
+    const std::wstring feed = settings_.update_feed_url;
+    pool_.Post(core::TaskLane::BackgroundUi, [target, feed, manual]() {
+        if (!manual) Sleep(1800);
+        auto* res = new UpdateCheckResult(CheckForUpdateSync(feed));
+        if (!PostMessageW(target, kMsgUpdateReady, manual ? 1 : 0, reinterpret_cast<LPARAM>(res))) {
+            delete res;
+        }
+    });
 }
 
 void BlinkWindow::SpawnInProcessWindow() {

@@ -269,7 +269,7 @@ void BlinkWindow::Render() {
     bx += 8.0f;
 
     // Right-anchored quiet action cluster (exact layout from W - 12 going left -> zero clipping!)
-    const float right_cluster_w = 354.0f;
+    const float right_cluster_w = 380.0f;
     const float filter_w = std::clamp((W - bx - right_cluster_w) * 0.30f, 160.0f, 240.0f);
     const float addr_right = std::max(bx + 110.0f, W - right_cluster_w - filter_w - 22.0f);
 

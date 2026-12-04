@@ -65,7 +65,9 @@ enum class HitKind : uint8_t {
     SidebarRemoteRemove,
     HomeDriveCard,
     HomePlaceCard,
+    HomeRemoteCard,
     PaneActivate,
+    ColHeaderBar,
     SortHeader,
     ColResizeGrip,
     FileItem,
@@ -226,6 +228,10 @@ private:
     void CommitRemoteNewFolder(const std::wstring& folder_name);
     void DeleteSelectedRemoteItem();
     void QueryDrivesAsync();
+    void ApplyCustomHomeOrdersLocked();
+    void ApplyCustomRemoteOrder();
+    void CommitHomeCardReorder(int group, int src_slot, int dst_slot);
+    void CheckForUpdatesAsync(bool manual);
     void PickWallpaperFile();
     void ReloadWallpaperBitmap();
     void ApplyCustomFolderColor(const std::wstring& color_key);
@@ -293,6 +299,7 @@ private:
     static constexpr UINT kMsgTrayIcon = WM_APP + 11;
     static constexpr UINT kMsgShellMenuReady = WM_APP + 12;
     static constexpr UINT kMsgRemoteMutated = WM_APP + 13;
+    static constexpr UINT kMsgUpdateReady = WM_APP + 14;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr int kGlobalSummonHotkeyId = 0x424C;
     static constexpr float kTitleBarHeight = 40.0f;
@@ -334,7 +341,7 @@ private:
     CtxMenuState ctx_menu_;
     ShellMenuBridge shell_menu_bridge_;
     uint64_t next_shell_menu_gen_ = 1;
-    float col_widths_[4] = {300.0f, 134.0f, 96.0f, 84.0f};
+    float col_widths_[7] = {300.0f, 134.0f, 96.0f, 84.0f, 134.0f, 76.0f, 78.0f};
     int resizing_col_ = -1;
     float col_drag_start_x_ = 0.0f;
     float col_drag_start_w_ = 0.0f;
@@ -356,6 +363,21 @@ private:
     std::wstring status_toast_;
     std::wstring index_status_text_;
     int hovered_hit_ = -1;
+
+    // Home card drag-reorder with mobile-style spring slot shifting
+    int home_drag_group_ = 0; // 0=none, 1=places(1..N), 2=drives, 3=remotes
+    int home_drag_src_slot_ = -1;
+    int home_drag_target_slot_ = -1;
+    bool home_drag_active_ = false;
+    float home_drag_start_x_ = 0.0f;
+    float home_drag_start_y_ = 0.0f;
+    float home_drag_cur_x_ = 0.0f;
+    float home_drag_cur_y_ = 0.0f;
+    float home_drag_grab_dx_ = 0.0f;
+    float home_drag_grab_dy_ = 0.0f;
+    std::vector<ui::RectF> home_slot_rects_[3];
+    std::vector<ui::SpringFloat> home_shift_x_;
+    std::vector<ui::SpringFloat> home_shift_y_;
 
     // Tab drag-reorder & slider drag state
     int dragging_tab_ = -1;

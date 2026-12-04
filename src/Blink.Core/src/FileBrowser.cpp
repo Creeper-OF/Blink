@@ -196,6 +196,8 @@ DirectoryListing EnumerateDirectory(const std::wstring& dir_path, bool show_hidd
                 : ((static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow);
             e.modified_ft = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
                             fd.ftLastWriteTime.dwLowDateTime;
+            e.created_ft = (static_cast<uint64_t>(fd.ftCreationTime.dwHighDateTime) << 32) |
+                           fd.ftCreationTime.dwLowDateTime;
 
             if (!e.is_directory) {
                 const size_t dot = e.name_lower.find_last_of(L'.');

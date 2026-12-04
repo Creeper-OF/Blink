@@ -355,6 +355,43 @@ void CtxMenuState::OpenForRemoteEmpty(int pane_idx, float x, float y, float win_
     LayoutPopup(x, y, win_w, win_h);
 }
 
+void CtxMenuState::OpenForColumnHeader(int pane_idx, float x, float y, float win_w, float win_h, uint32_t col_mask) {
+    open = true;
+    for_items = false;
+    target_pane = pane_idx;
+    anchor_x = x;
+    anchor_y = y;
+    hovered_quick = -1;
+    hovered_item = -1;
+    ResetSubmenu();
+    static_verbs.clear();
+    shell_ext_loaded = false;
+    shell_ext_items.clear();
+    quick_bar.clear();
+
+    struct ColDef { uint32_t bit; const wchar_t* label; };
+    static constexpr ColDef kCols[] = {
+        {0, L"修改日期"},
+        {1, L"类型"},
+        {2, L"大小"},
+        {3, L"创建时间"},
+        {4, L"扩展名"},
+        {5, L"文件属性"},
+    };
+    items.clear();
+    for (const auto& c : kCols) {
+        const bool on = (col_mask & (1u << c.bit)) != 0;
+        CtxMenuItem it;
+        it.icon = on ? L"✓" : L" ";
+        it.label = c.label;
+        it.action = CtxAction::ToggleDetailColumn;
+        it.shell_cmd_id = c.bit;
+        it.highlighted = on;
+        items.push_back(std::move(it));
+    }
+    LayoutPopup(x, y, win_w, win_h);
+}
+
 void CtxMenuState::OpenForViewDropdown(float x, float y, float win_w, float win_h, int view_mode, bool show_hidden) {
     open = true;
     for_items = false;

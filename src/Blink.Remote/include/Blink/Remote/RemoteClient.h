@@ -98,7 +98,8 @@ struct MountedDriveInfo {
     std::wstring profile_name;
     std::wstring drive_letter; // e.g. L"Z:"
 };
-bool MountRemoteDrive(const RemoteProfile& prof, std::wstring& out_drive_letter, std::wstring* out_err = nullptr);
+bool MountRemoteDrive(const RemoteProfile& prof, std::wstring& out_drive_letter,
+                      std::wstring* out_err = nullptr, const std::wstring& preferred_drive = L"");
 bool UnmountRemoteDrive(const std::wstring& profile_name);
 std::wstring GetMountedRemoteDriveLetter(const std::wstring& profile_name);
 std::vector<MountedDriveInfo> ListMountedRemoteDrives();

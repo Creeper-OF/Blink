@@ -255,6 +255,27 @@ AppSettings LoadSettings() {
                 if (sscanf_s(v.c_str(), "%d,%d,%d,%u", &c, &sh, &a, &vk) == 4 && vk > 0 && (c || sh || a)) {
                     s.global_summon_hotkey = {static_cast<uint32_t>(vk), c != 0, sh != 0, a != 0};
                 }
+            } else if (k == "detail_columns_mask") {
+                s.detail_columns_mask = static_cast<uint32_t>(std::stoul(v)) & 0x3Fu;
+            } else if (k == "place_order") {
+                const std::wstring pv = Utf8ToWide(v);
+                if (!pv.empty()) s.place_order.push_back(pv);
+            } else if (k == "drive_order") {
+                const std::wstring dv = Utf8ToWide(v);
+                if (!dv.empty()) s.drive_order.push_back(dv);
+            } else if (k == "remote_order") {
+                const std::wstring rv = Utf8ToWide(v);
+                if (!rv.empty()) s.remote_order.push_back(rv);
+            } else if (k == "auto_check_update") {
+                s.auto_check_update = (v != "0");
+            } else if (k == "ignored_update_version") {
+                s.ignored_update_version = Utf8ToWide(v);
+            } else if (k == "update_feed_url") {
+                s.update_feed_url = Utf8ToWide(v);
+            } else if (k.rfind("auto_mount:", 0) == 0) {
+                const std::wstring pname = Utf8ToWide(k.substr(11));
+                const std::wstring drv = Utf8ToWide(v);
+                if (!pname.empty()) s.auto_mount_remotes[pname] = drv;
             } else if (k.rfind("shortcut:", 0) == 0) {
                 const std::string id = k.substr(9);
                 int c = 0, sh = 0, a = 0;
@@ -320,6 +341,16 @@ bool SaveSettings(const AppSettings& s) {
         << (s.global_summon_hotkey.shift ? 1 : 0) << ","
         << (s.global_summon_hotkey.alt ? 1 : 0) << ","
         << s.global_summon_hotkey.vk << "\n";
+    out << "detail_columns_mask=" << s.detail_columns_mask << "\n";
+    out << "auto_check_update=" << (s.auto_check_update ? 1 : 0) << "\n";
+    out << "ignored_update_version=" << WideToUtf8(s.ignored_update_version) << "\n";
+    out << "update_feed_url=" << WideToUtf8(s.update_feed_url) << "\n";
+    for (const auto& po : s.place_order) out << "place_order=" << WideToUtf8(po) << "\n";
+    for (const auto& dord : s.drive_order) out << "drive_order=" << WideToUtf8(dord) << "\n";
+    for (const auto& ro : s.remote_order) out << "remote_order=" << WideToUtf8(ro) << "\n";
+    for (const auto& [pname, drv] : s.auto_mount_remotes) {
+        out << "auto_mount:" << WideToUtf8(pname) << "=" << WideToUtf8(drv) << "\n";
+    }
     for (const auto& [id, b] : s.shortcuts) {
         out << "shortcut:" << id << "=" << (b.ctrl ? 1 : 0) << "," << (b.shift ? 1 : 0)
             << "," << (b.alt ? 1 : 0) << "," << b.vk << "\n";

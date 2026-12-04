@@ -54,6 +54,14 @@ struct AppSettings {
     int remote_cache_max_mb = 50;    // Only cache remote files <= this size (MB)
     bool global_summon_enabled = true;
     ShortcutBinding global_summon_hotkey = {'E', false, true, true}; // Default: Alt+Shift+E (conflict-free with Windows & media players)
+    uint32_t detail_columns_mask = 0x07u; // bit0=修改日期, bit1=类型, bit2=大小, bit3=创建时间, bit4=扩展名, bit5=属性
+    std::unordered_map<std::wstring, std::wstring> auto_mount_remotes; // profile_name -> preferred drive letter (e.g. L"Z:")
+    std::vector<std::wstring> place_order;
+    std::vector<std::wstring> drive_order;
+    std::vector<std::wstring> remote_order;
+    bool auto_check_update = true;
+    std::wstring ignored_update_version;
+    std::wstring update_feed_url; // Optional custom Nginx latest.json URL (empty = GitHub Releases)
     std::unordered_map<std::string, ShortcutBinding> shortcuts;
 };
 

@@ -1309,7 +1309,8 @@ std::wstring PickFreeDriveLetter() {
 
 } // namespace
 
-bool MountRemoteDrive(const RemoteProfile& prof, std::wstring& out_drive_letter, std::wstring* out_err) {
+bool MountRemoteDrive(const RemoteProfile& prof, std::wstring& out_drive_letter,
+                      std::wstring* out_err, const std::wstring& preferred_drive) {
     out_drive_letter.clear();
     if (prof.protocol != RemoteProtocol::WebDav && prof.protocol != RemoteProtocol::Sftp) {
         if (out_err) *out_err = L"仅 WebDAV 与 SFTP 远端支持 WinFsp 本地磁盘挂载";
@@ -1377,7 +1378,17 @@ bool MountRemoteDrive(const RemoteProfile& prof, std::wstring& out_drive_letter,
     }
     fs->UserContext = mfs.get();
 
-    std::wstring wanted_drive = PickFreeDriveLetter();
+    std::wstring wanted_drive;
+    if (preferred_drive.size() >= 2 && preferred_drive[1] == L':') {
+        const wchar_t ch = static_cast<wchar_t>(towupper(preferred_drive[0]));
+        if (ch >= L'D' && ch <= L'Z') {
+            const DWORD mask = GetLogicalDrives();
+            if ((mask & (1u << (ch - L'A'))) == 0) {
+                wanted_drive = std::wstring(1, ch) + L":";
+            }
+        }
+    }
+    if (wanted_drive.empty()) wanted_drive = PickFreeDriveLetter();
     st = api.SetMountPoint(fs, wanted_drive.empty() ? nullptr : const_cast<PWSTR>(wanted_drive.c_str()));
     if (!NT_SUCCESS(st) && !wanted_drive.empty()) {
         st = api.SetMountPoint(fs, nullptr);

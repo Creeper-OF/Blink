@@ -1690,6 +1690,7 @@ void BlinkWindow::QueryDrivesAsync() {
             std::lock_guard<std::mutex> lock(data_mutex_);
             drives_ = std::move(drives);
             places_ = std::move(places);
+            ApplyCustomHomeOrdersLocked();
         }
         PostMessageW(target, kMsgDrivesReady, 0, 0);
     });

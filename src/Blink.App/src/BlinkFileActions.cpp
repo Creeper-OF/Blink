@@ -611,6 +611,9 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
             if (ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
                 const auto prof = remotes_[static_cast<size_t>(ridx)];
                 remote::UnmountRemoteDrive(prof.name);
+                if (settings_.auto_mount_remotes.erase(prof.name) > 0) {
+                    core::SaveSettings(settings_);
+                }
                 remote::DeleteRemoteCredential(remote::CredentialKeyForProfile(prof));
                 remotes_.erase(remotes_.begin() + ridx);
                 ClearRemoteProfileReferences(ridx);
@@ -642,6 +645,14 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
             settings_.default_view = mode;
             core::SaveSettings(settings_);
             Render();
+            break;
+        }
+        case CtxAction::ToggleDetailColumn: {
+            if (shell_cmd_id < 6u) {
+                settings_.detail_columns_mask ^= (1u << shell_cmd_id);
+                core::SaveSettings(settings_);
+                Render();
+            }
             break;
         }
         case CtxAction::ToggleHiddenFiles:
@@ -849,6 +860,9 @@ void BlinkWindow::ToggleMountRemoteProfile(int ridx) {
     const std::wstring cur_drv = remote::GetMountedRemoteDriveLetter(prof.name);
     if (!cur_drv.empty()) {
         remote::UnmountRemoteDrive(prof.name);
+        if (settings_.auto_mount_remotes.erase(prof.name) > 0) {
+            core::SaveSettings(settings_);
+        }
         status_toast_ = L"已卸载本地磁盘 " + cur_drv + L"（" + prof.name + L"）";
         QueryDrivesAsync();
         RefreshRemoteManagerDialogIfOpen(status_toast_);
@@ -865,11 +879,18 @@ void BlinkWindow::ToggleMountRemoteProfile(int ridx) {
     RefreshRemoteManagerDialogIfOpen(status_toast_);
     Render();
     HWND target = hwnd_;
-    pool_.Post(core::TaskLane::BackgroundUi, [this, target, prof]() {
+    std::wstring pref_drv;
+    auto mit = settings_.auto_mount_remotes.find(prof.name);
+    if (mit != settings_.auto_mount_remotes.end()) pref_drv = mit->second;
+    pool_.Post(core::TaskLane::BackgroundUi, [this, target, prof, pref_drv]() {
         std::wstring drv, err;
-        const bool ok = remote::MountRemoteDrive(prof, drv, &err);
+        const bool ok = remote::MountRemoteDrive(prof, drv, &err, pref_drv);
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
+            if (ok) {
+                settings_.auto_mount_remotes[prof.name] = drv;
+                core::SaveSettings(settings_);
+            }
             transfer_result_toast_ = ok
                 ? (L"已将「" + prof.name + L"」挂载到本地磁盘 " + drv + L"\\")
                 : (err.empty() ? L"挂载本地磁盘失败" : err);

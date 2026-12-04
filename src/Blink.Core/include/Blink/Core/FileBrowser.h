@@ -24,6 +24,7 @@ struct FileEntry {
     std::wstring extension; // lowercase without dot, e.g. L"cpp"
     uint64_t size_bytes = 0;
     uint64_t modified_ft = 0; // FILETIME 64-bit
+    uint64_t created_ft = 0;  // FILETIME 64-bit
     uint32_t attributes = 0;
     FileCategory category = FileCategory::Generic;
     bool is_directory = false;

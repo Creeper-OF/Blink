@@ -62,6 +62,7 @@ enum class CtxAction : uint8_t {
     ViewGrid,
     ViewCompact,
     ToggleHiddenFiles,
+    ToggleDetailColumn,
     PrefAppearance,
     PrefSettingsCenter,
     PrefShareCenter,
@@ -172,6 +173,7 @@ struct CtxMenuState {
                         float x, float y, float win_w, float win_h,
                         std::vector<std::pair<std::wstring, bool>> place_toggles);
     void OpenForViewDropdown(float x, float y, float win_w, float win_h, int view_mode, bool show_hidden);
+    void OpenForColumnHeader(int pane_idx, float x, float y, float win_w, float win_h, uint32_t col_mask);
     void OpenForAppPrefs(float x, float y, float win_w, float win_h, int close_action, bool is_default_fm);
 
     // Stores background COM shell extensions WITHOUT mutating or jumping the main menu!

@@ -92,23 +92,45 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
     draw_text(L"常用位置", {x, y, x + cw, y + 24.0f}, fmt_title_.Get(), br_text.Get());
     y += 34.0f;
 
-    const float pw = (cw - gap * static_cast<float>(p_cols - 1)) / static_cast<float>(p_cols);
-    int placed = 0;
-    for (int i = 1; i < static_cast<int>(places.size()); ++i) {
-        const int col = placed % p_cols;
-        const int row = placed / p_cols;
-        const ui::RectF r{x + col * (pw + gap), y + row * 58.0f,
-                          x + col * (pw + gap) + pw, y + row * 58.0f + 46.0f};
-        if (r.bottom < b.top || r.top > b.bottom) { placed++; continue; }
-        const bool hov = push_hit(r, HitKind::HomePlaceCard, i);
-        dc->FillRoundedRectangle(ToRounded(r, 9.0f), hov ? br_hover.Get() : br_card.Get());
-        dc->DrawRoundedRectangle(ToRounded(r, 9.0f), br_border.Get(), 0.8f);
+    auto offset_rect = [](const ui::RectF& r, float dx, float dy) -> ui::RectF {
+        return {r.left + dx, r.top + dy, r.right + dx, r.bottom + dy};
+    };
+    auto draw_place_card = [&](int i, const ui::RectF& r, bool floating) {
+        const bool hov = !floating && push_hit(r, HitKind::HomePlaceCard, i);
+        if (floating) {
+            auto br_sh = host_.CreateBrush({0.0f, 0.0f, 0.0f, 0.28f});
+            dc->FillRoundedRectangle(ToRounded(offset_rect(r, 0.0f, 5.0f), 10.0f), br_sh.Get());
+        }
+        dc->FillRoundedRectangle(ToRounded(r, 9.0f), (hov || floating) ? br_hover.Get() : br_card.Get());
+        dc->DrawRoundedRectangle(ToRounded(r, 9.0f), floating ? br_accent.Get() : br_border.Get(), floating ? 1.6f : 0.8f);
         dc->DrawLine(D2D1::Point2F(r.left + 10.0f, r.top + 0.5f),
                      D2D1::Point2F(r.right - 10.0f, r.top + 0.5f), br_rim.Get(), 1.0f);
         ui::DrawFileIcon(dc, {r.left + 12.0f, r.top + 10.0f, r.left + 38.0f, r.top + 36.0f},
                          core::FileCategory::Folder, false, false, palette_.is_dark);
         draw_text(places[static_cast<size_t>(i)].name,
                   {r.left + 46.0f, r.top, r.right - 10.0f, r.bottom}, fmt_body_bold_.Get(), br_text.Get());
+    };
+
+    const float pw = (cw - gap * static_cast<float>(p_cols - 1)) / static_cast<float>(p_cols);
+    home_slot_rects_[0].clear();
+    int placed = 0;
+    for (int i = 1; i < static_cast<int>(places.size()); ++i) {
+        const int col = placed % p_cols;
+        const int row = placed / p_cols;
+        const ui::RectF base_r{x + col * (pw + gap), y + row * 58.0f,
+                               x + col * (pw + gap) + pw, y + row * 58.0f + 46.0f};
+        home_slot_rects_[0].push_back(base_r);
+        if (home_drag_active_ && home_drag_group_ == 1 && placed == home_drag_src_slot_) {
+            placed++;
+            continue;
+        }
+        float dx = 0.0f, dy = 0.0f;
+        if (home_drag_active_ && home_drag_group_ == 1 && placed < static_cast<int>(home_shift_x_.size())) {
+            dx = home_shift_x_[static_cast<size_t>(placed)].value;
+            dy = home_shift_y_[static_cast<size_t>(placed)].value;
+        }
+        const ui::RectF r = offset_rect(base_r, dx, dy);
+        if (r.bottom >= b.top && r.top <= b.bottom) draw_place_card(i, r, false);
         placed++;
     }
 
@@ -118,18 +140,15 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
     draw_text(L"设备和驱动器", {x, y, x + cw, y + 24.0f}, fmt_title_.Get(), br_text.Get());
     y += 34.0f;
 
-    const float dw = (cw - gap * static_cast<float>(d_cols - 1)) / static_cast<float>(d_cols);
-    for (int i = 0; i < static_cast<int>(drives.size()); ++i) {
-        const int col = i % d_cols;
-        const int row = i / d_cols;
-        const ui::RectF r{x + col * (dw + gap), y + row * 90.0f,
-                          x + col * (dw + gap) + dw, y + row * 90.0f + 78.0f};
-        if (r.bottom < b.top || r.top > b.bottom) continue;
-
+    auto draw_drive_card = [&](int i, const ui::RectF& r, bool floating) {
         const auto& d = drives[static_cast<size_t>(i)];
-        const bool hov = push_hit(r, HitKind::HomeDriveCard, i);
-        dc->FillRoundedRectangle(ToRounded(r, 10.0f), hov ? br_hover.Get() : br_card.Get());
-        dc->DrawRoundedRectangle(ToRounded(r, 10.0f), br_border.Get(), 0.8f);
+        const bool hov = !floating && push_hit(r, HitKind::HomeDriveCard, i);
+        if (floating) {
+            auto br_sh = host_.CreateBrush({0.0f, 0.0f, 0.0f, 0.28f});
+            dc->FillRoundedRectangle(ToRounded(offset_rect(r, 0.0f, 6.0f), 11.0f), br_sh.Get());
+        }
+        dc->FillRoundedRectangle(ToRounded(r, 10.0f), (hov || floating) ? br_hover.Get() : br_card.Get());
+        dc->DrawRoundedRectangle(ToRounded(r, 10.0f), floating ? br_accent.Get() : br_border.Get(), floating ? 1.6f : 0.8f);
         dc->DrawLine(D2D1::Point2F(r.left + 12.0f, r.top + 0.5f),
                      D2D1::Point2F(r.right - 12.0f, r.top + 0.5f), br_rim.Get(), 1.0f);
 
@@ -156,66 +175,118 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
             : (d.type_text + L"（虚拟卷）");
         draw_text(cap, {r.left + 12.0f, r.top + 47.0f, r.right - 12.0f, r.bottom - 6.0f},
                   fmt_small_.Get(), br_muted.Get());
+    };
+
+    const float dw = (cw - gap * static_cast<float>(d_cols - 1)) / static_cast<float>(d_cols);
+    home_slot_rects_[1].clear();
+    for (int i = 0; i < static_cast<int>(drives.size()); ++i) {
+        const int col = i % d_cols;
+        const int row = i / d_cols;
+        const ui::RectF base_r{x + col * (dw + gap), y + row * 90.0f,
+                               x + col * (dw + gap) + dw, y + row * 90.0f + 78.0f};
+        home_slot_rects_[1].push_back(base_r);
+        if (home_drag_active_ && home_drag_group_ == 2 && i == home_drag_src_slot_) continue;
+        float dx = 0.0f, dy = 0.0f;
+        if (home_drag_active_ && home_drag_group_ == 2 && i < static_cast<int>(home_shift_x_.size())) {
+            dx = home_shift_x_[static_cast<size_t>(i)].value;
+            dy = home_shift_y_[static_cast<size_t>(i)].value;
+        }
+        const ui::RectF r = offset_rect(base_r, dx, dy);
+        if (r.bottom >= b.top && r.top <= b.bottom) draw_drive_card(i, r, false);
     }
 
     const int drive_rows = drives.empty() ? 0 : (static_cast<int>(drives.size()) + d_cols - 1) / d_cols;
     y += static_cast<float>(drive_rows) * 90.0f + 16.0f;
 
+    auto br_ok = host_.CreateBrush({0.20f, 0.78f, 0.45f, 1.0f});
+    auto br_warn = host_.CreateBrush({0.95f, 0.70f, 0.20f, 1.0f});
+    auto br_err = host_.CreateBrush({0.90f, 0.30f, 0.30f, 1.0f});
+    auto draw_remote_card = [&](int i, const ui::RectF& r, bool floating) {
+        const auto& rp = remotes_[static_cast<size_t>(i)];
+        const bool hov = !floating && push_hit(r, HitKind::HomeRemoteCard, i);
+        if (floating) {
+            auto br_sh = host_.CreateBrush({0.0f, 0.0f, 0.0f, 0.28f});
+            dc->FillRoundedRectangle(ToRounded(offset_rect(r, 0.0f, 6.0f), 11.0f), br_sh.Get());
+        }
+        dc->FillRoundedRectangle(ToRounded(r, 10.0f), (hov || floating) ? br_hover.Get() : br_card.Get());
+        dc->DrawRoundedRectangle(ToRounded(r, 10.0f), floating ? br_accent.Get() : br_border.Get(), floating ? 1.6f : 0.8f);
+        dc->DrawLine(D2D1::Point2F(r.left + 12.0f, r.top + 0.5f),
+                     D2D1::Point2F(r.right - 12.0f, r.top + 0.5f), br_rim.Get(), 1.0f);
+
+        ui::DrawFluentGlyph(dc, {r.left + 14.0f, r.top + 12.0f, r.left + 32.0f, r.top + 30.0f},
+                            ui::FluentGlyph::Remote, palette_.accent, 1.45f);
+        draw_text(rp.name, {r.left + 40.0f, r.top + 10.0f, r.right - 26.0f, r.top + 30.0f},
+                  fmt_body_bold_.Get(), br_text.Get());
+
+        remote::RemoteConnState st = remote::RemoteConnState::Idle;
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            auto sit = remote_states_.find(i);
+            if (sit != remote_states_.end()) st = sit->second;
+        }
+        ID2D1SolidColorBrush* dot_br = br_muted.Get();
+        if (st == remote::RemoteConnState::Connected) dot_br = br_ok.Get();
+        else if (st == remote::RemoteConnState::Syncing || st == remote::RemoteConnState::OfflineCached) dot_br = br_warn.Get();
+        else if (st == remote::RemoteConnState::Error || st == remote::RemoteConnState::NotFound) dot_br = br_err.Get();
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.right - 16.0f, r.top + 20.0f), 4.0f, 4.0f), dot_br);
+
+        const wchar_t* proto_tag = (rp.protocol == remote::RemoteProtocol::Sftp)
+            ? L"SFTP" : (rp.protocol == remote::RemoteProtocol::Smb ? L"SMB" : L"WebDAV");
+        const std::wstring sub = std::wstring(proto_tag) + L" · " + rp.endpoint;
+        draw_text(sub, {r.left + 14.0f, r.top + 36.0f, r.right - 12.0f, r.bottom - 8.0f},
+                  fmt_small_.Get(), br_muted.Get());
+    };
+
     {
         draw_text(L"网络位置 / 远端存储", {x, y, x + cw, y + 24.0f}, fmt_title_.Get(), br_text.Get());
         y += 34.0f;
 
-        auto br_ok = host_.CreateBrush({0.20f, 0.78f, 0.45f, 1.0f});
-        auto br_warn = host_.CreateBrush({0.95f, 0.70f, 0.20f, 1.0f});
-        auto br_err = host_.CreateBrush({0.90f, 0.30f, 0.30f, 1.0f});
-
+        home_slot_rects_[2].clear();
         const int total_rem_cards = static_cast<int>(remotes_.size()) + 1;
         for (int i = 0; i < total_rem_cards; ++i) {
             const int col = i % d_cols;
             const int row = i / d_cols;
-            const ui::RectF r{x + col * (dw + gap), y + row * 78.0f,
-                              x + col * (dw + gap) + dw, y + row * 78.0f + 66.0f};
-            if (r.bottom < b.top || r.top > b.bottom) continue;
+            const ui::RectF base_r{x + col * (dw + gap), y + row * 78.0f,
+                                   x + col * (dw + gap) + dw, y + row * 78.0f + 66.0f};
 
             if (i == static_cast<int>(remotes_.size())) {
-                const bool hov = push_hit(r, HitKind::SidebarRemoteAdd, 0);
-                dc->FillRoundedRectangle(ToRounded(r, 10.0f), hov ? br_hover.Get() : br_card.Get());
-                dc->DrawRoundedRectangle(ToRounded(r, 10.0f), br_border.Get(), 0.8f);
-                draw_text(L"+ 添加网络位置（WebDAV / SFTP / SMB）",
-                          {r.left + 12.0f, r.top, r.right - 12.0f, r.bottom},
-                          fmt_center_.Get(), hov ? br_accent.Get() : br_muted.Get());
+                if (base_r.bottom >= b.top && base_r.top <= b.bottom) {
+                    const bool hov = push_hit(base_r, HitKind::SidebarRemoteAdd, 0);
+                    dc->FillRoundedRectangle(ToRounded(base_r, 10.0f), hov ? br_hover.Get() : br_card.Get());
+                    dc->DrawRoundedRectangle(ToRounded(base_r, 10.0f), br_border.Get(), 0.8f);
+                    draw_text(L"+ 添加网络位置（WebDAV / SFTP / SMB）",
+                              {base_r.left + 12.0f, base_r.top, base_r.right - 12.0f, base_r.bottom},
+                              fmt_center_.Get(), hov ? br_accent.Get() : br_muted.Get());
+                }
                 break;
             }
-
-            const auto& rp = remotes_[static_cast<size_t>(i)];
-            const bool hov = push_hit(r, HitKind::SidebarRemoteItem, i);
-            dc->FillRoundedRectangle(ToRounded(r, 10.0f), hov ? br_hover.Get() : br_card.Get());
-            dc->DrawRoundedRectangle(ToRounded(r, 10.0f), br_border.Get(), 0.8f);
-            dc->DrawLine(D2D1::Point2F(r.left + 12.0f, r.top + 0.5f),
-                         D2D1::Point2F(r.right - 12.0f, r.top + 0.5f), br_rim.Get(), 1.0f);
-
-            ui::DrawFluentGlyph(dc, {r.left + 14.0f, r.top + 12.0f, r.left + 32.0f, r.top + 30.0f},
-                                ui::FluentGlyph::Remote, palette_.accent, 1.45f);
-            draw_text(rp.name, {r.left + 40.0f, r.top + 10.0f, r.right - 26.0f, r.top + 30.0f},
-                      fmt_body_bold_.Get(), br_text.Get());
-
-            remote::RemoteConnState st = remote::RemoteConnState::Idle;
-            {
-                std::lock_guard<std::mutex> lock(data_mutex_);
-                auto sit = remote_states_.find(i);
-                if (sit != remote_states_.end()) st = sit->second;
+            home_slot_rects_[2].push_back(base_r);
+            if (home_drag_active_ && home_drag_group_ == 3 && i == home_drag_src_slot_) continue;
+            float dx = 0.0f, dy = 0.0f;
+            if (home_drag_active_ && home_drag_group_ == 3 && i < static_cast<int>(home_shift_x_.size())) {
+                dx = home_shift_x_[static_cast<size_t>(i)].value;
+                dy = home_shift_y_[static_cast<size_t>(i)].value;
             }
-            ID2D1SolidColorBrush* dot_br = br_muted.Get();
-            if (st == remote::RemoteConnState::Connected) dot_br = br_ok.Get();
-            else if (st == remote::RemoteConnState::Syncing || st == remote::RemoteConnState::OfflineCached) dot_br = br_warn.Get();
-            else if (st == remote::RemoteConnState::Error || st == remote::RemoteConnState::NotFound) dot_br = br_err.Get();
-            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.right - 16.0f, r.top + 20.0f), 4.0f, 4.0f), dot_br);
+            const ui::RectF r = offset_rect(base_r, dx, dy);
+            if (r.bottom >= b.top && r.top <= b.bottom) draw_remote_card(i, r, false);
+        }
+    }
 
-            const wchar_t* proto_tag = (rp.protocol == remote::RemoteProtocol::Sftp)
-                ? L"SFTP" : (rp.protocol == remote::RemoteProtocol::Smb ? L"SMB" : L"WebDAV");
-            const std::wstring sub = std::wstring(proto_tag) + L" · " + rp.endpoint;
-            draw_text(sub, {r.left + 14.0f, r.top + 36.0f, r.right - 12.0f, r.bottom - 8.0f},
-                      fmt_small_.Get(), br_muted.Get());
+    // Draw floating dragged Home card last on top of all others
+    if (home_drag_active_ && home_drag_group_ >= 1 && home_drag_group_ <= 3) {
+        const auto& slots = home_slot_rects_[home_drag_group_ - 1];
+        if (home_drag_src_slot_ >= 0 && home_drag_src_slot_ < static_cast<int>(slots.size())) {
+            const ui::RectF& src_r = slots[static_cast<size_t>(home_drag_src_slot_)];
+            const float fl_l = home_drag_cur_x_ - home_drag_grab_dx_;
+            const float fl_t = home_drag_cur_y_ - home_drag_grab_dy_;
+            const ui::RectF fl_r{fl_l - 2.0f, fl_t - 2.0f, fl_l + src_r.Width() + 2.0f, fl_t + src_r.Height() + 2.0f};
+            if (home_drag_group_ == 1 && home_drag_src_slot_ + 1 < static_cast<int>(places.size())) {
+                draw_place_card(home_drag_src_slot_ + 1, fl_r, true);
+            } else if (home_drag_group_ == 2 && home_drag_src_slot_ < static_cast<int>(drives.size())) {
+                draw_drive_card(home_drag_src_slot_, fl_r, true);
+            } else if (home_drag_group_ == 3 && home_drag_src_slot_ < static_cast<int>(remotes_.size())) {
+                draw_remote_card(home_drag_src_slot_, fl_r, true);
+            }
         }
     }
     dc->PopAxisAlignedClip();
@@ -258,44 +329,69 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
     float content_top = b.top + 6.0f;
     const bool show_cols = (pane.view_mode == core::ViewMode::Details);
 
-    // Resizable columns (Explorer style): leaves clean right-side blank space for right-click!
-    const float col0_l = b.left + 8.0f;
-    const float col0_r = col0_l + col_widths_[0];
-    const float col1_r = col0_r + col_widths_[1];
-    const float col2_r = col1_r + col_widths_[2];
-    const float col3_r = col2_r + col_widths_[3];
-    const float cols_right = std::min(b.right - 14.0f, col3_r);
+    // Dynamic resizable columns (Explorer style): leaves clean right-side blank space for right-click!
+    struct ActiveCol {
+        int col_idx; // 0=Name, 1=Modified, 2=Type, 3=Size, 4=Created, 5=Ext, 6=Attrs
+        const wchar_t* title;
+        core::SortField sort_field;
+        bool sortable;
+        bool right_align;
+        float l;
+        float r;
+    };
+    std::vector<ActiveCol> active_cols;
+    float cx_col = b.left + 8.0f;
+    auto add_col = [&](int idx, const wchar_t* title, core::SortField sf, bool sortable, bool ralign) {
+        const float l = cx_col;
+        const float r = l + col_widths_[idx];
+        active_cols.push_back({idx, title, sf, sortable, ralign, l, r});
+        cx_col = r;
+    };
+    add_col(0, L"名称", core::SortField::Name, true, false);
+    const uint32_t cmask = settings_.detail_columns_mask;
+    if (pane.is_search_view) {
+        add_col(1, L"所在路径", core::SortField::Modified, false, false);
+        add_col(3, L"大小", core::SortField::Size, true, true);
+    } else {
+        if (cmask & (1u << 0)) add_col(1, L"修改日期", core::SortField::Modified, true, false);
+        if (cmask & (1u << 1)) add_col(2, L"类型", core::SortField::Type, true, false);
+        if (cmask & (1u << 2)) add_col(3, L"大小", core::SortField::Size, true, true);
+        if (cmask & (1u << 3)) add_col(4, L"创建时间", core::SortField::Modified, false, false);
+        if (cmask & (1u << 4)) add_col(5, L"扩展名", core::SortField::Type, true, false);
+        if (cmask & (1u << 5)) add_col(6, L"属性", core::SortField::Name, false, false);
+    }
+    const float col0_r = active_cols[0].r;
+    const float cols_right = std::min(b.right - 14.0f, cx_col);
 
     if (show_cols) {
         const float hdr_h = 30.0f;
         const ui::RectF hr{b.left + 6.0f, content_top, b.right - 6.0f, content_top + hdr_h};
+        hits_.push_back({hr, HitKind::ColHeaderBar, pane_idx, 0});
         dc->PushAxisAlignedClip(ToD2D(hr), D2D1_ANTIALIAS_MODE_ALIASED);
 
-        auto draw_hdr = [&](const wchar_t* title, core::SortField f, int col_idx,
-                            float l, float r, bool right_align) {
-            if (l >= b.right - 16.0f) return;
-            const float cr_r = std::min(r, b.right - 12.0f);
-            const ui::RectF cr{l, hr.top, cr_r, hr.bottom};
+        for (const auto& col : active_cols) {
+            if (col.l >= b.right - 16.0f) break;
+            const float cr_r = std::min(col.r, b.right - 12.0f);
+            const ui::RectF cr{col.l, hr.top, cr_r, hr.bottom};
             const int idx = static_cast<int>(hits_.size());
-            hits_.push_back({cr, HitKind::SortHeader, static_cast<int>(f), pane_idx});
-            if (idx == hovered_hit_) dc->FillRoundedRectangle(ToRounded(cr, 5.0f), br_hover.Get());
-            std::wstring lbl = title;
-            if (pane.sort_field == f) lbl += pane.sort_asc ? L" ▲" : L" ▼";
-            draw_text(lbl, {cr.left + (col_idx == 0 ? 28.0f : 8.0f), cr.top, cr.right - 8.0f, cr.bottom},
-                      right_align ? fmt_right_.Get() : fmt_small_.Get(),
-                      pane.sort_field == f ? br_accent.Get() : br_muted.Get());
-
-            // Draggable column divider grip
-            if (r < b.right - 10.0f) {
-                dc->DrawLine(D2D1::Point2F(r, hr.top + 6.0f),
-                             D2D1::Point2F(r, hr.bottom - 6.0f), br_border.Get(), 1.0f);
-                hits_.push_back({{r - 5.0f, hr.top, r + 5.0f, hr.bottom}, HitKind::ColResizeGrip, col_idx, pane_idx});
+            if (col.sortable) {
+                hits_.push_back({cr, HitKind::SortHeader, static_cast<int>(col.sort_field), pane_idx});
             }
-        };
-        draw_hdr(L"名称", core::SortField::Name, 0, col0_l, col0_r, false);
-        draw_hdr(pane.is_search_view ? L"所在路径" : L"修改日期", core::SortField::Modified, 1, col0_r, col1_r, false);
-        draw_hdr(L"类型", core::SortField::Type, 2, col1_r, col2_r, false);
-        draw_hdr(L"大小", core::SortField::Size, 3, col2_r, col3_r, true);
+            if (col.sortable && idx == hovered_hit_) dc->FillRoundedRectangle(ToRounded(cr, 5.0f), br_hover.Get());
+            std::wstring lbl = col.title;
+            if (col.sortable && pane.sort_field == col.sort_field && col.col_idx <= 3) {
+                lbl += pane.sort_asc ? L" ▲" : L" ▼";
+            }
+            draw_text(lbl, {cr.left + (col.col_idx == 0 ? 28.0f : 8.0f), cr.top, cr.right - 8.0f, cr.bottom},
+                      col.right_align ? fmt_right_.Get() : fmt_small_.Get(),
+                      (col.sortable && pane.sort_field == col.sort_field && col.col_idx <= 3) ? br_accent.Get() : br_muted.Get());
+
+            if (col.r < b.right - 10.0f) {
+                dc->DrawLine(D2D1::Point2F(col.r, hr.top + 6.0f),
+                             D2D1::Point2F(col.r, hr.bottom - 6.0f), br_border.Get(), 1.0f);
+                hits_.push_back({{col.r - 5.0f, hr.top, col.r + 5.0f, hr.bottom}, HitKind::ColResizeGrip, col.col_idx, pane_idx});
+            }
+        }
 
         dc->PopAxisAlignedClip();
         dc->DrawLine(D2D1::Point2F(b.left + 10.0f, hr.bottom),
@@ -414,29 +510,38 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                       fmt_body_.Get(), e.is_hidden ? br_muted.Get() : br_text.Get());
 
             if (show_cols) {
-                if (pane.is_search_view) {
-                    const uint32_t raw_i = pane.visible_indices[static_cast<size_t>(vi)];
-                    if (raw_i < pane.entry_full_paths.size() && col0_r < row_r) {
-                        draw_text(core::ParentDirectoryPath(pane.entry_full_paths[raw_i]),
-                                  {col0_r + 6.0f, rr.top, std::min(col2_r - 6.0f, row_r), rr.bottom},
-                                  fmt_small_.Get(), br_muted.Get());
+                for (size_t ci = 1; ci < active_cols.size(); ++ci) {
+                    const auto& col = active_cols[ci];
+                    if (col.l >= row_r) break;
+                    const float cr_r = std::min(col.r - (col.right_align ? 8.0f : 6.0f), row_r);
+                    if (cr_r <= col.l + 4.0f) continue;
+                    std::wstring val;
+                    if (pane.is_search_view && col.col_idx == 1) {
+                        const uint32_t raw_i = pane.visible_indices[static_cast<size_t>(vi)];
+                        if (raw_i < pane.entry_full_paths.size()) {
+                            val = core::ParentDirectoryPath(pane.entry_full_paths[raw_i]);
+                        }
+                    } else if (col.col_idx == 1) {
+                        val = core::FormatFileTimeShort(e.modified_ft);
+                    } else if (col.col_idx == 2) {
+                        val = TypeLabelForEntry(e);
+                    } else if (col.col_idx == 3) {
+                        if (!e.is_directory || e.size_bytes > 0) val = core::FormatFileSize(e.size_bytes);
+                    } else if (col.col_idx == 4) {
+                        val = core::FormatFileTimeShort(e.created_ft);
+                    } else if (col.col_idx == 5) {
+                        if (!e.is_directory && !e.extension.empty()) val = L"." + e.extension;
+                    } else if (col.col_idx == 6) {
+                        if (e.attributes & FILE_ATTRIBUTE_READONLY) val += L"R";
+                        if (e.attributes & FILE_ATTRIBUTE_HIDDEN) val += L"H";
+                        if (e.attributes & FILE_ATTRIBUTE_SYSTEM) val += L"S";
+                        if (e.attributes & FILE_ATTRIBUTE_ARCHIVE) val += L"A";
+                        if (val.empty()) val = L"-";
                     }
-                } else {
-                    if (col0_r < row_r) {
-                        draw_text(core::FormatFileTimeShort(e.modified_ft),
-                                  {col0_r + 6.0f, rr.top, std::min(col1_r - 6.0f, row_r), rr.bottom},
-                                  fmt_small_.Get(), br_muted.Get());
+                    if (!val.empty()) {
+                        draw_text(val, {col.l + (col.right_align ? 4.0f : 6.0f), rr.top, cr_r, rr.bottom},
+                                  col.right_align ? fmt_right_.Get() : fmt_small_.Get(), br_muted.Get());
                     }
-                    if (col1_r < row_r) {
-                        draw_text(TypeLabelForEntry(e),
-                                  {col1_r + 6.0f, rr.top, std::min(col2_r - 6.0f, row_r), rr.bottom},
-                                  fmt_small_.Get(), br_muted.Get());
-                    }
-                }
-                if ((!e.is_directory || e.size_bytes > 0) && col2_r < row_r) {
-                    draw_text(core::FormatFileSize(e.size_bytes),
-                              {col2_r + 4.0f, rr.top, std::min(col3_r - 8.0f, row_r), rr.bottom},
-                              fmt_right_.Get(), br_muted.Get());
                 }
             } else if (!e.is_directory) {
                 draw_text(core::FormatFileSize(e.size_bytes),

@@ -39,6 +39,7 @@ enum class SetHitKind : uint8_t {
     BtnOpenShare,
     BtnCopyQq,
     BtnOpenBilibili,
+    BtnCheckUpdate,
     ToggleManagedCtx,
     BtnRefreshCtxList,
     ToggleSidebarPlace,
@@ -496,7 +497,8 @@ void RenderSettingsDlg(SettingsDlgState* st) {
                            1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
         }
         txt(L"Blink 文件管理器", D2D1::RectF(c1.left + 98, c1.top + 18, c1.right - 16, c1.top + 44), st->f_title.Get(), b_txt.Get());
-        txt(L"版本：v2.2.0（x64 原生单文件版）", D2D1::RectF(c1.left + 98, c1.top + 46, c1.right - 16, c1.top + 68), st->f_body.Get(), b_acc.Get());
+        txt(L"版本：v2.3.0（x64 原生单文件版）", D2D1::RectF(c1.left + 98, c1.top + 46, c1.right - 134, c1.top + 68), st->f_body.Get(), b_acc.Get());
+        pill({c1.right - 124, c1.top + 38, c1.right - 16, c1.top + 68}, L"↻ 检查更新", SetHitKind::BtnCheckUpdate, 0, true);
         txt(L"C++20 · Win32 · Direct2D 1.1 · DirectComposition · 零运行库依赖",
             D2D1::RectF(c1.left + 98, c1.top + 72, c1.right - 16, c1.top + 92), st->f_small.Get(), b_mut.Get());
 
@@ -764,6 +766,11 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             ShellExecuteW(hwnd, L"open", L"https://space.bilibili.com/326214", nullptr, nullptr, SW_SHOWNORMAL);
                             st->toast = L"已在浏览器打开 Bilibili 主页";
                             RenderSettingsDlg(st);
+                            return 0;
+                        case SetHitKind::BtnCheckUpdate:
+                            st->toast = L"正在检查最新版本…";
+                            RenderSettingsDlg(st);
+                            if (st->cbs.on_check_update) st->cbs.on_check_update();
                             return 0;
                         default: break;
                     }

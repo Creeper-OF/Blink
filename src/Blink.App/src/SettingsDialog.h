@@ -13,6 +13,7 @@ struct SettingsDialogCallbacks {
     std::function<void()> on_open_appearance;
     std::function<void()> on_open_share_center;
     std::function<void()> on_rebuild_index;
+    std::function<void()> on_check_update;
     std::function<bool(bool enable, std::wstring* out_msg)> on_toggle_default_fm;
     std::function<bool(bool enable, std::wstring* out_msg)> on_toggle_autostart;
     std::function<void(const core::AppSettings& updated)> on_apply;
