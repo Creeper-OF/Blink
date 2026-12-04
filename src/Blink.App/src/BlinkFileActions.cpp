@@ -653,14 +653,19 @@ void BlinkWindow::OpenShareManager(const std::wstring& add_path) {
 
 void BlinkWindow::SyncClipboardService() {
     HWND target = hwnd_;
-    remote::StartOrUpdateClipboardSync(share_cfg_, [this, target](const std::wstring& sender, const std::wstring& text) {
+    std::wstring clip_err;
+    if (!remote::StartOrUpdateClipboardSync(share_cfg_, [this, target](const std::wstring& sender, const std::wstring& text) {
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             pending_remote_clip_sender_ = sender;
             pending_remote_clip_text_ = text;
         }
         if (target) PostMessageW(target, kMsgRemoteClipboard, 0, 0);
-    });
+    }, &clip_err)) {
+        if (!clip_err.empty()) {
+            status_toast_ = L"剪贴板同步启动失败：" + clip_err;
+        }
+    }
 }
 
 void BlinkWindow::OpenBlinkPropertiesForPath(const std::wstring& path) {

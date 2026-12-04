@@ -1,5 +1,6 @@
 #include "ShareManagerDialog.h"
 #include "FolderPickerDialog.h"
+#include "Blink/Remote/ClipboardSync.h"
 #include "Blink/UI/DCompHost.h"
 
 #include <windowsx.h>
@@ -41,6 +42,8 @@ enum class ShareHitKind : uint8_t {
     SelectNicItem,
     RefreshNicBtn,
     ToggleClipSync,
+    ClipProbePeersBtn,
+    ClipTestSendBtn,
     FieldClipPort,
     FieldClipRoom,
     FieldClipRelay,
@@ -536,8 +539,53 @@ void RenderShareDlg(ShareDlgState* st) {
         draw_input({cp.left + 16, cp.top + 38, cp.left + 140, cp.top + 72}, 7, ShareHitKind::FieldClipPort, st->clip_port_str, L"52442");
         draw_input({cp.left + 158, cp.top + 38, cp.right - 16, cp.top + 72}, 8, ShareHitKind::FieldClipRoom, st->work.clipboard_room_key, L"可选配对口令…");
 
-        txt(L"公网中继服务器地址（可选，连接同一公网服务器实现跨网段剪贴板互通）", D2D1::RectF(cp.left + 16, cp.top + 88, cp.right - 16, cp.top + 108), st->f_small.Get(), b_mut.Get());
-        draw_input({cp.left + 16, cp.top + 112, cp.right - 16, cp.top + 146}, 9, ShareHitKind::FieldClipRelay, st->work.clipboard_relay_url, L"如 https://clip.example.com/room（留空仅走局域网）");
+        txt(L"公网中继服务器地址（暂未启用，留空默认走局域网广播 + 点对点单播）", D2D1::RectF(cp.left + 16, cp.top + 88, cp.right - 16, cp.top + 108), st->f_small.Get(), b_mut.Get());
+        draw_input({cp.left + 16, cp.top + 112, cp.right - 16, cp.top + 146}, 9, ShareHitKind::FieldClipRelay, st->work.clipboard_relay_url, L"留空走局域网互通…");
+
+        // Live LAN Clipboard Connection Status & Online Peers Card
+        const D2D1_RECT_F cs{cx, 328, cx + cw, foot_y - 14};
+        glass_card(cs);
+        const bool running = remote::IsClipboardSyncRunning();
+        const std::wstring last_err = remote::GetClipboardSyncLastError();
+        const auto peers = remote::GetOnlineClipboardPeers();
+        const std::wstring lan_ip = remote::PickPrimaryLanIp(st->work.bind_ip);
+
+        std::wstring status_line;
+        core::ColorRgba dot_col{0.55f, 0.58f, 0.65f, 1.0f};
+        if (!last_err.empty()) {
+            status_line = L"监听异常：" + last_err;
+            dot_col = p.danger;
+        } else if (running) {
+            status_line = L"已监听 UDP " + std::to_wstring(st->work.clipboard_port) +
+                          L"（本机 " + lan_ip + L"）· 在线同口令设备：" + std::to_wstring(peers.size()) + L" 台";
+            dot_col = {0.22f, 0.78f, 0.45f, 1.0f};
+        } else {
+            status_line = st->work.clipboard_sync_enabled
+                ? L"待保存生效（请点击右下角「保存并应用」启动监听）"
+                : L"未开启局域网剪贴板监听";
+        }
+        auto br_dot = st->host.CreateBrush(dot_col);
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cs.left + 22, cs.top + 23), 4.5f, 4.5f), br_dot.Get());
+        txt(status_line, D2D1::RectF(cs.left + 34, cs.top + 13, cs.right - 210, cs.top + 35), st->f_small.Get(), b_txt.Get());
+
+        draw_pill({cs.right - 202, cs.top + 10, cs.right - 114, cs.top + 36}, L"探测设备", ShareHitKind::ClipProbePeersBtn, 0, false);
+        draw_pill({cs.right - 106, cs.top + 10, cs.right - 14, cs.top + 36}, L"测试发送", ShareHitKind::ClipTestSendBtn, 0, false);
+
+        if (peers.empty()) {
+            txt(running ? L"暂未发现其他在线 Blink 设备（请确保对方也已开启「剪贴板共享」、端口与口令一致，且防火墙放行 UDP）"
+                        : L"开启并保存后，将自动发现同局域网内的其他 Blink 设备并建立点对点直连。",
+                D2D1::RectF(cs.left + 16, cs.top + 44, cs.right - 16, cs.bottom - 10),
+                st->f_small_wrap.Get(), b_mut.Get());
+        } else {
+            std::wstring peer_list;
+            for (size_t pi = 0; pi < peers.size(); ++pi) {
+                if (pi > 0) peer_list += L"   |   ";
+                peer_list += peers[pi].device_name + L" (" + peers[pi].ip + L":" + std::to_wstring(peers[pi].port) + L")";
+            }
+            txt(L"在线列表：" + peer_list,
+                D2D1::RectF(cs.left + 16, cs.top + 44, cs.right - 16, cs.bottom - 10),
+                st->f_small_wrap.Get(), b_acc.Get());
+        }
     }
 
     // 3. Pinned Glass Footer Bar
@@ -656,6 +704,26 @@ void HandleShareClick(HWND hwnd, ShareDlgState* st, float x, float y) {
             case ShareHitKind::ToggleClipSync:
                 st->work.clipboard_sync_enabled = !st->work.clipboard_sync_enabled;
                 st->toast = st->work.clipboard_sync_enabled ? L"已开启局域网剪贴板同步（点击保存生效）" : L"已关闭剪贴板同步";
+                break;
+            case ShareHitKind::ClipProbePeersBtn:
+                if (!remote::IsClipboardSyncRunning()) {
+                    st->toast = L"请先点击右下角「保存并应用」启动剪贴板监听后再探测";
+                } else {
+                    remote::ProbeClipboardPeers();
+                    const auto cnt = remote::GetOnlineClipboardPeers().size();
+                    st->toast = L"已发送局域网探测，当前在线设备：" + std::to_wstring(cnt) + L" 台";
+                }
+                break;
+            case ShareHitKind::ClipTestSendBtn:
+                if (!remote::IsClipboardSyncRunning()) {
+                    st->toast = L"请先点击右下角「保存并应用」启动剪贴板监听";
+                } else {
+                    const std::wstring sample = L"[Blink 剪贴板测试] 来自 " +
+                        (st->work.device_name.empty() ? L"Blink-PC" : st->work.device_name) +
+                        L" (" + std::to_wstring(GetTickCount64() % 10000) + L")";
+                    remote::NotifyLocalClipboardText(sample);
+                    st->toast = L"已向局域网发送测试剪贴板文本";
+                }
                 break;
             case ShareHitKind::ToggleDavHttp:
                 st->work.webdav_http_enabled = !st->work.webdav_http_enabled;

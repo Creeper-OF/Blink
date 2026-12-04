@@ -6,6 +6,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace blink::remote {
 
@@ -42,12 +43,26 @@ private:
     std::unordered_map<std::string, uint64_t> peer_last_seq_;
 };
 
+struct ClipboardPeerInfo {
+    std::wstring device_id;
+    std::wstring device_name;
+    std::wstring ip;
+    uint16_t port = 52442;
+    uint64_t last_seen_ms = 0;
+};
+
 using RemoteClipboardCallback = std::function<void(const std::wstring& sender_name, const std::wstring& text)>;
 
-// Starts/updates the LAN UDP clipboard sync service (and optional public relay).
-bool StartOrUpdateClipboardSync(const ShareConfig& cfg, RemoteClipboardCallback on_remote_text);
+// Starts/updates the LAN UDP clipboard sync service (broadcast + unicast peer mesh).
+bool StartOrUpdateClipboardSync(const ShareConfig& cfg, RemoteClipboardCallback on_remote_text,
+                                std::wstring* out_err = nullptr);
 void StopClipboardSync();
 bool IsClipboardSyncRunning();
+std::wstring GetClipboardSyncLastError();
+
+// Proactively sends a LAN discovery heartbeat so paired Blink peers appear immediately.
+void ProbeClipboardPeers();
+std::vector<ClipboardPeerInfo> GetOnlineClipboardPeers();
 
 // Called when local Windows clipboard text changes (WM_CLIPBOARDUPDATE).
 void NotifyLocalClipboardText(const std::wstring& text);

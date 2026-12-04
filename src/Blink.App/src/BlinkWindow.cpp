@@ -459,7 +459,12 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_CLIPBOARDUPDATE: {
             if (share_cfg_.clipboard_sync_enabled && IsClipboardFormatAvailable(CF_UNICODETEXT)) {
-                if (OpenClipboard(hwnd_)) {
+                bool opened = false;
+                for (int retry = 0; retry < 5; ++retry) {
+                    if (OpenClipboard(hwnd_)) { opened = true; break; }
+                    Sleep(12);
+                }
+                if (opened) {
                     if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
                         if (const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(h))) {
                             std::wstring txt(p);
@@ -481,19 +486,26 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 sender = std::move(pending_remote_clip_sender_);
                 txt = std::move(pending_remote_clip_text_);
             }
-            if (!txt.empty() && OpenClipboard(hwnd_)) {
-                EmptyClipboard();
-                const size_t bytes = (txt.size() + 1) * sizeof(wchar_t);
-                if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
-                    if (void* p = GlobalLock(h)) {
-                        std::memcpy(p, txt.c_str(), bytes);
-                        GlobalUnlock(h);
-                        if (!SetClipboardData(CF_UNICODETEXT, h)) GlobalFree(h);
-                    } else GlobalFree(h);
+            if (!txt.empty()) {
+                bool opened = false;
+                for (int retry = 0; retry < 5; ++retry) {
+                    if (OpenClipboard(hwnd_)) { opened = true; break; }
+                    Sleep(12);
                 }
-                CloseClipboard();
-                status_toast_ = L"已同步来自 " + (sender.empty() ? L"局域网设备" : sender) + L" 的剪贴板";
-                Render();
+                if (opened) {
+                    EmptyClipboard();
+                    const size_t bytes = (txt.size() + 1) * sizeof(wchar_t);
+                    if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+                        if (void* p = GlobalLock(h)) {
+                            std::memcpy(p, txt.c_str(), bytes);
+                            GlobalUnlock(h);
+                            if (!SetClipboardData(CF_UNICODETEXT, h)) GlobalFree(h);
+                        } else GlobalFree(h);
+                    }
+                    CloseClipboard();
+                    status_toast_ = L"已同步来自 " + (sender.empty() ? L"局域网设备" : sender) + L" 的剪贴板";
+                    Render();
+                }
             }
             return 0;
         }
