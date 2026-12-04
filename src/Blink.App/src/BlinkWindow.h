@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ContextMenu.h"
+#include "DragDrop.h"
 #include "FilePane.h"
 #include "PreviewPane.h"
 #include "Blink/Core/BlkIndex.h"
@@ -316,6 +317,7 @@ private:
     std::wstring pending_remote_clip_text_;
     RemoteClipboardState remote_clipboard_;
     bool internal_remote_drag_active_ = false;
+    bool internal_remote_drag_dropped_ = false;
     int internal_remote_drag_src_idx_ = -1;
     remote::RemoteProfile internal_remote_drag_profile_;
     std::vector<RemoteTransferItem> internal_remote_drag_items_;
@@ -353,6 +355,7 @@ private:
     void RemoveTrayIcon();
     void ShowTrayContextMenu();
     void HandleCloseRequest();
+    void CloseAllBlinkInstances();
 
     bool tray_added_ = false;
     bool force_exit_ = false;
@@ -424,5 +427,10 @@ private:
     // Declared last so worker threads are joined before mutexes, queues, and shared state are destroyed.
     core::ThreadPool pool_;
 };
+
+// Shared remote path helpers (used by DragDrop, Clipboard, and Remote-to-Remote transfers).
+bool IsRemotePathInsideOrEqual(const std::wstring& child_raw, const std::wstring& parent_raw);
+std::vector<RemoteDragItem> ExpandRemoteDragItems(const remote::RemoteProfile& prof,
+                                                  const std::vector<RemoteDragItem>& roots);
 
 } // namespace blink::app

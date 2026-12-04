@@ -1,9 +1,11 @@
 #include "BlinkWindow.h"
+#include "FolderPickerDialog.h"
 #include "RemoteDialog.h"
 
 #include "Blink/UI/IconPainter.h"
 
 #include <algorithm>
+#include <unordered_set>
 #include <commdlg.h>
 #include <fstream>
 #include <psapi.h>
@@ -129,6 +131,49 @@ ResolvedMediaPlayer ResolveDefaultMediaPlayer(const std::wstring& file_name) {
 }
 
 } // namespace
+
+bool IsRemotePathInsideOrEqual(const std::wstring& child_raw, const std::wstring& parent_raw) {
+    const std::wstring c = remote::NormalizeRemotePath(child_raw);
+    const std::wstring p = remote::NormalizeRemotePath(parent_raw);
+    if (c.empty() || p.empty()) return false;
+    if (c == p) return true;
+    if (p == L"/") return true;
+    return c.size() > p.size() && c.starts_with(p) && c[p.size()] == L'/';
+}
+
+std::vector<RemoteDragItem> ExpandRemoteDragItems(const remote::RemoteProfile& prof,
+                                                  const std::vector<RemoteDragItem>& roots) {
+    std::vector<RemoteDragItem> out;
+    out.reserve(roots.size() * 4);
+    std::unordered_set<std::wstring> visited_dirs;
+    constexpr size_t kMaxExpandedItems = 20000;
+    constexpr int kMaxDepth = 32;
+
+    std::function<void(const std::wstring&, const std::wstring&, bool, uint64_t, int)> walk =
+        [&](const std::wstring& rel_name, const std::wstring& rpath, bool is_dir, uint64_t size_bytes, int depth) {
+            if (out.size() >= kMaxExpandedItems) return;
+            const std::wstring norm_r = remote::NormalizeRemotePath(rpath);
+            out.push_back({rel_name, norm_r, is_dir, size_bytes});
+            if (!is_dir || depth >= kMaxDepth) return;
+            if (!visited_dirs.insert(norm_r).second) return;
+
+            const auto listed = remote::RemoteList(prof, norm_r, true);
+            if (!listed.ok) return;
+            for (const auto& child : listed.entries) {
+                if (out.size() >= kMaxExpandedItems) break;
+                if (child.name.empty() || child.name == L"." || child.name == L"..") continue;
+                const std::wstring child_r = (norm_r == L"/") ? (L"/" + child.name) : (norm_r + L"/" + child.name);
+                const std::wstring child_rel = rel_name + L"\\" + child.name;
+                walk(child_rel, child_r, child.is_directory, child.size_bytes, depth + 1);
+            }
+        };
+
+    for (const auto& r : roots) {
+        if (out.size() >= kMaxExpandedItems) break;
+        walk(r.name, r.remote_path, r.is_directory, r.size_bytes, 0);
+    }
+    return out;
+}
 
 void BlinkWindow::NavigatePane(int tab_idx, int pane_idx, const std::wstring& raw_path, bool push_history) {
     if (tab_idx < 0 || tab_idx >= static_cast<int>(tabs_.size())) return;
@@ -357,7 +402,7 @@ void BlinkWindow::DrainListingResults() {
                 target_pane.saved_focused_row = target_pane.focused_row;
             }
             target_pane.ApplyListing(std::move(item.listing), item.generation);
-            if (gen_match && target_pane.IsRemote() && target_pane.is_search_view) {
+            if (gen_match && target_pane.IsRemote()) {
                 target_pane.entry_full_paths.clear();
                 target_pane.entry_full_paths.reserve(target_pane.entries.size());
                 std::wstring base = remote::NormalizeRemotePath(listing_path);
@@ -635,7 +680,7 @@ void BlinkWindow::BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remot
 
     pane.current_path = (prof.protocol == remote::RemoteProtocol::Sftp ? L"sftp://" : L"webdav://") +
                         prof.name + L" " + pane.remote_dir;
-    pane.is_search_view = true; // Reuse entry_full_paths for remote paths
+    pane.is_search_view = false;
     pane.error_message.clear();
     pane.load_generation++;
     const uint64_t gen = pane.load_generation;
@@ -833,13 +878,25 @@ void BlinkWindow::DownloadSelectedRemoteItemTo() {
     const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
     if (!IsPaneRemote(pane)) return;
     if (transfer_active_) { status_toast_ = L"当前已有传输任务正在进行，请稍候…"; Render(); return; }
-    if (pane.focused_row < 0) return;
-    const auto* e = pane.EntryAtVisible(pane.focused_row);
-    if (!e || e->is_directory) return;
-    const std::wstring remote_path = pane.FullPathAtVisible(pane.focused_row);
+    auto items = SelectedRemoteItemsOfPane(pane);
+    if (items.empty()) return;
+
+    const auto prof = remotes_[static_cast<size_t>(pane.remote_idx)];
+    if (items.size() > 1 || items[0].is_directory) {
+        std::wstring dest_dir;
+        if (!ShowBlinkFolderPicker(hwnd_, settings_.theme, palette_, dest_dir, L"选择下载保存目录") || dest_dir.empty()) {
+            return;
+        }
+        StartRemoteToLocalTransfer(prof, std::move(items), std::move(dest_dir), false);
+        return;
+    }
+
+    const std::wstring remote_path = items[0].remote_path;
+    const std::wstring fname = items[0].name;
+    const uint64_t fsize = items[0].size_bytes;
 
     wchar_t save_buf[MAX_PATH * 2]{};
-    wcsncpy_s(save_buf, e->name.c_str(), _TRUNCATE);
+    wcsncpy_s(save_buf, fname.c_str(), _TRUNCATE);
     OPENFILENAMEW ofn{sizeof(ofn)};
     ofn.hwndOwner = hwnd_;
     ofn.lpstrFilter = L"所有文件 (*.*)\0*.*\0";
@@ -848,14 +905,12 @@ void BlinkWindow::DownloadSelectedRemoteItemTo() {
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
     if (!GetSaveFileNameW(&ofn)) return;
 
-    const auto prof = remotes_[static_cast<size_t>(pane.remote_idx)];
     const std::wstring local_path(save_buf);
-    const std::wstring fname = e->name;
     transfer_active_ = true;
     transfer_phase_ = 0.0f;
     transfer_cancel_.store(false, std::memory_order_relaxed);
     transfer_done_bytes_.store(0, std::memory_order_relaxed);
-    transfer_total_bytes_.store(e->size_bytes, std::memory_order_relaxed);
+    transfer_total_bytes_.store(fsize, std::memory_order_relaxed);
     LARGE_INTEGER qpc{};
     QueryPerformanceCounter(&qpc);
     transfer_start_qpc_ = qpc.QuadPart;
@@ -1039,6 +1094,7 @@ void BlinkWindow::UploadLocalFilesToRemote(std::vector<std::wstring> local_files
             if (SUCCEEDED(hr_com)) CoUninitialize();
         }
 
+        remote::ClearRemoteListCache();
         std::wstring toast;
         if (all_ok) {
             toast = delete_source_after
@@ -1210,6 +1266,11 @@ void BlinkWindow::StartRemoteToRemoteTransfer(const remote::RemoteProfile& src_p
                 break;
             }
             const std::wstring src_norm = remote::NormalizeRemotePath(it.remote_path);
+            if (same_server && it.is_directory && IsRemotePathInsideOrEqual(dst_base, src_norm)) {
+                last_err = L"无法将远端文件夹复制或移动到它自身内部";
+                all_ok = false;
+                break;
+            }
             std::wstring dst_path = join_remote(dst_base, it.name);
             if (same_server && src_norm == dst_path) {
                 if (is_move) {
@@ -1311,6 +1372,7 @@ void BlinkWindow::CommitRemoteNewFolder(const std::wstring& folder_name) {
     HWND target = hwnd_;
     pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, target_dir, folder_name]() {
         const auto r = remote::RemoteMakeDir(prof, target_dir);
+        if (r.ok) remote::ClearRemoteListCache();
         std::wstring toast = r.ok ? (L"已新建远端文件夹：" + folder_name)
                                   : (r.message.empty() ? L"新建远端文件夹失败" : r.message);
         {

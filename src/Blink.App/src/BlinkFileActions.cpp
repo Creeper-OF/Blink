@@ -58,10 +58,26 @@ void BlinkWindow::CopySelected(bool is_cut) {
     if (IsPaneRemote(pane)) {
         auto items = SelectedRemoteItemsOfPane(pane);
         if (items.empty()) return;
+        const auto prof = remotes_[static_cast<size_t>(pane.remote_idx)];
+        std::vector<RemoteDragItem> clip_items;
+        clip_items.reserve(items.size());
+        for (const auto& it : items) {
+            clip_items.push_back({it.name, it.remote_path, it.is_directory, it.size_bytes});
+        }
+        SetRemoteClipboardFiles(
+            clip_items,
+            [prof](const std::vector<RemoteDragItem>& roots) {
+                return ExpandRemoteDragItems(prof, roots);
+            },
+            [prof](const RemoteDragItem& item, const std::wstring& temp_file) -> bool {
+                return remote::RemoteDownload(prof, item.remote_path, temp_file).ok;
+            },
+            is_cut);
+
         remote_clipboard_.active = true;
         remote_clipboard_.is_cut = is_cut;
         remote_clipboard_.remote_idx = pane.remote_idx;
-        remote_clipboard_.profile = remotes_[static_cast<size_t>(pane.remote_idx)];
+        remote_clipboard_.profile = prof;
         remote_clipboard_.items = std::move(items);
         remote_clipboard_.clipboard_seq = GetClipboardSequenceNumber();
         status_toast_ = (is_cut ? L"已剪切 " : L"已复制 ") +
@@ -490,8 +506,7 @@ void BlinkWindow::ExecuteContextAction(CtxAction action) {
             Render();
             break;
         case CtxAction::PrefExitApp:
-            force_exit_ = true;
-            DestroyWindow(hwnd_);
+            CloseAllBlinkInstances();
             break;
         default:
             Render();

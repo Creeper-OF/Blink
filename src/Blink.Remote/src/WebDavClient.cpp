@@ -490,8 +490,9 @@ RemoteOpResult WebDavMove(const RemoteProfile& prof, const std::wstring& src_rem
     RemoteOpResult out;
     const ParsedUrl base = ParseEndpointUrl(prof.endpoint);
     if (!base.ok) { out.message = L"WebDAV 地址无效"; return out; }
-    const std::wstring origin = (base.is_https ? L"https://" : L"http://") + base.host + L":" +
-                                std::to_wstring(base.port);
+    const bool default_port = (base.is_https && base.port == 443) || (!base.is_https && base.port == 80);
+    const std::wstring origin = (base.is_https ? L"https://" : L"http://") + base.host +
+                                (default_port ? L"" : (L":" + std::to_wstring(base.port)));
     const std::wstring src_url = origin + UrlEncodePath(CombineUrlPath(base.path, src_remote_path));
     const std::wstring dst_url = origin + UrlEncodePath(CombineUrlPath(base.path, dst_remote_path));
     const std::wstring hdrs = L"Destination: " + dst_url + L"\r\nOverwrite: " +
@@ -508,8 +509,9 @@ RemoteOpResult WebDavCopy(const RemoteProfile& prof, const std::wstring& src_rem
     RemoteOpResult out;
     const ParsedUrl base = ParseEndpointUrl(prof.endpoint);
     if (!base.ok) { out.message = L"WebDAV 地址无效"; return out; }
-    const std::wstring origin = (base.is_https ? L"https://" : L"http://") + base.host + L":" +
-                                std::to_wstring(base.port);
+    const bool default_port = (base.is_https && base.port == 443) || (!base.is_https && base.port == 80);
+    const std::wstring origin = (base.is_https ? L"https://" : L"http://") + base.host +
+                                (default_port ? L"" : (L":" + std::to_wstring(base.port)));
     const std::wstring src_url = origin + UrlEncodePath(CombineUrlPath(base.path, src_remote_path));
     const std::wstring dst_url = origin + UrlEncodePath(CombineUrlPath(base.path, dst_remote_path));
     const std::wstring hdrs = L"Destination: " + dst_url + L"\r\nOverwrite: " +

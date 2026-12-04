@@ -88,11 +88,99 @@ void SyncEdit(RemoteDlgState* st) {
     if (auto* dst = FieldPtr(st, st->active_field)) *dst = buf;
 }
 
+void SplitHostFieldIfNeeded(RemoteDlgState* st) {
+    if (!st) return;
+    std::wstring raw = st->host;
+    while (!raw.empty() && (raw.front() == L' ' || raw.front() == L'\t')) raw.erase(raw.begin());
+    while (!raw.empty() && (raw.back() == L' ' || raw.back() == L'\t')) raw.pop_back();
+    if (raw.empty()) return;
+
+    bool has_https = false;
+    bool has_http = false;
+    bool has_scheme = false;
+    std::wstring rest = raw;
+    if (_wcsnicmp(rest.c_str(), L"https://", 8) == 0) {
+        has_https = true;
+        has_scheme = true;
+        rest = rest.substr(8);
+    } else if (_wcsnicmp(rest.c_str(), L"http://", 7) == 0) {
+        has_http = true;
+        has_scheme = true;
+        rest = rest.substr(7);
+    } else if (const size_t pos = rest.find(L"://"); pos != std::wstring::npos) {
+        has_scheme = true;
+        rest = rest.substr(pos + 3);
+    }
+
+    const size_t slash = rest.find(L'/');
+    std::wstring authority = (slash == std::wstring::npos) ? rest : rest.substr(0, slash);
+    std::wstring url_path = (slash == std::wstring::npos) ? L"" : rest.substr(slash);
+
+    std::wstring parsed_port;
+    const size_t colon = authority.rfind(L':');
+    const size_t rbr = authority.rfind(L']');
+    if (colon != std::wstring::npos && (rbr == std::wstring::npos || colon > rbr)) {
+        const std::wstring p = authority.substr(colon + 1);
+        bool all_digits = !p.empty();
+        for (wchar_t ch : p) {
+            if (ch < L'0' || ch > L'9') { all_digits = false; break; }
+        }
+        if (all_digits) {
+            parsed_port = p;
+            authority = authority.substr(0, colon);
+        }
+    }
+
+    if (!has_scheme && parsed_port.empty() && url_path.empty()) {
+        st->host = authority;
+        return;
+    }
+
+    if (!authority.empty()) {
+        st->host = authority;
+    }
+
+    if (st->proto == remote::RemoteProtocol::WebDav) {
+        if (has_https) st->use_https = true;
+        else if (has_http) st->use_https = false;
+
+        if (!parsed_port.empty()) {
+            st->port_str = parsed_port;
+        } else if (has_https) {
+            if (st->port_str.empty() || st->port_str == L"52440" || st->port_str == L"80") {
+                st->port_str = L"443";
+            }
+        } else if (has_http) {
+            if (st->port_str.empty() || st->port_str == L"52440" || st->port_str == L"443") {
+                st->port_str = L"80";
+            }
+        }
+
+        if (!url_path.empty()) {
+            if (url_path != L"/" && url_path.back() != L'/') {
+                url_path.push_back(L'/');
+            }
+            st->path = url_path;
+        }
+    } else {
+        if (!parsed_port.empty() && st->proto == remote::RemoteProtocol::Sftp) {
+            st->port_str = parsed_port;
+        }
+        if (!url_path.empty()) {
+            st->path = url_path;
+        }
+    }
+}
+
 void CommitEdit(RemoteDlgState* st) {
     if (!st || st->active_field == 0) return;
+    const int prev_field = st->active_field;
     SyncEdit(st);
     st->active_field = 0;
     if (st->edit_hwnd) ShowWindow(st->edit_hwnd, SW_HIDE);
+    if (prev_field == 2) {
+        SplitHostFieldIfNeeded(st);
+    }
     if (st->hwnd) SetFocus(st->hwnd);
 }
 
@@ -518,10 +606,12 @@ bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profil
                 const std::wstring pstr = authority.substr(colon + 1);
                 if (!pstr.empty() && out_profile.port == 0) st.port_str = pstr;
                 authority = authority.substr(0, colon);
+            } else if (out_profile.port == 0) {
+                st.port_str = st.use_https ? L"443" : L"80";
             }
             st.host = authority;
-            if (!url_path.empty() && url_path != L"/" && _wcsicmp(url_path.c_str(), L"/dav") != 0 &&
-                _wcsicmp(url_path.c_str(), L"/dav/") != 0) {
+            if (!url_path.empty() && url_path != L"/") {
+                if (url_path.back() != L'/') url_path.push_back(L'/');
                 st.path = url_path;
             } else if (st.path.empty()) {
                 st.path = L"/";

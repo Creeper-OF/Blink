@@ -146,9 +146,7 @@ void CtxMenuState::OpenForRemoteItem(int pane_idx, float x, float y, float win_w
         items.push_back({L"⊞", L"在新标签页中打开", L"", CtxAction::OpenInNewTab});
     }
     items.push_back({L"⌘", L"复制文件地址", L"", CtxAction::CopyPath});
-    if (!is_dir) {
-        items.push_back({L"⬇", L"另存到本地...", L"", CtxAction::RemoteDownloadTo});
-    }
+    items.push_back({L"⬇", is_dir ? L"下载到本地文件夹..." : L"另存到本地...", L"", CtxAction::RemoteDownloadTo});
     items.push_back({L"", L"", L"", CtxAction::None, true});
     items.push_back({L"📋", L"粘贴", L"Ctrl+V", CtxAction::Paste});
     items.push_back({L"＋", L"新建文件夹", L"Ctrl+Shift+N", CtxAction::NewFolder});

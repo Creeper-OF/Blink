@@ -197,7 +197,19 @@ LRESULT CALLBACK BlinkWindow::StaticEditProc(HWND hwnd, UINT msg, WPARAM wp, LPA
     return res;
 }
 
+namespace {
+UINT GetForceExitAllMsg() {
+    static const UINT m = RegisterWindowMessageW(L"BlinkV2ForceExitAll");
+    return m;
+}
+} // namespace
+
 LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg != 0 && msg == GetForceExitAllMsg()) {
+        force_exit_ = true;
+        DestroyWindow(hwnd_);
+        return 0;
+    }
     switch (msg) {
         case WM_NCCALCSIZE:
             return OnNcCalcSize(wp, lp);
@@ -560,6 +572,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             HandleCloseRequest();
             return 0;
         case WM_DESTROY:
+            ClearRemoteClipboardIfOwned();
             RemoveTrayIcon();
             pane_watchers_[0].Stop();
             pane_watchers_[1].Stop();
@@ -684,20 +697,52 @@ void BlinkWindow::OnMouseMove(float x, float y) {
                         drag_items.push_back({it.name, it.remote_path, it.is_directory, it.size_bytes});
                     }
                     internal_remote_drag_active_ = true;
+                    internal_remote_drag_dropped_ = false;
                     internal_remote_drag_src_idx_ = pane.remote_idx;
                     internal_remote_drag_profile_ = prof;
-                    internal_remote_drag_items_ = std::move(items);
+                    internal_remote_drag_items_ = items;
 
-                    StartRemoteFileDragDrop(
+                    const RemoteDragResult drag_res = StartRemoteFileDragDrop(
                         drag_items,
+                        [prof](const std::vector<RemoteDragItem>& roots) {
+                            return ExpandRemoteDragItems(prof, roots);
+                        },
                         [prof](const RemoteDragItem& item, const std::wstring& temp_file) -> bool {
                             return remote::RemoteDownload(prof, item.remote_path, temp_file).ok;
                         });
 
+                    const bool handled_internally = internal_remote_drag_dropped_;
                     internal_remote_drag_active_ = false;
+                    internal_remote_drag_dropped_ = false;
                     internal_remote_drag_src_idx_ = -1;
                     internal_remote_drag_items_.clear();
                     drop_hover_active_ = false;
+
+                    if (!handled_internally && drag_res.external_consumed) {
+                        if (drag_res.any_external_fetch_failed) {
+                            status_toast_ = L"部分远端文件拖出失败，请检查网络连接";
+                        } else if (drag_res.effect == DROPEFFECT_MOVE && !items.empty()) {
+                            HWND target = hwnd_;
+                            pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, moved = std::move(items)]() {
+                                size_t ok_cnt = 0;
+                                std::wstring last_err;
+                                for (const auto& it : moved) {
+                                    const auto dr = remote::RemoteDeleteRecursive(prof, it.remote_path, it.is_directory);
+                                    if (dr.ok) ++ok_cnt;
+                                    else { last_err = dr.message; break; }
+                                }
+                                remote::ClearRemoteListCache();
+                                std::wstring toast = (ok_cnt == moved.size())
+                                    ? (L"已将远端项移动到外部 (" + std::to_wstring(ok_cnt) + L" 项)")
+                                    : (last_err.empty() ? L"外部移动后清理远端源文件失败" : last_err);
+                                {
+                                    std::lock_guard<std::mutex> lock(data_mutex_);
+                                    transfer_result_toast_ = std::move(toast);
+                                }
+                                PostMessageW(target, kMsgTransferDone, 0, 0);
+                            });
+                        }
+                    }
                     Render();
                 }
             } else {
@@ -1896,6 +1941,28 @@ void BlinkWindow::RegisterOleDropTarget() {
         if (is_internal_remote) {
             if (is_remote_drop) {
                 const bool same_remote = (dst_ridx == internal_remote_drag_src_idx_);
+                if (same_remote) {
+                    const std::wstring norm_dst = remote::NormalizeRemotePath(dst_rdir);
+                    bool invalid_self = false;
+                    bool all_same_parent = !internal_remote_drag_items_.empty();
+                    for (const auto& it : internal_remote_drag_items_) {
+                        const std::wstring norm_src = remote::NormalizeRemotePath(it.remote_path);
+                        if (it.is_directory && IsRemotePathInsideOrEqual(norm_dst, norm_src)) {
+                            invalid_self = true;
+                            break;
+                        }
+                        const size_t sl = norm_src.find_last_of(L'/');
+                        const std::wstring parent = (sl == std::wstring::npos || sl == 0) ? L"/" : norm_src.substr(0, sl);
+                        if (parent != norm_dst) all_same_parent = false;
+                    }
+                    if (invalid_self || (all_same_parent && !ctrl)) {
+                        if (drop_hover_active_) {
+                            drop_hover_active_ = false;
+                            Render();
+                        }
+                        return DROPEFFECT_NONE;
+                    }
+                }
                 if (ctrl) eff = DROPEFFECT_COPY;
                 else if (shift || same_remote) eff = DROPEFFECT_MOVE;
                 else eff = DROPEFFECT_COPY;
@@ -1961,10 +2028,30 @@ void BlinkWindow::RegisterOleDropTarget() {
                 }
                 const bool same_remote = (dst_ridx == internal_remote_drag_src_idx_);
                 const bool is_move = ctrl ? false : (shift || same_remote);
+                if (same_remote) {
+                    const std::wstring norm_dst = remote::NormalizeRemotePath(dst_rdir);
+                    bool all_same_parent = !items.empty();
+                    for (const auto& it : items) {
+                        const std::wstring norm_src = remote::NormalizeRemotePath(it.remote_path);
+                        if (it.is_directory && IsRemotePathInsideOrEqual(norm_dst, norm_src)) {
+                            Render();
+                            return DROPEFFECT_NONE;
+                        }
+                        const size_t sl = norm_src.find_last_of(L'/');
+                        const std::wstring parent = (sl == std::wstring::npos || sl == 0) ? L"/" : norm_src.substr(0, sl);
+                        if (parent != norm_dst) all_same_parent = false;
+                    }
+                    if (all_same_parent && is_move) {
+                        Render();
+                        return DROPEFFECT_NONE;
+                    }
+                }
+                internal_remote_drag_dropped_ = true;
                 StartRemoteToRemoteTransfer(src_prof, std::move(items),
                                             remotes_[static_cast<size_t>(dst_ridx)], dst_rdir, is_move);
                 return is_move ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
             }
+            internal_remote_drag_dropped_ = true;
             const bool is_move = shift;
             StartRemoteToLocalTransfer(src_prof, std::move(items), dest, is_move);
             return is_move ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
@@ -2028,13 +2115,13 @@ void BlinkWindow::SaveTabSession() {
     if (opts_.measure_startup || !opts_.bench_dir.empty()) return;
     settings_.session_tabs.clear();
     for (const auto& t : tabs_) {
-        settings_.session_tabs.push_back(t.panes[0].is_search_view ? L"" : t.panes[0].current_path);
+        settings_.session_tabs.push_back((t.panes[0].is_search_view || t.panes[0].IsRemote()) ? L"" : t.panes[0].current_path);
     }
     settings_.session_active_tab = std::clamp(active_tab_, 0, std::max(0, static_cast<int>(tabs_.size()) - 1));
     if (active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
         const auto& ws = tabs_[static_cast<size_t>(active_tab_)];
         settings_.split_pane = ws.split_mode;
-        settings_.session_split_right_path = (ws.split_mode && !ws.panes[1].is_search_view)
+        settings_.session_split_right_path = (ws.split_mode && !ws.panes[1].is_search_view && !ws.panes[1].IsRemote())
             ? ws.panes[1].current_path
             : L"";
     }
@@ -2153,12 +2240,31 @@ void BlinkWindow::ShowTrayContextMenu() {
             Render();
             break;
         case kCmdExit:
-            force_exit_ = true;
-            DestroyWindow(hwnd_);
+            CloseAllBlinkInstances();
             break;
         default:
             break;
     }
+}
+
+void BlinkWindow::CloseAllBlinkInstances() {
+    const UINT exit_msg = GetForceExitAllMsg();
+    struct ExitCtx {
+        HWND self;
+        UINT msg;
+    } ctx{hwnd_, exit_msg};
+    EnumWindows([](HWND w, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<ExitCtx*>(lp);
+        if (w == c->self) return TRUE;
+        wchar_t cls[64]{};
+        if (GetClassNameW(w, cls, static_cast<int>(std::size(cls))) > 0 &&
+            wcscmp(cls, L"BlinkV2MainWindowClass") == 0) {
+            PostMessageW(w, c->msg, 0, 0);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    force_exit_ = true;
+    DestroyWindow(hwnd_);
 }
 
 void BlinkWindow::HandleCloseRequest() {

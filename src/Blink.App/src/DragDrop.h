@@ -18,7 +18,14 @@ struct RemoteDragItem {
     uint64_t size_bytes = 0;
 };
 
+using RemoteExpandItemsFn = std::function<std::vector<RemoteDragItem>(const std::vector<RemoteDragItem>& roots)>;
 using RemoteFetchToTempFn = std::function<bool(const RemoteDragItem& item, const std::wstring& temp_file_path)>;
+
+struct RemoteDragResult {
+    DWORD effect = DROPEFFECT_NONE;
+    bool external_consumed = false;
+    bool any_external_fetch_failed = false;
+};
 
 // Initiates a standard Windows OLE CF_HDROP drag operation (supports cross-process
 // drag to Explorer/Desktop/WeChat/other Blink windows, plus intra-window dual-pane drag).
@@ -26,9 +33,23 @@ using RemoteFetchToTempFn = std::function<bool(const RemoteDragItem& item, const
 DWORD StartFileDragDrop(const std::vector<std::wstring>& paths);
 
 // Initiates a driver-free OLE virtual file drag operation using CFSTR_FILEDESCRIPTORW +
-// CFSTR_FILECONTENTS (native Windows Explorer / Desktop support) plus an internal Blink
-// format so intra-window dual-pane drops run asynchronously with Blink's progress bar.
-DWORD StartRemoteFileDragDrop(const std::vector<RemoteDragItem>& items, RemoteFetchToTempFn fetch_fn);
+// CFSTR_FILECONTENTS (native Windows Explorer / Desktop support, including recursive folders
+// expanded lazily only when an external target requests CFSTR_FILEDESCRIPTORW) plus an
+// internal Blink format so intra-window dual-pane drops run asynchronously with Blink's progress bar.
+RemoteDragResult StartRemoteFileDragDrop(const std::vector<RemoteDragItem>& items,
+                                         RemoteExpandItemsFn expand_fn,
+                                         RemoteFetchToTempFn fetch_fn);
+
+// Publishes remote files/folders to the Windows OLE clipboard (CFSTR_FILEDESCRIPTORW +
+// CFSTR_FILECONTENTS + CFSTR_PREFERREDDROPEFFECT) so Ctrl+C / Ctrl+X in Blink can be pasted
+// directly into Windows Explorer / Desktop, with lazy recursive folder expansion on paste.
+bool SetRemoteClipboardFiles(const std::vector<RemoteDragItem>& items,
+                             RemoteExpandItemsFn expand_fn,
+                             RemoteFetchToTempFn fetch_fn,
+                             bool is_cut);
+
+// Releases Blink's remote OLE clipboard data object if it is still the active clipboard owner.
+void ClearRemoteClipboardIfOwned();
 
 // Callbacks invoked on the UI thread when external or internal files are dragged over Blink.
 struct DropTargetCallbacks {
