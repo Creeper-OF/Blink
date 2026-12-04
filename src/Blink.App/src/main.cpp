@@ -41,6 +41,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
     blink::app::StartupOptions opts;
     opts.start_qpc = start_qpc.QuadPart;
     opts.qpc_freq = freq.QuadPart > 0 ? freq.QuadPart : 1;
+    bool explicit_new_window = false;
 
     if (argv) {
         for (int i = 1; i < argc; ++i) {
@@ -49,6 +50,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
                 opts.measure_startup = true;
             } else if (arg == L"--minimized") {
                 opts.start_minimized = true;
+            } else if (arg == L"--new-window") {
+                explicit_new_window = true;
             } else if (arg == L"--measure-out" && i + 1 < argc) {
                 opts.measure_out_path = argv[++i];
             } else if (arg == L"--bench-dir" && i + 1 < argc) {
@@ -65,7 +68,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
     // Primary-owner mutex: allows multiple Blink windows side-by-side for drag-and-drop,
     // while guaranteeing ONLY ONE System Tray icon and ONE ShareServer/ClipboardSync owner!
     HANDLE primary_mutex = nullptr;
-    if (!opts.measure_startup && opts.bench_dir.empty()) {
+    if (explicit_new_window) {
+        opts.is_primary_instance = false;
+    } else if (!opts.measure_startup && opts.bench_dir.empty()) {
         primary_mutex = CreateMutexW(nullptr, FALSE, L"Local\\BlinkV2PrimaryOwnerMutex");
         if (primary_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
             opts.is_primary_instance = false;

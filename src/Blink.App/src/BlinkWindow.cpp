@@ -122,6 +122,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     RegisterOleDropTarget();
     if (!opts_.measure_startup) {
         shell_menu_bridge_.Prewarm();
+        if (opts_.is_primary_instance) {
         const std::wstring rcache_dir = core::ResolveRemoteFileCacheDir(settings_);
         const int rcache_days = std::clamp(settings_.remote_cache_days, 1, 7);
         pool_.Post(core::TaskLane::BackgroundUi, [rcache_dir, rcache_days]() {
@@ -141,6 +142,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
             } while (FindNextFileW(h, &fd));
             FindClose(h);
         });
+        }
     }
     if (opts_.is_primary_instance) {
         AddClipboardFormatListener(hwnd_);
@@ -2346,8 +2348,15 @@ void BlinkWindow::ShowTrayContextMenu() {
             break;
         case kCmdNewWin: {
             wchar_t self_exe[MAX_PATH]{};
-            GetModuleFileNameW(nullptr, self_exe, MAX_PATH);
-            ShellExecuteW(nullptr, L"open", self_exe, nullptr, nullptr, SW_SHOWNORMAL);
+            if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) > 0) {
+                std::wstring cmd = std::wstring(L"\"") + self_exe + L"\" --new-window";
+                STARTUPINFOW si{sizeof(si)};
+                PROCESS_INFORMATION pi{};
+                if (CreateProcessW(self_exe, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+            }
             break;
         }
         case kCmdSettings:
@@ -2513,11 +2522,25 @@ void BlinkWindow::SyncGlobalSummonHotkey() {
 
 void BlinkWindow::HandleGlobalSummonHotkey() {
     if (!hwnd_) return;
-    const bool visible_and_front = IsWindowVisible(hwnd_) && !IsIconic(hwnd_) && (GetForegroundWindow() == hwnd_);
-    if (visible_and_front) {
+    // Check whether ANY Blink window (primary or secondary) is currently in the foreground.
+    bool any_blink_front = false;
+    if (HWND fg = GetForegroundWindow()) {
+        wchar_t cls[64]{};
+        if (GetClassNameW(fg, cls, static_cast<int>(std::size(cls))) > 0 &&
+            wcscmp(cls, L"BlinkV2MainWindowClass") == 0) {
+            any_blink_front = true;
+        }
+    }
+    if (any_blink_front) {
         wchar_t self_exe[MAX_PATH]{};
         if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) > 0) {
-            ShellExecuteW(nullptr, L"open", self_exe, nullptr, nullptr, SW_SHOWNORMAL);
+            std::wstring cmd = std::wstring(L"\"") + self_exe + L"\" --new-window";
+            STARTUPINFOW si{sizeof(si)};
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(self_exe, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
         }
         return;
     }
