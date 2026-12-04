@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <windowsx.h>
 
@@ -131,6 +132,8 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
             SetWindowLongPtrW(edit_hwnd_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&BlinkWindow::StaticEditProc)));
     }
 
+    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
     const float dpi = static_cast<float>(GetDpiForWindow(hwnd_));
     RECT rc{};
     GetClientRect(hwnd_, &rc);
@@ -181,11 +184,13 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     ReloadWallpaperBitmap();
     RefreshTheme(false);
 
-    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
-                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
     if (opts_.start_minimized) {
         ShowWindow(hwnd_, SW_HIDE);
     } else {
+        // Pre-present first frame & flush DWM BEFORE ShowWindow so Win11 open animation
+        // renders the complete frosted-glass window from frame 0 with zero transparent flash!
+        Render();
+        if (!opts_.measure_startup) DwmFlush();
         ShowWindow(hwnd_, cmd_show);
         UpdateWindow(hwnd_);
     }

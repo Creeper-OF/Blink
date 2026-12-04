@@ -1,6 +1,7 @@
 #include "RemoteManagerDialog.h"
 #include "Blink/UI/DCompHost.h"
 
+#include <dwmapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -215,6 +216,14 @@ LRESULT CALLBACK RemoteMgrWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_NCCALCSIZE:
             return wp ? 0 : DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_SIZE:
+            if (st && wp != SIZE_MINIMIZED && st->host.Context()) {
+                const uint32_t nw = static_cast<uint32_t>(std::max<int>(1, LOWORD(lp)));
+                const uint32_t nh = static_cast<uint32_t>(std::max<int>(1, HIWORD(lp)));
+                st->host.Resize(nw, nh, static_cast<float>(GetDpiForWindow(hwnd)));
+                RenderRemoteMgr(st);
+            }
+            return 0;
         case WM_NCACTIVATE:
             return DefWindowProcW(hwnd, msg, TRUE, lp);
         case WM_NCHITTEST: {
@@ -391,6 +400,8 @@ void OpenModelessRemoteManagerDialog(
     g_remote_mgr_hwnd = hwnd;
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
 
+    // Trigger WM_NCCALCSIZE BEFORE GetClientRect so SwapChain covers 100% of the frameless window!
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
     RECT rc{};
     GetClientRect(hwnd, &rc);
     st->host.Initialize(hwnd, static_cast<uint32_t>(std::max<LONG>(1, rc.right - rc.left)),
@@ -405,10 +416,11 @@ void OpenModelessRemoteManagerDialog(
     st->f_center = st->host.CreateTextFormat(L"Microsoft YaHei UI", 11.8f, DWRITE_FONT_WEIGHT_MEDIUM,
                                              DWRITE_TEXT_ALIGNMENT_CENTER);
 
-    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
-    ShowWindow(hwnd, SW_SHOW);
-    UpdateWindow(hwnd);
+    // Pre-present first frame & flush DWM BEFORE ShowWindow so Win11 open animation includes frosted glass!
     RenderRemoteMgr(st);
+    DwmFlush();
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
 }
 
 void SyncRemoteManagerDialogTheme(const core::ThemeConfig& theme, const core::ThemePalette& palette) {

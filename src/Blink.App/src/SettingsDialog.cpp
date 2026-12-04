@@ -4,6 +4,7 @@
 #include "Blink/UI/DCompHost.h"
 #include "Blink/UI/IconPainter.h"
 
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <windowsx.h>
@@ -950,9 +951,16 @@ void OpenModelessSettingsDialog(
                                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+    {
+        RECT nrc{};
+        GetClientRect(hwnd, &nrc);
+        st->host.Resize(static_cast<uint32_t>(std::max<LONG>(1, nrc.right - nrc.left)),
+                        static_cast<uint32_t>(std::max<LONG>(1, nrc.bottom - nrc.top)), dpi);
+    }
+    RenderSettingsDlg(st);
+    DwmFlush();
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
-    RenderSettingsDlg(st);
 }
 
 namespace {
@@ -1168,9 +1176,16 @@ bool ShowFirstRunDialog(
                                            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+    {
+        RECT nrc{};
+        GetClientRect(hwnd, &nrc);
+        st.host.Resize(static_cast<uint32_t>(std::max<LONG>(1, nrc.right - nrc.left)),
+                       static_cast<uint32_t>(std::max<LONG>(1, nrc.bottom - nrc.top)), dpi);
+    }
+    RenderFirstRunDlg(&st);
+    DwmFlush();
     if (owner) EnableWindow(owner, FALSE);
     ShowWindow(hwnd, SW_SHOW);
-    RenderFirstRunDlg(&st);
 
     MSG msg{};
     while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {

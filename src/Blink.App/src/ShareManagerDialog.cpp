@@ -3,6 +3,7 @@
 #include "Blink/Remote/ClipboardSync.h"
 #include "Blink/UI/DCompHost.h"
 
+#include <dwmapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -970,9 +971,16 @@ void OpenModelessShareManagerDialog(
     st->f_tab_active = st->host.CreateTextFormat(L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
 
     SetWindowPos(dlg, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+    {
+        RECT nrc{};
+        GetClientRect(dlg, &nrc);
+        st->host.Resize(static_cast<uint32_t>(std::max<LONG>(1, nrc.right - nrc.left)),
+                        static_cast<uint32_t>(std::max<LONG>(1, nrc.bottom - nrc.top)), dpi);
+    }
+    RenderShareDlg(st);
+    DwmFlush();
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
-    RenderShareDlg(st);
 }
 
 } // namespace blink::app
