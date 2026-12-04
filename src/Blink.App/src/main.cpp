@@ -104,6 +104,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
     }
     blink::remote::ShutdownRemoteSessions();
 
+    blink::ui::ReleaseSharedDCompDevices();
     if (primary_mutex) CloseHandle(primary_mutex);
     OleUninitialize();
     return exit_code;

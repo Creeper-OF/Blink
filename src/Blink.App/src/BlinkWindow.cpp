@@ -55,15 +55,19 @@ BlinkWindow::~BlinkWindow() {
         UnregisterHotKey(hwnd_, kGlobalSummonHotkeyId);
         global_hotkey_registered_ = false;
     }
-    RemoveTrayIcon();
-    remote::StopClipboardSync();
-    remote::StopShareServer();
-    if (hwnd_) RemoveClipboardFormatListener(hwnd_);
+    if (!opts_.is_inprocess_child) {
+        RemoveTrayIcon();
+        remote::StopClipboardSync();
+        remote::StopShareServer();
+        if (hwnd_) RemoveClipboardFormatListener(hwnd_);
+    }
     pane_watchers_[0].Stop();
     pane_watchers_[1].Stop();
     RevokeOleDropTarget();
-    ui::ShutdownThumbnailCache();
-    ui::ClearSystemIconCache();
+    if (!opts_.is_inprocess_child) {
+        ui::ShutdownThumbnailCache();
+        ui::ClearSystemIconCache();
+    }
     if (hwnd_ && animating_) KillTimer(hwnd_, kAnimTimerId);
     if (edit_font_) DeleteObject(edit_font_);
 }
@@ -84,13 +88,31 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
 
     // Strip WS_SYSMENU so Win11 DWM never draws duplicate native _ / □ / × caption buttons
     // over our custom Direct2D caption icons while preserving rounded corners, shadow & snapping.
+    int win_x = CW_USEDEFAULT;
+    int win_y = CW_USEDEFAULT;
+    if (opts_.is_inprocess_child) {
+        if (HWND fg = GetForegroundWindow()) {
+            RECT fr{};
+            if (GetWindowRect(fg, &fr)) {
+                win_x = fr.left + 28;
+                win_y = fr.top + 28;
+                MONITORINFO mi{sizeof(mi)};
+                if (GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mi)) {
+                    if (win_x + 400 > mi.rcWork.right || win_y + 300 > mi.rcWork.bottom) {
+                        win_x = mi.rcWork.left + 64;
+                        win_y = mi.rcWork.top + 48;
+                    }
+                }
+            }
+        }
+    }
     const DWORD win_style = (WS_OVERLAPPEDWINDOW & ~WS_SYSMENU) | WS_CLIPCHILDREN;
     hwnd_ = CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP,
         wc.lpszClassName,
         L"Blink",
         win_style,
-        CW_USEDEFAULT, CW_USEDEFAULT,
+        win_x, win_y,
         1260, 780,
         nullptr, nullptr, instance, this);
     if (!hwnd_) return false;
@@ -114,15 +136,17 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     const uint32_t h = static_cast<uint32_t>(std::max<LONG>(1, rc.bottom - rc.top));
 
     if (!host_.Initialize(hwnd_, w, h, dpi)) return false;
-    ui::InitThumbnailCache(hwnd_, kMsgThumbReady);
+    if (!opts_.is_inprocess_child) {
+        ui::InitThumbnailCache(hwnd_, kMsgThumbReady);
+    }
     if (opts_.is_primary_instance && !opts_.measure_startup) {
         InitTrayIcon();
         SyncGlobalSummonHotkey();
     }
     RegisterOleDropTarget();
     if (!opts_.measure_startup) {
-        shell_menu_bridge_.Prewarm();
         if (opts_.is_primary_instance) {
+        shell_menu_bridge_.Prewarm();
         const std::wstring rcache_dir = core::ResolveRemoteFileCacheDir(settings_);
         const int rcache_days = std::clamp(settings_.remote_cache_days, 1, 7);
         pool_.Post(core::TaskLane::BackgroundUi, [rcache_dir, rcache_days]() {
@@ -628,15 +652,31 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 UnregisterHotKey(hwnd_, kGlobalSummonHotkeyId);
                 global_hotkey_registered_ = false;
             }
-            CloseSettingsDialogIfOpen();
-            CloseShareManagerDialogIfOpen();
+            if (animating_ && hwnd_) {
+                KillTimer(hwnd_, kAnimTimerId);
+                animating_ = false;
+            }
             shell_menu_bridge_.Shutdown();
-            ClearRemoteClipboardIfOwned();
-            RemoveTrayIcon();
             pane_watchers_[0].Stop();
             pane_watchers_[1].Stop();
-            SaveTabSession();
-            PostQuitMessage(0);
+            RevokeOleDropTarget();
+            if (!opts_.is_inprocess_child) {
+                CloseSettingsDialogIfOpen();
+                CloseShareManagerDialogIfOpen();
+                ClearRemoteClipboardIfOwned();
+                RemoveTrayIcon();
+                SaveTabSession();
+                PostQuitMessage(0);
+            }
+            return 0;
+        case WM_NCDESTROY:
+            if (opts_.is_inprocess_child) {
+                HWND dying = hwnd_;
+                hwnd_ = nullptr;
+                SetWindowLongPtrW(dying, GWLP_USERDATA, 0);
+                delete this;
+                return 0;
+            }
             return 0;
         default:
             return DefWindowProcW(hwnd_, msg, wp, lp);
@@ -2346,19 +2386,9 @@ void BlinkWindow::ShowTrayContextMenu() {
             bring_front();
             Render();
             break;
-        case kCmdNewWin: {
-            wchar_t self_exe[MAX_PATH]{};
-            if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) > 0) {
-                std::wstring cmd = std::wstring(L"\"") + self_exe + L"\" --new-window";
-                STARTUPINFOW si{sizeof(si)};
-                PROCESS_INFORMATION pi{};
-                if (CreateProcessW(self_exe, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-                    CloseHandle(pi.hThread);
-                    CloseHandle(pi.hProcess);
-                }
-            }
+        case kCmdNewWin:
+            SpawnInProcessWindow();
             break;
-        }
         case kCmdSettings:
             bring_front();
             OpenSettingsCenter();
@@ -2532,16 +2562,7 @@ void BlinkWindow::HandleGlobalSummonHotkey() {
         }
     }
     if (any_blink_front) {
-        wchar_t self_exe[MAX_PATH]{};
-        if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) > 0) {
-            std::wstring cmd = std::wstring(L"\"") + self_exe + L"\" --new-window";
-            STARTUPINFOW si{sizeof(si)};
-            PROCESS_INFORMATION pi{};
-            if (CreateProcessW(self_exe, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-                CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
-            }
-        }
+        SpawnInProcessWindow();
         return;
     }
     ShowWindow(hwnd_, SW_SHOW);
@@ -2549,6 +2570,21 @@ void BlinkWindow::HandleGlobalSummonHotkey() {
     SetForegroundWindow(hwnd_);
     BringWindowToTop(hwnd_);
     Render();
+}
+
+void BlinkWindow::SpawnInProcessWindow() {
+    StartupOptions child_opts;
+    child_opts.is_primary_instance = false;
+    child_opts.is_inprocess_child = true;
+    auto* child = new BlinkWindow(std::move(child_opts));
+    if (child->Create(GetModuleHandleW(nullptr), SW_SHOWNORMAL)) {
+        if (child->hwnd_) {
+            SetForegroundWindow(child->hwnd_);
+            BringWindowToTop(child->hwnd_);
+        }
+    } else {
+        delete child;
+    }
 }
 
 } // namespace blink::app

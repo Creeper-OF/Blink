@@ -110,6 +110,7 @@ struct StartupOptions {
     bool measure_startup = false;
     bool start_minimized = false;
     bool is_primary_instance = true;
+    bool is_inprocess_child = false;
     std::wstring measure_out_path;
     std::wstring bench_dir;
     std::wstring initial_path;
@@ -250,6 +251,7 @@ private:
     void OpenSettingsCenter();
     void SyncGlobalSummonHotkey();
     void HandleGlobalSummonHotkey();
+    void SpawnInProcessWindow();
     void OpenBlinkPropertiesForPath(const std::wstring& path);
     void ScanLanPeersAsync();
     void ConnectToLanPeer(int peer_idx);

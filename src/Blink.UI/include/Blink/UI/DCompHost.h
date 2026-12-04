@@ -78,4 +78,7 @@ private:
     bool blur_behind_active_ = false;
 };
 
+// Releases process-wide shared D3D11/D2D1/DComp/DWrite devices before OleUninitialize().
+void ReleaseSharedDCompDevices();
+
 } // namespace blink::ui

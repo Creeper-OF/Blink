@@ -15,6 +15,43 @@
 
 namespace blink::ui {
 
+namespace {
+
+struct SharedGpuCache {
+    ComPtr<ID3D11Device> d3d_device;
+    ComPtr<IDXGIDevice> dxgi_device;
+    ComPtr<ID2D1Factory1> d2d_factory;
+    ComPtr<ID2D1Device> d2d_device;
+    ComPtr<IDCompositionDevice> dcomp_device;
+    ComPtr<IDWriteFactory> dwrite_factory;
+
+    void Reset() {
+        dcomp_device.Reset();
+        dwrite_factory.Reset();
+        d2d_device.Reset();
+        d2d_factory.Reset();
+        dxgi_device.Reset();
+        d3d_device.Reset();
+    }
+};
+
+SharedGpuCache* g_shared_gpu = nullptr;
+
+SharedGpuCache& SharedGpu() {
+    if (!g_shared_gpu) g_shared_gpu = new SharedGpuCache();
+    return *g_shared_gpu;
+}
+
+} // namespace
+
+void ReleaseSharedDCompDevices() {
+    if (g_shared_gpu) {
+        g_shared_gpu->Reset();
+        delete g_shared_gpu;
+        g_shared_gpu = nullptr;
+    }
+}
+
 bool DCompHost::Initialize(HWND hwnd, uint32_t width_px, uint32_t height_px, float dpi) {
     hwnd_ = hwnd;
     width_px_ = std::max(1u, width_px);
@@ -25,10 +62,7 @@ bool DCompHost::Initialize(HWND hwnd, uint32_t width_px, uint32_t height_px, flo
     if (!CreateSwapChain(width_px_, height_px_)) return false;
     if (!BindBackBuffer()) return false;
 
-    HRESULT hr = DCompositionCreateDevice(dxgi_device_.Get(), IID_PPV_ARGS(&dcomp_device_));
-    if (FAILED(hr)) return false;
-
-    hr = dcomp_device_->CreateTargetForHwnd(hwnd_, TRUE, &dcomp_target_);
+    HRESULT hr = dcomp_device_->CreateTargetForHwnd(hwnd_, TRUE, &dcomp_target_);
     if (FAILED(hr)) return false;
 
     hr = dcomp_device_->CreateVisual(&dcomp_visual_);
@@ -44,62 +78,80 @@ bool DCompHost::Initialize(HWND hwnd, uint32_t width_px, uint32_t height_px, flo
 }
 
 bool DCompHost::CreateDeviceResources() {
-    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-    D3D_FEATURE_LEVEL levels[] = {
-        D3D_FEATURE_LEVEL_11_1,
-        D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_10_1,
-        D3D_FEATURE_LEVEL_10_0
-    };
+    auto& cache = SharedGpu();
+    if (cache.d3d_device && FAILED(cache.d3d_device->GetDeviceRemovedReason())) {
+        cache.Reset();
+    }
 
-    HRESULT hr = D3D11CreateDevice(
-        nullptr,
-        D3D_DRIVER_TYPE_HARDWARE,
-        nullptr,
-        flags,
-        levels,
-        ARRAYSIZE(levels),
-        D3D11_SDK_VERSION,
-        &d3d_device_,
-        nullptr,
-        nullptr);
+    if (!cache.d3d_device) {
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        D3D_FEATURE_LEVEL levels[] = {
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0
+        };
 
-    if (FAILED(hr)) {
-        hr = D3D11CreateDevice(
+        HRESULT hr = D3D11CreateDevice(
             nullptr,
-            D3D_DRIVER_TYPE_WARP,
+            D3D_DRIVER_TYPE_HARDWARE,
             nullptr,
             flags,
             levels,
             ARRAYSIZE(levels),
             D3D11_SDK_VERSION,
-            &d3d_device_,
+            &cache.d3d_device,
             nullptr,
             nullptr);
+
+        if (FAILED(hr)) {
+            hr = D3D11CreateDevice(
+                nullptr,
+                D3D_DRIVER_TYPE_WARP,
+                nullptr,
+                flags,
+                levels,
+                ARRAYSIZE(levels),
+                D3D11_SDK_VERSION,
+                &cache.d3d_device,
+                nullptr,
+                nullptr);
+        }
+        if (FAILED(hr)) return false;
+
+        hr = cache.d3d_device.As(&cache.dxgi_device);
+        if (FAILED(hr)) { cache.Reset(); return false; }
+
+        D2D1_FACTORY_OPTIONS fopts{};
+        hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &fopts, &cache.d2d_factory);
+        if (FAILED(hr)) { cache.Reset(); return false; }
+
+        hr = cache.d2d_factory->CreateDevice(cache.dxgi_device.Get(), &cache.d2d_device);
+        if (FAILED(hr)) { cache.Reset(); return false; }
+
+        hr = DCompositionCreateDevice(cache.dxgi_device.Get(), IID_PPV_ARGS(&cache.dcomp_device));
+        if (FAILED(hr)) { cache.Reset(); return false; }
+
+        hr = DWriteCreateFactory(
+            DWRITE_FACTORY_TYPE_SHARED,
+            __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(cache.dwrite_factory.GetAddressOf()));
+        if (FAILED(hr)) { cache.Reset(); return false; }
     }
-    if (FAILED(hr)) return false;
 
-    hr = d3d_device_.As(&dxgi_device_);
-    if (FAILED(hr)) return false;
+    d3d_device_ = cache.d3d_device;
+    dxgi_device_ = cache.dxgi_device;
+    d2d_factory_ = cache.d2d_factory;
+    d2d_device_ = cache.d2d_device;
+    dcomp_device_ = cache.dcomp_device;
+    dwrite_factory_ = cache.dwrite_factory;
 
-    D2D1_FACTORY_OPTIONS fopts{};
-    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &fopts, &d2d_factory_);
-    if (FAILED(hr)) return false;
-
-    hr = d2d_factory_->CreateDevice(dxgi_device_.Get(), &d2d_device_);
-    if (FAILED(hr)) return false;
-
-    hr = d2d_device_->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &d2d_context_);
+    HRESULT hr = d2d_device_->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &d2d_context_);
     if (FAILED(hr)) return false;
 
     d2d_context_->SetDpi(dpi_, dpi_);
     d2d_context_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-
-    hr = DWriteCreateFactory(
-        DWRITE_FACTORY_TYPE_SHARED,
-        __uuidof(IDWriteFactory),
-        reinterpret_cast<IUnknown**>(dwrite_factory_.GetAddressOf()));
-    return SUCCEEDED(hr);
+    return true;
 }
 
 bool DCompHost::CreateSwapChain(uint32_t width_px, uint32_t height_px) {
