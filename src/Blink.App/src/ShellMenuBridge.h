@@ -19,6 +19,14 @@ struct ShellExtIcon {
     bool empty() const noexcept { return width == 0 || height == 0 || bgra.empty(); }
 };
 
+struct StaticShellVerb {
+    std::wstring label;
+    std::wstring command_template;
+    std::wstring key_name_lower;
+    bool extended_only = false; // True when registry value "Extended" is present (Shift+Right-Click)
+    ShellExtIcon icon;
+};
+
 struct ShellExtSubItem {
     std::wstring label;
     uint32_t cmd_id = 0;
@@ -37,9 +45,21 @@ struct ShellExtItem {
     std::vector<ShellExtSubItem> children;
 };
 
+enum class StaticVerbScope : uint8_t {
+    File = 0,
+    Directory = 1,
+    DirectoryBackground = 2
+};
+
+// Fast (<2ms, in-memory cached) static registry verb reader.
+// Respects Windows registry visibility switches: LegacyDisable, ProgrammaticAccessOnly, and Extended.
+std::vector<StaticShellVerb> GetCachedStaticShellVerbs(StaticVerbScope scope, bool include_extended);
+void InvalidateStaticShellVerbCache();
+bool ExecuteStaticShellVerb(const StaticShellVerb& verb, const std::wstring& target_path, bool is_bg);
+
 // Dedicated STA COM worker thread that queries Windows Explorer IContextMenu
-// third-party shell extensions (Bandizip, 7-Zip, Git, VS Code, etc.) off the UI thread
-// and invokes selected commands cleanly without spawning a child process.
+// dynamic shell extensions (Bandizip, Huorong, Win11 MSIX extensions) purely in the
+// background without EVER blocking or jumping Blink's instant Fluent context menu.
 class ShellMenuBridge final {
 public:
     ShellMenuBridge() = default;
@@ -48,7 +68,6 @@ public:
     ShellMenuBridge(const ShellMenuBridge&) = delete;
     ShellMenuBridge& operator=(const ShellMenuBridge&) = delete;
 
-    // Pre-warms the STA COM thread in the background so the first right-click is fast.
     void Prewarm();
 
     void QueryAsync(uint64_t gen,
@@ -58,10 +77,7 @@ public:
                     bool bg_mode,
                     bool extended_verbs);
 
-    // Waits up to wait_ms for results of `gen` so fast queries render in a single frame.
     bool WaitAndTakeResults(uint64_t gen, uint32_t wait_ms, std::vector<ShellExtItem>& out_items);
-
-    // Lazily loads a single submenu's children on demand when the user hovers a submenu item.
     bool LoadSubmenuSync(uint64_t gen, int menu_pos, std::vector<ShellExtSubItem>& out_children, uint32_t wait_ms = 250);
 
     void InvokeAsync(uint64_t gen, uint32_t cmd_id, POINT screen_pt);

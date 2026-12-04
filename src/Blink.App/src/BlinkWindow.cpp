@@ -530,8 +530,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             std::vector<ShellExtItem> ext_items;
             if (ctx_menu_.open && ctx_menu_.menu_gen == gen &&
                 shell_menu_bridge_.TakeResults(gen, ext_items)) {
-                if (ctx_menu_.InjectShellExtItems(gen, std::move(ext_items),
-                                                  host_.WidthDip(), host_.HeightDip())) {
+                if (ctx_menu_.SetDynamicShellExtItems(gen, std::move(ext_items))) {
                     Render();
                 }
             }
@@ -1377,20 +1376,19 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
                 ctx_menu_.OpenForRemoteItem(h.param2, x, y, W, H, is_dir);
             } else {
                 const bool is_arch = e ? (!e->is_directory && ops::IsSupportedArchiveExt(e->extension)) : false;
-                ctx_menu_.OpenForItem(h.param2, x, y, W, H, is_dir, is_arch);
-                const uint64_t gen = ++next_shell_menu_gen_;
-                ctx_menu_.menu_gen = gen;
+                const bool ext_verbs = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                auto static_ext = GetCachedStaticShellVerbs(
+                    is_dir ? StaticVerbScope::Directory : StaticVerbScope::File, ext_verbs);
                 auto paths = SelectedPathsOfActivePane();
+                ctx_menu_.OpenForItem(h.param2, x, y, W, H, is_dir, is_arch, std::move(static_ext), !paths.empty());
                 if (!paths.empty()) {
-                    const bool ext_verbs = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-                    shell_menu_bridge_.QueryAsync(gen, hwnd_, kMsgShellMenuReady, std::move(paths), false, ext_verbs);
+                    const uint64_t gen = ++next_shell_menu_gen_;
+                    ctx_menu_.menu_gen = gen;
                     ctx_menu_.lazy_load_submenu = [this, gen](int menu_pos, std::vector<ShellExtSubItem>& out) {
                         return shell_menu_bridge_.LoadSubmenuSync(gen, menu_pos, out, 250);
                     };
-                    std::vector<ShellExtItem> ext_items;
-                    if (shell_menu_bridge_.WaitAndTakeResults(gen, 650, ext_items)) {
-                        ctx_menu_.InjectShellExtItems(gen, std::move(ext_items), W, H);
-                    }
+                    // Pure non-blocking background fetch into "第三方扩展 ▸" (0ms main menu latency, zero jumping!)
+                    shell_menu_bridge_.QueryAsync(gen, hwnd_, kMsgShellMenuReady, std::move(paths), false, ext_verbs);
                 }
             }
             ctx_anim_.Snap(0.0f);
@@ -1417,19 +1415,18 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
                 return;
             }
             if (!pane.current_path.empty()) {
-                ctx_menu_.OpenForEmpty(h.param, x, y, W, H);
+                const bool ext_verbs = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                auto static_ext = pane.is_search_view
+                    ? std::vector<StaticShellVerb>{}
+                    : GetCachedStaticShellVerbs(StaticVerbScope::DirectoryBackground, ext_verbs);
+                ctx_menu_.OpenForEmpty(h.param, x, y, W, H, std::move(static_ext), !pane.is_search_view);
                 if (!pane.is_search_view) {
                     const uint64_t gen = ++next_shell_menu_gen_;
                     ctx_menu_.menu_gen = gen;
-                    const bool ext_verbs = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-                    shell_menu_bridge_.QueryAsync(gen, hwnd_, kMsgShellMenuReady, {pane.current_path}, true, ext_verbs);
                     ctx_menu_.lazy_load_submenu = [this, gen](int menu_pos, std::vector<ShellExtSubItem>& out) {
                         return shell_menu_bridge_.LoadSubmenuSync(gen, menu_pos, out, 250);
                     };
-                    std::vector<ShellExtItem> ext_items;
-                    if (shell_menu_bridge_.WaitAndTakeResults(gen, 650, ext_items)) {
-                        ctx_menu_.InjectShellExtItems(gen, std::move(ext_items), W, H);
-                    }
+                    shell_menu_bridge_.QueryAsync(gen, hwnd_, kMsgShellMenuReady, {pane.current_path}, true, ext_verbs);
                 }
                 ctx_anim_.Snap(0.0f);
                 ctx_anim_.target = 1.0f;

@@ -284,6 +284,12 @@ void BlinkWindow::OpenTerminalInActivePane() {
 }
 
 void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) {
+    StaticShellVerb chosen_static_verb;
+    const bool was_for_items = ctx_menu_.for_items;
+    const uint64_t active_menu_gen = ctx_menu_.menu_gen;
+    if (action == CtxAction::StaticShellVerb && shell_cmd_id < ctx_menu_.static_verbs.size()) {
+        chosen_static_verb = ctx_menu_.static_verbs[shell_cmd_id];
+    }
     ctx_menu_.Close();
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     const int active_p = ws.split_mode ? ws.active_pane : 0;
@@ -406,11 +412,21 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
             }
             break;
         }
+        case CtxAction::StaticShellVerb: {
+            if (!chosen_static_verb.command_template.empty()) {
+                auto paths = was_for_items ? SelectedPathsOfActivePane() : std::vector<std::wstring>{};
+                const std::wstring target = !paths.empty() ? paths[0] : pane.current_path;
+                if (!target.empty()) {
+                    ExecuteStaticShellVerb(chosen_static_verb, target, !was_for_items);
+                }
+            }
+            break;
+        }
         case CtxAction::ShellExtCommand: {
             if (shell_cmd_id != 0) {
                 POINT pt{};
                 GetCursorPos(&pt);
-                shell_menu_bridge_.InvokeAsync(ctx_menu_.menu_gen, shell_cmd_id, pt);
+                shell_menu_bridge_.InvokeAsync(active_menu_gen, shell_cmd_id, pt);
             }
             break;
         }

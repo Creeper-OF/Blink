@@ -34,6 +34,7 @@ enum class CtxAction : uint8_t {
     OpenTerminal,
     Properties,
     SystemMoreOptions,
+    StaticShellVerb,
     ShellExtCommand,
     RemoteConnect,
     RemoteEdit,
@@ -67,6 +68,7 @@ struct CtxMenuItem {
     bool separator = false;
     bool danger = false;
     bool has_submenu = false;
+    bool is_dynamic_ext_root = false;
     uint32_t shell_cmd_id = 0;
     int shell_ext_idx = -1;
     ShellExtIcon ext_icon;
@@ -89,29 +91,40 @@ struct CtxMenuState {
     int hovered_quick = -1;
     int hovered_item = -1;
 
-    // Synced Windows Explorer third-party shell extensions (Bandizip, 7-Zip, Git, VS Code, etc.)
+    // Instant cached static registry verbs (0ms, rendered on Frame 0)
+    std::vector<StaticShellVerb> static_verbs;
+
+    // Dynamic COM shell extensions (Bandizip, Huorong, Win11 MSIX) loaded in background into "第三方扩展 ▸"
+    bool shell_ext_loaded = false;
     std::vector<ShellExtItem> shell_ext_items;
     std::function<bool(int menu_pos, std::vector<ShellExtSubItem>&)> lazy_load_submenu;
+
+    // Level-1 cascading submenu ("第三方扩展 ▸")
     bool sub_open = false;
     int sub_parent_idx = -1;
     ui::RectF sub_popup_rect{};
     std::vector<CtxMenuItem> sub_items;
     std::vector<ui::RectF> sub_item_rects;
     int sub_hovered_item = -1;
+
+    // Level-2 cascading submenu (e.g., "第三方扩展 ▸ Bandizip ▸ 压缩为...")
+    bool sub2_open = false;
+    int sub2_parent_idx = -1;
+    ui::RectF sub2_popup_rect{};
+    std::vector<CtxMenuItem> sub2_items;
+    std::vector<ui::RectF> sub2_item_rects;
+    int sub2_hovered_item = -1;
+
     float last_hover_x = 0.0f;
     float last_hover_y = 0.0f;
-    float sub_anchor_x = 0.0f;
-    float sub_anchor_y = 0.0f;
 
     void Close() noexcept {
         open = false;
         hovered_quick = -1;
         hovered_item = -1;
-        sub_open = false;
-        sub_parent_idx = -1;
-        sub_items.clear();
-        sub_item_rects.clear();
-        sub_hovered_item = -1;
+        ResetSubmenu();
+        static_verbs.clear();
+        shell_ext_loaded = false;
         shell_ext_items.clear();
         lazy_load_submenu = nullptr;
     }
@@ -120,12 +133,17 @@ struct CtxMenuState {
         if (!open) return false;
         if (popup_rect.Contains(x, y)) return true;
         if (sub_open && sub_popup_rect.Contains(x, y)) return true;
+        if (sub2_open && sub2_popup_rect.Contains(x, y)) return true;
         return false;
     }
 
     void OpenForItem(int pane_idx, float x, float y, float win_w, float win_h,
-                     bool is_dir, bool is_archive);
-    void OpenForEmpty(int pane_idx, float x, float y, float win_w, float win_h);
+                     bool is_dir, bool is_archive,
+                     std::vector<StaticShellVerb> static_ext = {},
+                     bool include_dynamic_ext_entry = true);
+    void OpenForEmpty(int pane_idx, float x, float y, float win_w, float win_h,
+                      std::vector<StaticShellVerb> static_ext = {},
+                      bool include_dynamic_ext_entry = true);
     void OpenForRemote(int remote_idx, float x, float y, float win_w, float win_h);
     void OpenForRemoteItem(int pane_idx, float x, float y, float win_w, float win_h, bool is_dir);
     void OpenForRemoteEmpty(int pane_idx, float x, float y, float win_w, float win_h);
@@ -133,7 +151,8 @@ struct CtxMenuState {
     void OpenForViewDropdown(float x, float y, float win_w, float win_h, int view_mode, bool show_hidden);
     void OpenForAppPrefs(float x, float y, float win_w, float win_h, int close_action, bool is_default_fm);
 
-    bool InjectShellExtItems(uint64_t gen, std::vector<ShellExtItem> ext_items, float win_w, float win_h);
+    // Stores background COM shell extensions WITHOUT mutating or jumping the main menu!
+    bool SetDynamicShellExtItems(uint64_t gen, std::vector<ShellExtItem> ext_items);
 
     bool UpdateHover(float x, float y);
     CtxAction HitTestClick(float x, float y, uint32_t* out_shell_cmd_id = nullptr);
@@ -143,9 +162,12 @@ struct CtxMenuState {
 
 private:
     void ResetSubmenu() noexcept;
-    void OpenSubmenuForItem(int item_idx);
+    void ResetSub2() noexcept;
+    void OpenDynamicRootSubmenu(int item_idx);
+    void OpenSub2ForItem(int sub_idx);
     void LayoutPopup(float x, float y, float win_w, float win_h);
     void LayoutSubmenu(int parent_idx);
+    void LayoutSub2(int sub_parent_idx);
 };
 
 } // namespace blink::app

@@ -3,6 +3,7 @@
 #include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
 
@@ -302,7 +303,325 @@ std::vector<ShellExtSubItem> ExtractSubmenuItems(HMENU sub, HWND bridge_hwnd, in
     return children;
 }
 
+
+std::wstring ReadRegSzValue(HKEY hk, const wchar_t* name) {
+    wchar_t buf[1024]{};
+    DWORD bytes = sizeof(buf);
+    DWORD type = 0;
+    if (RegQueryValueExW(hk, name, nullptr, &type, reinterpret_cast<LPBYTE>(buf), &bytes) != ERROR_SUCCESS) {
+        return {};
+    }
+    if (type != REG_SZ && type != REG_EXPAND_SZ) return {};
+    buf[std::size(buf) - 1] = L'\0';
+    if (type == REG_EXPAND_SZ) {
+        wchar_t exp[1024]{};
+        const DWORD n = ExpandEnvironmentStringsW(buf, exp, static_cast<DWORD>(std::size(exp)));
+        if (n > 0 && n < std::size(exp)) return exp;
+    }
+    return buf;
+}
+
+bool RegValueExists(HKEY hk, const wchar_t* name) {
+    return RegQueryValueExW(hk, name, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+}
+
+std::wstring ResolveMuiString(const std::wstring& raw) {
+    if (raw.empty()) return {};
+    if (raw.front() == L'@') {
+        wchar_t out[256]{};
+        if (SUCCEEDED(SHLoadIndirectString(raw.c_str(), out, static_cast<UINT>(std::size(out)), nullptr))) {
+            return out;
+        }
+    }
+    return raw;
+}
+
+ShellExtIcon ExtractSmallIconFromSpec(const std::wstring& raw_spec) {
+    ShellExtIcon icon;
+    if (raw_spec.empty()) return icon;
+
+    std::wstring path = raw_spec;
+    while (!path.empty() && (path.front() == L' ' || path.front() == L'\t')) path.erase(path.begin());
+    while (!path.empty() && (path.back() == L' ' || path.back() == L'\t')) path.pop_back();
+    if (path.empty()) return icon;
+
+    int icon_index = 0;
+    if (path.front() == L'"') {
+        const size_t q2 = path.find(L'"', 1);
+        if (q2 != std::wstring::npos) {
+            std::wstring after = path.substr(q2 + 1);
+            path = path.substr(1, q2 - 1);
+            const size_t comma = after.find(L',');
+            if (comma != std::wstring::npos) icon_index = _wtoi(after.substr(comma + 1).c_str());
+        }
+    } else {
+        const size_t comma = path.rfind(L',');
+        if (comma != std::wstring::npos) {
+            const std::wstring idx_s = path.substr(comma + 1);
+            bool ok_num = !idx_s.empty();
+            for (size_t i = 0; i < idx_s.size(); ++i) {
+                const wchar_t c = idx_s[i];
+                if (i == 0 && (c == L'-' || c == L'+')) continue;
+                if (c < L'0' || c > L'9') { ok_num = false; break; }
+            }
+            if (ok_num) {
+                icon_index = _wtoi(idx_s.c_str());
+                path = path.substr(0, comma);
+            }
+        }
+    }
+    while (!path.empty() && (path.front() == L'"' || path.front() == L' ')) path.erase(path.begin());
+    while (!path.empty() && (path.back() == L'"' || path.back() == L' ')) path.pop_back();
+    if (path.empty()) return icon;
+
+    HICON hico = nullptr;
+    if (ExtractIconExW(path.c_str(), icon_index, nullptr, &hico, 1) == 0 || !hico) {
+        SHFILEINFOW sfi{};
+        if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON)) {
+            hico = sfi.hIcon;
+        }
+    }
+    if (!hico) return icon;
+
+    constexpr int kSz = 16;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = kSz;
+    bmi.bmiHeader.biHeight = -kSz;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HDC scr = GetDC(nullptr);
+    HDC mdc = CreateCompatibleDC(scr);
+    HBITMAP dib = CreateDIBSection(mdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (scr) ReleaseDC(nullptr, scr);
+    if (mdc && dib && bits) {
+        std::memset(bits, 0, kSz * kSz * 4);
+        HGDIOBJ old = SelectObject(mdc, dib);
+        DrawIconEx(mdc, 0, 0, hico, kSz, kSz, 0, nullptr, DI_NORMAL);
+        GdiFlush();
+        SelectObject(mdc, old);
+
+        const auto* px = static_cast<const uint8_t*>(bits);
+        icon.width = kSz;
+        icon.height = kSz;
+        icon.bgra.assign(px, px + kSz * kSz * 4);
+        bool any_alpha = false;
+        bool needs_premul = false;
+        for (int i = 0; i < kSz * kSz; ++i) {
+            const uint8_t b = icon.bgra[i * 4 + 0];
+            const uint8_t g = icon.bgra[i * 4 + 1];
+            const uint8_t r = icon.bgra[i * 4 + 2];
+            const uint8_t a = icon.bgra[i * 4 + 3];
+            if (a != 0) {
+                any_alpha = true;
+                if (b > a || g > a || r > a) needs_premul = true;
+            }
+        }
+        if (!any_alpha) {
+            for (int i = 0; i < kSz * kSz; ++i) {
+                if (icon.bgra[i * 4 + 0] || icon.bgra[i * 4 + 1] || icon.bgra[i * 4 + 2]) {
+                    icon.bgra[i * 4 + 3] = 255;
+                }
+            }
+        } else if (needs_premul) {
+            for (int i = 0; i < kSz * kSz; ++i) {
+                const uint8_t a = icon.bgra[i * 4 + 3];
+                icon.bgra[i * 4 + 0] = static_cast<uint8_t>((static_cast<uint16_t>(icon.bgra[i * 4 + 0]) * a + 127) / 255);
+                icon.bgra[i * 4 + 1] = static_cast<uint8_t>((static_cast<uint16_t>(icon.bgra[i * 4 + 1]) * a + 127) / 255);
+                icon.bgra[i * 4 + 2] = static_cast<uint8_t>((static_cast<uint16_t>(icon.bgra[i * 4 + 2]) * a + 127) / 255);
+            }
+        }
+    }
+    if (dib) DeleteObject(dib);
+    if (mdc) DeleteDC(mdc);
+    DestroyIcon(hico);
+    return icon;
+}
+
+std::wstring ExtractExePathFromCommand(const std::wstring& cmd) {
+    size_t i = 0;
+    while (i < cmd.size() && (cmd[i] == L' ' || cmd[i] == L'\t')) ++i;
+    if (i >= cmd.size()) return {};
+    if (cmd[i] == L'"') {
+        const size_t q2 = cmd.find(L'"', i + 1);
+        return (q2 != std::wstring::npos) ? cmd.substr(i + 1, q2 - i - 1) : cmd.substr(i + 1);
+    }
+    const size_t sp = cmd.find(L' ', i);
+    return (sp != std::wstring::npos) ? cmd.substr(i, sp - i) : cmd.substr(i);
+}
+
+bool IsIgnoredStaticVerbKey(const std::wstring& kl) {
+    static const std::unordered_set<std::wstring> kSkip = {
+        L"open", L"opennewprocess", L"opennewtab", L"opennewwindow", L"explore",
+        L"find", L"pintohome", L"pintostartscreen", L"cmd", L"powershell",
+        L"runas", L"runasuser", L"print", L"printto", L"edit", L"play", L"preview",
+        L"copyaspath", L"updateencryptionsettings", L"windows.share", L"modernshare",
+        L"share", L"properties", L"delete", L"rename", L"cut", L"copy", L"paste",
+        L"addtolist", L"enqueue", L"openwith", L"manage", L"mount", L"eject",
+        L"format", L"includeinlibrary", L"pintohomefile"
+    };
+    if (kSkip.count(kl) > 0) return true;
+    if (kl.starts_with(L"windows.") || kl.starts_with(L"blink")) return true;
+    return false;
+}
+
+void ScanRegistryShellKey(const wchar_t* subkey_path,
+                          std::vector<StaticShellVerb>& out,
+                          std::unordered_set<std::wstring>& seen_labels) {
+    HKEY h_shell = nullptr;
+    if (RegOpenKeyExW(HKEY_CLASSES_ROOT, subkey_path, 0, KEY_READ, &h_shell) != ERROR_SUCCESS) {
+        return;
+    }
+    wchar_t name_buf[256]{};
+    for (DWORD idx = 0;; ++idx) {
+        DWORD name_len = static_cast<DWORD>(std::size(name_buf));
+        if (RegEnumKeyExW(h_shell, idx, name_buf, &name_len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+            break;
+        }
+        const std::wstring key_name(name_buf, name_len);
+        const std::wstring kl = ToLowerStr(key_name);
+        if (IsIgnoredStaticVerbKey(kl)) continue;
+
+        HKEY h_verb = nullptr;
+        if (RegOpenKeyExW(h_shell, key_name.c_str(), 0, KEY_READ, &h_verb) != ERROR_SUCCESS) continue;
+
+        // Respect standard Windows registry visibility switches!
+        const bool disabled = RegValueExists(h_verb, L"LegacyDisable") ||
+                              RegValueExists(h_verb, L"ProgrammaticAccessOnly") ||
+                              RegValueExists(h_verb, L"SubCommands") ||
+                              RegValueExists(h_verb, L"ExplorerCommandHandler");
+        if (disabled) {
+            RegCloseKey(h_verb);
+            continue;
+        }
+        const bool extended_only = RegValueExists(h_verb, L"Extended");
+
+        std::wstring cmd_tmpl;
+        HKEY h_cmd = nullptr;
+        if (RegOpenKeyExW(h_verb, L"command", 0, KEY_READ, &h_cmd) == ERROR_SUCCESS) {
+            if (!RegValueExists(h_cmd, L"DelegateExecute")) {
+                cmd_tmpl = ReadRegSzValue(h_cmd, nullptr);
+            }
+            RegCloseKey(h_cmd);
+        }
+        if (cmd_tmpl.empty()) {
+            RegCloseKey(h_verb);
+            continue;
+        }
+
+        std::wstring raw_lbl = ReadRegSzValue(h_verb, L"MUIVerb");
+        if (raw_lbl.empty()) raw_lbl = ReadRegSzValue(h_verb, nullptr);
+        if (raw_lbl.empty()) raw_lbl = key_name;
+        const std::wstring label = CleanMenuLabel(ResolveMuiString(raw_lbl));
+        const std::wstring lbl_low = ToLowerStr(label);
+        if (label.empty() || IsBuiltInDuplicateLabel(lbl_low) || !seen_labels.insert(lbl_low).second) {
+            RegCloseKey(h_verb);
+            continue;
+        }
+
+        std::wstring icon_spec = ReadRegSzValue(h_verb, L"Icon");
+        if (icon_spec.empty()) icon_spec = ExtractExePathFromCommand(cmd_tmpl);
+        ShellExtIcon icon = ExtractSmallIconFromSpec(icon_spec);
+        RegCloseKey(h_verb);
+
+        StaticShellVerb v;
+        v.label = label;
+        v.command_template = std::move(cmd_tmpl);
+        v.key_name_lower = kl;
+        v.extended_only = extended_only;
+        v.icon = std::move(icon);
+        out.push_back(std::move(v));
+        if (out.size() >= 10) break;
+    }
+    RegCloseKey(h_shell);
+}
+
+std::mutex g_static_verb_mu;
+bool g_static_verb_loaded[3] = {false, false, false};
+std::vector<StaticShellVerb> g_static_verbs[3];
+
 } // namespace
+
+std::vector<StaticShellVerb> GetCachedStaticShellVerbs(StaticVerbScope scope, bool include_extended) {
+    const size_t si = static_cast<size_t>(scope);
+    if (si >= 3) return {};
+    std::lock_guard<std::mutex> lk(g_static_verb_mu);
+    if (!g_static_verb_loaded[si]) {
+        std::vector<StaticShellVerb> list;
+        std::unordered_set<std::wstring> seen;
+        if (scope == StaticVerbScope::File) {
+            ScanRegistryShellKey(L"*\\shell", list, seen);
+            ScanRegistryShellKey(L"AllFilesystemObjects\\shell", list, seen);
+        } else if (scope == StaticVerbScope::Directory) {
+            ScanRegistryShellKey(L"Directory\\shell", list, seen);
+            ScanRegistryShellKey(L"Folder\\shell", list, seen);
+            ScanRegistryShellKey(L"AllFilesystemObjects\\shell", list, seen);
+        } else {
+            ScanRegistryShellKey(L"Directory\\Background\\shell", list, seen);
+        }
+        g_static_verbs[si] = std::move(list);
+        g_static_verb_loaded[si] = true;
+    }
+
+    std::vector<StaticShellVerb> out;
+    for (const auto& v : g_static_verbs[si]) {
+        if (!include_extended && v.extended_only) continue;
+        out.push_back(v);
+        if (out.size() >= 6) break;
+    }
+    return out;
+}
+
+void InvalidateStaticShellVerbCache() {
+    std::lock_guard<std::mutex> lk(g_static_verb_mu);
+    for (int i = 0; i < 3; ++i) {
+        g_static_verb_loaded[i] = false;
+        g_static_verbs[i].clear();
+    }
+}
+
+bool ExecuteStaticShellVerb(const StaticShellVerb& verb, const std::wstring& target_path, bool is_bg) {
+    if (verb.command_template.empty()) return false;
+    std::wstring cmd = verb.command_template;
+    std::wstring clean_target = target_path;
+    if (clean_target.size() > 3 && (clean_target.back() == L'\\' || clean_target.back() == L'/')) {
+        clean_target.pop_back();
+    }
+
+    auto replace_token = [&](const wchar_t* tok) {
+        const size_t tlen = std::wcslen(tok);
+        size_t pos = 0;
+        while ((pos = cmd.find(tok, pos)) != std::wstring::npos) {
+            const bool quoted = (pos > 0 && cmd[pos - 1] == L'"');
+            const std::wstring rep = quoted ? clean_target : (L"\"" + clean_target + L"\"");
+            cmd.replace(pos, tlen, rep);
+            pos += rep.size();
+        }
+    };
+    replace_token(L"%1");
+    replace_token(L"%L");
+    replace_token(L"%l");
+    replace_token(L"%V");
+    replace_token(L"%v");
+    replace_token(L"%W");
+    replace_token(L"%w");
+
+    const std::wstring work_dir = is_bg ? clean_target : ParentDirOfPath(clean_target);
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
+    cmd_buf.push_back(L'\0');
+    if (CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                       work_dir.empty() ? nullptr : work_dir.c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return true;
+    }
+    return false;
+}
 
 ShellMenuBridge::~ShellMenuBridge() {
     Shutdown();
@@ -463,7 +782,6 @@ void ShellMenuBridge::ThreadMain() {
         ready_ = true;
     }
     ready_cv_.notify_all();
-    if (hwnd) SetTimer(hwnd, kWarmupTimerId, 300, nullptr);
 
     auto warmup_path = [&](const std::wstring& path) {
         if (latest_gen_.load(std::memory_order_relaxed) != 0) return;
