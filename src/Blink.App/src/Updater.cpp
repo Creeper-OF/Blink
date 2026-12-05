@@ -105,7 +105,7 @@ bool HttpGetText(const std::wstring& url, std::string& out_body, std::wstring& o
     }
     const bool is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
 
-    HINTERNET hSess = WinHttpOpen(L"Blink-Updater/2.4.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HINTERNET hSess = WinHttpOpen(L"Blink-Updater/2.4.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess) { out_err = L"初始化网络会话失败"; return false; }
     WinHttpSetTimeouts(hSess, 4000, 4000, 5000, 5000);
@@ -336,9 +336,13 @@ UpdateCheckResult CheckForUpdateSync(const std::wstring& custom_feed_url) {
         DiscoveredExe best;
         if (DiscoverLatestExeInDirListing(body, best)) {
             res.ok = true;
-            res.latest_version = best.version;
+            const bool newer_ver = IsNewerVersion(best.version, kAppVersion);
+            const bool same_ver_newer_ts = (!newer_ver && !IsNewerVersion(kAppVersion, best.version) &&
+                                            best.timestamp.size() == 12 &&
+                                            best.timestamp > std::wstring(kAppBuildTimestamp));
+            res.latest_version = same_ver_newer_ts ? (best.version + L" (" + best.timestamp + L")") : best.version;
             res.download_url = base_dir + best.filename;
-            res.has_update = IsNewerVersion(best.version, kAppVersion);
+            res.has_update = newer_ver || same_ver_newer_ts;
             const std::wstring ts_fmt = best.timestamp.substr(0, 4) + L"-" + best.timestamp.substr(4, 2) + L"-" +
                                         best.timestamp.substr(6, 2) + L" " + best.timestamp.substr(8, 2) + L":" +
                                         best.timestamp.substr(10, 2);
@@ -403,7 +407,7 @@ bool DownloadAndSelfReplaceUpdate(const std::wstring& download_url,
     }
     const bool is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
 
-    HINTERNET hSess = WinHttpOpen(L"Blink-Updater/2.4.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HINTERNET hSess = WinHttpOpen(L"Blink-Updater/2.4.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess) { out_err = L"初始化下载会话失败"; return false; }
     WinHttpSetTimeouts(hSess, 5000, 8000, 10000, 10000);
