@@ -771,24 +771,30 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             st->toast = L"已清理全部远端小文件缓存";
                             RenderSettingsDlg(st);
                             return 0;
-                        case SetHitKind::BtnRebuildIndex:
+                        case SetHitKind::BtnRebuildIndex: {
+                            auto cb = st->cbs.on_rebuild_index;
                             st->accepted = true;
                             if (st->out) *st->out = st->work;
                             st->done = true; DestroyWindow(hwnd);
-                            if (st->cbs.on_rebuild_index) st->cbs.on_rebuild_index();
+                            if (cb) cb();
                             return 0;
-                        case SetHitKind::BtnOpenAppearance:
+                        }
+                        case SetHitKind::BtnOpenAppearance: {
+                            auto cb = st->cbs.on_open_appearance;
                             st->accepted = true;
                             if (st->out) *st->out = st->work;
                             st->done = true; DestroyWindow(hwnd);
-                            if (st->cbs.on_open_appearance) st->cbs.on_open_appearance();
+                            if (cb) cb();
                             return 0;
-                        case SetHitKind::BtnOpenShare:
+                        }
+                        case SetHitKind::BtnOpenShare: {
+                            auto cb = st->cbs.on_open_share_center;
                             st->accepted = true;
                             if (st->out) *st->out = st->work;
                             st->done = true; DestroyWindow(hwnd);
-                            if (st->cbs.on_open_share_center) st->cbs.on_open_share_center();
+                            if (cb) cb();
                             return 0;
+                        }
                         case SetHitKind::BtnCopyQq: {
                             const wchar_t* qq = L"3477349297";
                             if (OpenClipboard(hwnd)) {

@@ -1136,6 +1136,22 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
     }
     SetFocus(hwnd_);
 
+    if (show_theme_drawer_ && !drawer_rect_.Contains(x, y)) {
+        bool clicking_toggle = false;
+        for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
+            if (hits_[static_cast<size_t>(i)].rect.Contains(x, y)) {
+                clicking_toggle = (hits_[static_cast<size_t>(i)].kind == HitKind::ThemeDrawerToggle);
+                break;
+            }
+        }
+        if (!clicking_toggle) {
+            show_theme_drawer_ = false;
+            drawer_anim_.target = 0.0f;
+            KickAnimation();
+            Render();
+        }
+    }
+
     if (show_theme_drawer_ && drawer_max_scroll_ > 0.5f && drawer_scroll_track_.Contains(x, y)) {
         if (drawer_scroll_thumb_.Contains(x, y)) {
             dragging_drawer_scroll_ = true;
@@ -2794,6 +2810,9 @@ void BlinkWindow::OpenSettingsCenter() {
         cbs.index_status_text = index_status_text_;
     }
     cbs.on_open_appearance = [this]() {
+        if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+        SetForegroundWindow(hwnd_);
+        BringWindowToTop(hwnd_);
         show_theme_drawer_ = true;
         drawer_anim_.target = 1.0f;
         KickAnimation();
