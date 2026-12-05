@@ -253,7 +253,7 @@ void QuickSearchBar::RunQueryNow() {
             const bool is_dir = (h.flags & core::kBlkFlagDir) != 0;
             item.kind = is_dir ? SearchItemKind::Folder : SearchItemKind::File;
             item.title = h.name;
-            item.subtitle = core::ParentPath(h.full_path);
+            item.subtitle = core::ParentDirectoryPath(h.full_path);
             item.launch_path = h.full_path;
             item.target_path = h.full_path;
             item.extension_lower = is_dir ? std::wstring{} : GetExtensionLower(h.name);

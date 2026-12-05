@@ -2889,7 +2889,7 @@ void BlinkWindow::RevealTargetInBlink(const std::wstring& target_path) {
     if (is_dir) {
         NavigatePane(active_tab_, p_idx, target_path, true);
     } else {
-        const std::wstring parent = core::ParentPath(target_path);
+        const std::wstring parent = core::ParentDirectoryPath(target_path);
         const size_t sep = target_path.find_last_of(L"\\/");
         const std::wstring fname = (sep != std::wstring::npos) ? target_path.substr(sep + 1) : target_path;
         ws.panes[p_idx].pending_select_name = fname;

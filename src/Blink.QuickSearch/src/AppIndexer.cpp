@@ -405,7 +405,7 @@ bool LaunchItemWithFreshEnv(const std::wstring& path, bool run_as_admin) {
         CloseHandle(token);
     }
 
-    const std::wstring work_dir = core::ParentPath(path);
+    const std::wstring work_dir = core::ParentDirectoryPath(path);
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
@@ -419,7 +419,7 @@ bool LaunchItemWithFreshEnv(const std::wstring& path, bool run_as_admin) {
 std::wstring FindInstalledBlinkExe() {
     wchar_t self[MAX_PATH]{};
     if (GetModuleFileNameW(nullptr, self, MAX_PATH) > 0) {
-        const std::wstring dir = core::ParentPath(self);
+        const std::wstring dir = core::ParentDirectoryPath(self);
         const std::wstring sibling = core::JoinPath(dir, L"Blink.exe");
         if (GetFileAttributesW(sibling.c_str()) != INVALID_FILE_ATTRIBUTES) {
             return sibling;
