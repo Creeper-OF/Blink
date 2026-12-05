@@ -1,4 +1,5 @@
 #include "BlinkWindow.h"
+#include <commdlg.h>
 #include "DragDrop.h"
 #include "FolderPickerDialog.h"
 #include "RemoteDialog.h"
@@ -1571,8 +1572,8 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                 ofn.nMaxFile = MAX_PATH;
                 ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
                 if (GetOpenFileNameW(&ofn) && fbuf[0] != L'\0') {
-                    if (hit.kind == HitKind::DrawerGlobalFolderIconPick) settings_.theme.global_folder_icon = fbuf;
-                    else if (hit.kind == HitKind::DrawerGlobalFolderFrontPick) settings_.theme.global_folder_front_icon = fbuf;
+                    if (h.kind == HitKind::DrawerGlobalFolderIconPick) settings_.theme.global_folder_icon = fbuf;
+                    else if (h.kind == HitKind::DrawerGlobalFolderFrontPick) settings_.theme.global_folder_front_icon = fbuf;
                     else settings_.theme.global_file_icon = fbuf;
                     ui::SetGlobalIconStyle({settings_.theme.global_folder_icon, settings_.theme.global_folder_front_icon,
                                             settings_.theme.global_file_icon, settings_.theme.folder_content_preview,
@@ -1585,8 +1586,8 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
             case HitKind::DrawerGlobalFolderIconClear:
             case HitKind::DrawerGlobalFolderFrontClear:
             case HitKind::DrawerGlobalFileIconClear:
-                if (hit.kind == HitKind::DrawerGlobalFolderIconClear) settings_.theme.global_folder_icon.clear();
-                else if (hit.kind == HitKind::DrawerGlobalFolderFrontClear) settings_.theme.global_folder_front_icon.clear();
+                if (h.kind == HitKind::DrawerGlobalFolderIconClear) settings_.theme.global_folder_icon.clear();
+                else if (h.kind == HitKind::DrawerGlobalFolderFrontClear) settings_.theme.global_folder_front_icon.clear();
                 else settings_.theme.global_file_icon.clear();
                 ui::SetGlobalIconStyle({settings_.theme.global_folder_icon, settings_.theme.global_folder_front_icon,
                                         settings_.theme.global_file_icon, settings_.theme.folder_content_preview,

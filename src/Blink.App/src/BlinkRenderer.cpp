@@ -1134,6 +1134,7 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
     label(L"全局文件夹与文件图标", x, y, cw, fmt_small_.Get(), br_muted.Get());
     y += 22.0f;
 
+    auto br_accent_sub = host_.CreateBrush(palette_.accent_subtle);
     auto draw_drawer_toggle = [&](const wchar_t* caption, bool on, HitKind hk) {
         const ui::RectF tr{x, y, x + cw, y + 26.0f};
         const bool th = push_hit_clipped(tr, hk);
