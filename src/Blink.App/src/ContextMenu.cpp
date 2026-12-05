@@ -159,7 +159,8 @@ void CtxMenuState::OpenForEmpty(int pane_idx, float x, float y, float win_w, flo
     LayoutPopup(x, y, win_w, win_h);
 }
 
-void CtxMenuState::OpenForDrive(int drive_idx, float x, float y, float win_w, float win_h) {
+void CtxMenuState::OpenForDrive(int drive_idx, float x, float y, float win_w, float win_h,
+                                bool can_format, bool can_eject) {
     open = true;
     for_items = false;
     target_pane = drive_idx;
@@ -176,9 +177,16 @@ void CtxMenuState::OpenForDrive(int drive_idx, float x, float y, float win_w, fl
     items = {
         {L"▶", L"打开磁盘", L"", CtxAction::DriveOpen},
         {L"⇄", L"共享此磁盘（局域网 / 穿透）", L"", CtxAction::DriveShare},
-        {L"", L"", L"", CtxAction::None, true},
-        {L"ℹ", L"磁盘属性", L"", CtxAction::DriveProperties},
     };
+    if (can_eject) {
+        items.push_back({L"⏏", L"安全弹出", L"", CtxAction::DriveEject});
+    }
+    if (can_format) {
+        items.push_back({L"", L"", L"", CtxAction::None, true});
+        items.push_back({L"⟳", L"格式化…", L"", CtxAction::DriveFormat, false, true});
+    }
+    items.push_back({L"", L"", L"", CtxAction::None, true});
+    items.push_back({L"ℹ", L"磁盘属性", L"", CtxAction::DriveProperties});
 
     LayoutPopup(x, y, win_w, win_h);
 }

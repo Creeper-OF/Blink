@@ -1,5 +1,6 @@
 #include "BlinkWindow.h"
 #include <commdlg.h>
+#include <dbt.h>
 #include "DragDrop.h"
 #include "FolderPickerDialog.h"
 #include "RemoteDialog.h"
@@ -506,6 +507,30 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             return DefWindowProcW(hwnd_, msg, wp, lp);
+        case WM_DEVICECHANGE: {
+            if (wp == DBT_DEVICEQUERYREMOVE || wp == DBT_DEVICEREMOVEPENDING ||
+                wp == DBT_DEVICEREMOVECOMPLETE) {
+                const auto* hdr = reinterpret_cast<const DEV_BROADCAST_HDR*>(lp);
+                if (hdr && hdr->dbch_devicetype == DBT_DEVTYP_VOLUME) {
+                    const auto* vol = reinterpret_cast<const DEV_BROADCAST_VOLUME*>(lp);
+                    DWORD mask = vol->dbcv_unitmask;
+                    for (int i = 0; i < 26; ++i) {
+                        if (mask & (1u << i)) {
+                            ReleaseDriveHandles(static_cast<wchar_t>(L'A' + i));
+                        }
+                    }
+                }
+                if (wp == DBT_DEVICEREMOVECOMPLETE) {
+                    QueryDrivesAsync();
+                }
+                return TRUE;
+            }
+            if (wp == DBT_DEVICEARRIVAL) {
+                QueryDrivesAsync();
+                return TRUE;
+            }
+            return TRUE;
+        }
         case WM_HOTKEY:
             if (static_cast<int>(wp) == kGlobalSummonHotkeyId) {
                 HandleGlobalSummonHotkey();
@@ -1732,7 +1757,23 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
         if (h.rect.Contains(x, y) &&
             (h.kind == HitKind::SidebarDrive || h.kind == HitKind::HomeDriveCard) &&
             h.param >= 0) {
-            ctx_menu_.OpenForDrive(h.param, x, y, W, H);
+            bool can_format = true;
+            bool can_eject = false;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                if (h.param >= 0 && h.param < static_cast<int>(drives_.size())) {
+                    const std::wstring root = drives_[static_cast<size_t>(h.param)].root;
+                    wchar_t win_dir[MAX_PATH]{};
+                    GetWindowsDirectoryW(win_dir, MAX_PATH);
+                    const wchar_t sys_drv = (win_dir[0] != L'\0') ? static_cast<wchar_t>(towupper(win_dir[0])) : L'C';
+                    if (!root.empty() && static_cast<wchar_t>(towupper(root[0])) == sys_drv) {
+                        can_format = false;
+                    }
+                    const UINT dt = GetDriveTypeW(root.c_str());
+                    can_eject = (dt == DRIVE_REMOVABLE || dt == DRIVE_CDROM);
+                }
+            }
+            ctx_menu_.OpenForDrive(h.param, x, y, W, H, can_format, can_eject);
             ctx_anim_.Snap(0.0f);
             ctx_anim_.target = 1.0f;
             KickAnimation();
@@ -3000,6 +3041,31 @@ void BlinkWindow::RevealTargetInBlink(const std::wstring& target_path) {
         const std::wstring fname = (sep != std::wstring::npos) ? target_path.substr(sep + 1) : target_path;
         ws.panes[p_idx].pending_select_name = fname;
         NavigatePane(active_tab_, p_idx, parent, true);
+    }
+}
+
+void BlinkWindow::ReleaseDriveHandles(wchar_t drive_letter) {
+    const wchar_t target = static_cast<wchar_t>(towupper(drive_letter));
+    bool navigated_any = false;
+    for (size_t ti = 0; ti < tabs_.size(); ++ti) {
+        for (int pi = 0; pi < 2; ++pi) {
+            auto& p = tabs_[ti].panes[pi];
+            if (!p.IsRemote() && p.current_path.size() >= 2 && p.current_path[1] == L':' &&
+                static_cast<wchar_t>(towupper(p.current_path[0])) == target) {
+                if (static_cast<int>(ti) == active_tab_) {
+                    pane_watchers_[pi].Stop();
+                }
+                p.current_path.clear();
+                p.entries.clear();
+                p.visible_indices.clear();
+                p.selected.clear();
+                navigated_any = true;
+            }
+        }
+    }
+    if (navigated_any) {
+        status_toast_ = std::wstring(L"已释放驱动器 ") + target + L": 并返回主页";
+        Render();
     }
 }
 

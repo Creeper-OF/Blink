@@ -271,6 +271,7 @@ private:
     void ToggleMountRemoteProfile(int remote_idx);
     void SyncGlobalSummonHotkey();
     void HandleGlobalSummonHotkey();
+    void ReleaseDriveHandles(wchar_t drive_letter);
     void ExpandFromQuickSearch(const std::wstring& query);
     void RevealTargetInBlink(const std::wstring& target_path);
     void SpawnInProcessWindow();

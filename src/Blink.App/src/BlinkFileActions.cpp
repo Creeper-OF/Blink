@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstring>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <winioctl.h>
 
 namespace blink::app {
 
@@ -405,6 +407,8 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
         }
         case CtxAction::DriveOpen:
         case CtxAction::DriveShare:
+        case CtxAction::DriveFormat:
+        case CtxAction::DriveEject:
         case CtxAction::DriveProperties: {
             std::wstring root;
             {
@@ -415,9 +419,45 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
                 }
             }
             if (!root.empty()) {
-                if (action == CtxAction::DriveOpen) NavigatePane(active_tab_, active_p, root, true);
-                else if (action == CtxAction::DriveShare) OpenShareManager(root);
-                else OpenBlinkPropertiesForPath(root);
+                if (action == CtxAction::DriveOpen) {
+                    NavigatePane(active_tab_, active_p, root, true);
+                } else if (action == CtxAction::DriveShare) {
+                    OpenShareManager(root);
+                } else if (action == CtxAction::DriveFormat) {
+                    const wchar_t dl = static_cast<wchar_t>(towupper(root[0]));
+                    if (dl >= L'A' && dl <= L'Z') {
+                        ReleaseDriveHandles(dl);
+                        const UINT drv_num = static_cast<UINT>(dl - L'A');
+                        SHFormatDrive(hwnd_, drv_num, SHFMT_ID_DEFAULT, 0);
+                        QueryDrivesAsync();
+                    }
+                } else if (action == CtxAction::DriveEject) {
+                    const wchar_t dl = static_cast<wchar_t>(towupper(root[0]));
+                    if (dl >= L'A' && dl <= L'Z') {
+                        ReleaseDriveHandles(dl);
+                        const std::wstring vol_path = std::wstring(L"\\\\.\\") + dl + L":";
+                        HANDLE hv = CreateFileW(vol_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+                        bool ok = false;
+                        if (hv != INVALID_HANDLE_VALUE) {
+                            DWORD br = 0;
+                            DeviceIoControl(hv, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
+                            DeviceIoControl(hv, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
+                            PREVENT_MEDIA_REMOVAL pmr{};
+                            pmr.PreventMediaRemoval = FALSE;
+                            DeviceIoControl(hv, IOCTL_STORAGE_MEDIA_REMOVAL, &pmr, sizeof(pmr), nullptr, 0, &br, nullptr);
+                            ok = DeviceIoControl(hv, IOCTL_STORAGE_EJECT_MEDIA, nullptr, 0, nullptr, 0, &br, nullptr) != FALSE;
+                            CloseHandle(hv);
+                        }
+                        status_toast_ = ok
+                            ? (std::wstring(L"已安全弹出 ") + dl + L":")
+                            : (std::wstring(L"无法弹出 ") + dl + L":（可能有其他程序正在使用该磁盘）");
+                        QueryDrivesAsync();
+                        Render();
+                    }
+                } else {
+                    OpenBlinkPropertiesForPath(root);
+                }
             }
             break;
         }

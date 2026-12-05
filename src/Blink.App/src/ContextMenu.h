@@ -57,6 +57,8 @@ enum class CtxAction : uint8_t {
     ShareItem,
     DriveOpen,
     DriveShare,
+    DriveFormat,
+    DriveEject,
     DriveProperties,
     ViewDetails,
     ViewGrid,
@@ -167,7 +169,7 @@ struct CtxMenuState {
                        bool can_mount = false, const std::wstring& mounted_drive = L"");
     void OpenForRemoteItem(int pane_idx, float x, float y, float win_w, float win_h, bool is_dir);
     void OpenForRemoteEmpty(int pane_idx, float x, float y, float win_w, float win_h);
-    void OpenForDrive(int drive_idx, float x, float y, float win_w, float win_h);
+    void OpenForDrive(int drive_idx, float x, float y, float win_w, float win_h, bool can_format = true, bool can_eject = false);
     void OpenForHomeEmpty(int pane_idx, float x, float y, float win_w, float win_h);
     void OpenForSidebar(int target_idx, bool is_pinned, bool is_home_or_blank,
                         float x, float y, float win_w, float win_h,
