@@ -364,6 +364,8 @@ private:
     std::wstring status_toast_;
     std::wstring index_status_text_;
     int hovered_hit_ = -1;
+    float mouse_x_dip_ = -1000.0f;
+    float mouse_y_dip_ = -1000.0f;
 
     // Home card drag-reorder with mobile-style spring slot shifting
     int home_drag_group_ = 0; // 0=none, 1=places(1..N), 2=drives, 3=remotes

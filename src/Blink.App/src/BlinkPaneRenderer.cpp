@@ -92,6 +92,58 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
     draw_text(L"常用位置", {x, y, x + cw, y + 24.0f}, fmt_title_.Get(), br_text.Get());
     y += 34.0f;
 
+    const bool is_aero = (settings_.theme.backdrop == core::BackdropMode::AeroGlass);
+    const bool is_hollow = (settings_.theme.backdrop == core::BackdropMode::HollowGlass);
+    auto draw_glass_card_chrome = [&](const ui::RectF& r, float rad, bool hov, bool floating) {
+        if (is_aero) {
+            const D2D1_GRADIENT_STOP stp[] = {
+                {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, palette_.is_dark ? 0.16f : 0.42f)},
+                {0.5f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.03f)},
+                {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.00f)},
+            };
+            ui::ComPtr<ID2D1GradientStopCollection> gsc;
+            if (SUCCEEDED(dc->CreateGradientStopCollection(stp, 3, &gsc))) {
+                ui::ComPtr<ID2D1LinearGradientBrush> gb;
+                if (SUCCEEDED(dc->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.left, r.bottom)),
+                        gsc.Get(), &gb))) {
+                    dc->FillRoundedRectangle(ToRounded(r, rad), gb.Get());
+                }
+            }
+        }
+        if ((is_aero || is_hollow) && hov && !floating) {
+            const D2D1_GRADIENT_STOP rsp[] = {
+                {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, palette_.is_dark ? 0.18f : 0.34f)},
+                {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.00f)},
+            };
+            ui::ComPtr<ID2D1GradientStopCollection> rgsc;
+            if (SUCCEEDED(dc->CreateGradientStopCollection(rsp, 2, &rgsc))) {
+                ui::ComPtr<ID2D1RadialGradientBrush> rgb;
+                if (SUCCEEDED(dc->CreateRadialGradientBrush(
+                        D2D1::RadialGradientBrushProperties(D2D1::Point2F(mouse_x_dip_, mouse_y_dip_),
+                                                            D2D1::Point2F(0.0f, 0.0f), 96.0f, 72.0f),
+                        rgsc.Get(), &rgb))) {
+                    dc->FillRoundedRectangle(ToRounded(r, rad), rgb.Get());
+                }
+            }
+        }
+        if (is_hollow && !floating) {
+            const D2D1_GRADIENT_STOP bsp[] = {
+                {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, palette_.is_dark ? 0.62f : 0.90f)},
+                {0.5f, D2D1::ColorF(1.0f, 1.0f, 1.0f, palette_.is_dark ? 0.22f : 0.42f)},
+                {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, palette_.is_dark ? 0.45f : 0.72f)},
+            };
+            ui::ComPtr<ID2D1GradientStopCollection> bgsc;
+            if (SUCCEEDED(dc->CreateGradientStopCollection(bsp, 3, &bgsc))) {
+                ui::ComPtr<ID2D1LinearGradientBrush> bgb;
+                if (SUCCEEDED(dc->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.bottom)),
+                        bgsc.Get(), &bgb))) {
+                    dc->DrawRoundedRectangle(ToRounded(r, rad), bgb.Get(), hov ? 1.5f : 1.15f);
+                }
+            }
+        }
+    };
     auto offset_rect = [](const ui::RectF& r, float dx, float dy) -> ui::RectF {
         return {r.left + dx, r.top + dy, r.right + dx, r.bottom + dy};
     };
@@ -102,7 +154,10 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
             dc->FillRoundedRectangle(ToRounded(offset_rect(r, 0.0f, 5.0f), 10.0f), br_sh.Get());
         }
         dc->FillRoundedRectangle(ToRounded(r, 9.0f), (hov || floating) ? br_hover.Get() : br_card.Get());
-        dc->DrawRoundedRectangle(ToRounded(r, 9.0f), floating ? br_accent.Get() : br_border.Get(), floating ? 1.6f : 0.8f);
+        draw_glass_card_chrome(r, 9.0f, hov, floating);
+        if (!is_hollow || floating) {
+            dc->DrawRoundedRectangle(ToRounded(r, 9.0f), floating ? br_accent.Get() : br_border.Get(), floating ? 1.6f : 0.8f);
+        }
         dc->DrawLine(D2D1::Point2F(r.left + 10.0f, r.top + 0.5f),
                      D2D1::Point2F(r.right - 10.0f, r.top + 0.5f), br_rim.Get(), 1.0f);
         ui::DrawFileIcon(dc, {r.left + 12.0f, r.top + 10.0f, r.left + 38.0f, r.top + 36.0f},
@@ -148,7 +203,10 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
             dc->FillRoundedRectangle(ToRounded(offset_rect(r, 0.0f, 6.0f), 11.0f), br_sh.Get());
         }
         dc->FillRoundedRectangle(ToRounded(r, 10.0f), (hov || floating) ? br_hover.Get() : br_card.Get());
-        dc->DrawRoundedRectangle(ToRounded(r, 10.0f), floating ? br_accent.Get() : br_border.Get(), floating ? 1.6f : 0.8f);
+        draw_glass_card_chrome(r, 10.0f, hov, floating);
+        if (!is_hollow || floating) {
+            dc->DrawRoundedRectangle(ToRounded(r, 10.0f), floating ? br_accent.Get() : br_border.Get(), floating ? 1.6f : 0.8f);
+        }
         dc->DrawLine(D2D1::Point2F(r.left + 12.0f, r.top + 0.5f),
                      D2D1::Point2F(r.right - 12.0f, r.top + 0.5f), br_rim.Get(), 1.0f);
 
@@ -209,7 +267,10 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
             dc->FillRoundedRectangle(ToRounded(offset_rect(r, 0.0f, 6.0f), 11.0f), br_sh.Get());
         }
         dc->FillRoundedRectangle(ToRounded(r, 10.0f), (hov || floating) ? br_hover.Get() : br_card.Get());
-        dc->DrawRoundedRectangle(ToRounded(r, 10.0f), floating ? br_accent.Get() : br_border.Get(), floating ? 1.6f : 0.8f);
+        draw_glass_card_chrome(r, 10.0f, hov, floating);
+        if (!is_hollow || floating) {
+            dc->DrawRoundedRectangle(ToRounded(r, 10.0f), floating ? br_accent.Get() : br_border.Get(), floating ? 1.6f : 0.8f);
+        }
         dc->DrawLine(D2D1::Point2F(r.left + 12.0f, r.top + 0.5f),
                      D2D1::Point2F(r.right - 12.0f, r.top + 0.5f), br_rim.Get(), 1.0f);
 

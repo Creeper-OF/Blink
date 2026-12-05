@@ -346,7 +346,10 @@ void DCompHost::ApplyWindowBackdrop(HWND hwnd, core::BackdropMode mode, bool dar
     switch (mode) {
     case core::BackdropMode::Mica: backdrop = 2; break;     // DWMSBT_MAINWINDOW
     case core::BackdropMode::MicaAlt: backdrop = 4; break;  // DWMSBT_TABBEDWINDOW
-    case core::BackdropMode::Acrylic: backdrop = 3; break;  // DWMSBT_TRANSIENTWINDOW
+    case core::BackdropMode::Acrylic:
+    case core::BackdropMode::AeroGlass:
+    case core::BackdropMode::HollowGlass:
+        backdrop = 3; break; // DWMSBT_TRANSIENTWINDOW (real-time blur behind window)
     default: backdrop = 2; break;
     }
     DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));

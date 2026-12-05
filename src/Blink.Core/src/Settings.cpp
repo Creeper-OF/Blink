@@ -182,7 +182,7 @@ AppSettings LoadSettings() {
 
         try {
             if (k == "backdrop") {
-                const int val = std::clamp(std::stoi(v), 0, 3);
+                const int val = std::clamp(std::stoi(v), 0, 5);
                 s.theme.backdrop = static_cast<BackdropMode>(val);
             } else if (k == "color_mode") {
                 const int val = std::clamp(std::stoi(v), 0, 2);

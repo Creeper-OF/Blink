@@ -806,6 +806,8 @@ void BlinkWindow::OnSize(uint32_t w, uint32_t h) {
 }
 
 void BlinkWindow::OnMouseMove(float x, float y) {
+    mouse_x_dip_ = x;
+    mouse_y_dip_ = y;
     if (!tracking_mouse_) {
         TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd_, 0};
         TrackMouseEvent(&tme);
@@ -1024,7 +1026,14 @@ void BlinkWindow::OnMouseMove(float x, float y) {
             break;
         }
     }
-    if (found != hovered_hit_) {
+    const bool live_glass_glow =
+        (settings_.theme.backdrop == core::BackdropMode::AeroGlass ||
+         settings_.theme.backdrop == core::BackdropMode::HollowGlass) &&
+        found >= 0 && found < static_cast<int>(hits_.size()) &&
+        (hits_[static_cast<size_t>(found)].kind == HitKind::HomePlaceCard ||
+         hits_[static_cast<size_t>(found)].kind == HitKind::HomeDriveCard ||
+         hits_[static_cast<size_t>(found)].kind == HitKind::HomeRemoteCard);
+    if (found != hovered_hit_ || live_glass_glow) {
         hovered_hit_ = found;
         Render();
     }
@@ -1032,6 +1041,8 @@ void BlinkWindow::OnMouseMove(float x, float y) {
 
 void BlinkWindow::OnMouseLeave() {
     tracking_mouse_ = false;
+    mouse_x_dip_ = -1000.0f;
+    mouse_y_dip_ = -1000.0f;
     dragging_tab_ = -1;
     if (hovered_hit_ != -1) {
         hovered_hit_ = -1;

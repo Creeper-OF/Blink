@@ -131,6 +131,45 @@ void BlinkWindow::Render() {
                                settings_.wallpaper_opacity, blur_sigma);
     }
 
+    // 1b. Windows 7 Aero Glass signature 45° diagonal reflection streaks & glossy titlebar sheen
+    if (settings_.theme.backdrop == core::BackdropMode::AeroGlass) {
+        const float sheen_mul = palette_.is_dark ? 1.0f : 1.35f;
+        const D2D1_GRADIENT_STOP aero_stops[] = {
+            {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.00f)},
+            {0.14f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.13f * sheen_mul)},
+            {0.21f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.03f * sheen_mul)},
+            {0.30f, D2D1::ColorF(0.88f, 0.96f, 1.0f, 0.17f * sheen_mul)},
+            {0.37f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.02f * sheen_mul)},
+            {0.58f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.09f * sheen_mul)},
+            {0.66f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.00f)},
+            {1.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.00f)},
+        };
+        ui::ComPtr<ID2D1GradientStopCollection> gsc;
+        if (SUCCEEDED(dc->CreateGradientStopCollection(aero_stops, static_cast<UINT32>(std::size(aero_stops)), &gsc))) {
+            ui::ComPtr<ID2D1LinearGradientBrush> aero_br;
+            if (SUCCEEDED(dc->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(W * 0.78f, H * 0.62f)),
+                    gsc.Get(), &aero_br))) {
+                dc->FillRectangle(D2D1::RectF(0.0f, 0.0f, W, H), aero_br.Get());
+            }
+        }
+        const D2D1_GRADIENT_STOP top_stops[] = {
+            {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.24f * sheen_mul)},
+            {0.48f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f * sheen_mul)},
+            {0.52f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.02f * sheen_mul)},
+            {1.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.00f)},
+        };
+        ui::ComPtr<ID2D1GradientStopCollection> tgsc;
+        if (SUCCEEDED(dc->CreateGradientStopCollection(top_stops, static_cast<UINT32>(std::size(top_stops)), &tgsc))) {
+            ui::ComPtr<ID2D1LinearGradientBrush> top_br;
+            if (SUCCEEDED(dc->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(0.0f, kTitleBarHeight + 12.0f)),
+                    tgsc.Get(), &top_br))) {
+                dc->FillRectangle(D2D1::RectF(0.0f, 0.0f, W, kTitleBarHeight + 12.0f), top_br.Get());
+            }
+        }
+    }
+
     // 2. Top Titlebar (Integrated Tabs + Crisp 1px Vector Caption Icons)
     const float btn_w = 46.0f;
     const ui::RectF r_close{W - btn_w, 0.0f, W, kTitleBarHeight};
@@ -858,6 +897,15 @@ void BlinkWindow::Render() {
         }
     }
 
+    // Outer crystal double-rim frame for Win7 Aero Glass & Hollow Glass
+    if (settings_.theme.backdrop == core::BackdropMode::AeroGlass ||
+        settings_.theme.backdrop == core::BackdropMode::HollowGlass) {
+        auto br_outer_dark = host_.CreateBrush({0.0f, 0.0f, 0.0f, palette_.is_dark ? 0.36f : 0.18f});
+        auto br_inner_glow = host_.CreateBrush({1.0f, 1.0f, 1.0f, palette_.is_dark ? 0.42f : 0.72f});
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, W - 0.5f, H - 0.5f), 8.0f, 8.0f), br_outer_dark.Get(), 1.0f);
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(1.5f, 1.5f, W - 1.5f, H - 1.5f), 7.0f, 7.0f), br_inner_glow.Get(), 1.0f);
+    }
+
     host_.EndDraw(true);
 
     LARGE_INTEGER frame_end{};
@@ -950,11 +998,33 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
         y += 38.0f;
     };
 
-    // 1. Backdrop Material (Connected 4-way segmented track)
+    // 1. Backdrop Material (2x3 connected glass studio selector including Win7 Aero & 镂空玻璃)
     label(L"窗口材质", x, y, cw, fmt_small_.Get(), br_muted.Get());
     y += 20.0f;
-    static const wchar_t* kBackdrops[] = {L"Mica", L"Mica Alt", L"Acrylic", L"纯色"};
-    draw_segmented(kBackdrops, 4, static_cast<int>(settings_.theme.backdrop), HitKind::DrawerBackdrop);
+    {
+        auto draw_mat_row = [&](const wchar_t* const* titles, const int* vals, int count) {
+            const ui::RectF track{x, y, x + cw, y + 30.0f};
+            dc->FillRoundedRectangle(ToRounded(track, 8.0f), br_track.Get());
+            const float seg_w = (cw - 6.0f) / static_cast<float>(count);
+            for (int i = 0; i < count; ++i) {
+                const ui::RectF sr{x + 3.0f + i * seg_w, y + 3.0f, x + 3.0f + (i + 1) * seg_w, y + 27.0f};
+                const bool sel = (static_cast<int>(settings_.theme.backdrop) == vals[i]);
+                const bool hov = push_hit_clipped(sr, HitKind::DrawerBackdrop, vals[i]);
+                if (sel) dc->FillRoundedRectangle(ToRounded(sr, 6.0f), br_accent.Get());
+                else if (hov) dc->FillRoundedRectangle(ToRounded(sr, 6.0f), br_hover.Get());
+                dc->DrawTextW(titles[i], static_cast<UINT32>(wcslen(titles[i])),
+                              fmt_center_.Get(), ToD2D(sr), sel ? br_white.Get() : br_text.Get());
+            }
+            y += 34.0f;
+        };
+        static const wchar_t* kRow1[] = {L"Mica", L"Mica Alt", L"Acrylic"};
+        static constexpr int kVal1[] = {0, 1, 2};
+        static const wchar_t* kRow2[] = {L"Win7 Aero", L"镂空玻璃", L"纯色"};
+        static constexpr int kVal2[] = {4, 5, 3};
+        draw_mat_row(kRow1, kVal1, 3);
+        draw_mat_row(kRow2, kVal2, 3);
+        y += 4.0f;
+    }
 
     // Sliders directly below backdrop
     auto draw_slider = [&](const wchar_t* title, float norm_val, int pct_display,

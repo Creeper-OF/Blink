@@ -10,7 +10,9 @@ enum class BackdropMode : uint8_t {
     Mica = 0,
     MicaAlt = 1,
     Acrylic = 2,
-    Solid = 3
+    Solid = 3,
+    AeroGlass = 4,   // Windows 7 Aero classic crystal glass (45° reflections + glossy sheen + double rim)
+    HollowGlass = 5  // Carved/hollow crystal glass (ultra-sheer cards with refractive specular edges)
 };
 
 enum class ColorMode : uint8_t {
