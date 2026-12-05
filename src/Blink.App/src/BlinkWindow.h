@@ -49,6 +49,8 @@ enum class HitKind : uint8_t {
     IndexRebuildClick,
     ViewModeToggle,
     SplitToggle,
+    CompareToggle,
+    CommandPaletteItem,
     PreviewToggle,
     HiddenToggle,
     ThemeDrawerToggle,
@@ -112,7 +114,8 @@ enum class EditOverlayMode : uint8_t {
     AddressBar,
     FilterBox,
     RenameBox,
-    RemoteNewFolderBox
+    RemoteNewFolderBox,
+    CommandPalette
 };
 
 struct StartupOptions {
@@ -299,6 +302,9 @@ private:
     void RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::RectF& bounds, bool is_focused_pane);
     void RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui::RectF& bounds);
     void RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H);
+    void RenderCommandPalette(ID2D1DeviceContext* dc, float W, float H);
+    void ExecuteCommandPaletteIndex(int filtered_idx);
+    void OpenTerminalInActivePane(const std::wstring& shell_cmd);
     void RenderActiveEditOverlay(ID2D1DeviceContext* dc, const ui::RectF& box_rect);
 
     static constexpr UINT kMsgDrivesReady = WM_APP + 1;
@@ -347,6 +353,8 @@ private:
     int active_tab_ = 0;
     bool show_theme_drawer_ = false;
     bool show_preview_pane_ = false;
+    bool compare_mode_ = false;
+    int cmd_palette_sel_ = 0;
     bool global_search_mode_ = false;
     bool index_building_ = false;
     bool inactive_opaque_ = false;

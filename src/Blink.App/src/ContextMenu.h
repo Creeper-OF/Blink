@@ -63,6 +63,7 @@ enum class CtxAction : uint8_t {
     ViewDetails,
     ViewGrid,
     ViewCompact,
+    ViewPhotoWall,
     ToggleHiddenFiles,
     ToggleDetailColumn,
     PrefAppearance,

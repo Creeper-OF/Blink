@@ -315,6 +315,10 @@ LRESULT CALLBACK BlinkWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
 LRESULT CALLBACK BlinkWindow::StaticEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* self = reinterpret_cast<BlinkWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (self && msg == WM_KEYDOWN) {
+        if (self->edit_mode_ == EditOverlayMode::CommandPalette) {
+            if (wp == VK_DOWN) { ++self->cmd_palette_sel_; self->Render(); return 0; }
+            if (wp == VK_UP) { self->cmd_palette_sel_ = std::max(0, self->cmd_palette_sel_ - 1); self->Render(); return 0; }
+        }
         if (wp == VK_RETURN) {
             self->CommitEditOverlay(true);
             return 0;
@@ -427,7 +431,9 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                         Render();
                     }
                 } else if (edit_mode_ == EditOverlayMode::AddressBar ||
-                           edit_mode_ == EditOverlayMode::RenameBox) {
+                           edit_mode_ == EditOverlayMode::RenameBox ||
+                           edit_mode_ == EditOverlayMode::CommandPalette) {
+                    if (edit_mode_ == EditOverlayMode::CommandPalette) cmd_palette_sel_ = 0;
                     Render();
                 }
             }
@@ -1451,12 +1457,21 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
             }
             case HitKind::SplitToggle:
                 ws.split_mode = !ws.split_mode;
+                if (!ws.split_mode) compare_mode_ = false;
                 if (ws.split_mode && ws.panes[1].current_path.empty() && !ws.panes[0].current_path.empty()) {
                     NavigatePane(active_tab_, 1, ws.panes[0].current_path, true);
                 }
                 settings_.split_pane = ws.split_mode;
                 core::SaveSettings(settings_);
                 Render();
+                return;
+            case HitKind::CompareToggle:
+                compare_mode_ = !compare_mode_;
+                status_toast_ = compare_mode_ ? L"已开启双栏目录差异对比（独有 / 较新 / 较旧）" : L"已关闭双栏目录对比";
+                Render();
+                return;
+            case HitKind::CommandPaletteItem:
+                ExecuteCommandPaletteIndex(h.param);
                 return;
             case HitKind::PreviewToggle:
                 show_preview_pane_ = !show_preview_pane_;
@@ -1835,8 +1850,19 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
                 auto static_ext = GetCachedStaticShellVerbs(
                     is_dir ? StaticVerbScope::Directory : StaticVerbScope::File, ext_verbs);
                 auto paths = SelectedPathsOfActivePane();
-                ctx_menu_.OpenForItem(h.param2, x, y, W, H, is_dir, is_arch, std::move(static_ext), !paths.empty());
-                if (!paths.empty()) {
+                bool on_mounted_remote = false;
+                if (!paths.empty() && paths[0].size() >= 2 && paths[0][1] == L':') {
+                    const wchar_t dl = static_cast<wchar_t>(towupper(paths[0][0]));
+                    for (const auto& md : remote::ListMountedRemoteDrives()) {
+                        if (!md.drive_letter.empty() && static_cast<wchar_t>(towupper(md.drive_letter[0])) == dl) {
+                            on_mounted_remote = true;
+                            break;
+                        }
+                    }
+                }
+                const bool query_com_ext = !paths.empty() && !on_mounted_remote;
+                ctx_menu_.OpenForItem(h.param2, x, y, W, H, is_dir, is_arch, std::move(static_ext), query_com_ext);
+                if (query_com_ext) {
                     const uint64_t gen = ++next_shell_menu_gen_;
                     ctx_menu_.menu_gen = gen;
                     ctx_menu_.lazy_load_submenu = [this, gen](int menu_pos, std::vector<ShellExtSubItem>& out) {
@@ -1981,6 +2007,7 @@ void BlinkWindow::OnKeyDown(WPARAM vk) {
     if (match("address_bar")) { BeginEditOverlay(EditOverlayMode::AddressBar); return; }
     if (match("filter")) { global_search_mode_ = false; BeginEditOverlay(EditOverlayMode::FilterBox); return; }
     if (match("global_search")) { global_search_mode_ = true; BeginEditOverlay(EditOverlayMode::FilterBox); return; }
+    if (match("command_palette")) { cmd_palette_sel_ = 0; BeginEditOverlay(EditOverlayMode::CommandPalette); return; }
     if (match("select_all")) { pane.SelectAll(); Render(); return; }
     if (match("copy")) { CopySelected(false); return; }
     if (match("cut")) { CopySelected(true); return; }
@@ -2191,6 +2218,10 @@ void BlinkWindow::CommitEditOverlay(bool apply) {
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     const int active_p = ws.split_mode ? ws.active_pane : 0;
     if (apply) {
+        if (mode == EditOverlayMode::CommandPalette) {
+            ExecuteCommandPaletteIndex(cmd_palette_sel_);
+            return;
+        }
         if (mode == EditOverlayMode::AddressBar) {
             std::wstring addr = buf;
             while (!addr.empty() && (addr.front() == L' ' || addr.front() == L'\t')) addr.erase(addr.begin());
@@ -2201,6 +2232,10 @@ void BlinkWindow::CommitEditOverlay(bool apply) {
             //   2) "sftp://NAS/vol2" or "webdav://NAS/dav" (also forgiving backslashes/spaces)
             std::wstring low = core::ToLowerFast(addr);
             for (auto& ch : low) if (ch == L'\\') ch = L'/';
+            if (low == L"cmd" || low == L"wt" || low == L"powershell" || low == L"pwsh") {
+                OpenTerminalInActivePane(low);
+                return;
+            }
             const bool is_sftp_url = low.starts_with(L"sftp://");
             const bool is_dav_url  = low.starts_with(L"webdav://");
             if (is_sftp_url || is_dav_url) {
@@ -3067,6 +3102,108 @@ void BlinkWindow::ReleaseDriveHandles(wchar_t drive_letter) {
         status_toast_ = std::wstring(L"已释放驱动器 ") + target + L": 并返回主页";
         Render();
     }
+}
+
+void BlinkWindow::OpenTerminalInActivePane(const std::wstring& shell_cmd) {
+    auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    std::wstring dir = (!pane.IsRemote() && !pane.current_path.empty()) ? pane.current_path : L"";
+    if (dir.empty()) {
+        wchar_t prof[MAX_PATH]{};
+        if (GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH) > 0) dir = prof;
+    }
+    if (shell_cmd == L"wt") {
+        const std::wstring args = dir.empty() ? std::wstring{} : (L"-d \"" + dir + L"\"");
+        ShellExecuteW(hwnd_, L"open", L"wt.exe", args.empty() ? nullptr : args.c_str(),
+                      dir.empty() ? nullptr : dir.c_str(), SW_SHOWNORMAL);
+    } else {
+        const std::wstring exe = (shell_cmd == L"cmd") ? L"cmd.exe"
+                               : (shell_cmd == L"pwsh") ? L"pwsh.exe" : L"powershell.exe";
+        ShellExecuteW(hwnd_, L"open", exe.c_str(), nullptr,
+                      dir.empty() ? nullptr : dir.c_str(), SW_SHOWNORMAL);
+    }
+    status_toast_ = L"已在当前目录打开终端：" + shell_cmd;
+    Render();
+}
+
+void BlinkWindow::ExecuteCommandPaletteIndex(int filtered_idx) {
+    struct PaletteSpec { const wchar_t* title; const wchar_t* keys; };
+    static const PaletteSpec kSpecs[] = {
+        {L"切换视图：照片墙（原比例瀑布流）", L"photowall 照片墙 瀑布流"},
+        {L"切换视图：网格 / 缩略图",           L"grid 网格 缩略图"},
+        {L"切换视图：详细信息",                L"details 详细 列表"},
+        {L"切换视图：紧凑列表",                L"compact 紧凑"},
+        {L"开关左右分屏",                      L"split 分屏 双栏"},
+        {L"开关双栏目录差异对比",              L"compare diff 对比 差异"},
+        {L"在当前目录打开 Windows Terminal",   L"wt terminal 终端"},
+        {L"在当前目录打开命令提示符",          L"cmd 命令行 终端"},
+        {L"在当前目录打开 PowerShell",         L"powershell pwsh 终端"},
+        {L"打开外观与毛玻璃抽屉",              L"theme 外观 玻璃 aero 镂空"},
+        {L"打开 Blink 设置中心",               L"settings 设置 快捷键"},
+        {L"打开 Blink 共享中心",               L"share 共享 局域网 webdav"},
+        {L"打开远端存储与本地挂载",            L"remote sftp nas 挂载"},
+        {L"新建文件夹",                        L"new folder 新建文件夹"},
+        {L"开关显示隐藏文件",                  L"hidden 隐藏文件"},
+        {L"重建全盘秒搜索引 (BLK6)",           L"index 索引 重建"},
+        {L"检查软件更新",                      L"update 更新"},
+    };
+    wchar_t qbuf[256]{};
+    if (edit_hwnd_) GetWindowTextW(edit_hwnd_, qbuf, static_cast<int>(std::size(qbuf)));
+    const std::wstring qlow = core::ToLowerFast(qbuf);
+    if (edit_mode_ == EditOverlayMode::CommandPalette) {
+        edit_mode_ = EditOverlayMode::None;
+        if (edit_hwnd_) ShowWindow(edit_hwnd_, SW_HIDE);
+        SetFocus(hwnd_);
+    }
+
+    std::vector<int> matched;
+    for (int i = 0; i < static_cast<int>(std::size(kSpecs)); ++i) {
+        if (qlow.empty() ||
+            core::ToLowerFast(kSpecs[i].title).find(qlow) != std::wstring::npos ||
+            core::ToLowerFast(kSpecs[i].keys).find(qlow) != std::wstring::npos) {
+            matched.push_back(i);
+        }
+    }
+    if (filtered_idx < 0 || filtered_idx >= static_cast<int>(matched.size())) { Render(); return; }
+    const int cmd_id = matched[static_cast<size_t>(filtered_idx)];
+    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    switch (cmd_id) {
+        case 0: ws.Active().view_mode = core::ViewMode::PhotoWall; settings_.default_view = core::ViewMode::PhotoWall; core::SaveSettings(settings_); break;
+        case 1: ws.Active().view_mode = core::ViewMode::Grid;      settings_.default_view = core::ViewMode::Grid;      core::SaveSettings(settings_); break;
+        case 2: ws.Active().view_mode = core::ViewMode::Details;   settings_.default_view = core::ViewMode::Details;   core::SaveSettings(settings_); break;
+        case 3: ws.Active().view_mode = core::ViewMode::Compact;   settings_.default_view = core::ViewMode::Compact;   core::SaveSettings(settings_); break;
+        case 4:
+            ws.split_mode = !ws.split_mode;
+            if (!ws.split_mode) compare_mode_ = false;
+            if (ws.split_mode && ws.panes[1].current_path.empty() && !ws.panes[0].current_path.empty()) {
+                NavigatePane(active_tab_, 1, ws.panes[0].current_path, true);
+            }
+            settings_.split_pane = ws.split_mode;
+            core::SaveSettings(settings_);
+            break;
+        case 5:
+            if (!ws.split_mode) {
+                ws.split_mode = true;
+                if (ws.panes[1].current_path.empty() && !ws.panes[0].current_path.empty()) {
+                    NavigatePane(active_tab_, 1, ws.panes[0].current_path, true);
+                }
+            }
+            compare_mode_ = !compare_mode_;
+            status_toast_ = compare_mode_ ? L"已开启双栏目录差异对比" : L"已关闭双栏目录对比";
+            break;
+        case 6: OpenTerminalInActivePane(L"wt"); return;
+        case 7: OpenTerminalInActivePane(L"cmd"); return;
+        case 8: OpenTerminalInActivePane(L"powershell"); return;
+        case 9: show_theme_drawer_ = !show_theme_drawer_; drawer_anim_.target = show_theme_drawer_ ? 1.0f : 0.0f; KickAnimation(); break;
+        case 10: OpenSettingsCenter(); return;
+        case 11: OpenShareManager(); return;
+        case 12: OpenRemoteManager(); return;
+        case 13: CreateNewFolderInActivePane(); return;
+        case 14: settings_.show_hidden = !settings_.show_hidden; core::SaveSettings(settings_); RefreshActivePane(); return;
+        case 15: RebuildIndexAsync(); return;
+        case 16: CheckForUpdatesAsync(true); return;
+        default: break;
+    }
+    Render();
 }
 
 void BlinkWindow::HandleGlobalSummonHotkey() {

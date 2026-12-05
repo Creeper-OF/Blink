@@ -677,10 +677,12 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
             break;
         case CtxAction::ViewDetails:
         case CtxAction::ViewGrid:
-        case CtxAction::ViewCompact: {
-            const auto mode = (action == CtxAction::ViewDetails)
-                ? core::ViewMode::Details
-                : (action == CtxAction::ViewGrid ? core::ViewMode::Grid : core::ViewMode::Compact);
+        case CtxAction::ViewCompact:
+        case CtxAction::ViewPhotoWall: {
+            const auto mode = (action == CtxAction::ViewDetails)   ? core::ViewMode::Details
+                            : (action == CtxAction::ViewGrid)      ? core::ViewMode::Grid
+                            : (action == CtxAction::ViewPhotoWall) ? core::ViewMode::PhotoWall
+                                                                   : core::ViewMode::Compact;
             tabs_[static_cast<size_t>(active_tab_)].Active().view_mode = mode;
             settings_.default_view = mode;
             core::SaveSettings(settings_);

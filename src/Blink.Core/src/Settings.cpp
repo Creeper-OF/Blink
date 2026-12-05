@@ -70,6 +70,7 @@ const std::vector<ShortcutActionMeta>& AllShortcutActions() {
         {"filter",        L"筛选当前目录",     {'F', true, false, false}},
         {"global_search", L"全盘秒搜 (BLK6)",  {'K', true, false, false}},
         {"quick_search",  L"呼出 Blink 瞬搜浮窗", {VK_SPACE, false, false, true}},
+        {"command_palette", L"打开命令面板",      {'K', true, true, false}},
         {"new_folder",    L"新建文件夹",       {'N', true, true, false}},
         {"rename",        L"重命名选中项",     {VK_F2, false, false, false}},
         {"delete_item",   L"删除（移入回收站）",{VK_DELETE, false, false, false}},
@@ -224,7 +225,7 @@ AppSettings LoadSettings() {
             } else if (k == "global_icon_override_custom") {
                 s.theme.global_icon_override_custom = (v != "0");
             } else if (k == "default_view") {
-                const int val = std::clamp(std::stoi(v), 0, 2);
+                const int val = std::clamp(std::stoi(v), 0, 3);
                 s.default_view = static_cast<ViewMode>(val);
             } else if (k == "show_hidden") {
                 s.show_hidden = (v != "0");

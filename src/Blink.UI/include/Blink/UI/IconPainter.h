@@ -104,6 +104,7 @@ bool SetFolderDesktopIniIcon(const std::wstring& folder_path, const std::wstring
 bool ClearFolderDesktopIniIcon(const std::wstring& folder_path);
 
 // Async folder content cover thumbnail (latest image/video inside folder), cached on the thumbnail worker thread.
+float GetCachedMediaAspectRatio(const std::wstring& full_path);
 bool TryGetFolderCoverBitmap(ID2D1DeviceContext* dc, const std::wstring& folder_path,
                              ComPtr<ID2D1Bitmap1>& out_bmp);
 

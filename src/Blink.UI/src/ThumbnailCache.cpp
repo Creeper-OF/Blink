@@ -654,6 +654,20 @@ bool TryDrawRemoteThumbnail(
     return true;
 }
 
+float GetCachedMediaAspectRatio(const std::wstring& full_path) {
+    if (full_path.empty()) return 1.33f;
+    auto& s = State();
+    const std::wstring key = ToLowerKey(full_path);
+    std::lock_guard<std::mutex> lk(s.mtx);
+    auto it = s.entries.find(key);
+    if (it != s.entries.end() && it->second.state == ThumbState::Ready &&
+        it->second.width > 0 && it->second.height > 0) {
+        const float r = static_cast<float>(it->second.width) / static_cast<float>(it->second.height);
+        return std::clamp(r, 0.45f, 2.40f);
+    }
+    return 1.33f;
+}
+
 bool TryGetFolderCoverBitmap(ID2D1DeviceContext* dc, const std::wstring& folder_path,
                              ComPtr<ID2D1Bitmap1>& out_bmp) {
     out_bmp.Reset();

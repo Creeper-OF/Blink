@@ -520,7 +520,7 @@ void RenderSettingsDlg(SettingsDlgState* st) {
                            1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
         }
         txt(L"Blink 文件管理器", D2D1::RectF(c1.left + 98, c1.top + 18, c1.right - 16, c1.top + 44), st->f_title.Get(), b_txt.Get());
-        txt(L"版本：v2.4.1（x64 原生单文件版）", D2D1::RectF(c1.left + 98, c1.top + 46, c1.right - 134, c1.top + 68), st->f_body.Get(), b_acc.Get());
+        txt(L"版本：v2.5.0（x64 原生单文件版）", D2D1::RectF(c1.left + 98, c1.top + 46, c1.right - 134, c1.top + 68), st->f_body.Get(), b_acc.Get());
         pill({c1.right - 124, c1.top + 38, c1.right - 16, c1.top + 68}, L"↻ 检查更新", SetHitKind::BtnCheckUpdate, 0, true);
         txt(L"C++20 · Win32 · Direct2D 1.1 · DirectComposition · 零运行库依赖",
             D2D1::RectF(c1.left + 98, c1.top + 72, c1.right - 16, c1.top + 92), st->f_small.Get(), b_mut.Get());
@@ -546,7 +546,7 @@ void RenderSettingsDlg(SettingsDlgState* st) {
     if (!st->toast.empty()) {
         txt(st->toast, D2D1::RectF(cx, foot_y + 14, W - 210, H - 10), st->f_small.Get(), b_acc.Get());
     }
-    pill({W - 202, foot_y + 12, W - 114, foot_y + 44}, L"取消", SetHitKind::BtnCancel, 0, false);
+    pill({W - 202, foot_y + 12, W - 114, foot_y + 44}, L"关闭", SetHitKind::BtnCancel, 0, false);
     pill({W - 104, foot_y + 12, W - 18, foot_y + 44}, L"保存", SetHitKind::BtnSave, 0, true);
     st->host.EndDraw(true);
 }
@@ -598,7 +598,9 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         case SetHitKind::BtnSave:
                             st->accepted = true;
                             ApplyLive(st);
-                            st->done = true; DestroyWindow(hwnd); return 0;
+                            st->toast = L"✓ 已保存并应用设置";
+                            RenderSettingsDlg(st);
+                            return 0;
                         case SetHitKind::TabNav:
                             st->capturing_shortcut_idx = -1;
                             st->capturing_global_summon = false;

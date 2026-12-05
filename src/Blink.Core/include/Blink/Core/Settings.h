@@ -12,7 +12,8 @@ namespace blink::core {
 enum class ViewMode : uint8_t {
     Details = 0,
     Grid = 1,
-    Compact = 2
+    Compact = 2,
+    PhotoWall = 3
 };
 
 struct ShortcutBinding {

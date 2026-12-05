@@ -706,8 +706,11 @@ struct MountedRemoteFs {
     static bool IsShellJunkProbe(const std::wstring& leaf_lower) {
         return leaf_lower == L"desktop.ini" || leaf_lower == L"autorun.inf" ||
                leaf_lower == L"thumbs.db" || leaf_lower == L"folder.jpg" ||
-               leaf_lower == L"folder.gif" || leaf_lower == L"$recycle.bin" ||
-               leaf_lower == L"system volume information";
+               leaf_lower == L"folder.gif" || leaf_lower == L"folder.ico" ||
+               leaf_lower == L"favicon.ico" || leaf_lower == L".blink_folder_icon.ico" ||
+               leaf_lower == L"$recycle.bin" || leaf_lower == L"system volume information" ||
+               leaf_lower == L".git" || leaf_lower == L".svn" || leaf_lower == L".hg" ||
+               leaf_lower == L".vs" || leaf_lower == L"pagefile.sys" || leaf_lower == L"hiberfil.sys";
     }
 
     std::shared_ptr<VirtualFileNode> GetOrCreateReadNode(const std::wstring& rpath,

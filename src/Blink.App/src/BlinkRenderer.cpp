@@ -46,16 +46,18 @@ ui::FluentGlyph GlyphForViewMode(core::ViewMode m) {
     switch (m) {
         case core::ViewMode::Details: return ui::FluentGlyph::ViewDetails;
         case core::ViewMode::Grid:    return ui::FluentGlyph::ViewGrid;
-        case core::ViewMode::Compact: return ui::FluentGlyph::ViewCompact;
+        case core::ViewMode::Compact:   return ui::FluentGlyph::ViewCompact;
+        case core::ViewMode::PhotoWall: return ui::FluentGlyph::Pictures;
     }
     return ui::FluentGlyph::ViewDetails;
 }
 
 const wchar_t* ViewModeName(core::ViewMode m) {
     switch (m) {
-        case core::ViewMode::Details: return L"详细";
-        case core::ViewMode::Grid:    return L"网格";
-        case core::ViewMode::Compact: return L"紧凑";
+        case core::ViewMode::Details:   return L"详细";
+        case core::ViewMode::Grid:      return L"网格";
+        case core::ViewMode::Compact:   return L"紧凑";
+        case core::ViewMode::PhotoWall: return L"照片墙";
     }
     return L"详细";
 }
@@ -308,7 +310,7 @@ void BlinkWindow::Render() {
     bx += 8.0f;
 
     // Right-anchored quiet action cluster (exact layout from W - 12 going left -> zero clipping!)
-    const float right_cluster_w = 380.0f;
+    const float right_cluster_w = ws.split_mode ? 436.0f : 380.0f;
     const float filter_w = std::clamp((W - bx - right_cluster_w) * 0.30f, 160.0f, 240.0f);
     const float addr_right = std::max(bx + 110.0f, W - right_cluster_w - filter_w - 22.0f);
 
@@ -448,6 +450,9 @@ void BlinkWindow::Render() {
     const std::wstring view_lbl = std::wstring(ViewModeName(active_pane.view_mode)) + L" ▾";
     quiet_tool(GlyphForViewMode(active_pane.view_mode), view_lbl.c_str(), 66.0f, HitKind::ViewModeToggle, false);
     quiet_tool(ui::FluentGlyph::SplitPane, L"分屏", 54.0f, HitKind::SplitToggle, ws.split_mode);
+    if (ws.split_mode) {
+        quiet_tool(ui::FluentGlyph::Refresh, L"对比", 52.0f, HitKind::CompareToggle, compare_mode_);
+    }
     quiet_tool(ui::FluentGlyph::PreviewPane, L"预览", 54.0f, HitKind::PreviewToggle, show_preview_pane_);
     quiet_tool(ui::FluentGlyph::Eye, L"隐藏", 52.0f, HitKind::HiddenToggle, settings_.show_hidden);
     quiet_tool(ui::FluentGlyph::Palette, L"外观", 54.0f, HitKind::ThemeDrawerToggle, show_theme_drawer_);
@@ -771,6 +776,10 @@ void BlinkWindow::Render() {
         if (dx > 0.1f) dc->SetTransform(D2D1::Matrix3x2F::Translation(dx, 0.0f));
         RenderThemeDrawer(dc, W, H);
         if (dx > 0.1f) dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    }
+
+    if (edit_mode_ == EditOverlayMode::CommandPalette) {
+        RenderCommandPalette(dc, W, H);
     }
 
     // 6b. Instant Win11-Replica Fluent Context Menu (Smooth Downward Open Glide)
@@ -1212,6 +1221,92 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
     } else {
         drawer_scroll_track_ = {};
         drawer_scroll_thumb_ = {};
+    }
+}
+
+void BlinkWindow::RenderCommandPalette(ID2D1DeviceContext* dc, float W, float H) {
+    struct PaletteCmd { const wchar_t* title; const wchar_t* hint; const wchar_t* keys; };
+    static const PaletteCmd kCmds[] = {
+        {L"切换视图：照片墙（原比例瀑布流）", L"Photo Wall", L"photowall 照片墙 瀑布流"},
+        {L"切换视图：网格 / 缩略图",           L"Grid",       L"grid 网格 缩略图"},
+        {L"切换视图：详细信息",                L"Details",    L"details 详细 列表"},
+        {L"切换视图：紧凑列表",                L"Compact",    L"compact 紧凑"},
+        {L"开关左右分屏",                      L"F3",         L"split 分屏 双栏"},
+        {L"开关双栏目录差异对比",              L"Compare",    L"compare diff 对比 差异"},
+        {L"在当前目录打开 Windows Terminal",   L"wt",         L"wt terminal 终端"},
+        {L"在当前目录打开命令提示符",          L"cmd",        L"cmd 命令行 终端"},
+        {L"在当前目录打开 PowerShell",         L"powershell", L"powershell pwsh 终端"},
+        {L"打开外观与毛玻璃抽屉",              L"Theme",      L"theme 外观 玻璃 aero 镂空"},
+        {L"打开 Blink 设置中心",               L"Settings",   L"settings 设置 快捷键"},
+        {L"打开 Blink 共享中心",               L"Share",      L"share 共享 局域网 webdav"},
+        {L"打开远端存储与本地挂载",            L"Remote",     L"remote sftp nas 挂载"},
+        {L"新建文件夹",                        L"Ctrl+Shift+N", L"new folder 新建文件夹"},
+        {L"开关显示隐藏文件",                  L"Hidden",     L"hidden 隐藏文件"},
+        {L"重建全盘秒搜索引 (BLK6)",           L"Index",      L"index 索引 重建"},
+        {L"检查软件更新",                      L"Update",     L"update 更新"},
+    };
+
+    wchar_t qbuf[256]{};
+    if (edit_hwnd_) GetWindowTextW(edit_hwnd_, qbuf, static_cast<int>(std::size(qbuf)));
+    const std::wstring qlow = core::ToLowerFast(qbuf);
+
+    std::vector<int> matched;
+    for (int i = 0; i < static_cast<int>(std::size(kCmds)); ++i) {
+        if (qlow.empty() ||
+            core::ToLowerFast(kCmds[i].title).find(qlow) != std::wstring::npos ||
+            core::ToLowerFast(kCmds[i].keys).find(qlow) != std::wstring::npos) {
+            matched.push_back(i);
+        }
+    }
+    if (!matched.empty()) {
+        cmd_palette_sel_ = std::clamp(cmd_palette_sel_, 0, static_cast<int>(matched.size()) - 1);
+    } else {
+        cmd_palette_sel_ = 0;
+    }
+
+    const float pw = std::min(560.0f, W - 40.0f);
+    const int vis = std::min<int>(static_cast<int>(matched.size()), 9);
+    const float ph = 54.0f + std::max(1, vis) * 36.0f + 12.0f;
+    const ui::RectF pr{(W - pw) * 0.5f, 72.0f, (W + pw) * 0.5f, 72.0f + ph};
+
+    auto br_dim = host_.CreateBrush({0.0f, 0.0f, 0.0f, 0.28f});
+    dc->FillRectangle(D2D1::RectF(0.0f, 0.0f, W, H), br_dim.Get());
+
+    auto br_bg = host_.CreateBrush(palette_.is_dark
+        ? core::ColorRgba{0.10f, 0.11f, 0.14f, 0.94f}
+        : core::ColorRgba{0.97f, 0.98f, 1.00f, 0.96f});
+    auto br_border = host_.CreateBrush(palette_.border);
+    auto br_text = host_.CreateBrush(palette_.text_primary);
+    auto br_muted = host_.CreateBrush(palette_.text_secondary);
+    auto br_sel = host_.CreateBrush(palette_.accent_subtle);
+    auto br_acc = host_.CreateBrush(palette_.accent);
+
+    dc->FillRoundedRectangle(ToRounded(pr, 12.0f), br_bg.Get());
+    dc->DrawRoundedRectangle(ToRounded(pr, 12.0f), br_border.Get(), 1.2f);
+
+    const ui::RectF box_r{pr.left + 12.0f, pr.top + 10.0f, pr.right - 12.0f, pr.top + 44.0f};
+    dc->DrawRoundedRectangle(ToRounded(box_r, 8.0f), br_acc.Get(), 1.2f);
+    if (qlow.empty()) {
+        dc->DrawTextW(L"输入命令或关键词（照片墙 / 对比 / wt / 外观…）", 23,
+                      fmt_body_.Get(), D2D1::RectF(box_r.left + 10.0f, box_r.top, box_r.right - 10.0f, box_r.bottom),
+                      br_muted.Get());
+    }
+    RenderActiveEditOverlay(dc, box_r);
+
+    float ry = pr.top + 54.0f;
+    for (int i = 0; i < vis; ++i) {
+        const auto& c = kCmds[matched[static_cast<size_t>(i)]];
+        const ui::RectF rr{pr.left + 10.0f, ry, pr.right - 10.0f, ry + 34.0f};
+        const int hidx = static_cast<int>(hits_.size());
+        hits_.push_back({rr, HitKind::CommandPaletteItem, i, 0});
+        if (i == cmd_palette_sel_ || hidx == hovered_hit_) {
+            dc->FillRoundedRectangle(ToRounded(rr, 7.0f), br_sel.Get());
+        }
+        dc->DrawTextW(c.title, static_cast<UINT32>(wcslen(c.title)), fmt_body_.Get(),
+                      D2D1::RectF(rr.left + 12.0f, rr.top, rr.right - 96.0f, rr.bottom), br_text.Get());
+        dc->DrawTextW(c.hint, static_cast<UINT32>(wcslen(c.hint)), fmt_small_.Get(),
+                      D2D1::RectF(rr.right - 92.0f, rr.top, rr.right - 10.0f, rr.bottom), br_muted.Get());
+        ry += 36.0f;
     }
 }
 

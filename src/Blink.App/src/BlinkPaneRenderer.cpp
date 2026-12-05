@@ -489,7 +489,110 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
     dc->PushAxisAlignedClip(ToD2D(vp), D2D1_ANTIALIAS_MODE_ALIASED);
 
     const float zoom = std::clamp(settings_.view_zoom, 0.75f, 1.60f);
-    if (pane.view_mode == core::ViewMode::Grid) {
+    std::unordered_map<std::wstring, std::pair<uint64_t, uint64_t>> other_map;
+    const bool do_compare = compare_mode_ && tabs_[static_cast<size_t>(active_tab_)].split_mode &&
+                            !pane.is_search_view && !pane.current_path.empty();
+    if (do_compare) {
+        const auto& other_pane = tabs_[static_cast<size_t>(active_tab_)].panes[1 - pane_idx];
+        other_map.reserve(other_pane.entries.size());
+        for (const auto& oe : other_pane.entries) {
+            other_map[oe.name_lower] = {oe.modified_ft, oe.size_bytes};
+        }
+    }
+    auto br_diff_only  = host_.CreateBrush({0.18f, 0.78f, 0.48f, palette_.is_dark ? 0.22f : 0.18f});
+    auto br_diff_newer = host_.CreateBrush({0.25f, 0.62f, 1.00f, palette_.is_dark ? 0.22f : 0.18f});
+    auto br_diff_older = host_.CreateBrush({0.98f, 0.68f, 0.18f, palette_.is_dark ? 0.22f : 0.18f});
+
+    if (pane.view_mode == core::ViewMode::PhotoWall) {
+        const float gap = 8.0f;
+        const float target_h = std::clamp(168.0f * zoom, 100.0f, 280.0f);
+        const float avail_w = std::max(120.0f, list_rc.Width() - 24.0f);
+
+        struct WallRow { int start_vi; int end_vi; float y; float h; };
+        std::vector<WallRow> rows;
+        std::vector<float> ratios(total, 1.0f);
+        for (int vi = 0; vi < total; ++vi) {
+            const auto& e = pane.entries[pane.visible_indices[static_cast<size_t>(vi)]];
+            if (!e.is_directory && (e.category == core::FileCategory::Image || e.category == core::FileCategory::Video)) {
+                ratios[static_cast<size_t>(vi)] = ui::GetCachedMediaAspectRatio(pane.FullPathAtVisible(vi));
+            } else {
+                ratios[static_cast<size_t>(vi)] = 1.05f;
+            }
+        }
+
+        float cur_y = 6.0f;
+        int idx = 0;
+        while (idx < total) {
+            int row_start = idx;
+            float sum_ratio = 0.0f;
+            while (idx < total) {
+                const float r = ratios[static_cast<size_t>(idx)];
+                const int cnt = idx - row_start + 1;
+                const float est_w = (sum_ratio + r) * target_h + static_cast<float>(cnt - 1) * gap;
+                sum_ratio += r;
+                ++idx;
+                if (est_w >= avail_w) break;
+            }
+            const int cnt = idx - row_start;
+            const bool is_last = (idx == total);
+            float row_h = target_h;
+            if (!is_last && sum_ratio > 0.01f) {
+                row_h = std::clamp((avail_w - static_cast<float>(cnt - 1) * gap) / sum_ratio,
+                                   target_h * 0.65f, target_h * 1.45f);
+            }
+            rows.push_back({row_start, idx, cur_y, row_h});
+            cur_y += row_h + gap;
+        }
+
+        const float content_h = cur_y + 48.0f;
+        pane.max_scroll = std::max(0.0f, content_h - view_h);
+        const float scroll = std::clamp(pane.scroll_y.value, 0.0f, pane.max_scroll);
+
+        auto br_cap_bg = host_.CreateBrush({0.04f, 0.05f, 0.07f, 0.72f});
+        auto br_white = host_.CreateBrush({1.0f, 1.0f, 1.0f, 0.96f});
+
+        for (const auto& row : rows) {
+            if (row.y + row.h < scroll - 20.0f) continue;
+            if (row.y > scroll + view_h + 20.0f) break;
+
+            float cx = list_rc.left + 8.0f;
+            const float cy = list_rc.top + row.y - scroll;
+            for (int vi = row.start_vi; vi < row.end_vi; ++vi) {
+                const auto& e = pane.entries[pane.visible_indices[static_cast<size_t>(vi)]];
+                const float cw = std::max(56.0f, row.h * ratios[static_cast<size_t>(vi)]);
+                const ui::RectF cr{cx, cy, cx + cw, cy + row.h};
+                cx += cw + gap;
+
+                const int hidx = static_cast<int>(hits_.size());
+                hits_.push_back({cr, HitKind::FileRow, vi, pane_idx});
+                const bool sel = pane.selected[static_cast<size_t>(vi)] != 0;
+                const bool hov = (hidx == hovered_hit_);
+
+                const std::wstring full_path = pane.FullPathAtVisible(vi);
+                if (!TryDrawEntryThumbnail(dc, cr, full_path, e.name, e.category,
+                                           e.size_bytes, e.is_cloud_offline, 8.0f, pane.remote_idx)) {
+                    dc->FillRoundedRectangle(ToRounded(cr, 8.0f), sel ? br_sel.Get() : br_hover.Get());
+                    const float ic_s = std::clamp(row.h * 0.42f, 32.0f, 68.0f);
+                    const float ic_l = (cr.left + cr.right - ic_s) * 0.5f;
+                    const float ic_t = cr.top + (row.h - 24.0f - ic_s) * 0.5f;
+                    ui::DrawSystemFileIcon(dc, {ic_l, ic_t, ic_l + ic_s, ic_t + ic_s},
+                                           full_path, e.extension, e.category,
+                                           e.is_directory, e.is_reparse, e.is_cloud_offline,
+                                           IsPaneRemote(pane), palette_.is_dark, folder_preset_for(e));
+                }
+                if (sel || hov || e.is_directory ||
+                    (e.category != core::FileCategory::Image && e.category != core::FileCategory::Video)) {
+                    const ui::RectF cap_r{cr.left + 4.0f, cr.bottom - 24.0f, cr.right - 4.0f, cr.bottom - 4.0f};
+                    dc->FillRoundedRectangle(ToRounded(cap_r, 5.0f), br_cap_bg.Get());
+                    draw_text(e.name, {cap_r.left + 6.0f, cap_r.top, cap_r.right - 6.0f, cap_r.bottom},
+                              fmt_small_.Get(), br_white.Get());
+                }
+                if (sel || vi == pane.focused_row) {
+                    dc->DrawRoundedRectangle(ToRounded(cr, 8.0f), br_accent.Get(), sel ? 2.2f : 1.2f);
+                }
+            }
+        }
+    } else if (pane.view_mode == core::ViewMode::Grid) {
         const float cell_w = 114.0f * zoom;
         const float cell_h = 98.0f * zoom;
         const int cols = std::max(1, static_cast<int>(vp.Width() / cell_w));
@@ -550,8 +653,30 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
             hits_.push_back({rr, HitKind::FileItem, vi, pane_idx});
 
             const bool sel = pane.selected[static_cast<size_t>(vi)] != 0;
+            const wchar_t* diff_badge = nullptr;
+            ID2D1SolidColorBrush* diff_br = nullptr;
+            if (do_compare) {
+                auto oit = other_map.find(e.name_lower);
+                if (oit == other_map.end()) {
+                    diff_badge = L"独有";
+                    diff_br = br_diff_only.Get();
+                } else if (!e.is_directory && (e.modified_ft != oit->second.first || e.size_bytes != oit->second.second)) {
+                    if (e.modified_ft > oit->second.first) {
+                        diff_badge = L"较新";
+                        diff_br = br_diff_newer.Get();
+                    } else {
+                        diff_badge = L"较旧";
+                        diff_br = br_diff_older.Get();
+                    }
+                }
+            }
             if (sel) dc->FillRoundedRectangle(ToRounded(rr, 6.0f), br_sel.Get());
+            else if (diff_br) dc->FillRoundedRectangle(ToRounded(rr, 6.0f), diff_br);
             else if (hidx == hovered_hit_) dc->FillRoundedRectangle(ToRounded(rr, 6.0f), br_hover.Get());
+            if (diff_badge) {
+                draw_text(diff_badge, {rr.right - 44.0f, rr.top, rr.right - 8.0f, rr.bottom},
+                          fmt_small_.Get(), br_accent.Get());
+            }
             if (vi == pane.focused_row) dc->DrawRoundedRectangle(ToRounded(rr, 6.0f), br_accent.Get(), 1.0f);
 
             const float icon_s = std::clamp(((pane.view_mode == core::ViewMode::Compact) ? 18.0f : 24.0f) * zoom, 14.0f, 40.0f);

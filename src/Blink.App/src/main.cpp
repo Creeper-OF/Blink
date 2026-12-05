@@ -71,11 +71,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
                 opts.initial_search = argv[++i];
             } else if (arg == L"--select" && i + 1 < argc) {
                 opts.initial_select = argv[++i];
-            } else if (!arg.empty() && arg[0] != L'-' && opts.initial_path.empty()) {
+            } else if (arg.size() > 8 && _wcsnicmp(arg.c_str(), L"/select,", 8) == 0) {
+                opts.initial_select = arg.substr(8);
+            } else if (_wcsicmp(arg.c_str(), L"/select") == 0 && i + 1 < argc) {
+                opts.initial_select = argv[++i];
+            } else if (!arg.empty() && arg[0] != L'-' && arg[0] != L'/' && opts.initial_path.empty()) {
                 opts.initial_path = arg;
             }
         }
         LocalFree(argv);
+    }
+
+    // If another app (e.g. QQ / WeChat / browser) invoked Blink with a file path, promote it to
+    // initial_select so Blink navigates to its parent folder and highlights/scrolls to the exact file!
+    if (opts.initial_select.empty() && !opts.initial_path.empty()) {
+        const DWORD fattr = GetFileAttributesW(opts.initial_path.c_str());
+        if (fattr != INVALID_FILE_ATTRIBUTES && !(fattr & FILE_ATTRIBUTE_DIRECTORY)) {
+            opts.initial_select = opts.initial_path;
+            opts.initial_path.clear();
+        }
     }
 
     // Handle Windows virtual Shell namespace paths when Blink is the default file manager:
@@ -146,12 +160,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
                     OleUninitialize();
                     return 0;
                 }
-                if (!IsWindowVisible(existing) && opts.initial_path.empty()) {
+                // Fast-forward external app invocations (QQ / WeChat / Explorer / etc.) directly to
+                // the already-running primary Blink instance (<5ms, zero cold D3D11/index reload!)
+                if (!opts.initial_path.empty() || !IsWindowVisible(existing)) {
                     COPYDATASTRUCT cds{};
                     cds.dwData = 0x424C4B31u; // "BLK1"
-                    cds.cbData = sizeof(wchar_t);
-                    wchar_t empty_w = L'\0';
-                    cds.lpData = &empty_w;
+                    if (!opts.initial_path.empty()) {
+                        cds.cbData = static_cast<DWORD>((opts.initial_path.size() + 1) * sizeof(wchar_t));
+                        cds.lpData = const_cast<wchar_t*>(opts.initial_path.c_str());
+                    } else {
+                        static wchar_t empty_w = L'\0';
+                        cds.cbData = sizeof(wchar_t);
+                        cds.lpData = &empty_w;
+                    }
                     SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
                                         SMTO_ABORTIFHUNG, 2000, nullptr);
                     CloseHandle(primary_mutex);

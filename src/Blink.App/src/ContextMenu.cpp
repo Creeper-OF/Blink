@@ -418,6 +418,7 @@ void CtxMenuState::OpenForViewDropdown(float x, float y, float win_w, float win_
         {view_mode == 0 ? L"✓" : L" ", L"详细信息", L"", CtxAction::ViewDetails},
         {view_mode == 1 ? L"✓" : L" ", L"网格 / 缩略图", L"", CtxAction::ViewGrid},
         {view_mode == 2 ? L"✓" : L" ", L"紧凑列表", L"", CtxAction::ViewCompact},
+        {view_mode == 3 ? L"✓" : L" ", L"照片墙（原比例瀑布流）", L"", CtxAction::ViewPhotoWall},
         {L"", L"", L"", CtxAction::None, true},
         {show_hidden ? L"✓" : L" ", L"显示隐藏文件", L"", CtxAction::ToggleHiddenFiles},
     };

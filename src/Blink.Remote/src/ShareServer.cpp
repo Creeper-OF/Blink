@@ -365,6 +365,8 @@ void HandleBrowserDir(SOCKET s, const ShareConfig& cfg, const std::wstring& sub_
         std::wstring pat = local;
         if (!pat.ends_with(L"\\")) pat.push_back(L'\\');
         pat += L"*";
+        struct WebItem { std::wstring name; bool is_dir = false; uint64_t size = 0; };
+        std::vector<WebItem> web_items;
         WIN32_FIND_DATAW fd{};
         HANDLE hfind = FindFirstFileW(pat.c_str(), &fd);
         if (hfind != INVALID_HANDLE_VALUE) {
@@ -372,12 +374,19 @@ void HandleBrowserDir(SOCKET s, const ShareConfig& cfg, const std::wstring& sub_
                 if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
                 const bool cdir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                 const uint64_t csz = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
-                const std::string href = "/browse/" + detail::WideToUtf8(detail::UrlEncodePath(clean + L"/" + fd.cFileName)) + (cdir ? "/" : "");
-                html << "<div class='row'><a href='" << XmlEscape(href) << "'>" << (cdir ? "📁 " : "📄 ")
-                     << XmlEscape(detail::WideToUtf8(fd.cFileName)) << "</a><span class='meta'>"
-                     << (cdir ? "文件夹" : FormatHttpSize(csz)) << "</span></div>";
+                web_items.push_back({fd.cFileName, cdir, csz});
             } while (FindNextFileW(hfind, &fd));
             FindClose(hfind);
+        }
+        std::sort(web_items.begin(), web_items.end(), [](const WebItem& a, const WebItem& b) {
+            if (a.is_dir != b.is_dir) return a.is_dir > b.is_dir;
+            return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+        });
+        for (const auto& wi : web_items) {
+            const std::string href = "/browse/" + detail::WideToUtf8(detail::UrlEncodePath(clean + L"/" + wi.name)) + (wi.is_dir ? "/" : "");
+            html << "<div class='row'><a href='" << XmlEscape(href) << "'>" << (wi.is_dir ? "📁 " : "📄 ")
+                 << XmlEscape(detail::WideToUtf8(wi.name)) << "</a><span class='meta'>"
+                 << (wi.is_dir ? "文件夹" : FormatHttpSize(wi.size)) << "</span></div>";
         }
     }
     html << "</div></div></body></html>";

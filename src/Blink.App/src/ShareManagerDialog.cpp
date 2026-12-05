@@ -1,3 +1,5 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include "ShareManagerDialog.h"
 #include "FolderPickerDialog.h"
 #include "Blink/Remote/ClipboardSync.h"
@@ -79,6 +81,13 @@ struct ShareDlgState {
     std::wstring idle_str;
     std::wstring clip_port_str;
     std::wstring dav_https_port_str;
+    uint16_t saved_ports[5] = {445, 52440, 2222, 2049, 8200};
+    uint16_t saved_dav_https_port = 52443;
+    uint16_t saved_clip_port = 52442;
+    bool port_in_use = false;
+    bool dav_https_in_use = false;
+    bool clip_port_in_use = false;
+    std::wstring port_warn_text;
     std::wstring conn_left_url;
     std::wstring conn_right_url;
     int hover_idx = -1;
@@ -113,10 +122,53 @@ uint16_t& ProtoPortRef(remote::ShareConfig& c, int ptab) {
     }
 }
 
+bool IsLocalTcpPortOccupied(uint16_t port, uint16_t own_listening_port) {
+    if (port == 0 || port == own_listening_port) return false;
+    WSADATA wsa{};
+    static bool wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    (void)wsa_ok;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return false;
+    BOOL excl = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl), sizeof(excl));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    const int rc = bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    const int err = (rc == SOCKET_ERROR) ? WSAGetLastError() : 0;
+    closesocket(s);
+    return (rc == SOCKET_ERROR) && (err == WSAEADDRINUSE || err == WSAEACCES);
+}
+
+void UpdatePortOccupancy(ShareDlgState* st) {
+    if (!st) return;
+    const uint16_t p = static_cast<uint16_t>(std::clamp(_wtoi(st->port_str.c_str()), 0, 65535));
+    const uint16_t own_p = (st->proto_tab >= 0 && st->proto_tab < 5 && ProtoEnabledRef(st->work, st->proto_tab))
+        ? st->saved_ports[st->proto_tab] : 0;
+    st->port_in_use = IsLocalTcpPortOccupied(p, own_p);
+
+    const uint16_t hp = static_cast<uint16_t>(std::clamp(_wtoi(st->dav_https_port_str.c_str()), 0, 65535));
+    const uint16_t own_hp = (st->work.enable_webdav && st->work.webdav_https_enabled) ? st->saved_dav_https_port : 0;
+    st->dav_https_in_use = (st->proto_tab == 1) && IsLocalTcpPortOccupied(hp, own_hp);
+
+    const uint16_t cp = static_cast<uint16_t>(std::clamp(_wtoi(st->clip_port_str.c_str()), 0, 65535));
+    const uint16_t own_cp = st->work.clipboard_sync_enabled ? st->saved_clip_port : 0;
+    st->clip_port_in_use = IsLocalTcpPortOccupied(cp, own_cp);
+
+    st->port_warn_text.clear();
+    if (st->port_in_use) {
+        st->port_warn_text = L"⚠ 端口 " + std::to_wstring(p) + L" 已被占用";
+    } else if (st->dav_https_in_use) {
+        st->port_warn_text = L"⚠ HTTPS 端口 " + std::to_wstring(hp) + L" 已被占用";
+    }
+}
+
 void LoadProtoStrings(ShareDlgState* st) {
     st->port_str = std::to_wstring(ProtoPortRef(st->work, st->proto_tab));
     st->pasv_str = std::to_wstring(st->work.ftp_pasv_min) + L"-" + std::to_wstring(st->work.ftp_pasv_max);
     st->idle_str = std::to_wstring(st->work.ftp_idle_sec);
+    UpdatePortOccupancy(st);
 }
 
 void SyncMasterEnabled(remote::ShareConfig& c) {
@@ -375,9 +427,14 @@ void RenderShareDlg(ShareDlgState* st) {
                       st->work.webdav_https_enabled ? L"✓ 启用 HTTPS" : L"启用 HTTPS", ShareHitKind::ToggleDavHttps, 0, st->work.webdav_https_enabled);
             draw_pill({c1.right - 166, c1.top + 82, c1.right - 16, c1.top + 108}, L"设置可见文件夹范围 ↗", ShareHitKind::ProtoJumpFolders, 0, false);
 
-            txt(L"HTTP 端口", D2D1::RectF(c1.left + 16, c1.top + 114, c1.left + 100, c1.top + 132), st->f_small.Get(), b_mut.Get());
+            auto b_warn = st->host.CreateBrush({0.95f, 0.34f, 0.34f, 1.0f});
+            txt(st->port_in_use ? L"HTTP ⚠占用" : L"HTTP 端口",
+                D2D1::RectF(c1.left + 16, c1.top + 114, c1.left + 104, c1.top + 132),
+                st->f_small.Get(), st->port_in_use ? b_warn.Get() : b_mut.Get());
             draw_input({c1.left + 16, c1.top + 134, c1.left + 100, c1.top + 162}, 1, ShareHitKind::FieldPort, st->port_str, L"52440");
-            txt(L"HTTPS 端口", D2D1::RectF(c1.left + 110, c1.top + 114, c1.left + 198, c1.top + 132), st->f_small.Get(), b_mut.Get());
+            txt(st->dav_https_in_use ? L"HTTPS ⚠占用" : L"HTTPS 端口",
+                D2D1::RectF(c1.left + 110, c1.top + 114, c1.left + 202, c1.top + 132),
+                st->f_small.Get(), st->dav_https_in_use ? b_warn.Get() : b_mut.Get());
             draw_input({c1.left + 110, c1.top + 134, c1.left + 198, c1.top + 162}, 10, ShareHitKind::FieldDavHttpsPort, st->dav_https_port_str, L"52443");
             txt(L"公网 / 穿透域名（可选）", D2D1::RectF(c1.left + 208, c1.top + 114, c1.right - 16, c1.top + 132), st->f_small.Get(), b_mut.Get());
             draw_input({c1.left + 208, c1.top + 134, c1.right - 16, c1.top + 162}, 2, ShareHitKind::FieldDomain, st->work.public_domain, L"如 https://nas.me:8443");
@@ -390,6 +447,10 @@ void RenderShareDlg(ShareDlgState* st) {
             txt(L"公网 / 内网穿透域名（可选，如 https://nas.me:8443）", D2D1::RectF(c1.left + 142, c1.top + 80, c1.right - 16, c1.top + 100), st->f_small.Get(), b_mut.Get());
             draw_input({c1.left + 142, c1.top + 102, c1.right - 16, c1.top + 134}, 2, ShareHitKind::FieldDomain, st->work.public_domain, L"点击输入自定义域名或穿透地址…");
             draw_pill({c1.left + 16, c1.top + 142, c1.left + 168, c1.top + 168}, L"设置可见文件夹范围 ↗", ShareHitKind::ProtoJumpFolders, 0, false);
+            if (!st->port_warn_text.empty()) {
+                auto b_warn = st->host.CreateBrush({0.95f, 0.34f, 0.34f, 1.0f});
+                txt(st->port_warn_text, D2D1::RectF(c1.left + 178, c1.top + 144, c1.right - 16, c1.top + 168), st->f_small.Get(), b_warn.Get());
+            }
         }
 
         // 2. 「连接方式」双卡片 (fnOS style)
@@ -596,7 +657,7 @@ void RenderShareDlg(ShareDlgState* st) {
     if (!st->toast.empty()) {
         txt(st->toast, D2D1::RectF(cx, foot_y + 14, W - 230, foot_y + 44), st->f_small.Get(), b_acc.Get());
     }
-    draw_pill({W - 216, foot_y + 13, W - 132, foot_y + 45}, L"取消", ShareHitKind::BtnCancel, 0, false);
+    draw_pill({W - 216, foot_y + 13, W - 132, foot_y + 45}, L"关闭", ShareHitKind::BtnCancel, 0, false);
     draw_pill({W - 122, foot_y + 13, W - 20, foot_y + 45}, L"保存并应用", ShareHitKind::BtnSave, 0, true);
 
     st->host.EndDraw(true);
@@ -742,11 +803,23 @@ void HandleShareClick(HWND hwnd, ShareDlgState* st, float x, float y) {
                     st->toast = L"已开启独立账号验证，请设置独立密码（或关闭验证开关）";
                     break;
                 }
+                UpdatePortOccupancy(st);
+                if (st->port_in_use || st->dav_https_in_use) {
+                    st->toast = st->port_warn_text + L"（仍可保存，但建议更换可用端口）";
+                } else {
+                    st->toast = L"✓ 已保存并应用共享配置";
+                }
                 if (st->out) *st->out = st->work;
                 if (st->on_save) st->on_save(st->work);
+                st->saved_ports[0] = st->work.smb_port;
+                st->saved_ports[1] = st->work.port;
+                st->saved_ports[2] = st->work.sftp_port;
+                st->saved_ports[3] = st->work.nfs_port;
+                st->saved_ports[4] = st->work.dlna_port;
+                st->saved_dav_https_port = st->work.webdav_https_port;
+                st->saved_clip_port = st->work.clipboard_port;
                 st->accepted = true;
-                st->done = true;
-                DestroyWindow(hwnd);
+                RenderShareDlg(st);
                 return;
             default: break;
         }
@@ -767,6 +840,14 @@ LRESULT CALLBACK ShareEditProc(HWND ed, UINT msg, WPARAM wp, LPARAM lp) {
                                                  : DefWindowProcW(ed, msg, wp, lp);
     if (st && (msg == WM_CHAR || msg == WM_KEYUP || msg == WM_PASTE || msg == WM_CUT || msg == WM_IME_COMPOSITION)) {
         SyncEditToField(st);
+        if (st->active_field == 1 || st->active_field == 10 || st->active_field == 7) {
+            UpdatePortOccupancy(st);
+            if (!st->port_warn_text.empty()) {
+                st->toast = st->port_warn_text;
+            } else if (st->toast.rfind(L"⚠", 0) == 0) {
+                st->toast.clear();
+            }
+        }
         RenderShareDlg(st);
     }
     return r;
@@ -915,6 +996,13 @@ void OpenModelessShareManagerDialog(
     LoadProtoStrings(st);
     st->clip_port_str = std::to_wstring(cfg.clipboard_port);
     st->dav_https_port_str = std::to_wstring(cfg.webdav_https_port);
+    st->saved_ports[0] = st->work.smb_port;
+    st->saved_ports[1] = st->work.port;
+    st->saved_ports[2] = st->work.sftp_port;
+    st->saved_ports[3] = st->work.nfs_port;
+    st->saved_ports[4] = st->work.dlna_port;
+    st->saved_dav_https_port = st->work.webdav_https_port;
+    st->saved_clip_port = st->work.clipboard_port;
     st->adapters = remote::EnumerateLanAdapters();
     if (!initial_add_path.empty()) {
         st->tab = 1;
