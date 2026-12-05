@@ -506,12 +506,13 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
     if (pane.view_mode == core::ViewMode::PhotoWall) {
         const float gap = 8.0f;
         const float target_h = std::clamp(168.0f * zoom, 100.0f, 280.0f);
-        const float avail_w = std::max(120.0f, list_rc.Width() - 24.0f);
+        const float avail_w = std::max(120.0f, vp.Width() - 24.0f);
+        const int total_i = static_cast<int>(total);
 
         struct WallRow { int start_vi; int end_vi; float y; float h; };
         std::vector<WallRow> rows;
         std::vector<float> ratios(total, 1.0f);
-        for (int vi = 0; vi < total; ++vi) {
+        for (int vi = 0; vi < total_i; ++vi) {
             const auto& e = pane.entries[pane.visible_indices[static_cast<size_t>(vi)]];
             if (!e.is_directory && (e.category == core::FileCategory::Image || e.category == core::FileCategory::Video)) {
                 ratios[static_cast<size_t>(vi)] = ui::GetCachedMediaAspectRatio(pane.FullPathAtVisible(vi));
@@ -522,10 +523,10 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
 
         float cur_y = 6.0f;
         int idx = 0;
-        while (idx < total) {
+        while (idx < total_i) {
             int row_start = idx;
             float sum_ratio = 0.0f;
-            while (idx < total) {
+            while (idx < total_i) {
                 const float r = ratios[static_cast<size_t>(idx)];
                 const int cnt = idx - row_start + 1;
                 const float est_w = (sum_ratio + r) * target_h + static_cast<float>(cnt - 1) * gap;
@@ -534,7 +535,7 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                 if (est_w >= avail_w) break;
             }
             const int cnt = idx - row_start;
-            const bool is_last = (idx == total);
+            const bool is_last = (idx == total_i);
             float row_h = target_h;
             if (!is_last && sum_ratio > 0.01f) {
                 row_h = std::clamp((avail_w - static_cast<float>(cnt - 1) * gap) / sum_ratio,
@@ -545,7 +546,7 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
         }
 
         const float content_h = cur_y + 48.0f;
-        pane.max_scroll = std::max(0.0f, content_h - view_h);
+        pane.max_scroll = std::max(0.0f, content_h - vp_h);
         const float scroll = std::clamp(pane.scroll_y.value, 0.0f, pane.max_scroll);
 
         auto br_cap_bg = host_.CreateBrush({0.04f, 0.05f, 0.07f, 0.72f});
@@ -553,10 +554,10 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
 
         for (const auto& row : rows) {
             if (row.y + row.h < scroll - 20.0f) continue;
-            if (row.y > scroll + view_h + 20.0f) break;
+            if (row.y > scroll + vp_h + 20.0f) break;
 
-            float cx = list_rc.left + 8.0f;
-            const float cy = list_rc.top + row.y - scroll;
+            float cx = vp.left + 8.0f;
+            const float cy = vp.top + row.y - scroll;
             for (int vi = row.start_vi; vi < row.end_vi; ++vi) {
                 const auto& e = pane.entries[pane.visible_indices[static_cast<size_t>(vi)]];
                 const float cw = std::max(56.0f, row.h * ratios[static_cast<size_t>(vi)]);
@@ -564,7 +565,7 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                 cx += cw + gap;
 
                 const int hidx = static_cast<int>(hits_.size());
-                hits_.push_back({cr, HitKind::FileRow, vi, pane_idx});
+                hits_.push_back({cr, HitKind::FileItem, vi, pane_idx});
                 const bool sel = pane.selected[static_cast<size_t>(vi)] != 0;
                 const bool hov = (hidx == hovered_hit_);
 
