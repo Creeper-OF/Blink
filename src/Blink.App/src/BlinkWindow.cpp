@@ -792,6 +792,11 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 UnregisterHotKey(hwnd_, kGlobalSummonHotkeyId);
                 global_hotkey_registered_ = false;
             }
+            if (quick_search_hotkey_registered_ && hwnd_) {
+                UnregisterHotKey(hwnd_, kQuickSearchHotkeyId);
+                quick_search_hotkey_registered_ = false;
+            }
+            quick_search_bar_.Shutdown();
             if (animating_ && hwnd_) {
                 KillTimer(hwnd_, kAnimTimerId);
                 animating_ = false;
@@ -3133,9 +3138,49 @@ bool BlinkWindow::PromptCreateDesktopShortcutAndRelocate() {
             !picked_dir.empty()) {
             const std::wstring dst_exe = core::JoinPath(picked_dir, L"Blink.exe");
             if (_wcsicmp(dst_exe.c_str(), self_exe) != 0) {
-                if (CopyFileW(self_exe, dst_exe.c_str(), FALSE)) {
+                bool copied = CopyFileW(self_exe, dst_exe.c_str(), FALSE) != FALSE;
+                if (!copied) {
+                    // NTFS allows renaming a running/locked exe aside so we can place the new Blink.exe cleanly!
+                    const std::wstring old_aside = dst_exe + L".old";
+                    DeleteFileW(old_aside.c_str());
+                    if (MoveFileExW(dst_exe.c_str(), old_aside.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                        copied = CopyFileW(self_exe, dst_exe.c_str(), FALSE) != FALSE;
+                        if (copied) {
+                            MoveFileExW(old_aside.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+                        }
+                    }
+                }
+                if (!copied) {
+                    // Ask any other lingering Blink instances to exit, then retry once more
+                    const UINT exit_msg = GetForceExitAllMsg();
+                    struct OtherCtx { HWND self; UINT msg; } octx{hwnd_, exit_msg};
+                    EnumWindows([](HWND w, LPARAM lp) -> BOOL {
+                        auto* c = reinterpret_cast<OtherCtx*>(lp);
+                        if (w == c->self) return TRUE;
+                        wchar_t cls[64]{};
+                        if (GetClassNameW(w, cls, static_cast<int>(std::size(cls))) > 0 &&
+                            wcscmp(cls, L"BlinkV2MainWindowClass") == 0) {
+                            PostMessageW(w, c->msg, 0, 0);
+                        }
+                        return TRUE;
+                    }, reinterpret_cast<LPARAM>(&octx));
+                    Sleep(450);
+                    const std::wstring old_aside = dst_exe + L".old";
+                    MoveFileExW(dst_exe.c_str(), old_aside.c_str(), MOVEFILE_REPLACE_EXISTING);
+                    copied = CopyFileW(self_exe, dst_exe.c_str(), FALSE) != FALSE;
+                    if (copied) {
+                        MoveFileExW(old_aside.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+                    }
+                }
+                if (copied) {
                     final_exe = dst_exe;
                     relocated = true;
+                } else {
+                    const std::wstring err = L"移动本体失败：目标目录无写入权限或 Blink.exe 被占用";
+                    status_toast_ = err;
+                    SetSettingsDialogToast(err);
+                    Render();
+                    return false;
                 }
             }
         }

@@ -6,6 +6,7 @@
 #include <ole2.h>
 #include <shellapi.h>
 #include <string>
+#include <thread>
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
     // Fast built-in sub-modes so a single standalone Blink.exe provides 100% full functionality
@@ -134,6 +135,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
         blink::app::BlinkWindow window(std::move(opts));
         if (window.Create(instance, cmd_show)) {
             exit_code = window.RunMessageLoop();
+            // Hard shutdown watchdog: after the main window & tray icon are gone, guarantee
+            // no lingering background socket/WinHTTP/WinFsp thread can keep a zombie Blink.exe alive.
+            std::thread([]() {
+                Sleep(1500);
+                ExitProcess(0);
+            }).detach();
         }
     }
     blink::remote::ShutdownRemoteSessions();
