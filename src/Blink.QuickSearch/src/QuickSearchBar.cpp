@@ -580,10 +580,12 @@ void QuickSearchBar::Render() {
                 dc->FillRoundedRectangle(D2D1::RoundedRect(row_rc, 8.0f, 8.0f), hov_fill.Get());
             }
 
-            // Native system icon
-            const ui::RectF icon_rc{22.0f, y + 10.0f, 50.0f, y + 38.0f};
+            // Native system icon (32x32 -> triggers crisp SHGFI_LARGEICON + real .lnk/.exe app icon)
+            const ui::RectF icon_rc{20.0f, y + 8.0f, 52.0f, y + 40.0f};
+            std::wstring ext_nodot = item.extension_lower;
+            if (!ext_nodot.empty() && ext_nodot.front() == L'.') ext_nodot.erase(ext_nodot.begin());
             ui::DrawSystemFileIcon(
-                dc, icon_rc, item.launch_path, item.extension_lower,
+                dc, icon_rc, item.launch_path, ext_nodot,
                 GuessCategory(item),
                 item.kind == SearchItemKind::Folder,
                 (item.flags & core::kBlkFlagReparse) != 0,

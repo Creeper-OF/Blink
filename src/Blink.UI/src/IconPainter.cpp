@@ -457,16 +457,20 @@ void DrawSystemFileIcon(
         g_icon_cache_dc = dc;
     }
 
+    std::wstring ext_clean = extension_lower;
+    if (!ext_clean.empty() && ext_clean.front() == L'.') ext_clean.erase(ext_clean.begin());
+
     const bool large = (bounds.Width() >= 30.0f);
     const bool per_file_icon = !is_remote && !is_cloud_offline && !full_path.empty() &&
-                               (extension_lower == L"lnk" || extension_lower == L"exe" ||
-                                extension_lower == L"ico" || extension_lower == L"url");
+                               (ext_clean == L"lnk" || ext_clean == L"exe" ||
+                                ext_clean == L"ico" || ext_clean == L"url" ||
+                                ext_clean == L"msc" || ext_clean == L"appref-ms");
 
     std::wstring key = large ? L"L|" : L"S|";
     if (per_file_icon) {
         key += L"P|" + core::ToLowerFast(full_path);
     } else {
-        key += L"E|" + extension_lower;
+        key += L"E|" + ext_clean;
     }
 
     ID2D1Bitmap1* bmp = nullptr;
@@ -478,10 +482,10 @@ void DrawSystemFileIcon(
         UINT flags = SHGFI_ICON | (large ? SHGFI_LARGEICON : SHGFI_SMALLICON);
         DWORD_PTR ok = 0;
         if (per_file_icon) {
-            if (extension_lower == L"lnk") flags |= SHGFI_LINKOVERLAY;
+            if (ext_clean == L"lnk") flags |= SHGFI_LINKOVERLAY;
             ok = SHGetFileInfoW(full_path.c_str(), 0, &sfi, sizeof(sfi), flags);
         } else {
-            const std::wstring probe = extension_lower.empty() ? L"file" : (L"file." + extension_lower);
+            const std::wstring probe = ext_clean.empty() ? L"file" : (L"file." + ext_clean);
             ok = SHGetFileInfoW(probe.c_str(), FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
                                 flags | SHGFI_USEFILEATTRIBUTES);
         }

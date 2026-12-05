@@ -238,7 +238,7 @@ set_target_properties(BlinkShellHost PROPERTIES
 add_executable(BlinkSearch WIN32
     src/Blink.QuickSearchApp/src/main.cpp
     src/Blink.App/src/Blink.manifest
-    src/Blink.App/src/Blink.rc
+    src/Blink.QuickSearchApp/src/BlinkSearch.rc
 )
 target_link_libraries(BlinkSearch PRIVATE Blink.QuickSearch Blink.UI Blink.Core shell32 ole32 user32 advapi32 userenv)
 set_target_properties(BlinkSearch PROPERTIES
