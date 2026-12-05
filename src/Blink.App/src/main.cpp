@@ -78,6 +78,40 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
         LocalFree(argv);
     }
 
+    // Handle Windows virtual Shell namespace paths when Blink is the default file manager:
+    // - This PC (::{20D04FE0-3AEA-1069-A2D8-08002B30309D}) -> open Blink Home & Drives
+    // - Control Panel, Recycle Bin, Network, etc. (any other ::{...} / shell:...) -> hand off directly to explorer.exe
+    if (!opts.initial_path.empty()) {
+        std::wstring low_p = opts.initial_path;
+        for (wchar_t& ch : low_p) {
+            if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+        const bool is_shell_ns = (low_p.find(L"::{") != std::wstring::npos) ||
+                                 (low_p.rfind(L"shell:", 0) == 0);
+        if (is_shell_ns) {
+            // This PC CLSID (and only This PC itself, not a Control Panel sub-item inside it)
+            const bool is_this_pc_only =
+                (low_p == L"::{20d04fe0-3aea-1069-a2d8-08002b30309d}") ||
+                (low_p == L"shell:::{20d04fe0-3aea-1069-a2d8-08002b30309d}");
+            if (is_this_pc_only) {
+                opts.initial_path.clear(); // Open Blink Home & Drives!
+            } else {
+                wchar_t win_dir[MAX_PATH]{};
+                GetWindowsDirectoryW(win_dir, MAX_PATH);
+                const std::wstring exp_exe = std::wstring(win_dir) + L"\\explorer.exe";
+                std::wstring cmd = L"\"" + exp_exe + L"\" \"" + opts.initial_path + L"\"";
+                STARTUPINFOW si{sizeof(si)};
+                PROCESS_INFORMATION pi{};
+                if (CreateProcessW(exp_exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+                OleUninitialize();
+                return 0;
+            }
+        }
+    }
+
     // Primary-owner mutex: allows multiple Blink windows side-by-side for drag-and-drop,
     // while guaranteeing ONLY ONE System Tray icon and ONE ShareServer/ClipboardSync owner!
     HANDLE primary_mutex = nullptr;
