@@ -66,7 +66,7 @@ std::wstring FindNewestMediaInFolder(const std::wstring& folder_path, core::File
         const std::wstring name(fd.cFileName);
         const size_t dot = name.find_last_of(L'.');
         if (dot == std::wstring::npos || dot + 1 >= name.size()) continue;
-        const std::wstring ext = ToLowerKey(name.substr(dot + 1));
+        const std::wstring ext = core::ToLowerFast(name.substr(dot + 1));
         const auto cat = core::ClassifyExtension(ext, false);
         if (cat != core::FileCategory::Image && cat != core::FileCategory::Video) continue;
 
