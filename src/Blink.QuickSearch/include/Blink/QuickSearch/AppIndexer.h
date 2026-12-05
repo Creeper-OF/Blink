@@ -68,10 +68,17 @@ private:
 // environment block (avoiding stale PATH inheritance like Wox #4774).
 bool LaunchItemWithFreshEnv(const std::wstring& path, bool run_as_admin = false);
 
+// Checks HKCU\Software\Classes\Folder\shell\open\command to see if Blink is the default file manager.
+bool IsBlinkSetAsDefaultFileManager();
+
 // Finds the installed Blink.exe next to the current executable or in standard locations.
 std::wstring FindInstalledBlinkExe();
 
-// Opens a file/folder in Blink (if available) or falls back to Windows Explorer /select.
+// Opens Windows Explorer (or system default file manager), optionally with a search query.
+void OpenSystemDefaultFileManager(const std::wstring& search_query = {});
+
+// Opens a file/folder in a new Blink window if Blink is the default file manager,
+// otherwise falls back to the system default file manager (Windows Explorer /select).
 void RevealInFileManagerFallback(const std::wstring& target_path);
 
 } // namespace blink::quicksearch

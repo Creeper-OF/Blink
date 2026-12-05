@@ -416,6 +416,44 @@ bool LaunchItemWithFreshEnv(const std::wstring& path, bool run_as_admin) {
     return ShellExecuteExW(&sei) != FALSE;
 }
 
+bool IsBlinkSetAsDefaultFileManager() {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\Classes\Folder\shell\open\command",
+                      0, KEY_READ, &hk) != ERROR_SUCCESS) {
+        return false;
+    }
+    wchar_t val[MAX_PATH * 4]{};
+    DWORD bytes = sizeof(val);
+    DWORD type = 0;
+    const LONG rc = RegQueryValueExW(hk, nullptr, nullptr, &type, reinterpret_cast<BYTE*>(val), &bytes);
+    RegCloseKey(hk);
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return false;
+    const std::wstring lower = ToLowerWide(val);
+    return lower.find(L"blink.exe") != std::wstring::npos;
+}
+
+void OpenSystemDefaultFileManager(const std::wstring& search_query) {
+    if (search_query.empty()) {
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    // Percent-encode query for search-ms: protocol so Windows Explorer opens search directly
+    const std::string utf8 = WideToUtf8(search_query);
+    std::wstring enc;
+    for (unsigned char c : utf8) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            enc.push_back(static_cast<wchar_t>(c));
+        } else {
+            wchar_t hex[8]{};
+            swprintf_s(hex, L"%%%02X", static_cast<unsigned int>(c));
+            enc += hex;
+        }
+    }
+    const std::wstring uri = L"search-ms:displayname=" + enc + L"&crumb=System.Generic.String%3A" + enc;
+    ShellExecuteW(nullptr, L"open", uri.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 std::wstring FindInstalledBlinkExe() {
     wchar_t self[MAX_PATH]{};
     if (GetModuleFileNameW(nullptr, self, MAX_PATH) > 0) {
@@ -437,11 +475,13 @@ std::wstring FindInstalledBlinkExe() {
 
 void RevealInFileManagerFallback(const std::wstring& target_path) {
     if (target_path.empty()) return;
-    const std::wstring blink_exe = FindInstalledBlinkExe();
-    if (!blink_exe.empty()) {
-        const std::wstring params = L"--select \"" + target_path + L"\"";
-        ShellExecuteW(nullptr, L"open", blink_exe.c_str(), params.c_str(), nullptr, SW_SHOWNORMAL);
-        return;
+    if (IsBlinkSetAsDefaultFileManager()) {
+        const std::wstring blink_exe = FindInstalledBlinkExe();
+        if (!blink_exe.empty()) {
+            const std::wstring params = L"--new-window --select \"" + target_path + L"\"";
+            ShellExecuteW(nullptr, L"open", blink_exe.c_str(), params.c_str(), nullptr, SW_SHOWNORMAL);
+            return;
+        }
     }
     const std::wstring params = L"/select,\"" + target_path + L"\"";
     ShellExecuteW(nullptr, L"open", L"explorer.exe", params.c_str(), nullptr, SW_SHOWNORMAL);

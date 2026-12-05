@@ -160,10 +160,33 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
             return blk_index_.IsOpen() ? &blk_index_ : nullptr;
         };
         qcbs.on_expand_to_blink = [this](const std::wstring& q) {
-            ExpandFromQuickSearch(q);
+            if (!IsBlinkDefaultFileManager()) {
+                quicksearch::OpenSystemDefaultFileManager(q);
+                return;
+            }
+            wchar_t self_exe[MAX_PATH]{};
+            if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) > 0) {
+                const std::wstring params = q.empty()
+                    ? std::wstring(L"--new-window")
+                    : (L"--new-window --search \"" + q + L"\"");
+                ShellExecuteW(nullptr, L"open", self_exe, params.c_str(), nullptr, SW_SHOWNORMAL);
+            } else {
+                ExpandFromQuickSearch(q);
+            }
         };
         qcbs.on_open_in_folder = [this](const std::wstring& target) {
-            RevealTargetInBlink(target);
+            if (!IsBlinkDefaultFileManager()) {
+                const std::wstring params = L"/select,\"" + target + L"\"";
+                ShellExecuteW(nullptr, L"open", L"explorer.exe", params.c_str(), nullptr, SW_SHOWNORMAL);
+                return;
+            }
+            wchar_t self_exe[MAX_PATH]{};
+            if (GetModuleFileNameW(nullptr, self_exe, MAX_PATH) > 0) {
+                const std::wstring params = L"--new-window --select \"" + target + L"\"";
+                ShellExecuteW(nullptr, L"open", self_exe, params.c_str(), nullptr, SW_SHOWNORMAL);
+            } else {
+                RevealTargetInBlink(target);
+            }
         };
         quick_search_bar_.Initialize(instance, settings_.theme, palette_, std::move(qcbs));
     }

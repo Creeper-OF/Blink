@@ -438,16 +438,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return p->file_index.IsOpen() ? &p->file_index : nullptr;
     };
     cbs.on_expand_to_blink = [](const std::wstring& query) {
-        const std::wstring blink_exe = blink::quicksearch::FindInstalledBlinkExe();
-        if (!blink_exe.empty()) {
-            const std::wstring params = query.empty()
-                ? std::wstring{}
-                : (L"--search \"" + query + L"\"");
-            ShellExecuteW(nullptr, L"open", blink_exe.c_str(),
-                          params.empty() ? nullptr : params.c_str(), nullptr, SW_SHOWNORMAL);
-        } else {
-            ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
+        if (blink::quicksearch::IsBlinkSetAsDefaultFileManager()) {
+            const std::wstring blink_exe = blink::quicksearch::FindInstalledBlinkExe();
+            if (!blink_exe.empty()) {
+                const std::wstring params = query.empty()
+                    ? std::wstring(L"--new-window")
+                    : (L"--new-window --search \"" + query + L"\"");
+                ShellExecuteW(nullptr, L"open", blink_exe.c_str(), params.c_str(), nullptr, SW_SHOWNORMAL);
+                return;
+            }
         }
+        blink::quicksearch::OpenSystemDefaultFileManager(query);
     };
     cbs.on_open_in_folder = [](const std::wstring& target_path) {
         blink::quicksearch::RevealInFileManagerFallback(target_path);
