@@ -41,12 +41,12 @@ public:
 
     bool Initialize(HINSTANCE instance,
                     const core::ThemeConfig& theme,
-                    const core::Palette& palette,
+                    const core::ThemePalette& palette,
                     QuickSearchCallbacks callbacks);
 
     void Shutdown();
 
-    void ApplyTheme(const core::ThemeConfig& theme, const core::Palette& palette);
+    void ApplyTheme(const core::ThemeConfig& theme, const core::ThemePalette& palette);
     void Toggle();
     void Show();
     void Hide();
@@ -85,7 +85,7 @@ private:
 
     ui::DCompHost host_;
     core::ThemeConfig theme_;
-    core::Palette palette_;
+    core::ThemePalette palette_;
     QuickSearchCallbacks callbacks_;
     AppIndexer app_indexer_;
 

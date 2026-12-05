@@ -57,7 +57,7 @@ QuickSearchBar::~QuickSearchBar() {
 
 bool QuickSearchBar::Initialize(HINSTANCE instance,
                                 const core::ThemeConfig& theme,
-                                const core::Palette& palette,
+                                const core::ThemePalette& palette,
                                 QuickSearchCallbacks callbacks) {
     instance_ = instance;
     theme_ = theme;
@@ -119,7 +119,7 @@ void QuickSearchBar::Shutdown() {
     }
 }
 
-void QuickSearchBar::ApplyTheme(const core::ThemeConfig& theme, const core::Palette& palette) {
+void QuickSearchBar::ApplyTheme(const core::ThemeConfig& theme, const core::ThemePalette& palette) {
     theme_ = theme;
     palette_ = palette;
     if (hwnd_) {
@@ -561,8 +561,8 @@ void QuickSearchBar::Render() {
 
         auto txt_pri = host_.CreateBrush(palette_.text_primary);
         auto txt_sec = host_.CreateBrush(palette_.text_secondary);
-        auto sel_fill = host_.CreateBrush(palette_.row_selected);
-        auto hov_fill = host_.CreateBrush(palette_.row_hover);
+        auto sel_fill = host_.CreateBrush(palette_.card_active);
+        auto hov_fill = host_.CreateBrush(palette_.card_hover);
         auto acc_br = host_.CreateBrush(palette_.accent);
 
         for (int i = 0; i < visible_rows; ++i) {

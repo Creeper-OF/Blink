@@ -37,7 +37,7 @@ struct StandaloneApp {
     bool tray_added = false;
 
     blink::core::AppSettings settings;
-    blink::core::Palette palette;
+    blink::core::ThemePalette palette;
     blink::core::BlkIndex file_index;
     blink::core::ThreadPool pool{4};
     blink::quicksearch::QuickSearchBar bar;
