@@ -418,6 +418,22 @@ void BlinkWindow::DrainListingResults() {
                 target_pane.saved_focused_row = target_pane.focused_row;
             }
             target_pane.ApplyListing(std::move(item.listing), item.generation);
+            if (gen_match && !target_pane.pending_select_name.empty()) {
+                const std::wstring want = target_pane.pending_select_name;
+                target_pane.pending_select_name.clear();
+                for (size_t vi = 0; vi < target_pane.visible_indices.size(); ++vi) {
+                    const auto& e = target_pane.entries[target_pane.visible_indices[vi]];
+                    if (_wcsicmp(e.name.c_str(), want.c_str()) == 0) {
+                        std::fill(target_pane.selected.begin(), target_pane.selected.end(), static_cast<uint8_t>(0));
+                        target_pane.selected[vi] = 1;
+                        target_pane.focused_row = static_cast<int>(vi);
+                        target_pane.anchor_row = static_cast<int>(vi);
+                        const float est_y = std::max(0.0f, static_cast<float>(vi) * 34.0f - 120.0f);
+                        target_pane.scroll_y.Snap(est_y);
+                        break;
+                    }
+                }
+            }
             if (gen_match && target_pane.IsRemote()) {
                 target_pane.entry_full_paths.clear();
                 target_pane.entry_full_paths.reserve(target_pane.entries.size());

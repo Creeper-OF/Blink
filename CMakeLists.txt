@@ -153,6 +153,18 @@ target_link_libraries(Blink.Remote PUBLIC
 )
 
 # ---------------------------------------------------------------------------
+# Blink.QuickSearch (Wox-inspired pure native C++20/D2D1/DComp instant launcher)
+# ---------------------------------------------------------------------------
+add_library(Blink.QuickSearch STATIC
+    src/Blink.QuickSearch/src/AppIndexer.cpp
+    src/Blink.QuickSearch/src/QuickSearchBar.cpp
+)
+target_include_directories(Blink.QuickSearch PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.QuickSearch/include
+)
+target_link_libraries(Blink.QuickSearch PUBLIC Blink.UI Blink.Core userenv shell32 ole32 user32 advapi32 dwmapi)
+
+# ---------------------------------------------------------------------------
 # Blink.App (Main desktop executable)
 # ---------------------------------------------------------------------------
 add_executable(Blink WIN32
@@ -182,7 +194,7 @@ add_executable(Blink WIN32
 target_include_directories(Blink PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.App/src
 )
-target_link_libraries(Blink PRIVATE Blink.UI Blink.Core Blink.FileOps Blink.Remote psapi comdlg32 advapi32 winhttp bcrypt)
+target_link_libraries(Blink PRIVATE Blink.UI Blink.Core Blink.FileOps Blink.Remote Blink.QuickSearch psapi comdlg32 advapi32 winhttp bcrypt)
 set_target_properties(Blink PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
@@ -217,6 +229,19 @@ add_executable(BlinkShellHost WIN32
 )
 target_link_libraries(BlinkShellHost PRIVATE shell32 ole32 user32)
 set_target_properties(BlinkShellHost PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+# ---------------------------------------------------------------------------
+# BlinkSearch (Standalone single-file Wox-inspired quick launcher)
+# ---------------------------------------------------------------------------
+add_executable(BlinkSearch WIN32
+    src/Blink.QuickSearchApp/src/main.cpp
+    src/Blink.App/src/Blink.manifest
+    src/Blink.App/src/Blink.rc
+)
+target_link_libraries(BlinkSearch PRIVATE Blink.QuickSearch Blink.UI Blink.Core shell32 ole32 user32 advapi32 userenv)
+set_target_properties(BlinkSearch PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 

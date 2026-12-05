@@ -61,6 +61,11 @@ BlinkWindow::~BlinkWindow() {
         UnregisterHotKey(hwnd_, kGlobalSummonHotkeyId);
         global_hotkey_registered_ = false;
     }
+    if (quick_search_hotkey_registered_ && hwnd_) {
+        UnregisterHotKey(hwnd_, kQuickSearchHotkeyId);
+        quick_search_hotkey_registered_ = false;
+    }
+    quick_search_bar_.Shutdown();
     if (!opts_.is_inprocess_child) {
         RemoveTrayIcon();
         remote::StopClipboardSync();
@@ -150,6 +155,17 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     if (opts_.is_primary_instance && !opts_.measure_startup) {
         InitTrayIcon();
         SyncGlobalSummonHotkey();
+        quicksearch::QuickSearchCallbacks qcbs;
+        qcbs.get_file_index = [this]() -> const core::BlkIndex* {
+            return blk_index_.IsOpen() ? &blk_index_ : nullptr;
+        };
+        qcbs.on_expand_to_blink = [this](const std::wstring& q) {
+            ExpandFromQuickSearch(q);
+        };
+        qcbs.on_open_in_folder = [this](const std::wstring& target) {
+            RevealTargetInBlink(target);
+        };
+        quick_search_bar_.Initialize(instance, settings_.theme, palette_, std::move(qcbs));
     }
     RegisterOleDropTarget();
     if (!opts_.measure_startup) {
@@ -222,6 +238,11 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     LoadIndexAsync();
     if (!opts_.bench_dir.empty()) {
         NavigatePane(0, 0, opts_.bench_dir, true);
+    } else if (!opts_.initial_search.empty()) {
+        global_search_mode_ = true;
+        RunGlobalSearch(opts_.initial_search);
+    } else if (!opts_.initial_select.empty()) {
+        RevealTargetInBlink(opts_.initial_select);
     } else if (!opts_.initial_path.empty()) {
         NavigatePane(0, 0, opts_.initial_path, true);
     } else {
@@ -459,6 +480,10 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 HandleGlobalSummonHotkey();
                 return 0;
             }
+            if (static_cast<int>(wp) == kQuickSearchHotkeyId) {
+                quick_search_bar_.Toggle();
+                return 0;
+            }
             break;
         case WM_TIMER:
             OnTimer(wp);
@@ -686,6 +711,22 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_COPYDATA: {
             const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lp);
+            if (cds && cds->dwData == 0x424C4B32u) {
+                std::wstring q;
+                if (cds->lpData && cds->cbData >= sizeof(wchar_t)) {
+                    q.assign(static_cast<const wchar_t*>(cds->lpData));
+                }
+                ExpandFromQuickSearch(q);
+                return TRUE;
+            }
+            if (cds && cds->dwData == 0x424C4B33u) {
+                std::wstring target;
+                if (cds->lpData && cds->cbData >= sizeof(wchar_t)) {
+                    target.assign(static_cast<const wchar_t*>(cds->lpData));
+                }
+                RevealTargetInBlink(target);
+                return TRUE;
+            }
             if (cds && cds->dwData == 0x424C4B31u) {
                 ShowWindow(hwnd_, SW_SHOW);
                 if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
@@ -2140,6 +2181,7 @@ void BlinkWindow::RefreshTheme(bool persist) {
     if (opts_.is_primary_instance) {
         const auto live_pal = core::ResolvePalette(settings_.theme);
         SyncSettingsDialogTheme(settings_.theme, live_pal);
+        quick_search_bar_.ApplyTheme(settings_.theme, live_pal);
         SyncShareManagerDialogTheme(settings_.theme, live_pal);
         SyncRemoteManagerDialogTheme(settings_.theme, live_pal);
     }
@@ -2702,7 +2744,9 @@ void BlinkWindow::OpenSettingsCenter() {
         const auto old_view = settings_.default_view;
         const bool hotkey_changed =
             (settings_.global_summon_enabled != updated.global_summon_enabled) ||
-            !(settings_.global_summon_hotkey == updated.global_summon_hotkey);
+            !(settings_.global_summon_hotkey == updated.global_summon_hotkey) ||
+            (settings_.quick_search_enabled != updated.quick_search_enabled) ||
+            !(settings_.quick_search_hotkey == updated.quick_search_hotkey);
         settings_ = updated;
         core::SaveSettings(settings_);
         if (hotkey_changed) {
@@ -2784,14 +2828,72 @@ void BlinkWindow::SyncGlobalSummonHotkey() {
         UnregisterHotKey(hwnd_, kGlobalSummonHotkeyId);
         global_hotkey_registered_ = false;
     }
-    if (!settings_.global_summon_enabled || settings_.global_summon_hotkey.vk == 0) return;
-    UINT mods = MOD_NOREPEAT;
-    if (settings_.global_summon_hotkey.ctrl) mods |= MOD_CONTROL;
-    if (settings_.global_summon_hotkey.shift) mods |= MOD_SHIFT;
-    if (settings_.global_summon_hotkey.alt) mods |= MOD_ALT;
-    if (mods == MOD_NOREPEAT) return; // Require at least one modifier for global hotkey safety
-    if (RegisterHotKey(hwnd_, kGlobalSummonHotkeyId, mods, settings_.global_summon_hotkey.vk)) {
-        global_hotkey_registered_ = true;
+    if (settings_.global_summon_enabled && settings_.global_summon_hotkey.vk != 0) {
+        UINT mods = MOD_NOREPEAT;
+        if (settings_.global_summon_hotkey.ctrl) mods |= MOD_CONTROL;
+        if (settings_.global_summon_hotkey.shift) mods |= MOD_SHIFT;
+        if (settings_.global_summon_hotkey.alt) mods |= MOD_ALT;
+        if (mods != MOD_NOREPEAT &&
+            RegisterHotKey(hwnd_, kGlobalSummonHotkeyId, mods, settings_.global_summon_hotkey.vk)) {
+            global_hotkey_registered_ = true;
+        }
+    }
+
+    if (quick_search_hotkey_registered_) {
+        UnregisterHotKey(hwnd_, kQuickSearchHotkeyId);
+        quick_search_hotkey_registered_ = false;
+    }
+    if (settings_.quick_search_enabled && settings_.quick_search_hotkey.vk != 0) {
+        UINT mods = MOD_NOREPEAT;
+        if (settings_.quick_search_hotkey.ctrl) mods |= MOD_CONTROL;
+        if (settings_.quick_search_hotkey.shift) mods |= MOD_SHIFT;
+        if (settings_.quick_search_hotkey.alt) mods |= MOD_ALT;
+        if (mods != MOD_NOREPEAT &&
+            RegisterHotKey(hwnd_, kQuickSearchHotkeyId, mods, settings_.quick_search_hotkey.vk)) {
+            quick_search_hotkey_registered_ = true;
+        }
+    }
+}
+
+void BlinkWindow::ExpandFromQuickSearch(const std::wstring& query) {
+    if (!hwnd_) return;
+    if (!IsWindowVisible(hwnd_)) {
+        ui::ShowGlassWindow(hwnd_, SW_SHOW, [this]() { Render(); }, &host_);
+    } else {
+        if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+        SetForegroundWindow(hwnd_);
+        BringWindowToTop(hwnd_);
+    }
+    if (!query.empty()) {
+        global_search_mode_ = true;
+        RunGlobalSearch(query);
+    } else {
+        Render();
+    }
+}
+
+void BlinkWindow::RevealTargetInBlink(const std::wstring& target_path) {
+    if (!hwnd_ || target_path.empty()) return;
+    if (!IsWindowVisible(hwnd_)) {
+        ui::ShowGlassWindow(hwnd_, SW_SHOW, [this]() { Render(); }, &host_);
+    } else {
+        if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+        SetForegroundWindow(hwnd_);
+        BringWindowToTop(hwnd_);
+    }
+    global_search_mode_ = false;
+    const DWORD attrs = GetFileAttributesW(target_path.c_str());
+    const bool is_dir = (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    const int p_idx = ws.split_mode ? ws.active_pane : 0;
+    if (is_dir) {
+        NavigatePane(active_tab_, p_idx, target_path, true);
+    } else {
+        const std::wstring parent = core::ParentPath(target_path);
+        const size_t sep = target_path.find_last_of(L"\\/");
+        const std::wstring fname = (sep != std::wstring::npos) ? target_path.substr(sep + 1) : target_path;
+        ws.panes[p_idx].pending_select_name = fname;
+        NavigatePane(active_tab_, p_idx, parent, true);
     }
 }
 

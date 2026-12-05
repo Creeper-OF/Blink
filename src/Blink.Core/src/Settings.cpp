@@ -69,6 +69,7 @@ const std::vector<ShortcutActionMeta>& AllShortcutActions() {
         {"address_bar",   L"聚焦地址栏",       {'L', true, false, false}},
         {"filter",        L"筛选当前目录",     {'F', true, false, false}},
         {"global_search", L"全盘秒搜 (BLK6)",  {'K', true, false, false}},
+        {"quick_search",  L"呼出 Blink 瞬搜浮窗", {VK_SPACE, false, false, true}},
         {"new_folder",    L"新建文件夹",       {'N', true, true, false}},
         {"rename",        L"重命名选中项",     {VK_F2, false, false, false}},
         {"delete_item",   L"删除（移入回收站）",{VK_DELETE, false, false, false}},
@@ -255,6 +256,14 @@ AppSettings LoadSettings() {
                 if (sscanf_s(v.c_str(), "%d,%d,%d,%u", &c, &sh, &a, &vk) == 4 && vk > 0 && (c || sh || a)) {
                     s.global_summon_hotkey = {static_cast<uint32_t>(vk), c != 0, sh != 0, a != 0};
                 }
+            } else if (k == "quick_search_enabled") {
+                s.quick_search_enabled = (v != "0");
+            } else if (k == "quick_search_hotkey") {
+                int c = 0, sh = 0, a = 0;
+                unsigned int vk = 0;
+                if (sscanf_s(v.c_str(), "%d,%d,%d,%u", &c, &sh, &a, &vk) == 4 && vk > 0 && (c || sh || a)) {
+                    s.quick_search_hotkey = {static_cast<uint32_t>(vk), c != 0, sh != 0, a != 0};
+                }
             } else if (k == "detail_columns_mask") {
                 s.detail_columns_mask = static_cast<uint32_t>(std::stoul(v)) & 0x3Fu;
             } else if (k == "place_order") {
@@ -341,6 +350,11 @@ bool SaveSettings(const AppSettings& s) {
         << (s.global_summon_hotkey.shift ? 1 : 0) << ","
         << (s.global_summon_hotkey.alt ? 1 : 0) << ","
         << s.global_summon_hotkey.vk << "\n";
+    out << "quick_search_enabled=" << (s.quick_search_enabled ? 1 : 0) << "\n";
+    out << "quick_search_hotkey=" << (s.quick_search_hotkey.ctrl ? 1 : 0) << ","
+        << (s.quick_search_hotkey.shift ? 1 : 0) << ","
+        << (s.quick_search_hotkey.alt ? 1 : 0) << ","
+        << s.quick_search_hotkey.vk << "\n";
     out << "detail_columns_mask=" << s.detail_columns_mask << "\n";
     out << "auto_check_update=" << (s.auto_check_update ? 1 : 0) << "\n";
     out << "ignored_update_version=" << WideToUtf8(s.ignored_update_version) << "\n";

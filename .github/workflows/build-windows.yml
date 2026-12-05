@@ -44,6 +44,7 @@ jobs:
           name: Blink-win64-Release
           path: |
             .build/v2/Release/bin/Blink.exe
+            .build/v2/Release/bin/BlinkSearch.exe
             .build/v2/Release/bin/BlinkIndexService.exe
             .build/v2/Release/bin/blinkctl.exe
             .build/v2/Release/bin/BlinkShellHost.exe

@@ -15,6 +15,7 @@
 #include "Blink/Remote/ShareServer.h"
 #include "Blink/Remote/ClipboardSync.h"
 #include "Blink/UI/Animation.h"
+#include "Blink/QuickSearch/QuickSearchBar.h"
 #include "Blink/UI/DCompHost.h"
 
 #include <atomic>
@@ -116,6 +117,8 @@ struct StartupOptions {
     std::wstring measure_out_path;
     std::wstring bench_dir;
     std::wstring initial_path;
+    std::wstring initial_search;
+    std::wstring initial_select;
 };
 
 struct AsyncListingResult {
@@ -260,6 +263,8 @@ private:
     void ToggleMountRemoteProfile(int remote_idx);
     void SyncGlobalSummonHotkey();
     void HandleGlobalSummonHotkey();
+    void ExpandFromQuickSearch(const std::wstring& query);
+    void RevealTargetInBlink(const std::wstring& target_path);
     void SpawnInProcessWindow();
     void OpenBlinkPropertiesForPath(const std::wstring& path);
     void ScanLanPeersAsync();
@@ -303,6 +308,7 @@ private:
     static constexpr UINT kMsgUpdateReady = WM_APP + 14;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr int kGlobalSummonHotkeyId = 0x424C;
+    static constexpr int kQuickSearchHotkeyId = 0x424D;
     static constexpr float kTitleBarHeight = 40.0f;
     static constexpr float kToolbarHeight = 44.0f;
     static constexpr float kStatusBarHeight = 28.0f;
@@ -416,6 +422,8 @@ private:
 
     bool tray_added_ = false;
     bool global_hotkey_registered_ = false;
+    bool quick_search_hotkey_registered_ = false;
+    quicksearch::QuickSearchBar quick_search_bar_;
     bool force_exit_ = false;
 
     core::DirWatcher pane_watchers_[2];

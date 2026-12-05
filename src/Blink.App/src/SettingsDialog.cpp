@@ -47,6 +47,8 @@ enum class SetHitKind : uint8_t {
     BtnResetSidebarPlaces,
     ToggleGlobalSummon,
     GlobalSummonKeycap,
+    ToggleQuickSearch,
+    QuickSearchKeycap,
     ToggleCtrlWheelZoom,
     ToggleShiftWheelView,
     ShortcutKeycap,
@@ -154,6 +156,7 @@ struct SettingsDlgState {
     float key_max_scroll = 0.0f;
     int capturing_shortcut_idx = -1;
     bool capturing_global_summon = false;
+    bool capturing_quick_search = false;
     std::vector<SetHit> hits;
 
     HWND hwnd = nullptr;
@@ -391,20 +394,32 @@ void RenderSettingsDlg(SettingsDlgState* st) {
         txt(L"快捷键与滚轮方案", D2D1::RectF(cx, 16, cx + cw - 136, 42), st->f_title.Get(), b_txt.Get());
         pill({cx + cw - 130, 14, cx + cw - 36, 40}, L"恢复全部默认", SetHitKind::BtnResetShortcuts, 0, false);
 
-        // Top unique Global Summon Hotkey card
-        const D2D1_RECT_F gh_r{cx, 50, cx + cw, 122};
+        // Top Global Hotkeys card (Blink Window + Blink QuickSearch Bar)
+        const D2D1_RECT_F gh_r{cx, 50, cx + cw, 168};
         card(gh_r);
-        txt(L"全局呼出 Blink 窗口（唯一全局快捷键）", D2D1::RectF(gh_r.left + 16, gh_r.top + 10, gh_r.right - 210, gh_r.top + 34), st->f_h2.Get(), b_txt.Get());
-        txt(L"Blink 运行时（含后台托盘）任意界面一键唤出或新开窗口，避开系统与播放器热键",
-            D2D1::RectF(gh_r.left + 16, gh_r.top + 38, gh_r.right - 210, gh_r.top + 60), st->f_small.Get(), b_mut.Get());
+        txt(L"全局呼出 Blink 窗口", D2D1::RectF(gh_r.left + 16, gh_r.top + 8, gh_r.right - 210, gh_r.top + 30), st->f_h2.Get(), b_txt.Get());
+        txt(L"任意界面一键唤出或新开 Blink 文件管理器窗口",
+            D2D1::RectF(gh_r.left + 16, gh_r.top + 31, gh_r.right - 210, gh_r.top + 50), st->f_small.Get(), b_mut.Get());
         const std::wstring gh_lbl = st->capturing_global_summon
             ? L"请按下组合键…"
             : core::FormatShortcutText(st->work.global_summon_hotkey);
-        pill({gh_r.right - 202, gh_r.top + 22, gh_r.right - 68, gh_r.top + 50}, gh_lbl,
+        pill({gh_r.right - 202, gh_r.top + 14, gh_r.right - 68, gh_r.top + 42}, gh_lbl,
              SetHitKind::GlobalSummonKeycap, 0, st->capturing_global_summon);
-        toggle(gh_r.right - 58, gh_r.top + 25, st->work.global_summon_enabled, SetHitKind::ToggleGlobalSummon);
+        toggle(gh_r.right - 58, gh_r.top + 17, st->work.global_summon_enabled, SetHitKind::ToggleGlobalSummon);
 
-        const D2D1_RECT_F wc_r{cx, 130, cx + cw, 208};
+        dc->DrawLine(D2D1::Point2F(gh_r.left + 16, gh_r.top + 58), D2D1::Point2F(gh_r.right - 16, gh_r.top + 58), b_bdr.Get(), 0.7f);
+
+        txt(L"全局呼出 Blink 瞬搜浮窗（类 Wox）", D2D1::RectF(gh_r.left + 16, gh_r.top + 66, gh_r.right - 210, gh_r.top + 88), st->f_h2.Get(), b_txt.Get());
+        txt(L"随时秒搜应用与全盘文件，按 Tab 一键展开成完整 Blink 或定位所在目录",
+            D2D1::RectF(gh_r.left + 16, gh_r.top + 89, gh_r.right - 210, gh_r.top + 110), st->f_small.Get(), b_mut.Get());
+        const std::wstring qs_lbl = st->capturing_quick_search
+            ? L"请按下组合键…"
+            : core::FormatShortcutText(st->work.quick_search_hotkey);
+        pill({gh_r.right - 202, gh_r.top + 74, gh_r.right - 68, gh_r.top + 102}, qs_lbl,
+             SetHitKind::QuickSearchKeycap, 0, st->capturing_quick_search);
+        toggle(gh_r.right - 58, gh_r.top + 77, st->work.quick_search_enabled, SetHitKind::ToggleQuickSearch);
+
+        const D2D1_RECT_F wc_r{cx, 176, cx + cw, 250};
         card(wc_r);
         wchar_t zbuf[96]{};
         swprintf_s(zbuf, L"Ctrl + 滚轮 缩放视图大小（当前 %d%%，Ctrl+0 重置）",
@@ -416,7 +431,7 @@ void RenderSettingsDlg(SettingsDlgState* st) {
             D2D1::RectF(wc_r.left + 16, wc_r.top + 46, wc_r.right - 74, wc_r.top + 70), st->f_body.Get(), b_txt.Get());
         toggle(wc_r.right - 58, wc_r.top + 47, st->work.shift_wheel_view, SetHitKind::ToggleShiftWheelView);
 
-        const D2D1_RECT_F vp{cx, 216, cx + cw, foot_y - 12};
+        const D2D1_RECT_F vp{cx, 258, cx + cw, foot_y - 12};
         card(vp);
         const auto& acts = core::AllShortcutActions();
         const float row_h = 36.0f;
@@ -635,9 +650,28 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             return 0;
                         case SetHitKind::GlobalSummonKeycap:
                             st->capturing_shortcut_idx = -1;
+                            st->capturing_quick_search = false;
                             st->capturing_global_summon = !st->capturing_global_summon;
                             st->toast = st->capturing_global_summon
                                 ? L"请按下包含 Ctrl/Alt/Shift 的全局组合键（按 Esc 取消）"
+                                : L"";
+                            RenderSettingsDlg(st);
+                            return 0;
+                        case SetHitKind::ToggleQuickSearch:
+                            st->work.quick_search_enabled = !st->work.quick_search_enabled;
+                            st->capturing_quick_search = false;
+                            ApplyLive(st);
+                            st->toast = st->work.quick_search_enabled
+                                ? (L"已开启全局瞬搜快捷键：" + core::FormatShortcutText(st->work.quick_search_hotkey))
+                                : L"已关闭全局瞬搜快捷键";
+                            RenderSettingsDlg(st);
+                            return 0;
+                        case SetHitKind::QuickSearchKeycap:
+                            st->capturing_shortcut_idx = -1;
+                            st->capturing_global_summon = false;
+                            st->capturing_quick_search = !st->capturing_quick_search;
+                            st->toast = st->capturing_quick_search
+                                ? L"请按下包含 Ctrl/Alt/Shift 的瞬搜全局组合键（按 Esc 取消）"
                                 : L"";
                             RenderSettingsDlg(st);
                             return 0;
@@ -661,13 +695,16 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             st->work.shortcuts.clear();
                             st->work.global_summon_enabled = true;
                             st->work.global_summon_hotkey = {'E', false, true, true};
+                            st->work.quick_search_enabled = true;
+                            st->work.quick_search_hotkey = {VK_SPACE, false, false, true};
                             st->work.ctrl_wheel_zoom = true;
                             st->work.shift_wheel_view = true;
                             st->work.view_zoom = 1.0f;
                             ApplyLive(st);
                             st->capturing_shortcut_idx = -1;
                             st->capturing_global_summon = false;
-                            st->toast = L"已恢复全部默认快捷键与滚轮方案（全局呼出 Alt+Shift+E）";
+                            st->capturing_quick_search = false;
+                            st->toast = L"已恢复全部默认快捷键（窗口 Alt+Shift+E，瞬搜 Alt+Space）";
                             RenderSettingsDlg(st);
                             return 0;
                         case SetHitKind::CloseAction:
@@ -804,10 +841,11 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_SYSKEYDOWN:
         case WM_KEYDOWN:
-            if (st && (st->capturing_global_summon || st->capturing_shortcut_idx >= 0)) {
+            if (st && (st->capturing_global_summon || st->capturing_quick_search || st->capturing_shortcut_idx >= 0)) {
                 if (wp == VK_ESCAPE) {
                     st->capturing_shortcut_idx = -1;
                     st->capturing_global_summon = false;
+                    st->capturing_quick_search = false;
                     st->toast = L"已取消快捷键录制";
                     RenderSettingsDlg(st);
                     return 0;
@@ -833,6 +871,20 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     st->capturing_global_summon = false;
                     ApplyLive(st);
                     st->toast = L"已更新全局呼出快捷键为 " + core::FormatShortcutText(nb);
+                    RenderSettingsDlg(st);
+                    return 0;
+                }
+                if (st->capturing_quick_search) {
+                    if (!nb.ctrl && !nb.shift && !nb.alt) {
+                        st->toast = L"全局瞬搜快捷键必须至少包含 Ctrl / Alt / Shift 之一";
+                        RenderSettingsDlg(st);
+                        return 0;
+                    }
+                    st->work.quick_search_hotkey = nb;
+                    st->work.quick_search_enabled = true;
+                    st->capturing_quick_search = false;
+                    ApplyLive(st);
+                    st->toast = L"已更新全局瞬搜快捷键为 " + core::FormatShortcutText(nb);
                     RenderSettingsDlg(st);
                     return 0;
                 }

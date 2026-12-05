@@ -66,6 +66,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
                 opts.bench_dir = argv[++i];
             } else if (arg == L"--open" && i + 1 < argc) {
                 opts.initial_path = argv[++i];
+            } else if (arg == L"--search" && i + 1 < argc) {
+                opts.initial_search = argv[++i];
+            } else if (arg == L"--select" && i + 1 < argc) {
+                opts.initial_select = argv[++i];
             } else if (!arg.empty() && arg[0] != L'-' && opts.initial_path.empty()) {
                 opts.initial_path = arg;
             }
@@ -85,6 +89,28 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
             // If primary window is currently hidden in the System Tray and no explicit --new-window
             // was requested, wake up the hidden primary window instead of leaving it invisible.
             if (HWND existing = FindWindowW(L"BlinkV2MainWindowClass", nullptr)) {
+                if (!opts.initial_search.empty()) {
+                    COPYDATASTRUCT cds{};
+                    cds.dwData = 0x424C4B32u; // "BLK2" -> ExpandFromQuickSearch
+                    cds.cbData = static_cast<DWORD>((opts.initial_search.size() + 1) * sizeof(wchar_t));
+                    cds.lpData = const_cast<wchar_t*>(opts.initial_search.c_str());
+                    SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                                        SMTO_ABORTIFHUNG, 2000, nullptr);
+                    CloseHandle(primary_mutex);
+                    OleUninitialize();
+                    return 0;
+                }
+                if (!opts.initial_select.empty()) {
+                    COPYDATASTRUCT cds{};
+                    cds.dwData = 0x424C4B33u; // "BLK3" -> RevealTargetInBlink
+                    cds.cbData = static_cast<DWORD>((opts.initial_select.size() + 1) * sizeof(wchar_t));
+                    cds.lpData = const_cast<wchar_t*>(opts.initial_select.c_str());
+                    SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                                        SMTO_ABORTIFHUNG, 2000, nullptr);
+                    CloseHandle(primary_mutex);
+                    OleUninitialize();
+                    return 0;
+                }
                 if (!IsWindowVisible(existing) && opts.initial_path.empty()) {
                     COPYDATASTRUCT cds{};
                     cds.dwData = 0x424C4B31u; // "BLK1"
