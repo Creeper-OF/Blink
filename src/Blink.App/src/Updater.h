@@ -10,7 +10,7 @@
 
 namespace blink::app {
 
-inline constexpr const wchar_t* kAppVersion = L"2.3.0";
+inline constexpr const wchar_t* kAppVersion = L"2.4.0";
 
 struct UpdateCheckResult {
     bool ok = false;
