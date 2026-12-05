@@ -34,7 +34,7 @@ constexpr UINT kTrayOpenBlink = 6005;
 constexpr UINT kTrayExit = 6006;
 
 constexpr const wchar_t* kRunRegSubKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr const wchar_t* kRunValueName = L"BlinkQuickSearch";
+constexpr const wchar_t* kRunValueName = L"BlinkRay";
 
 struct StandaloneApp {
     HINSTANCE instance = nullptr;
@@ -98,7 +98,7 @@ bool SetAutoStartEnabled(bool enable) {
 
 void UpdateTrayTooltip(StandaloneApp* app) {
     if (!app || !app->tray_added) return;
-    const std::wstring tip = L"Blink 瞬搜 (" + blink::core::FormatShortcutText(app->settings.quick_search_hotkey) + L")";
+    const std::wstring tip = L"Blink Ray (" + blink::core::FormatShortcutText(app->settings.quick_search_hotkey) + L")";
     wcsncpy_s(app->nid.szTip, tip.c_str(), _TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY, &app->nid);
 }
@@ -230,7 +230,7 @@ bool ShowCustomHotkeyDialog(HINSTANCE inst, const blink::core::ShortcutBinding& 
     HWND dlg = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         wc.lpszClassName,
-        L"Blink 瞬搜 — 自定义快捷键",
+        L"Blink Ray — 自定义快捷键",
         WS_POPUP | WS_CAPTION | WS_SYSMENU,
         (sx - w) / 2, (sy - h) / 2, w, h,
         nullptr, nullptr, inst, &st);
@@ -312,7 +312,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 GetCursorPos(&pt);
                 HMENU menu = CreatePopupMenu();
                 if (menu) {
-                    const std::wstring show_lbl = L"呼出 Blink 瞬搜 (" +
+                    const std::wstring show_lbl = L"呼出 Blink Ray (" +
                         blink::core::FormatShortcutText(app->settings.quick_search_hotkey) + L")";
                     AppendMenuW(menu, MF_STRING, kTrayShow, show_lbl.c_str());
                     AppendMenuW(menu, MF_STRING, kTrayCustomHotkey, L"自定义快捷键…");
@@ -326,7 +326,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         AppendMenuW(menu, MF_STRING, kTrayOpenBlink, L"打开 Blink 文件管理器");
                     }
                     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                    AppendMenuW(menu, MF_STRING, kTrayExit, L"退出 Blink 瞬搜");
+                    AppendMenuW(menu, MF_STRING, kTrayExit, L"退出 Blink Ray");
                     SetForegroundWindow(hwnd);
                     const UINT cmd = static_cast<UINT>(
                         TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, nullptr));
@@ -346,7 +346,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 RegisterConfiguredHotkey(app);
                                 MessageBoxW(nullptr,
                                             L"该快捷键已被其他程序占用，请换一个组合键。",
-                                            L"Blink 瞬搜", MB_OK | MB_ICONWARNING);
+                                            L"Blink Ray", MB_OK | MB_ICONWARNING);
                             }
                         }
                     } else if (cmd == kTrayAutoStart) {
@@ -406,7 +406,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     RegisterClassExW(&wc);
 
     HWND host = CreateWindowExW(
-        0, wc.lpszClassName, L"Blink 瞬搜",
+        0, wc.lpszClassName, L"Blink Ray",
         0, 0, 0, 0, 0,
         HWND_MESSAGE, nullptr, instance, app.get());
     if (!host) {
@@ -423,7 +423,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     app->nid.uCallbackMessage = kMsgTray;
     app->nid.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
     if (!app->nid.hIcon) app->nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    const std::wstring tip = L"Blink 瞬搜 (" + blink::core::FormatShortcutText(app->settings.quick_search_hotkey) + L")";
+    const std::wstring tip = L"Blink Ray (" + blink::core::FormatShortcutText(app->settings.quick_search_hotkey) + L")";
     wcsncpy_s(app->nid.szTip, tip.c_str(), _TRUNCATE);
     app->tray_added = Shell_NotifyIconW(NIM_ADD, &app->nid) != FALSE;
 

@@ -78,7 +78,7 @@ bool QuickSearchBar::Initialize(HINSTANCE instance,
     hwnd_ = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
         wc.lpszClassName,
-        L"Blink 瞬搜",
+        L"Blink Ray",
         WS_POPUP | WS_CLIPCHILDREN,
         0, 0, kBarWidthDip, kInputHeightDip,
         nullptr, nullptr, instance, this);
@@ -631,7 +631,7 @@ void QuickSearchBar::Render() {
 
         std::wstring left_str;
         if (query_.empty()) {
-            left_str = L"Blink 瞬搜 · 已索引 " + std::to_wstring(app_indexer_.Count()) + L" 个应用";
+            left_str = L"Blink Ray · 已索引 " + std::to_wstring(app_indexer_.Count()) + L" 个应用";
         } else {
             wchar_t buf[160]{};
             swprintf_s(buf, L"命中 %zu 项（全盘文件 %u 项 · %.1f ms）",

@@ -235,13 +235,13 @@ set_target_properties(BlinkShellHost PROPERTIES
 # ---------------------------------------------------------------------------
 # BlinkSearch (Standalone single-file Wox-inspired quick launcher)
 # ---------------------------------------------------------------------------
-add_executable(BlinkSearch WIN32
+add_executable(BlinkRay WIN32
     src/Blink.QuickSearchApp/src/main.cpp
     src/Blink.App/src/Blink.manifest
     src/Blink.QuickSearchApp/src/BlinkSearch.rc
 )
-target_link_libraries(BlinkSearch PRIVATE Blink.QuickSearch Blink.UI Blink.Core shell32 ole32 user32 advapi32 userenv)
-set_target_properties(BlinkSearch PROPERTIES
+target_link_libraries(BlinkRay PRIVATE Blink.QuickSearch Blink.UI Blink.Core shell32 ole32 user32 advapi32 userenv)
+set_target_properties(BlinkRay PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
