@@ -1,6 +1,8 @@
 #include "PropertiesDialog.h"
 #include "Blink/Core/FileBrowser.h"
 #include "Blink/UI/DCompHost.h"
+#include "Blink/UI/IconPainter.h"
+#include <commdlg.h>
 
 #include <shellapi.h>
 #include <windowsx.h>
@@ -25,6 +27,8 @@ enum class PropHitKind : uint8_t {
     CaptionClose,
     ToggleAttrRo,
     ToggleAttrHidden,
+    PickFolderIcon,
+    ResetFolderIcon,
     ToggleShare,
     ToggleShareRo,
     FieldAlias,
@@ -231,6 +235,15 @@ void RenderPropsDlg(PropsDlgState* st) {
         txt(L"属性", D2D1::RectF(gcard.left + 16, 184, gcard.left + 84, 212), st->f_small.Get(), b_mut.Get());
         pill({gcard.left + 88, 184, gcard.left + 158, 212}, st->attr_ro ? L"✓ 只读" : L"只读", PropHitKind::ToggleAttrRo, false, st->attr_ro);
         pill({gcard.left + 168, 184, gcard.left + 238, 212}, st->attr_hidden ? L"✓ 隐藏" : L"隐藏", PropHitKind::ToggleAttrHidden, false, st->attr_hidden);
+        if (st->is_dir) {
+            const bool has_ini = !ui::GetFolderDesktopIniIconPath(st->path).empty();
+            pill({gcard.right - (has_ini ? 198.0f : 112.0f), 184, gcard.right - (has_ini ? 96.0f : 14.0f), 212},
+                 L"更换图标…", PropHitKind::PickFolderIcon, false, has_ini);
+            if (has_ini) {
+                pill({gcard.right - 88.0f, 184, gcard.right - 14.0f, 212},
+                     L"恢复默认", PropHitKind::ResetFolderIcon, false, false, true);
+            }
+        }
     }
 
     // 2. Integrated Blink Sharing Glass Card
@@ -294,6 +307,31 @@ void HandlePropClick(HWND hwnd, PropsDlgState* st, float x, float y) {
                 st->done = true; DestroyWindow(hwnd); return;
             case PropHitKind::ToggleAttrRo: st->attr_ro = !st->attr_ro; break;
             case PropHitKind::ToggleAttrHidden: st->attr_hidden = !st->attr_hidden; break;
+            case PropHitKind::PickFolderIcon: {
+                wchar_t fbuf[MAX_PATH]{};
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = hwnd;
+                ofn.lpstrFilter = L"图标与图片 (*.ico;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.exe;*.dll)\0*.ico;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.exe;*.dll\0所有文件 (*.*)\0*.*\0";
+                ofn.lpstrFile = fbuf;
+                ofn.nMaxFile = MAX_PATH;
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                if (GetOpenFileNameW(&ofn) && fbuf[0] != L'\0') {
+                    std::wstring err;
+                    if (ui::SetFolderDesktopIniIcon(st->path, fbuf, &err)) {
+                        st->attr_ro = true;
+                        st->toast = L"已更换文件夹自定义图标（已写入 desktop.ini 并同步资源管理器）";
+                    } else {
+                        st->toast = err.empty() ? L"更换文件夹图标失败" : err;
+                    }
+                }
+                break;
+            }
+            case PropHitKind::ResetFolderIcon:
+                ui::ClearFolderDesktopIniIcon(st->path);
+                st->attr_ro = false;
+                st->toast = L"已恢复系统默认文件夹图标";
+                break;
             case PropHitKind::ToggleShare:
                 st->folder_shared = !st->folder_shared;
                 CommitFolderShareState(st);

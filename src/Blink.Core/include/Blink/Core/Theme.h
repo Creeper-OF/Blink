@@ -45,6 +45,11 @@ struct ThemeConfig {
     bool compact_rows = false;
     std::wstring background_image_path;             // Optional custom wallpaper overlay
     std::unordered_map<std::wstring, std::wstring> folder_icons; // Path -> icon path or preset key
+    std::wstring global_folder_icon;        // Optional global folder icon (or back plate for 2-layer sandwich)
+    std::wstring global_folder_front_icon;  // Optional custom front flap overlay for 2-layer sandwich
+    std::wstring global_file_icon;          // Optional global custom file icon
+    bool folder_content_preview = true;     // Win11-style 2-layer sandwich folder thumbnail preview
+    bool global_icon_override_custom = false; // If true, global icon overrides per-folder/file custom icons
 };
 
 struct ThemePalette {

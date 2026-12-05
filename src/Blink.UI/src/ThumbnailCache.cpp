@@ -42,7 +42,47 @@ struct ThumbJob {
     std::wstring path;
     core::FileCategory category = core::FileCategory::Generic;
     bool cloud_offline = false;
+    bool is_folder_cover = false;
 };
+
+std::wstring FindNewestMediaInFolder(const std::wstring& folder_path, core::FileCategory& out_cat) {
+    if (folder_path.empty()) return {};
+    const std::wstring pat = folder_path.ends_with(L"\\") ? (folder_path + L"*") : (folder_path + L"\\*");
+    WIN32_FIND_DATAW fd{};
+    HANDLE hf = FindFirstFileExW(pat.c_str(), FindExInfoBasic, &fd,
+                                 FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (hf == INVALID_HANDLE_VALUE) return {};
+
+    std::wstring best_path;
+    uint64_t best_ft = 0;
+    core::FileCategory best_cat = core::FileCategory::Generic;
+    int scanned = 0;
+
+    do {
+        if (++scanned > 64) break;
+        if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
+        if (fd.dwFileAttributes & (0x00001000u | 0x00400000u)) continue;
+
+        const std::wstring name(fd.cFileName);
+        const size_t dot = name.find_last_of(L'.');
+        if (dot == std::wstring::npos || dot + 1 >= name.size()) continue;
+        const std::wstring ext = ToLowerKey(name.substr(dot + 1));
+        const auto cat = core::ClassifyExtension(ext, false);
+        if (cat != core::FileCategory::Image && cat != core::FileCategory::Video) continue;
+
+        const uint64_t ft = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                            fd.ftLastWriteTime.dwLowDateTime;
+        if (best_path.empty() || ft > best_ft) {
+            best_ft = ft;
+            best_cat = cat;
+            best_path = folder_path.ends_with(L"\\") ? (folder_path + name) : (folder_path + L"\\" + name);
+        }
+    } while (FindNextFileW(hf, &fd));
+
+    FindClose(hf);
+    out_cat = best_cat;
+    return best_path;
+}
 
 struct RemoteThumbJob {
     std::wstring key;
@@ -171,11 +211,21 @@ void WorkerLoop() {
 
         uint32_t w = 0, h = 0;
         std::vector<uint8_t> bgra;
-        bool ok = FetchShellThumbnail(job.path, job.cloud_offline, w, h, bgra);
-        // Fallback to direct WIC decoding for local/pinned OneDrive images where Shell
-        // thumbnail handlers fail due to Cloud Files reparse attributes.
-        if (!ok && job.category == core::FileCategory::Image && !job.cloud_offline) {
-            ok = ExtractImageThumbnailFromFile(job.path, w, h, bgra);
+        bool ok = false;
+        if (job.is_folder_cover) {
+            core::FileCategory cover_cat = core::FileCategory::Generic;
+            const std::wstring media = FindNewestMediaInFolder(job.path, cover_cat);
+            if (!media.empty()) {
+                ok = FetchShellThumbnail(media, false, w, h, bgra);
+                if (!ok && cover_cat == core::FileCategory::Image) {
+                    ok = ExtractImageThumbnailFromFile(media, w, h, bgra);
+                }
+            }
+        } else {
+            ok = FetchShellThumbnail(job.path, job.cloud_offline, w, h, bgra);
+            if (!ok && job.category == core::FileCategory::Image && !job.cloud_offline) {
+                ok = ExtractImageThumbnailFromFile(job.path, w, h, bgra);
+            }
         }
 
         HWND notify_hwnd = nullptr;
@@ -602,6 +652,67 @@ bool TryDrawRemoteThumbnail(
         DrawVideoPlayBadge(dc, dst);
     }
     return true;
+}
+
+bool TryGetFolderCoverBitmap(ID2D1DeviceContext* dc, const std::wstring& folder_path,
+                             ComPtr<ID2D1Bitmap1>& out_bmp) {
+    out_bmp.Reset();
+    if (!dc || folder_path.empty()) return false;
+
+    auto& s = State();
+    const std::wstring key = L"FOLDER_COVER|" + ToLowerKey(folder_path);
+
+    std::lock_guard<std::mutex> lk(s.mtx);
+    if (!s.running) return false;
+    if (s.last_dc != dc) {
+        for (auto& [k, e] : s.entries) e.bmp.Reset();
+        s.last_dc = dc;
+    }
+
+    auto it = s.entries.find(key);
+    if (it == s.entries.end()) {
+        ThumbEntry pending;
+        pending.state = ThumbState::Pending;
+        pending.lru_tick = ++s.tick_counter;
+        s.entries.emplace(key, std::move(pending));
+        if (s.queue.size() > 96) s.queue.pop_front();
+        ThumbJob job;
+        job.key = key;
+        job.path = folder_path;
+        job.is_folder_cover = true;
+        s.queue.push_back(std::move(job));
+        s.cv.notify_one();
+        return false;
+    }
+
+    auto& entry = it->second;
+    entry.lru_tick = ++s.tick_counter;
+    if (entry.state != ThumbState::Ready) return false;
+
+    if (!entry.bmp) {
+        if (entry.bgra.empty() || entry.width == 0 || entry.height == 0) {
+            entry.state = ThumbState::Failed;
+            return false;
+        }
+        D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_NONE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        const HRESULT hr = dc->CreateBitmap(
+            D2D1::SizeU(entry.width, entry.height),
+            entry.bgra.data(),
+            entry.width * 4,
+            &props,
+            &entry.bmp);
+        entry.bgra.clear();
+        entry.bgra.shrink_to_fit();
+        if (FAILED(hr) || !entry.bmp) {
+            entry.state = ThumbState::Failed;
+            return false;
+        }
+    }
+    out_bmp = entry.bmp;
+    EvictIfNeededLocked(s);
+    return out_bmp != nullptr;
 }
 
 } // namespace blink::ui

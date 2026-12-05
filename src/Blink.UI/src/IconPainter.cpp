@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <d2d1effects.h>
+#include <fstream>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <unordered_map>
 #include <wincodec.h>
 
@@ -426,10 +428,339 @@ ComPtr<ID2D1Bitmap1> HIconToD2DBitmap(ID2D1DeviceContext* dc, HICON hicon) {
 
 } // namespace
 
+GlobalIconStyle g_global_icon_style;
+std::unordered_map<std::wstring, std::wstring> g_folder_ini_cache;
+std::unordered_map<std::wstring, ComPtr<ID2D1Bitmap1>> g_custom_img_cache;
+
 void ClearSystemIconCache() {
     g_sys_icon_cache.clear();
+    g_folder_ini_cache.clear();
+    g_custom_img_cache.clear();
     g_icon_cache_dc = nullptr;
     g_icon_wic.Reset();
+}
+
+void SetGlobalIconStyle(const GlobalIconStyle& style) {
+    g_global_icon_style = style;
+    g_custom_img_cache.clear();
+}
+
+const GlobalIconStyle& GetGlobalIconStyle() {
+    return g_global_icon_style;
+}
+
+namespace {
+
+bool EncodeImageToPngInIco(const std::wstring& src_img, const std::wstring& dst_ico) {
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) || !wic) {
+        return false;
+    }
+    ComPtr<IWICBitmapDecoder> dec;
+    if (FAILED(wic->CreateDecoderFromFilename(src_img.c_str(), nullptr, GENERIC_READ,
+                                              WICDecodeMetadataCacheOnLoad, &dec)) || !dec) {
+        return false;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(dec->GetFrame(0, &frame)) || !frame) return false;
+
+    ComPtr<IWICBitmapScaler> scaler;
+    if (FAILED(wic->CreateBitmapScaler(&scaler)) || !scaler) return false;
+    if (FAILED(scaler->Initialize(frame.Get(), 256, 256, WICBitmapInterpolationModeFant))) return false;
+
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(wic->CreateFormatConverter(&conv)) || !conv) return false;
+    if (FAILED(conv->Initialize(scaler.Get(), GUID_WICPixelFormat32bppBGRA,
+                                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+
+    ComPtr<IStream> mem_stream;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &mem_stream)) || !mem_stream) return false;
+
+    ComPtr<IWICBitmapEncoder> enc;
+    if (FAILED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) || !enc) return false;
+    if (FAILED(enc->Initialize(mem_stream.Get(), WICBitmapEncoderNoCache))) return false;
+
+    ComPtr<IWICBitmapFrameEncode> out_frame;
+    if (FAILED(enc->CreateNewFrame(&out_frame, nullptr)) || !out_frame) return false;
+    if (FAILED(out_frame->Initialize(nullptr))) return false;
+    if (FAILED(out_frame->SetSize(256, 256))) return false;
+    WICPixelFormatGUID pf = GUID_WICPixelFormat32bppBGRA;
+    out_frame->SetPixelFormat(&pf);
+    if (FAILED(out_frame->WriteSource(conv.Get(), nullptr))) return false;
+    if (FAILED(out_frame->Commit())) return false;
+    if (FAILED(enc->Commit())) return false;
+
+    HGLOBAL hmem = nullptr;
+    if (FAILED(GetHGlobalFromStream(mem_stream.Get(), &hmem)) || !hmem) return false;
+    STATSTG stat{};
+    if (FAILED(mem_stream->Stat(&stat, STATFLAG_NONAME))) return false;
+    const uint32_t png_bytes = static_cast<uint32_t>(stat.cbSize.QuadPart);
+    if (png_bytes == 0 || png_bytes > 4 * 1024 * 1024) return false;
+
+    const void* png_ptr = GlobalLock(hmem);
+    if (!png_ptr) return false;
+
+    uint8_t hdr[22]{};
+    hdr[2] = 1;  // ICO
+    hdr[4] = 1;  // 1 image
+    hdr[6] = 0;  // 256px
+    hdr[7] = 0;  // 256px
+    hdr[10] = 1; // planes
+    hdr[12] = 32; // bpp
+    const uint32_t data_off = 22;
+    memcpy(hdr + 14, &png_bytes, 4);
+    memcpy(hdr + 18, &data_off, 4);
+
+    SetFileAttributesW(dst_ico.c_str(), FILE_ATTRIBUTE_NORMAL);
+    std::ofstream out(dst_ico, std::ios::binary | std::ios::trunc);
+    bool ok = false;
+    if (out.is_open()) {
+        out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        out.write(static_cast<const char*>(png_ptr), png_bytes);
+        ok = out.good();
+    }
+    GlobalUnlock(hmem);
+    if (ok) {
+        SetFileAttributesW(dst_ico.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+    }
+    return ok;
+}
+
+ID2D1Bitmap1* LoadCachedCustomIcon(ID2D1DeviceContext* dc, const std::wstring& spec) {
+    if (!dc || spec.empty()) return nullptr;
+    const std::wstring key = core::ToLowerFast(spec);
+    auto it = g_custom_img_cache.find(key);
+    if (it != g_custom_img_cache.end()) return it->second.Get();
+
+    std::wstring path = spec;
+    int icon_idx = 0;
+    const size_t comma = path.find_last_of(L',');
+    if (comma != std::wstring::npos && comma + 1 < path.size()) {
+        icon_idx = _wtoi(path.substr(comma + 1).c_str());
+        path = path.substr(0, comma);
+    }
+    wchar_t expanded[MAX_PATH * 2]{};
+    const DWORD en = ExpandEnvironmentStringsW(path.c_str(), expanded, static_cast<DWORD>(std::size(expanded)));
+    if (en > 0 && en < std::size(expanded)) path = expanded;
+
+    ComPtr<ID2D1Bitmap1> bmp;
+    const std::wstring low = core::ToLowerFast(path);
+    if (low.ends_with(L".exe") || low.ends_with(L".dll") || low.ends_with(L".icl")) {
+        HICON hico = nullptr;
+        if (ExtractIconExW(path.c_str(), icon_idx, &hico, nullptr, 1) > 0 && hico) {
+            bmp = HIconToD2DBitmap(dc, hico);
+            DestroyIcon(hico);
+        }
+    } else if (low.ends_with(L".ico")) {
+        bmp = LoadBitmapFromFile(dc, path);
+        if (!bmp) {
+            HICON hico = static_cast<HICON>(LoadImageW(nullptr, path.c_str(), IMAGE_ICON, 64, 64, LR_LOADFROMFILE));
+            if (hico) {
+                bmp = HIconToD2DBitmap(dc, hico);
+                DestroyIcon(hico);
+            }
+        }
+    } else {
+        bmp = LoadBitmapFromFile(dc, path);
+    }
+
+    if (g_custom_img_cache.size() > 256) g_custom_img_cache.clear();
+    ID2D1Bitmap1* raw = bmp.Get();
+    g_custom_img_cache[key] = std::move(bmp);
+    return raw;
+}
+
+void DrawBitmapFit(ID2D1DeviceContext* dc, ID2D1Bitmap1* bmp, const RectF& bounds) {
+    if (!dc || !bmp) return;
+    const D2D1_SIZE_F bsz = bmp->GetSize();
+    if (bsz.width <= 0.0f || bsz.height <= 0.0f) return;
+    const float s = std::min(bounds.Width() / bsz.width, bounds.Height() / bsz.height);
+    const float dw = bsz.width * s;
+    const float dh = bsz.height * s;
+    const float dx = bounds.left + (bounds.Width() - dw) * 0.5f;
+    const float dy = bounds.top + (bounds.Height() - dh) * 0.5f;
+    dc->DrawBitmap(bmp, D2D1::RectF(dx, dy, dx + dw, dy + dh), 1.0f,
+                   D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+}
+
+void DrawSandwichFolder(ID2D1DeviceContext* dc, const RectF& bounds,
+                        ID2D1Bitmap1* cover_bmp,
+                        ID2D1Bitmap1* custom_back_bmp,
+                        ID2D1Bitmap1* custom_front_bmp,
+                        const std::wstring& color_preset,
+                        bool is_dark) {
+    const float s = std::min(bounds.Width(), bounds.Height());
+    const float ox = bounds.left + (bounds.Width() - s) * 0.5f;
+    const float oy = bounds.top + (bounds.Height() - s) * 0.5f;
+    const RectF sq{ox, oy, ox + s, oy + s};
+
+    const core::ColorRgba base = !color_preset.empty()
+        ? ResolveFolderColor(color_preset)
+        : core::ColorRgba{0.99f, 0.78f, 0.27f, 1.0f};
+    const core::ColorRgba back_col = Darken(base, is_dark ? 0.78f : 0.84f);
+
+    // Layer 1: Back Plate
+    if (custom_back_bmp) {
+        DrawBitmapFit(dc, custom_back_bmp, sq);
+    } else {
+        ComPtr<ID2D1SolidColorBrush> br_back;
+        dc->CreateSolidColorBrush(ToColorF(back_col), &br_back);
+        const D2D1_RECT_F tab_r = D2D1::RectF(ox + s * 0.06f, oy + s * 0.12f, ox + s * 0.46f, oy + s * 0.34f);
+        const D2D1_RECT_F body_r = D2D1::RectF(ox + s * 0.06f, oy + s * 0.22f, ox + s * 0.94f, oy + s * 0.88f);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(tab_r, s * 0.07f, s * 0.07f), br_back.Get());
+        dc->FillRoundedRectangle(D2D1::RoundedRect(body_r, s * 0.08f, s * 0.08f), br_back.Get());
+    }
+
+    // Layer 2: Middle Media Thumbnail peeking out
+    if (cover_bmp) {
+        const D2D1_RECT_F thumb_r = D2D1::RectF(ox + s * 0.12f, oy + s * 0.21f, ox + s * 0.88f, oy + s * 0.78f);
+        const D2D1_SIZE_F bsz = cover_bmp->GetSize();
+        if (bsz.width > 0.0f && bsz.height > 0.0f) {
+            const float tw = thumb_r.right - thumb_r.left;
+            const float th = thumb_r.bottom - thumb_r.top;
+            const float sc = std::max(tw / bsz.width, th / bsz.height);
+            const float dw = bsz.width * sc;
+            const float dh = bsz.height * sc;
+            const float tx = thumb_r.left + (tw - dw) * 0.5f;
+            const float ty = thumb_r.top + (th - dh) * 0.5f;
+
+            D2D1_BITMAP_BRUSH_PROPERTIES1 bp = D2D1::BitmapBrushProperties1(
+                D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            ComPtr<ID2D1BitmapBrush1> bb;
+            if (SUCCEEDED(dc->CreateBitmapBrush(cover_bmp, &bp, nullptr, &bb)) && bb) {
+                bb->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc) * D2D1::Matrix3x2F::Translation(tx, ty));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(thumb_r, s * 0.06f, s * 0.06f), bb.Get());
+            }
+            ComPtr<ID2D1SolidColorBrush> br_rim;
+            dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.45f), &br_rim);
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(thumb_r, s * 0.06f, s * 0.06f), br_rim.Get(), 1.0f);
+        }
+    }
+
+    // Layer 3: Front Flap Overlay
+    if (custom_front_bmp) {
+        DrawBitmapFit(dc, custom_front_bmp, sq);
+    } else if (!custom_back_bmp || cover_bmp) {
+        ComPtr<ID2D1SolidColorBrush> br_sh;
+        dc->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.22f), &br_sh);
+        dc->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(ox + s * 0.06f, oy + s * 0.44f, ox + s * 0.94f, oy + s * 0.89f),
+                              s * 0.08f, s * 0.08f),
+            br_sh.Get());
+
+        const D2D1_RECT_F front_r = D2D1::RectF(ox + s * 0.06f, oy + s * 0.47f, ox + s * 0.94f, oy + s * 0.88f);
+        ComPtr<ID2D1SolidColorBrush> br_front;
+        dc->CreateSolidColorBrush(ToColorF(base), &br_front);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(front_r, s * 0.08f, s * 0.08f), br_front.Get());
+
+        ComPtr<ID2D1SolidColorBrush> br_hi;
+        dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, is_dark ? 0.32f : 0.48f), &br_hi);
+        dc->DrawLine({front_r.left + s * 0.06f, front_r.top + 0.8f},
+                     {front_r.right - s * 0.06f, front_r.top + 0.8f}, br_hi.Get(), 1.2f);
+    }
+}
+
+} // namespace
+
+std::wstring GetFolderDesktopIniIconPath(const std::wstring& folder_path) {
+    if (folder_path.empty()) return {};
+    const std::wstring key = core::ToLowerFast(folder_path);
+    auto it = g_folder_ini_cache.find(key);
+    if (it != g_folder_ini_cache.end()) return it->second;
+
+    std::wstring resolved;
+    const std::wstring ini = folder_path.ends_with(L"\\")
+        ? (folder_path + L"desktop.ini")
+        : (folder_path + L"\\desktop.ini");
+    if (GetFileAttributesW(ini.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        wchar_t buf[MAX_PATH * 2]{};
+        DWORD n = GetPrivateProfileStringW(L".ShellClassInfo", L"IconResource", L"",
+                                           buf, static_cast<DWORD>(std::size(buf)), ini.c_str());
+        if (n == 0) {
+            n = GetPrivateProfileStringW(L".ShellClassInfo", L"IconFile", L"",
+                                         buf, static_cast<DWORD>(std::size(buf)), ini.c_str());
+        }
+        if (n > 0) {
+            resolved = buf;
+            if (resolved.find(L':') == std::wstring::npos && !resolved.starts_with(L"\\") &&
+                !resolved.starts_with(L"%")) {
+                resolved = folder_path.ends_with(L"\\") ? (folder_path + resolved) : (folder_path + L"\\" + resolved);
+            }
+        }
+    }
+
+    if (g_folder_ini_cache.size() > 1024) g_folder_ini_cache.clear();
+    g_folder_ini_cache[key] = resolved;
+    return resolved;
+}
+
+bool SetFolderDesktopIniIcon(const std::wstring& folder_path, const std::wstring& icon_or_image_path,
+                             std::wstring* err_out) {
+    if (folder_path.empty() || icon_or_image_path.empty()) {
+        if (err_out) *err_out = L"路径不能为空";
+        return false;
+    }
+
+    std::wstring icon_resource = icon_or_image_path;
+    const std::wstring low = core::ToLowerFast(icon_or_image_path);
+    if (low.ends_with(L".png") || low.ends_with(L".jpg") || low.ends_with(L".jpeg") ||
+        low.ends_with(L".bmp") || low.ends_with(L".webp")) {
+        const std::wstring local_ico = folder_path.ends_with(L"\\")
+            ? (folder_path + L".blink_folder_icon.ico")
+            : (folder_path + L"\\.blink_folder_icon.ico");
+        if (!EncodeImageToPngInIco(icon_or_image_path, local_ico)) {
+            if (err_out) *err_out = L"图片转换为 ICO 图标失败";
+            return false;
+        }
+        icon_resource = L".blink_folder_icon.ico,0";
+    } else if (icon_resource.find(L',') == std::wstring::npos) {
+        icon_resource += L",0";
+    }
+
+    const std::wstring ini = folder_path.ends_with(L"\\")
+        ? (folder_path + L"desktop.ini")
+        : (folder_path + L"\\desktop.ini");
+    SetFileAttributesW(ini.c_str(), FILE_ATTRIBUTE_NORMAL);
+    if (!WritePrivateProfileStringW(L".ShellClassInfo", L"IconResource", icon_resource.c_str(), ini.c_str())) {
+        if (err_out) *err_out = L"写入 desktop.ini 失败（可能缺少写入权限）";
+        return false;
+    }
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, ini.c_str());
+    SetFileAttributesW(ini.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+
+    const DWORD dir_attr = GetFileAttributesW(folder_path.c_str());
+    if (dir_attr != INVALID_FILE_ATTRIBUTES) {
+        SetFileAttributesW(folder_path.c_str(), dir_attr | FILE_ATTRIBUTE_READONLY);
+    }
+
+    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, folder_path.c_str(), nullptr);
+    ClearSystemIconCache();
+    return true;
+}
+
+bool ClearFolderDesktopIniIcon(const std::wstring& folder_path) {
+    if (folder_path.empty()) return false;
+    const std::wstring ini = folder_path.ends_with(L"\\")
+        ? (folder_path + L"desktop.ini")
+        : (folder_path + L"\\desktop.ini");
+    const std::wstring local_ico = folder_path.ends_with(L"\\")
+        ? (folder_path + L".blink_folder_icon.ico")
+        : (folder_path + L"\\.blink_folder_icon.ico");
+
+    SetFileAttributesW(ini.c_str(), FILE_ATTRIBUTE_NORMAL);
+    DeleteFileW(ini.c_str());
+    SetFileAttributesW(local_ico.c_str(), FILE_ATTRIBUTE_NORMAL);
+    DeleteFileW(local_ico.c_str());
+
+    const DWORD dir_attr = GetFileAttributesW(folder_path.c_str());
+    if (dir_attr != INVALID_FILE_ATTRIBUTES) {
+        SetFileAttributesW(folder_path.c_str(), dir_attr & ~FILE_ATTRIBUTE_READONLY);
+    }
+    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, folder_path.c_str(), nullptr);
+    ClearSystemIconCache();
+    return true;
 }
 
 void DrawSystemFileIcon(
@@ -446,15 +777,57 @@ void DrawSystemFileIcon(
     const std::wstring& custom_folder_preset) {
     if (!dc) return;
 
-    // Folders keep Blink's Fluent vector icon (supports custom folder colors!)
-    if (is_directory) {
-        DrawFileIcon(dc, bounds, category, is_reparse, is_cloud_offline, is_dark, custom_folder_preset);
-        return;
-    }
-
     if (g_icon_cache_dc != dc) {
         g_sys_icon_cache.clear();
+        g_custom_img_cache.clear();
         g_icon_cache_dc = dc;
+    }
+
+    if (is_directory) {
+        const std::wstring ini_icon = (!is_remote && !is_cloud_offline)
+            ? GetFolderDesktopIniIconPath(full_path)
+            : std::wstring{};
+        const bool has_global_folder = !g_global_icon_style.global_folder_icon.empty();
+        const bool force_global = g_global_icon_style.global_icon_override_custom && has_global_folder;
+        const bool allow_sandwich = g_global_icon_style.folder_content_preview &&
+                                    bounds.Width() >= 30.0f && !is_remote && !is_cloud_offline && !full_path.empty();
+
+        if (!force_global && !ini_icon.empty()) {
+            if (ID2D1Bitmap1* bmp = LoadCachedCustomIcon(dc, ini_icon)) {
+                DrawBitmapFit(dc, bmp, bounds);
+                return;
+            }
+        }
+
+        ID2D1Bitmap1* back_bmp = nullptr;
+        ID2D1Bitmap1* front_bmp = nullptr;
+        const bool use_global = force_global || (custom_folder_preset.empty() && has_global_folder);
+        if (use_global) {
+            back_bmp = LoadCachedCustomIcon(dc, g_global_icon_style.global_folder_icon);
+            if (!g_global_icon_style.global_folder_front_icon.empty()) {
+                front_bmp = LoadCachedCustomIcon(dc, g_global_icon_style.global_folder_front_icon);
+            }
+        } else if (!g_global_icon_style.global_folder_front_icon.empty()) {
+            front_bmp = LoadCachedCustomIcon(dc, g_global_icon_style.global_folder_front_icon);
+        }
+
+        if (allow_sandwich) {
+            ComPtr<ID2D1Bitmap1> cover;
+            if (TryGetFolderCoverBitmap(dc, full_path, cover) && cover) {
+                DrawSandwichFolder(dc, bounds, cover.Get(), back_bmp, front_bmp,
+                                   use_global ? std::wstring{} : custom_folder_preset, is_dark);
+                return;
+            }
+        }
+
+        if (back_bmp) {
+            DrawBitmapFit(dc, back_bmp, bounds);
+            if (front_bmp) DrawBitmapFit(dc, front_bmp, bounds);
+            return;
+        }
+
+        DrawFileIcon(dc, bounds, category, is_reparse, is_cloud_offline, is_dark, custom_folder_preset);
+        return;
     }
 
     std::wstring ext_clean = extension_lower;
@@ -465,6 +838,14 @@ void DrawSystemFileIcon(
                                (ext_clean == L"lnk" || ext_clean == L"exe" ||
                                 ext_clean == L"ico" || ext_clean == L"url" ||
                                 ext_clean == L"msc" || ext_clean == L"appref-ms");
+
+    if (!g_global_icon_style.global_file_icon.empty() &&
+        (g_global_icon_style.global_icon_override_custom || !per_file_icon)) {
+        if (ID2D1Bitmap1* gfbmp = LoadCachedCustomIcon(dc, g_global_icon_style.global_file_icon)) {
+            DrawBitmapFit(dc, gfbmp, bounds);
+            return;
+        }
+    }
 
     std::wstring key = large ? L"L|" : L"S|";
     if (per_file_icon) {

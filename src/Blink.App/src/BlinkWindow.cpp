@@ -42,6 +42,13 @@ BlinkWindow::BlinkWindow(StartupOptions opts)
         remote::StartOrUpdateShareServer(share_cfg_);
     }
     palette_ = core::ResolvePalette(settings_.theme);
+    ui::SetGlobalIconStyle({
+        settings_.theme.global_folder_icon,
+        settings_.theme.global_folder_front_icon,
+        settings_.theme.global_file_icon,
+        settings_.theme.folder_content_preview,
+        settings_.theme.global_icon_override_custom,
+    });
     is_default_fm_ = IsBlinkDefaultFileManager();
     drawer_anim_.Snap(0.0f);
     preview_anim_.Snap(0.0f);
@@ -1533,6 +1540,57 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
             case HitKind::DrawerWallpaperClear:
                 settings_.theme.background_image_path.clear();
                 ReloadWallpaperBitmap();
+                core::SaveSettings(settings_);
+                Render();
+                return;
+            case HitKind::DrawerFolderPreviewToggle:
+                settings_.theme.folder_content_preview = !settings_.theme.folder_content_preview;
+                ui::SetGlobalIconStyle({settings_.theme.global_folder_icon, settings_.theme.global_folder_front_icon,
+                                        settings_.theme.global_file_icon, settings_.theme.folder_content_preview,
+                                        settings_.theme.global_icon_override_custom});
+                core::SaveSettings(settings_);
+                Render();
+                return;
+            case HitKind::DrawerGlobalIconOverrideToggle:
+                settings_.theme.global_icon_override_custom = !settings_.theme.global_icon_override_custom;
+                ui::SetGlobalIconStyle({settings_.theme.global_folder_icon, settings_.theme.global_folder_front_icon,
+                                        settings_.theme.global_file_icon, settings_.theme.folder_content_preview,
+                                        settings_.theme.global_icon_override_custom});
+                core::SaveSettings(settings_);
+                Render();
+                return;
+            case HitKind::DrawerGlobalFolderIconPick:
+            case HitKind::DrawerGlobalFolderFrontPick:
+            case HitKind::DrawerGlobalFileIconPick: {
+                wchar_t fbuf[MAX_PATH]{};
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = hwnd_;
+                ofn.lpstrFilter = L"图标与图片 (*.ico;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.exe;*.dll)\0*.ico;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.exe;*.dll\0所有文件 (*.*)\0*.*\0";
+                ofn.lpstrFile = fbuf;
+                ofn.nMaxFile = MAX_PATH;
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                if (GetOpenFileNameW(&ofn) && fbuf[0] != L'\0') {
+                    if (hit.kind == HitKind::DrawerGlobalFolderIconPick) settings_.theme.global_folder_icon = fbuf;
+                    else if (hit.kind == HitKind::DrawerGlobalFolderFrontPick) settings_.theme.global_folder_front_icon = fbuf;
+                    else settings_.theme.global_file_icon = fbuf;
+                    ui::SetGlobalIconStyle({settings_.theme.global_folder_icon, settings_.theme.global_folder_front_icon,
+                                            settings_.theme.global_file_icon, settings_.theme.folder_content_preview,
+                                            settings_.theme.global_icon_override_custom});
+                    core::SaveSettings(settings_);
+                    Render();
+                }
+                return;
+            }
+            case HitKind::DrawerGlobalFolderIconClear:
+            case HitKind::DrawerGlobalFolderFrontClear:
+            case HitKind::DrawerGlobalFileIconClear:
+                if (hit.kind == HitKind::DrawerGlobalFolderIconClear) settings_.theme.global_folder_icon.clear();
+                else if (hit.kind == HitKind::DrawerGlobalFolderFrontClear) settings_.theme.global_folder_front_icon.clear();
+                else settings_.theme.global_file_icon.clear();
+                ui::SetGlobalIconStyle({settings_.theme.global_folder_icon, settings_.theme.global_folder_front_icon,
+                                        settings_.theme.global_file_icon, settings_.theme.folder_content_preview,
+                                        settings_.theme.global_icon_override_custom});
                 core::SaveSettings(settings_);
                 Render();
                 return;

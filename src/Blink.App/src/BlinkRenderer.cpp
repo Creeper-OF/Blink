@@ -1128,6 +1128,49 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
     }
     y += 36.0f;
 
+    // 6.5 Global Folder / File Icons & Win11 Two-Layer Sandwich Preview
+    dc->DrawLine(D2D1::Point2F(x, y), D2D1::Point2F(x + cw, y), br_border.Get(), 1.0f);
+    y += 10.0f;
+    label(L"全局文件夹与文件图标", x, y, cw, fmt_small_.Get(), br_muted.Get());
+    y += 22.0f;
+
+    auto draw_drawer_toggle = [&](const wchar_t* caption, bool on, HitKind hk) {
+        const ui::RectF tr{x, y, x + cw, y + 26.0f};
+        const bool th = push_hit_clipped(tr, hk);
+        dc->FillRoundedRectangle(ToRounded(tr, 6.0f), on ? br_accent_sub.Get() : (th ? br_hover.Get() : br_card.Get()));
+        dc->DrawTextW(caption, static_cast<UINT32>(wcslen(caption)), fmt_small_.Get(),
+                      D2D1::RectF(tr.left + 8.0f, tr.top, tr.right - 34.0f, tr.bottom), br_text.Get());
+        const wchar_t* state_txt = on ? L"开" : L"关";
+        dc->DrawTextW(state_txt, 1, fmt_center_.Get(),
+                      D2D1::RectF(tr.right - 30.0f, tr.top, tr.right - 4.0f, tr.bottom),
+                      on ? br_accent.Get() : br_muted.Get());
+        y += 32.0f;
+    };
+
+    draw_drawer_toggle(L"Win11 双层文件夹缩略图预览", settings_.theme.folder_content_preview, HitKind::DrawerFolderPreviewToggle);
+    draw_drawer_toggle(L"覆盖已自定义图标的文件夹/文件", settings_.theme.global_icon_override_custom, HitKind::DrawerGlobalIconOverrideToggle);
+
+    auto draw_icon_pair = [&](const wchar_t* pick_lbl, const wchar_t* clr_lbl, bool has_val, HitKind pick_hk, HitKind clr_hk) {
+        const ui::RectF pr{x, y, x + cw * 0.68f, y + 24.0f};
+        const ui::RectF cr{x + cw * 0.68f + 6.0f, y, x + cw, y + 24.0f};
+        dc->FillRoundedRectangle(ToRounded(pr, 6.0f), push_hit_clipped(pr, pick_hk) ? br_hover.Get() : (has_val ? br_accent_sub.Get() : br_card.Get()));
+        dc->FillRoundedRectangle(ToRounded(cr, 6.0f), push_hit_clipped(cr, clr_hk) ? br_hover.Get() : br_card.Get());
+        dc->DrawTextW(pick_lbl, static_cast<UINT32>(wcslen(pick_lbl)), fmt_center_.Get(), ToD2D(pr), br_text.Get());
+        dc->DrawTextW(clr_lbl, static_cast<UINT32>(wcslen(clr_lbl)), fmt_center_.Get(), ToD2D(cr), br_muted.Get());
+        y += 30.0f;
+    };
+
+    draw_icon_pair(settings_.theme.global_folder_icon.empty() ? L"全局文件夹图标（背板）" : L"✓ 已设文件夹图标",
+                   L"重置", !settings_.theme.global_folder_icon.empty(),
+                   HitKind::DrawerGlobalFolderIconPick, HitKind::DrawerGlobalFolderIconClear);
+    draw_icon_pair(settings_.theme.global_folder_front_icon.empty() ? L"双层前盖遮罩（可选）" : L"✓ 已设自定义前盖",
+                   L"默认", !settings_.theme.global_folder_front_icon.empty(),
+                   HitKind::DrawerGlobalFolderFrontPick, HitKind::DrawerGlobalFolderFrontClear);
+    draw_icon_pair(settings_.theme.global_file_icon.empty() ? L"全局文件图标（可选）" : L"✓ 已设全局文件图标",
+                   L"重置", !settings_.theme.global_file_icon.empty(),
+                   HitKind::DrawerGlobalFileIconPick, HitKind::DrawerGlobalFileIconClear);
+    y += 4.0f;
+
     // 7. Zero-Admin HKCU Default File Manager Toggle
     dc->DrawLine(D2D1::Point2F(x, y), D2D1::Point2F(x + cw, y), br_border.Get(), 1.0f);
     y += 10.0f;

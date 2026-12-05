@@ -213,6 +213,16 @@ AppSettings LoadSettings() {
                 s.shift_wheel_view = (v != "0");
             } else if (k == "wallpaper_path") {
                 s.theme.background_image_path = Utf8ToWide(v);
+            } else if (k == "global_folder_icon") {
+                s.theme.global_folder_icon = Utf8ToWide(v);
+            } else if (k == "global_folder_front_icon") {
+                s.theme.global_folder_front_icon = Utf8ToWide(v);
+            } else if (k == "global_file_icon") {
+                s.theme.global_file_icon = Utf8ToWide(v);
+            } else if (k == "folder_content_preview") {
+                s.theme.folder_content_preview = (v != "0");
+            } else if (k == "global_icon_override_custom") {
+                s.theme.global_icon_override_custom = (v != "0");
             } else if (k == "default_view") {
                 const int val = std::clamp(std::stoi(v), 0, 2);
                 s.default_view = static_cast<ViewMode>(val);
@@ -326,6 +336,11 @@ bool SaveSettings(const AppSettings& s) {
     out << "ctrl_wheel_zoom=" << (s.ctrl_wheel_zoom ? 1 : 0) << "\n";
     out << "shift_wheel_view=" << (s.shift_wheel_view ? 1 : 0) << "\n";
     out << "wallpaper_path=" << WideToUtf8(s.theme.background_image_path) << "\n";
+    out << "global_folder_icon=" << WideToUtf8(s.theme.global_folder_icon) << "\n";
+    out << "global_folder_front_icon=" << WideToUtf8(s.theme.global_folder_front_icon) << "\n";
+    out << "global_file_icon=" << WideToUtf8(s.theme.global_file_icon) << "\n";
+    out << "folder_content_preview=" << (s.theme.folder_content_preview ? 1 : 0) << "\n";
+    out << "global_icon_override_custom=" << (s.theme.global_icon_override_custom ? 1 : 0) << "\n";
     out << "default_view=" << static_cast<int>(s.default_view) << "\n";
     out << "show_hidden=" << (s.show_hidden ? 1 : 0) << "\n";
     out << "split_pane=" << (s.split_pane ? 1 : 0) << "\n";

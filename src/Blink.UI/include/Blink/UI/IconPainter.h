@@ -85,6 +85,28 @@ void DrawSystemFileIcon(
 
 void ClearSystemIconCache();
 
+struct GlobalIconStyle {
+    std::wstring global_folder_icon;
+    std::wstring global_folder_front_icon;
+    std::wstring global_file_icon;
+    bool folder_content_preview = true;
+    bool global_icon_override_custom = false;
+};
+
+void SetGlobalIconStyle(const GlobalIconStyle& style);
+const GlobalIconStyle& GetGlobalIconStyle();
+
+// Reads, sets, or clears a folder's Windows desktop.ini custom icon (supports .ico/.png/.jpg/.bmp/.webp/.exe/.dll).
+// PNG/JPG images are automatically encoded to a crisp 256x256 PNG-in-ICO inside the folder so Windows Explorer syncs too!
+std::wstring GetFolderDesktopIniIconPath(const std::wstring& folder_path);
+bool SetFolderDesktopIniIcon(const std::wstring& folder_path, const std::wstring& icon_or_image_path,
+                             std::wstring* err_out = nullptr);
+bool ClearFolderDesktopIniIcon(const std::wstring& folder_path);
+
+// Async folder content cover thumbnail (latest image/video inside folder), cached on the thumbnail worker thread.
+bool TryGetFolderCoverBitmap(ID2D1DeviceContext* dc, const std::wstring& folder_path,
+                             ComPtr<ID2D1Bitmap1>& out_bmp);
+
 // Initializes and shuts down the background STA worker thread for native Windows Shell
 // video/image thumbnails (IShellItemImageFactory + Explorer thumbcache).
 void InitThumbnailCache(HWND notify_hwnd, UINT notify_msg);
