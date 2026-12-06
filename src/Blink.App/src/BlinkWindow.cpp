@@ -32,22 +32,21 @@ const wchar_t* kFolderColorKeys[] = {
     L"gold", L"blue", L"violet", L"mint", L"rose", L"slate"
 };
 
+BlinkWindow* g_primary_window = nullptr;
+BlinkWindow* g_spare_window = nullptr;
+
 void ForceWindowToForeground(HWND hw) {
     if (!hw) return;
     if (IsIconic(hw)) ShowWindow(hw, SW_RESTORE);
     SetForegroundWindow(hw);
     BringWindowToTop(hw);
     if (GetForegroundWindow() != hw) {
-        const HWND fg = GetForegroundWindow();
-        const DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-        const DWORD cur_tid = GetCurrentThreadId();
-        const bool attached = (fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, TRUE));
+        // Zero-blocking foreground activation (never AttachThreadInput to a busy 3rd-party UI thread)
         SetWindowPos(hw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         SetWindowPos(hw, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         SetForegroundWindow(hw);
         BringWindowToTop(hw);
         SetFocus(hw);
-        if (attached) AttachThreadInput(cur_tid, fg_tid, FALSE);
     }
 }
 
@@ -55,11 +54,15 @@ void ForceWindowToForeground(HWND hw) {
 
 BlinkWindow::BlinkWindow(StartupOptions opts)
     : opts_(std::move(opts)) {
+    is_spare_ = opts_.start_as_spare;
+    if (opts_.is_primary_instance) g_primary_window = this;
     if (opts_.has_shared_state) {
         settings_ = opts_.shared_settings;
         remotes_ = opts_.shared_remotes;
         share_cfg_ = opts_.shared_share_cfg;
         is_default_fm_ = opts_.shared_is_default_fm;
+        drives_ = opts_.shared_drives;
+        places_ = opts_.shared_places;
     } else {
         settings_ = core::LoadSettings();
         remotes_ = remote::LoadRemoteProfiles();
@@ -108,6 +111,9 @@ BlinkWindow::~BlinkWindow() {
     }
     pane_watchers_[0].Stop();
     pane_watchers_[1].Stop();
+    HideTabGhost();
+    if (g_spare_window == this) g_spare_window = nullptr;
+    if (g_primary_window == this) g_primary_window = nullptr;
     if (hwnd_) ui::UnregisterIconNotifyWindow(hwnd_);
     RevokeOleDropTarget();
     if (!opts_.is_inprocess_child) {
@@ -334,7 +340,9 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     } else {
         ui::ShowGlassWindow(hwnd_, cmd_show, [this]() { Render(); }, &host_);
     }
-    PostMessageW(hwnd_, kMsgPostInit, 0, 0);
+    if (!is_spare_) {
+        PostMessageW(hwnd_, kMsgPostInit, 0, 0);
+    }
     if (!settings_.default_fm_prompted && !opts_.measure_startup && opts_.bench_dir.empty() && !is_default_fm_) {
         PostMessageW(hwnd_, kMsgFirstRunPrompt, 0, 0);
     }
@@ -514,6 +522,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             if (dragging_tab_ >= 0) {
                 dragging_tab_ = -1;
                 tab_drag_moved_ = false;
+                HideTabGhost();
                 Render();
             }
             return 0;
@@ -625,6 +634,11 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         case WM_TIMER:
+            if (wp == kSpareWarmTimerId) {
+                KillTimer(hwnd_, kSpareWarmTimerId);
+                PrewarmSpareWindow();
+                return 0;
+            }
             OnTimer(wp);
             return 0;
         case kMsgDrivesReady:
@@ -915,6 +929,11 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             pane_watchers_[1].Stop();
             RevokeOleDropTarget();
             if (!opts_.is_inprocess_child) {
+                if (g_spare_window && g_spare_window != this && g_spare_window->hwnd_) {
+                    HWND sp = g_spare_window->hwnd_;
+                    g_spare_window = nullptr;
+                    DestroyWindow(sp);
+                }
                 CloseSettingsDialogIfOpen();
                 CloseShareManagerDialogIfOpen();
                 CloseRemoteManagerDialogIfOpen();
@@ -1183,43 +1202,67 @@ void BlinkWindow::OnMouseMove(float x, float y) {
         return;
     }
 
-    // Tab drag-reorder & tear-off to independent window
+    // 1:1 hand-following tab drag-reorder & floating ghost pill tear-off/merge
     if (dragging_tab_ >= 0) {
         if (!(GetKeyState(VK_LBUTTON) & 0x8000)) {
             dragging_tab_ = -1;
             tab_drag_moved_ = false;
+            HideTabGhost();
             if (GetCapture() == hwnd_) ReleaseCapture();
             Render();
             return;
         }
         drag_cur_x_ = x;
-        const bool torn_out = (y > kTitleBarHeight + 28.0f || y < -24.0f ||
-                               x < -24.0f || x > host_.WidthDip() + 24.0f);
-        if (torn_out) {
+        drag_cur_y_ = y;
+        if (!tab_drag_moved_ && (std::abs(x - drag_start_x_) > 2.0f || std::abs(y - drag_start_y_) > 2.0f)) {
+            tab_drag_moved_ = true;
+            if (dragging_tab_ != active_tab_ && dragging_tab_ < static_cast<int>(tabs_.size())) {
+                active_tab_ = dragging_tab_;
+                SyncPaneWatchers();
+            }
+        }
+        const bool outside_bar = (y > kTitleBarHeight + 12.0f || y < -10.0f ||
+                                  x < -16.0f || x > host_.WidthDip() + 16.0f);
+        if (tab_drag_moved_ && outside_bar) {
             POINT pt{};
             GetCursorPos(&pt);
-            const int tidx = dragging_tab_;
-            dragging_tab_ = -1;
-            tab_drag_moved_ = false;
-            if (GetCapture() == hwnd_) ReleaseCapture();
-            if (tabs_.size() > 1) {
-                DetachTabToNewWindow(tidx, pt, true);
-            } else {
-                SendMessageW(hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(pt.x, pt.y));
-            }
+            const std::wstring title = (dragging_tab_ < static_cast<int>(tabs_.size()))
+                ? tabs_[static_cast<size_t>(dragging_tab_)].Active().DisplayTitle()
+                : L"Blink";
+            struct EnumCtx { HWND self; POINT pt; HWND target; };
+            EnumCtx ectx{hwnd_, pt, nullptr};
+            EnumWindows([](HWND hw, LPARAM lp) -> BOOL {
+                auto* c = reinterpret_cast<EnumCtx*>(lp);
+                if (hw == c->self || !IsWindowVisible(hw) || IsIconic(hw)) return TRUE;
+                wchar_t cls[64]{};
+                if (GetClassNameW(hw, cls, 64) == 0 || wcscmp(cls, L"BlinkV2MainWindowClass") != 0) return TRUE;
+                RECT wr{};
+                if (!GetWindowRect(hw, &wr)) return TRUE;
+                const float dpi_sc = static_cast<float>(GetDpiForWindow(hw)) / 96.0f;
+                const int strip_h = static_cast<int>((40.0f + 48.0f) * dpi_sc);
+                if (c->pt.x >= wr.left && c->pt.x <= wr.right && c->pt.y >= wr.top - 16 && c->pt.y <= wr.top + strip_h) {
+                    c->target = hw;
+                    return FALSE;
+                }
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&ectx));
+            const bool was_ghost = tab_ghost_active_;
+            ShowOrUpdateTabGhost(pt, title, ectx.target != nullptr);
+            if (!was_ghost) Render();
             return;
         }
-        if (std::abs(drag_cur_x_ - drag_start_x_) > 14.0f) {
-            tab_drag_moved_ = true;
+        if (tab_ghost_active_) {
+            HideTabGhost();
+        }
+        if (tab_drag_moved_) {
             for (const auto& h : hits_) {
                 if (h.kind == HitKind::TabSelect && h.param != dragging_tab_ &&
+                    h.param >= 0 && h.param < static_cast<int>(tabs_.size()) &&
                     x >= h.rect.left && x <= h.rect.right) {
                     std::swap(tabs_[static_cast<size_t>(dragging_tab_)],
                               tabs_[static_cast<size_t>(h.param)]);
                     dragging_tab_ = h.param;
                     active_tab_ = h.param;
-                    drag_start_x_ = x;
-                    KickAnimation();
                     break;
                 }
             }
@@ -1343,6 +1386,8 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
             drag_start_x_ = x;
             drag_start_y_ = y;
             drag_cur_x_ = x;
+            drag_cur_y_ = y;
+            drag_grab_offset_x_ = std::clamp(x - h.rect.left, 12.0f, std::max(12.0f, h.rect.Width() - 12.0f));
             tab_drag_moved_ = false;
             SetCapture(hwnd_);
             return;
@@ -1456,11 +1501,66 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
         return;
     }
 
+    const int finished_tab = dragging_tab_;
     const bool had_tab_drag = (dragging_tab_ >= 0);
     const bool was_dragging = tab_drag_moved_;
+    const bool was_ghost = tab_ghost_active_;
     dragging_tab_ = -1;
     tab_drag_moved_ = false;
+    HideTabGhost();
     if (had_tab_drag && GetCapture() == hwnd_) ReleaseCapture();
+    if (was_ghost && finished_tab >= 0 && finished_tab < static_cast<int>(tabs_.size())) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        struct EnumCtx { HWND self; POINT pt; HWND target; };
+        EnumCtx ectx{hwnd_, pt, nullptr};
+        EnumWindows([](HWND hw, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<EnumCtx*>(lp);
+            if (hw == c->self || !IsWindowVisible(hw) || IsIconic(hw)) return TRUE;
+            wchar_t cls[64]{};
+            if (GetClassNameW(hw, cls, 64) == 0 || wcscmp(cls, L"BlinkV2MainWindowClass") != 0) return TRUE;
+            RECT wr{};
+            if (!GetWindowRect(hw, &wr)) return TRUE;
+            const float dpi_sc = static_cast<float>(GetDpiForWindow(hw)) / 96.0f;
+            const int strip_h = static_cast<int>((40.0f + 48.0f) * dpi_sc);
+            if (c->pt.x >= wr.left && c->pt.x <= wr.right && c->pt.y >= wr.top - 16 && c->pt.y <= wr.top + strip_h) {
+                c->target = hw;
+                return FALSE;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ectx));
+        if (ectx.target) {
+            const auto& p = tabs_[static_cast<size_t>(finished_tab)].Active();
+            std::wstring payload = IsPaneRemote(p)
+                ? (L"R|" + std::to_wstring(p.remote_idx) + L"|" + p.remote_dir)
+                : (L"L|" + p.current_path);
+            COPYDATASTRUCT cds{};
+            cds.dwData = 0x424C4B34u;
+            cds.cbData = static_cast<DWORD>((payload.size() + 1) * sizeof(wchar_t));
+            cds.lpData = const_cast<wchar_t*>(payload.c_str());
+            DWORD_PTR res = 0;
+            if (SendMessageTimeoutW(ectx.target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                                    SMTO_ABORTIFHUNG, 1500, &res) && res == TRUE) {
+                ForceWindowToForeground(ectx.target);
+                if (tabs_.size() > 1) {
+                    CloseTabAt(finished_tab, false);
+                } else if (opts_.is_primary_instance) {
+                    ShowWindow(hwnd_, SW_HIDE);
+                } else {
+                    PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+                }
+                return;
+            }
+        }
+        if (tabs_.size() > 1) {
+            DetachTabToNewWindow(finished_tab, pt, false);
+        } else {
+            SetWindowPos(hwnd_, nullptr, pt.x - 160, pt.y - 20, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+            ForceWindowToForeground(hwnd_);
+            Render();
+        }
+        return;
+    }
     if (was_dragging) {
         Render();
         return;
@@ -3641,15 +3741,219 @@ BlinkWindow* BlinkWindow::SpawnInProcessWindowWithOptions(StartupOptions child_o
     child_opts.shared_is_default_fm = is_default_fm_;
     child_opts.shared_wallpaper_bmp = wallpaper_bmp_;
     child_opts.shared_logo_bmp = app_logo_bmp_;
+    {
+        std::lock_guard<std::mutex> lk(data_mutex_);
+        child_opts.shared_drives = drives_;
+        child_opts.shared_places = places_;
+    }
+
+    // Instant <10ms fast path: pop pre-warmed spare window from pool!
+    if (g_spare_window && g_spare_window->hwnd_ && IsWindow(g_spare_window->hwnd_)) {
+        BlinkWindow* child = g_spare_window;
+        g_spare_window = nullptr;
+        child->ActivateFromSpare(std::move(child_opts));
+        if (g_primary_window && g_primary_window->hwnd_) {
+            SetTimer(g_primary_window->hwnd_, kSpareWarmTimerId, 500, nullptr);
+        }
+        return child;
+    }
+
     auto* child = new BlinkWindow(std::move(child_opts));
     if (child->Create(GetModuleHandleW(nullptr), SW_SHOWNORMAL)) {
         if (child->hwnd_) {
             ForceWindowToForeground(child->hwnd_);
         }
+        if (g_primary_window && g_primary_window->hwnd_) {
+            SetTimer(g_primary_window->hwnd_, kSpareWarmTimerId, 500, nullptr);
+        }
         return child;
     }
     delete child;
     return nullptr;
+}
+
+void BlinkWindow::PrewarmSpareWindow() {
+    if (!opts_.is_primary_instance || opts_.measure_startup || !opts_.bench_dir.empty()) return;
+    if (g_spare_window && g_spare_window->hwnd_ && IsWindow(g_spare_window->hwnd_)) return;
+    StartupOptions sp;
+    sp.is_primary_instance = false;
+    sp.is_inprocess_child = true;
+    sp.start_minimized = true;
+    sp.start_as_spare = true;
+    sp.has_shared_state = true;
+    sp.shared_settings = settings_;
+    sp.shared_remotes = remotes_;
+    sp.shared_share_cfg = share_cfg_;
+    sp.shared_is_default_fm = is_default_fm_;
+    sp.shared_wallpaper_bmp = wallpaper_bmp_;
+    sp.shared_logo_bmp = app_logo_bmp_;
+    {
+        std::lock_guard<std::mutex> lk(data_mutex_);
+        sp.shared_drives = drives_;
+        sp.shared_places = places_;
+    }
+    auto* child = new BlinkWindow(std::move(sp));
+    if (child->Create(GetModuleHandleW(nullptr), SW_HIDE)) {
+        g_spare_window = child;
+    } else {
+        delete child;
+    }
+}
+
+void BlinkWindow::ActivateFromSpare(StartupOptions child_opts) {
+    is_spare_ = false;
+    opts_.start_minimized = false;
+    opts_.start_as_spare = false;
+    settings_ = child_opts.shared_settings;
+    remotes_ = child_opts.shared_remotes;
+    share_cfg_ = child_opts.shared_share_cfg;
+    is_default_fm_ = child_opts.shared_is_default_fm;
+    wallpaper_bmp_ = child_opts.shared_wallpaper_bmp;
+    app_logo_bmp_ = child_opts.shared_logo_bmp;
+    {
+        std::lock_guard<std::mutex> lk(data_mutex_);
+        drives_ = child_opts.shared_drives;
+        places_ = child_opts.shared_places;
+    }
+    RefreshTheme(false);
+    int win_x = CW_USEDEFAULT;
+    int win_y = CW_USEDEFAULT;
+    if (child_opts.has_initial_pos) {
+        win_x = child_opts.initial_x;
+        win_y = child_opts.initial_y;
+        POINT pt{win_x + 160, win_y + 20};
+        MONITORINFO mi{sizeof(mi)};
+        if (GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi)) {
+            win_x = std::clamp(win_x, static_cast<int>(mi.rcWork.left) - 400, static_cast<int>(mi.rcWork.right) - 200);
+            win_y = std::clamp(win_y, static_cast<int>(mi.rcWork.top), static_cast<int>(mi.rcWork.bottom) - 120);
+        }
+    } else if (HWND fg = GetForegroundWindow()) {
+        RECT fr{};
+        if (GetWindowRect(fg, &fr)) {
+            win_x = fr.left + 28;
+            win_y = fr.top + 28;
+            MONITORINFO mi{sizeof(mi)};
+            if (GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mi)) {
+                if (win_x + 400 > mi.rcWork.right || win_y + 300 > mi.rcWork.bottom) {
+                    win_x = mi.rcWork.left + 64;
+                    win_y = mi.rcWork.top + 48;
+                }
+            }
+        }
+    }
+    if (win_x != CW_USEDEFAULT && win_y != CW_USEDEFAULT) {
+        SetWindowPos(hwnd_, nullptr, win_x, win_y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (child_opts.has_initial_view_mode && !tabs_.empty()) {
+        tabs_[0].panes[0].view_mode = child_opts.initial_view_mode;
+    }
+    if (!child_opts.initial_select.empty()) {
+        const DWORD attrs = GetFileAttributesW(child_opts.initial_select.c_str());
+        const bool is_dir = (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        if (is_dir) {
+            NavigatePane(0, 0, child_opts.initial_select, true);
+        } else {
+            const std::wstring parent = core::ParentDirectoryPath(child_opts.initial_select);
+            const size_t sep = child_opts.initial_select.find_last_of(L"\\/");
+            tabs_[0].panes[0].pending_select_name = (sep != std::wstring::npos) ? child_opts.initial_select.substr(sep + 1) : child_opts.initial_select;
+            NavigatePane(0, 0, parent, true);
+        }
+    } else if (child_opts.initial_remote_idx >= 0 && child_opts.initial_remote_idx < static_cast<int>(remotes_.size())) {
+        BrowseRemoteProfileInPane(0, 0, child_opts.initial_remote_idx, child_opts.initial_remote_dir, true);
+    } else if (!child_opts.initial_path.empty()) {
+        NavigatePane(0, 0, child_opts.initial_path, true);
+    }
+    Render();
+    ShowWindow(hwnd_, SW_SHOWNORMAL);
+    ForceWindowToForeground(hwnd_);
+    PostMessageW(hwnd_, kMsgPostInit, 0, 0);
+}
+
+static LRESULT CALLBACK TabGhostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        const bool is_dark = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) & 1) != 0;
+        const bool merge_ok = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) & 2) != 0;
+        HBRUSH bg = CreateSolidBrush(is_dark ? RGB(34, 38, 48) : RGB(246, 249, 255));
+        HPEN pen = CreatePen(PS_SOLID, 2, merge_ok ? RGB(45, 200, 130) : RGB(74, 158, 255));
+        HGDIOBJ ob = SelectObject(hdc, bg);
+        HGDIOBJ op = SelectObject(hdc, pen);
+        RoundRect(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 14, 14);
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        DeleteObject(bg);
+        DeleteObject(pen);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, is_dark ? RGB(242, 245, 252) : RGB(22, 26, 36));
+        HFONT f = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        HGDIOBJ of = SelectObject(hdc, f);
+        wchar_t text[256]{};
+        GetWindowTextW(hwnd, text, 255);
+        RECT tr = rc;
+        tr.left += 14;
+        tr.right -= 12;
+        DrawTextW(hdc, text, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(hdc, of);
+        DeleteObject(f);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void BlinkWindow::ShowOrUpdateTabGhost(POINT screen_pt, const std::wstring& title, bool merge_ready) {
+    static bool ghost_cls_reg = false;
+    if (!ghost_cls_reg) {
+        WNDCLASSEXW wc{sizeof(wc)};
+        wc.lpfnWndProc = TabGhostWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"BlinkTabGhostPill";
+        RegisterClassExW(&wc);
+        ghost_cls_reg = true;
+    }
+    const int gw = 248;
+    const int gh = 40;
+    const std::wstring label = (merge_ready ? L"⇢ 合并：" : L"↗ 独立窗口：") + title;
+    if (!tab_ghost_hwnd_) {
+        tab_ghost_hwnd_ = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            L"BlinkTabGhostPill", label.c_str(), WS_POPUP,
+            screen_pt.x - 110, screen_pt.y - 20, gw, gh,
+            nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (tab_ghost_hwnd_) {
+            SetLayeredWindowAttributes(tab_ghost_hwnd_, 0, 232, LWA_ALPHA);
+            HRGN rgn = CreateRoundRectRgn(0, 0, gw + 1, gh + 1, 14, 14);
+            SetWindowRgn(tab_ghost_hwnd_, rgn, TRUE);
+        }
+    }
+    if (tab_ghost_hwnd_) {
+        const LONG_PTR flags = (palette_.is_dark ? 1 : 0) | (merge_ready ? 2 : 0);
+        const bool changed = (label != tab_ghost_title_) || (merge_ready != tab_ghost_merge_ready_);
+        if (changed) {
+            tab_ghost_title_ = label;
+            tab_ghost_merge_ready_ = merge_ready;
+            SetWindowLongPtrW(tab_ghost_hwnd_, GWLP_USERDATA, flags);
+            SetWindowTextW(tab_ghost_hwnd_, label.c_str());
+            InvalidateRect(tab_ghost_hwnd_, nullptr, TRUE);
+        }
+        SetWindowPos(tab_ghost_hwnd_, HWND_TOPMOST, screen_pt.x - 110, screen_pt.y - 20, gw, gh,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        tab_ghost_active_ = true;
+    }
+}
+
+void BlinkWindow::HideTabGhost() {
+    tab_ghost_active_ = false;
+    tab_ghost_title_.clear();
+    tab_ghost_merge_ready_ = false;
+    if (tab_ghost_hwnd_) {
+        DestroyWindow(tab_ghost_hwnd_);
+        tab_ghost_hwnd_ = nullptr;
+    }
 }
 
 void BlinkWindow::DrainPendingExternalRequests() {
@@ -3701,9 +4005,12 @@ void BlinkWindow::DrainPendingExternalRequests() {
 }
 
 void BlinkWindow::RunPostFirstFrameInit() {
-    QueryDrivesAsync();
+    if (!opts_.is_inprocess_child || drives_.empty()) {
+        QueryDrivesAsync();
+    }
     LoadIndexAsync();
     if (opts_.measure_startup || !opts_.is_primary_instance) return;
+    SetTimer(hwnd_, kSpareWarmTimerId, 400, nullptr);
     if (share_cfg_.enabled) {
         const auto cfg_copy = share_cfg_;
         pool_.Post(core::TaskLane::BackgroundUi, [cfg_copy]() {
@@ -3834,11 +4141,9 @@ void BlinkWindow::DetachTabToNewWindow(int tab_idx, POINT screen_pt, bool begin_
     } else {
         copts.initial_path = src.current_path;
     }
-    if (begin_drag_move) {
-        copts.has_initial_pos = true;
-        copts.initial_x = screen_pt.x - 160;
-        copts.initial_y = screen_pt.y - 18;
-    }
+    copts.has_initial_pos = true;
+    copts.initial_x = screen_pt.x - 160;
+    copts.initial_y = screen_pt.y - 18;
     CloseTabAt(tab_idx, false);
     BlinkWindow* child = SpawnInProcessWindowWithOptions(std::move(copts));
     if (child && child->hwnd_ && begin_drag_move && (GetKeyState(VK_LBUTTON) & 0x8000)) {

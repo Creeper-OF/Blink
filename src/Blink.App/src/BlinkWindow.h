@@ -145,6 +145,9 @@ struct StartupOptions {
     bool shared_is_default_fm = false;
     ui::ComPtr<ID2D1Bitmap1> shared_wallpaper_bmp;
     ui::ComPtr<ID2D1Bitmap1> shared_logo_bmp;
+    std::vector<core::DriveInfo> shared_drives;
+    std::vector<core::KnownPlace> shared_places;
+    bool start_as_spare = false;
 };
 
 struct PendingExternalRequest {
@@ -314,6 +317,10 @@ private:
     void UpdateTabMergeHintDuringMove();
     void RunPostFirstFrameInit();
     void DrainPendingExternalRequests();
+    void PrewarmSpareWindow();
+    void ActivateFromSpare(StartupOptions child_opts);
+    void ShowOrUpdateTabGhost(POINT screen_pt, const std::wstring& title, bool merge_ready);
+    void HideTabGhost();
     void OpenBlinkPropertiesForPath(const std::wstring& path);
     void ScanLanPeersAsync();
     void ConnectToLanPeer(int peer_idx);
@@ -360,6 +367,7 @@ private:
     static constexpr UINT kMsgExternalOpen = WM_APP + 15;
     static constexpr UINT kMsgPostInit = WM_APP + 16;
     static constexpr UINT_PTR kAnimTimerId = 1;
+    static constexpr UINT_PTR kSpareWarmTimerId = 2;
     static constexpr int kGlobalSummonHotkeyId = 0x424C;
     static constexpr int kQuickSearchHotkeyId = 0x424D;
     static constexpr float kTitleBarHeight = 40.0f;
@@ -448,7 +456,14 @@ private:
     float drag_start_x_ = 0.0f;
     float drag_start_y_ = 0.0f;
     float drag_cur_x_ = 0.0f;
+    float drag_cur_y_ = 0.0f;
+    float drag_grab_offset_x_ = 0.0f;
     bool tab_drag_moved_ = false;
+    bool tab_ghost_active_ = false;
+    HWND tab_ghost_hwnd_ = nullptr;
+    std::wstring tab_ghost_title_;
+    bool tab_ghost_merge_ready_ = false;
+    bool is_spare_ = false;
     int ctx_tab_idx_ = -1;
     std::vector<ClosedTabEntry> closed_tabs_;
     std::vector<PendingExternalRequest> pending_ext_reqs_;

@@ -583,12 +583,18 @@ void BlinkWindow::ApplyRemoteMutations() {
 }
 
 void BlinkWindow::LoadIndexAsync() {
-    const std::wstring idx_path = core::ResolveBestIndexPath();
-    if (blk_index_.Open(idx_path)) {
-        index_status_text_ = L"索引就绪 (" + std::to_wstring(blk_index_.NodeCount()) + L" 项)";
-    } else {
-        index_status_text_ = L"未建索引 (点⚡建立)";
-    }
+    HWND target = hwnd_;
+    pool_.Post(core::TaskLane::BackgroundUi, [this, target]() {
+        const std::wstring idx_path = core::ResolveBestIndexPath();
+        const bool ok = blk_index_.Open(idx_path);
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            index_status_text_ = ok
+                ? (L"索引就绪 (" + std::to_wstring(blk_index_.NodeCount()) + L" 项)")
+                : L"未建索引 (点⚡建立)";
+        }
+        if (target && IsWindow(target)) PostMessageW(target, kMsgIndexReady, 0, 0);
+    });
 }
 
 void BlinkWindow::RebuildIndexAsync() {

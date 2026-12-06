@@ -104,15 +104,16 @@ void ShowGlassWindow(HWND hwnd, int cmd_show,
     DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &no_trans, sizeof(no_trans));
 
     ShowWindow(hwnd, cmd_show);
-    if (cmd_show != SW_HIDE && cmd_show != SW_MINIMIZE && cmd_show != SW_SHOWMINNOACTIVE) {
-        SetForegroundWindow(hwnd);
-    }
     if (render_first_frame) render_first_frame();
     if (dcomp_host) dcomp_host->PlayOpenAnimation(0.14f);
     DwmFlush();
 
     cloak = FALSE;
     DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    if (cmd_show != SW_HIDE && cmd_show != SW_MINIMIZE && cmd_show != SW_SHOWMINNOACTIVE) {
+        SetForegroundWindow(hwnd);
+        BringWindowToTop(hwnd);
+    }
 
     no_trans = FALSE;
     DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &no_trans, sizeof(no_trans));

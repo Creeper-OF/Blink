@@ -230,49 +230,65 @@ void BlinkWindow::Render() {
     }
     draw_text(L"Blink", {39.0f, 0.0f, 92.0f, kTitleBarHeight}, fmt_title_.Get(), br_text.Get());
 
-    // Tabs strip
-    float tx = 96.0f;
+    // Tabs strip (with 1:1 hand-following dragged tab rendered on top)
+    const float tabs_start_x = 96.0f;
+    float tx = tabs_start_x;
     const float tabs_avail = std::max(120.0f, r_min.left - tx - 44.0f);
     const float tab_w = std::clamp(tabs_avail / static_cast<float>(std::max<size_t>(1, tabs_.size())),
                                    112.0f, 196.0f);
-    for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
-        const ui::RectF tr{tx, 5.0f, tx + tab_w - 6.0f, kTitleBarHeight - 2.0f};
+    auto draw_one_tab = [&](int i, const ui::RectF& tr, bool is_lifted) {
         const bool active = (i == active_tab_);
-        const bool hov = push_hit(tr, HitKind::TabSelect, i);
-        if (active) {
+        const bool hov = is_lifted ? true : push_hit(tr, HitKind::TabSelect, i);
+        if (active || is_lifted) {
             dc->FillRoundedRectangle(ToRounded(tr, 8.0f), br_active.Get());
-            dc->DrawRoundedRectangle(ToRounded(tr, 8.0f), br_border.Get(), 0.8f);
-            // Subtle top specular highlight on active tab
+            dc->DrawRoundedRectangle(ToRounded(tr, 8.0f), is_lifted ? br_accent.Get() : br_border.Get(), is_lifted ? 1.6f : 0.8f);
             dc->DrawLine(D2D1::Point2F(tr.left + 8.0f, tr.top + 0.5f),
                          D2D1::Point2F(tr.right - 8.0f, tr.top + 0.5f), br_rim.Get(), 1.0f);
-            if (!tab_ind_initialized_) {
-                tab_ind_x_.Snap(tr.left + 14.0f);
-                tab_ind_w_.Snap(tr.Width() - 28.0f);
-                tab_ind_initialized_ = true;
-            } else {
-                tab_ind_x_.target = tr.left + 14.0f;
-                tab_ind_w_.target = tr.Width() - 28.0f;
+            if (active) {
+                if (!tab_ind_initialized_ || is_lifted) {
+                    tab_ind_x_.Snap(tr.left + 14.0f);
+                    tab_ind_w_.Snap(tr.Width() - 28.0f);
+                    tab_ind_initialized_ = true;
+                } else {
+                    tab_ind_x_.target = tr.left + 14.0f;
+                    tab_ind_w_.target = tr.Width() - 28.0f;
+                }
             }
         } else if (hov) {
             dc->FillRoundedRectangle(ToRounded(tr, 8.0f), br_hover.Get());
         }
-        if (dragging_tab_ == i && tab_drag_moved_) {
-            dc->DrawRoundedRectangle(ToRounded(tr, 8.0f), br_accent.Get(), 1.6f);
-        }
-
         const std::wstring title = tabs_[static_cast<size_t>(i)].Active().DisplayTitle();
         draw_text(title, {tr.left + 12.0f, tr.top, tr.right - 24.0f, tr.bottom},
-                  active ? fmt_body_bold_.Get() : fmt_body_.Get(),
-                  active ? br_text.Get() : br_muted.Get());
-
-        if (tabs_.size() > 1) {
+                  (active || is_lifted) ? fmt_body_bold_.Get() : fmt_body_.Get(),
+                  (active || is_lifted) ? br_text.Get() : br_muted.Get());
+        if (tabs_.size() > 1 && !is_lifted) {
             const ui::RectF cr{tr.right - 22.0f, tr.top + 6.0f, tr.right - 4.0f, tr.bottom - 6.0f};
             if (push_hit(cr, HitKind::TabClose, i)) {
                 dc->FillRoundedRectangle(ToRounded(cr, 5.0f), br_hover.Get());
             }
             draw_text(L"×", cr, fmt_center_.Get(), br_muted.Get());
         }
+    };
+    const bool draw_floating_in_bar = (dragging_tab_ >= 0 && dragging_tab_ < static_cast<int>(tabs_.size()) &&
+                                       tab_drag_moved_ && !tab_ghost_active_);
+    for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
+        const ui::RectF tr{tx, 5.0f, tx + tab_w - 6.0f, kTitleBarHeight - 2.0f};
+        if (draw_floating_in_bar && i == dragging_tab_) {
+            // Register hit slot for swap math, draw lifted tab on top after loop
+            push_hit(tr, HitKind::TabSelect, i);
+        } else if (tab_ghost_active_ && i == dragging_tab_) {
+            // Ghost pill is outside the tab bar; show subtle dashed/dim slot placeholder
+            dc->DrawRoundedRectangle(ToRounded(tr, 8.0f), br_border.Get(), 1.0f);
+        } else {
+            draw_one_tab(i, tr, false);
+        }
         tx += tab_w;
+    }
+    if (draw_floating_in_bar) {
+        const float max_left = std::max(tabs_start_x, tx - tab_w);
+        const float fl = std::clamp(drag_cur_x_ - drag_grab_offset_x_, tabs_start_x - 8.0f, max_left + 8.0f);
+        const ui::RectF fr{fl, 4.0f, fl + tab_w - 6.0f, kTitleBarHeight - 2.0f};
+        draw_one_tab(dragging_tab_, fr, true);
     }
 
     if (tab_ind_initialized_) {
