@@ -593,7 +593,7 @@ void BlinkWindow::LoadIndexAsync() {
                 ? (L"索引就绪 (" + std::to_wstring(blk_index_.NodeCount()) + L" 项)")
                 : L"未建索引 (点⚡建立)";
         }
-        if (target && IsWindow(target)) PostMessageW(target, kMsgIndexReady, 0, 0);
+        if (target && IsWindow(target)) PostMessageW(target, kMsgIndexReady, 2, 0);
     });
 }
 

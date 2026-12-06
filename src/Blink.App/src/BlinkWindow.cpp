@@ -343,7 +343,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     if (!is_spare_) {
         PostMessageW(hwnd_, kMsgPostInit, 0, 0);
     }
-    if (!settings_.default_fm_prompted && !opts_.measure_startup && opts_.bench_dir.empty() && !is_default_fm_) {
+    if (!is_spare_ && !settings_.default_fm_prompted && !opts_.measure_startup && opts_.bench_dir.empty() && !is_default_fm_) {
         PostMessageW(hwnd_, kMsgFirstRunPrompt, 0, 0);
     }
     if (opts_.is_primary_instance && !opts_.measure_startup && opts_.bench_dir.empty() && settings_.auto_check_update) {
@@ -648,7 +648,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             DrainListingResults();
             return 0;
         case kMsgIndexReady:
-            if (wp == 1) {
+            if (wp == 1 || wp == 2) {
                 Render();
                 return 0;
             }
@@ -3961,6 +3961,14 @@ void BlinkWindow::DrainPendingExternalRequests() {
     {
         std::lock_guard<std::mutex> lk(data_mutex_);
         reqs.swap(pending_ext_reqs_);
+    }
+    if (is_spare_ && g_primary_window && g_primary_window != this) {
+        {
+            std::lock_guard<std::mutex> lk(g_primary_window->data_mutex_);
+            for (auto& r : reqs) g_primary_window->pending_ext_reqs_.push_back(std::move(r));
+        }
+        if (g_primary_window->hwnd_) PostMessageW(g_primary_window->hwnd_, kMsgExternalOpen, 0, 0);
+        return;
     }
     for (const auto& r : reqs) {
         if (r.kind == 0x424C4B32u) {
