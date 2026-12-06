@@ -1,11 +1,18 @@
 #include "Blink/UI/IconPainter.h"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <d2d1effects.h>
+#include <deque>
 #include <fstream>
+#include <mutex>
+#include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <wincodec.h>
 
 namespace blink::ui {
@@ -431,13 +438,95 @@ ComPtr<ID2D1Bitmap1> HIconToD2DBitmap(ID2D1DeviceContext* dc, HICON hicon) {
 GlobalIconStyle g_global_icon_style;
 std::unordered_map<std::wstring, std::wstring> g_folder_ini_cache;
 std::unordered_map<std::wstring, ComPtr<ID2D1Bitmap1>> g_custom_img_cache;
+ID2D1Device* g_icon_cache_device = nullptr;
+
+struct AsyncIconJob {
+    std::wstring key;
+    std::wstring full_path;
+    bool large = false;
+    bool is_lnk = false;
+};
+std::mutex g_async_icon_mu;
+std::condition_variable g_async_icon_cv;
+std::deque<AsyncIconJob> g_async_icon_queue;
+std::unordered_set<std::wstring> g_async_icon_inflight;
+std::unordered_map<std::wstring, HICON> g_async_icon_ready;
+std::vector<std::pair<HWND, UINT>> g_icon_notify_hwnds;
+bool g_async_icon_worker_started = false;
+bool g_async_icon_stop = false;
+std::thread g_async_icon_thread;
+
+void EnsureAsyncIconWorkerLocked() {
+    if (g_async_icon_worker_started) return;
+    g_async_icon_worker_started = true;
+    g_async_icon_stop = false;
+    g_async_icon_thread = std::thread([]() {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        for (;;) {
+            AsyncIconJob job;
+            {
+                std::unique_lock<std::mutex> lk(g_async_icon_mu);
+                g_async_icon_cv.wait(lk, []() { return g_async_icon_stop || !g_async_icon_queue.empty(); });
+                if (g_async_icon_stop) break;
+                job = std::move(g_async_icon_queue.front());
+                g_async_icon_queue.pop_front();
+            }
+            SHFILEINFOW sfi{};
+            UINT flags = SHGFI_ICON | (job.large ? SHGFI_LARGEICON : SHGFI_SMALLICON);
+            if (job.is_lnk) flags |= SHGFI_LINKOVERLAY;
+            HICON hico = nullptr;
+            if (SHGetFileInfoW(job.full_path.c_str(), 0, &sfi, sizeof(sfi), flags) && sfi.hIcon) {
+                hico = sfi.hIcon;
+            }
+            std::vector<std::pair<HWND, UINT>> targets;
+            {
+                std::lock_guard<std::mutex> lk(g_async_icon_mu);
+                g_async_icon_inflight.erase(job.key);
+                auto old = g_async_icon_ready.find(job.key);
+                if (old != g_async_icon_ready.end() && old->second) DestroyIcon(old->second);
+                g_async_icon_ready[job.key] = hico;
+                targets = g_icon_notify_hwnds;
+            }
+            for (const auto& t : targets) {
+                if (t.first && IsWindow(t.first)) PostMessageW(t.first, t.second, 0, 0);
+            }
+        }
+        CoUninitialize();
+    });
+    g_async_icon_thread.detach();
+}
+
+void RegisterIconNotifyWindow(HWND hwnd, UINT msg) {
+    if (!hwnd) return;
+    std::lock_guard<std::mutex> lk(g_async_icon_mu);
+    for (const auto& t : g_icon_notify_hwnds) {
+        if (t.first == hwnd) return;
+    }
+    g_icon_notify_hwnds.push_back({hwnd, msg});
+}
+
+void UnregisterIconNotifyWindow(HWND hwnd) {
+    std::lock_guard<std::mutex> lk(g_async_icon_mu);
+    g_icon_notify_hwnds.erase(
+        std::remove_if(g_icon_notify_hwnds.begin(), g_icon_notify_hwnds.end(),
+                       [hwnd](const auto& p) { return p.first == hwnd; }),
+        g_icon_notify_hwnds.end());
+}
 
 void ClearSystemIconCache() {
     g_sys_icon_cache.clear();
     g_folder_ini_cache.clear();
     g_custom_img_cache.clear();
     g_icon_cache_dc = nullptr;
+    g_icon_cache_device = nullptr;
     g_icon_wic.Reset();
+    std::lock_guard<std::mutex> lk(g_async_icon_mu);
+    for (auto& kv : g_async_icon_ready) {
+        if (kv.second) DestroyIcon(kv.second);
+    }
+    g_async_icon_ready.clear();
+    g_async_icon_inflight.clear();
+    g_async_icon_queue.clear();
 }
 
 void SetGlobalIconStyle(const GlobalIconStyle& style) {
@@ -777,9 +866,12 @@ void DrawSystemFileIcon(
     const std::wstring& custom_folder_preset) {
     if (!dc) return;
 
-    if (g_icon_cache_dc != dc) {
+    ComPtr<ID2D1Device> cur_dev;
+    dc->GetDevice(&cur_dev);
+    if (g_icon_cache_device != cur_dev.Get()) {
         g_sys_icon_cache.clear();
         g_custom_img_cache.clear();
+        g_icon_cache_device = cur_dev.Get();
         g_icon_cache_dc = dc;
     }
 
@@ -858,27 +950,51 @@ void DrawSystemFileIcon(
     auto it = g_sys_icon_cache.find(key);
     if (it != g_sys_icon_cache.end()) {
         bmp = it->second.Get();
+    } else if (per_file_icon) {
+        bool has_ready = false;
+        HICON ready_hico = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(g_async_icon_mu);
+            auto rit = g_async_icon_ready.find(key);
+            if (rit != g_async_icon_ready.end()) {
+                ready_hico = rit->second;
+                g_async_icon_ready.erase(rit);
+                has_ready = true;
+            } else if (g_async_icon_inflight.find(key) == g_async_icon_inflight.end() &&
+                       g_async_icon_queue.size() < 256) {
+                g_async_icon_inflight.insert(key);
+                g_async_icon_queue.push_back({key, full_path, large, ext_clean == L"lnk"});
+                EnsureAsyncIconWorkerLocked();
+                g_async_icon_cv.notify_one();
+            }
+        }
+        if (has_ready) {
+            ComPtr<ID2D1Bitmap1> loaded;
+            if (ready_hico) {
+                loaded = HIconToD2DBitmap(dc, ready_hico);
+                DestroyIcon(ready_hico);
+            }
+            if (g_sys_icon_cache.size() > 512) g_sys_icon_cache.clear();
+            bmp = loaded.Get();
+            g_sys_icon_cache[key] = std::move(loaded);
+        } else {
+            // Zero-I/O instant fallback on Frame 0: use cached extension icon while real icon loads
+            const std::wstring fb_key = (large ? L"L|E|" : L"S|E|") + ext_clean;
+            auto fbit = g_sys_icon_cache.find(fb_key);
+            if (fbit != g_sys_icon_cache.end()) {
+                bmp = fbit->second.Get();
+            }
+        }
     } else {
         SHFILEINFOW sfi{};
-        UINT flags = SHGFI_ICON | (large ? SHGFI_LARGEICON : SHGFI_SMALLICON);
-        DWORD_PTR ok = 0;
-        if (per_file_icon) {
-            if (ext_clean == L"lnk") flags |= SHGFI_LINKOVERLAY;
-            ok = SHGetFileInfoW(full_path.c_str(), 0, &sfi, sizeof(sfi), flags);
-        } else {
-            const std::wstring probe = ext_clean.empty() ? L"file" : (L"file." + ext_clean);
-            ok = SHGetFileInfoW(probe.c_str(), FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
-                                flags | SHGFI_USEFILEATTRIBUTES);
-        }
-
+        const UINT flags = SHGFI_ICON | (large ? SHGFI_LARGEICON : SHGFI_SMALLICON) | SHGFI_USEFILEATTRIBUTES;
+        const std::wstring probe = ext_clean.empty() ? L"file" : (L"file." + ext_clean);
         ComPtr<ID2D1Bitmap1> loaded;
-        if (ok && sfi.hIcon) {
+        if (SHGetFileInfoW(probe.c_str(), FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi), flags) && sfi.hIcon) {
             loaded = HIconToD2DBitmap(dc, sfi.hIcon);
             DestroyIcon(sfi.hIcon);
         }
-        if (g_sys_icon_cache.size() > 512) {
-            g_sys_icon_cache.clear();
-        }
+        if (g_sys_icon_cache.size() > 512) g_sys_icon_cache.clear();
         bmp = loaded.Get();
         g_sys_icon_cache[key] = std::move(loaded);
     }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlinkV2 VERSION 2.6.0 LANGUAGES C CXX)
+project(BlinkV2 VERSION 2.6.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -194,7 +194,28 @@ add_executable(Blink WIN32
 target_include_directories(Blink PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.App/src
 )
-target_link_libraries(Blink PRIVATE Blink.UI Blink.Core Blink.FileOps Blink.Remote Blink.QuickSearch psapi comdlg32 advapi32 winhttp bcrypt)
+target_link_libraries(Blink PRIVATE Blink.UI Blink.Core Blink.FileOps Blink.Remote Blink.QuickSearch psapi comdlg32 advapi32 winhttp bcrypt delayimp)
+if(MSVC)
+    target_link_options(Blink PRIVATE
+        /DELAYLOAD:d3d11.dll
+        /DELAYLOAD:dxgi.dll
+        /DELAYLOAD:d2d1.dll
+        /DELAYLOAD:dcomp.dll
+        /DELAYLOAD:dwrite.dll
+        /DELAYLOAD:windowscodecs.dll
+        /DELAYLOAD:winhttp.dll
+        /DELAYLOAD:dwmapi.dll
+        /DELAYLOAD:comdlg32.dll
+        /DELAYLOAD:crypt32.dll
+        /DELAYLOAD:ws2_32.dll
+        /DELAYLOAD:mpr.dll
+        /DELAYLOAD:uxtheme.dll
+        /DELAYLOAD:ole32.dll
+        /DELAYLOAD:oleaut32.dll
+        /DELAYLOAD:bcrypt.dll
+        /DELAYLOAD:psapi.dll
+    )
+endif()
 set_target_properties(Blink PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )

@@ -84,6 +84,8 @@ void DrawSystemFileIcon(
     const std::wstring& custom_folder_preset = {});
 
 void ClearSystemIconCache();
+void RegisterIconNotifyWindow(HWND hwnd, UINT msg);
+void UnregisterIconNotifyWindow(HWND hwnd);
 
 struct GlobalIconStyle {
     std::wstring global_folder_icon;

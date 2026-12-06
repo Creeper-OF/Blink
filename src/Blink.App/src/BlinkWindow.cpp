@@ -32,26 +32,51 @@ const wchar_t* kFolderColorKeys[] = {
     L"gold", L"blue", L"violet", L"mint", L"rose", L"slate"
 };
 
+void ForceWindowToForeground(HWND hw) {
+    if (!hw) return;
+    if (IsIconic(hw)) ShowWindow(hw, SW_RESTORE);
+    SetForegroundWindow(hw);
+    BringWindowToTop(hw);
+    if (GetForegroundWindow() != hw) {
+        const HWND fg = GetForegroundWindow();
+        const DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        const DWORD cur_tid = GetCurrentThreadId();
+        const bool attached = (fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, TRUE));
+        SetWindowPos(hw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetWindowPos(hw, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetForegroundWindow(hw);
+        BringWindowToTop(hw);
+        SetFocus(hw);
+        if (attached) AttachThreadInput(cur_tid, fg_tid, FALSE);
+    }
+}
+
 } // namespace
 
 BlinkWindow::BlinkWindow(StartupOptions opts)
     : opts_(std::move(opts)) {
-    settings_ = core::LoadSettings();
-    remotes_ = remote::LoadRemoteProfiles();
-    ApplyCustomRemoteOrder();
-    share_cfg_ = remote::LoadShareConfig();
-    if (share_cfg_.enabled && opts_.is_primary_instance && !opts_.measure_startup) {
-        remote::StartOrUpdateShareServer(share_cfg_);
+    if (opts_.has_shared_state) {
+        settings_ = opts_.shared_settings;
+        remotes_ = opts_.shared_remotes;
+        share_cfg_ = opts_.shared_share_cfg;
+        is_default_fm_ = opts_.shared_is_default_fm;
+    } else {
+        settings_ = core::LoadSettings();
+        remotes_ = remote::LoadRemoteProfiles();
+        ApplyCustomRemoteOrder();
+        share_cfg_ = remote::LoadShareConfig();
+        is_default_fm_ = IsBlinkDefaultFileManager();
     }
     palette_ = core::ResolvePalette(settings_.theme);
-    ui::SetGlobalIconStyle({
-        settings_.theme.global_folder_icon,
-        settings_.theme.global_folder_front_icon,
-        settings_.theme.global_file_icon,
-        settings_.theme.folder_content_preview,
-        settings_.theme.global_icon_override_custom,
-    });
-    is_default_fm_ = IsBlinkDefaultFileManager();
+    if (!opts_.has_shared_state) {
+        ui::SetGlobalIconStyle({
+            settings_.theme.global_folder_icon,
+            settings_.theme.global_folder_front_icon,
+            settings_.theme.global_file_icon,
+            settings_.theme.folder_content_preview,
+            settings_.theme.global_icon_override_custom,
+        });
+    }
     drawer_anim_.Snap(0.0f);
     preview_anim_.Snap(0.0f);
     ctx_anim_.Snap(1.0f);
@@ -83,6 +108,7 @@ BlinkWindow::~BlinkWindow() {
     }
     pane_watchers_[0].Stop();
     pane_watchers_[1].Stop();
+    if (hwnd_) ui::UnregisterIconNotifyWindow(hwnd_);
     RevokeOleDropTarget();
     if (!opts_.is_inprocess_child) {
         ui::ShutdownThumbnailCache();
@@ -167,6 +193,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     const uint32_t h = static_cast<uint32_t>(std::max<LONG>(1, rc.bottom - rc.top));
 
     if (!host_.Initialize(hwnd_, w, h, dpi)) return false;
+    ui::RegisterIconNotifyWindow(hwnd_, kMsgThumbReady);
     if (!opts_.is_inprocess_child) {
         ui::InitThumbnailCache(hwnd_, kMsgThumbReady);
     }
@@ -209,7 +236,9 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
         quick_search_bar_.Initialize(instance, settings_.theme, palette_, std::move(qcbs));
     }
     RegisterOleDropTarget();
-    if (!opts_.measure_startup) {
+    // Heavy background init (ShareServer, ShellMenuBridge, WinFsp auto-mount, BLK index)
+    // is deferred to kMsgPostInit AFTER Frame 0 is presented so windows open instantaneously!
+    if (false && !opts_.measure_startup) {
         if (opts_.is_primary_instance) {
         shell_menu_bridge_.Prewarm();
         const std::wstring rcache_dir = core::ResolveRemoteFileCacheDir(settings_);
@@ -256,14 +285,45 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     }
     if (opts_.is_primary_instance) {
         AddClipboardFormatListener(hwnd_);
-        if (share_cfg_.clipboard_sync_enabled && !opts_.measure_startup) {
-            SyncClipboardService();
-        }
     }
     InitTextFormats();
-    app_logo_bmp_ = ui::LoadBitmapFromResource(host_.Context(), instance, 101);
-    ReloadWallpaperBitmap();
+    if (opts_.has_shared_state && opts_.shared_logo_bmp) {
+        app_logo_bmp_ = opts_.shared_logo_bmp;
+    } else {
+        app_logo_bmp_ = ui::LoadBitmapFromResource(host_.Context(), instance, 101);
+    }
+    if (opts_.has_shared_state) {
+        wallpaper_bmp_ = opts_.shared_wallpaper_bmp;
+    } else {
+        ReloadWallpaperBitmap();
+    }
     RefreshTheme(false);
+
+    if (opts_.has_initial_view_mode && !tabs_.empty()) {
+        tabs_[0].panes[0].view_mode = opts_.initial_view_mode;
+    }
+    // Kick off directory enumeration BEFORE ShowGlassWindow so listing runs in parallel with Frame 0!
+    if (!opts_.bench_dir.empty()) {
+        NavigatePane(0, 0, opts_.bench_dir, true);
+    } else if (!opts_.initial_search.empty()) {
+        global_search_mode_ = true;
+        RunGlobalSearch(opts_.initial_search);
+    } else if (!opts_.initial_select.empty()) {
+        const DWORD attrs = GetFileAttributesW(opts_.initial_select.c_str());
+        const bool is_dir = (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        if (is_dir) {
+            NavigatePane(0, 0, opts_.initial_select, true);
+        } else {
+            const std::wstring parent = core::ParentDirectoryPath(opts_.initial_select);
+            const size_t sep = opts_.initial_select.find_last_of(L"\\/");
+            tabs_[0].panes[0].pending_select_name = (sep != std::wstring::npos) ? opts_.initial_select.substr(sep + 1) : opts_.initial_select;
+            NavigatePane(0, 0, parent, true);
+        }
+    } else if (opts_.initial_remote_idx >= 0 && opts_.initial_remote_idx < static_cast<int>(remotes_.size())) {
+        BrowseRemoteProfileInPane(0, 0, opts_.initial_remote_idx, opts_.initial_remote_dir, true);
+    } else if (!opts_.initial_path.empty()) {
+        NavigatePane(0, 0, opts_.initial_path, true);
+    }
 
     if (opts_.start_minimized) {
         ShowWindow(hwnd_, SW_HIDE);
@@ -274,27 +334,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     } else {
         ui::ShowGlassWindow(hwnd_, cmd_show, [this]() { Render(); }, &host_);
     }
-
-    QueryDrivesAsync();
-    LoadIndexAsync();
-    if (opts_.has_initial_view_mode && !tabs_.empty()) {
-        tabs_[0].panes[0].view_mode = opts_.initial_view_mode;
-    }
-    if (!opts_.bench_dir.empty()) {
-        NavigatePane(0, 0, opts_.bench_dir, true);
-    } else if (!opts_.initial_search.empty()) {
-        global_search_mode_ = true;
-        RunGlobalSearch(opts_.initial_search);
-    } else if (!opts_.initial_select.empty()) {
-        RevealTargetInBlink(opts_.initial_select);
-    } else if (opts_.initial_remote_idx >= 0 && opts_.initial_remote_idx < static_cast<int>(remotes_.size())) {
-        BrowseRemoteProfileInPane(0, 0, opts_.initial_remote_idx, opts_.initial_remote_dir, true);
-    } else if (!opts_.initial_path.empty()) {
-        NavigatePane(0, 0, opts_.initial_path, true);
-    } else {
-        // Default landing location on launch: Home & Drives (主页与磁盘)
-        Render();
-    }
+    PostMessageW(hwnd_, kMsgPostInit, 0, 0);
     if (!settings_.default_fm_prompted && !opts_.measure_startup && opts_.bench_dir.empty() && !is_default_fm_) {
         PostMessageW(hwnd_, kMsgFirstRunPrompt, 0, 0);
     }
@@ -477,8 +517,21 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 Render();
             }
             return 0;
+        case WM_MOVING:
+            UpdateTabMergeHintDuringMove();
+            return DefWindowProcW(hwnd_, msg, wp, lp);
         case WM_EXITSIZEMOVE:
+            if (merge_hint_active_) {
+                merge_hint_active_ = false;
+                status_toast_.clear();
+            }
             TryMergeIntoOtherBlinkWindow();
+            return 0;
+        case kMsgExternalOpen:
+            DrainPendingExternalRequests();
+            return 0;
+        case kMsgPostInit:
+            RunPostFirstFrameInit();
             return 0;
         case WM_LBUTTONDOWN: {
             const float sc = 96.0f / host_.Dpi();
@@ -797,44 +850,16 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_COPYDATA: {
             const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lp);
-            if (cds && cds->dwData == 0x424C4B32u) {
-                std::wstring q;
+            if (cds && (cds->dwData == 0x424C4B31u || cds->dwData == 0x424C4B32u || cds->dwData == 0x424C4B33u)) {
+                std::wstring arg;
                 if (cds->lpData && cds->cbData >= sizeof(wchar_t)) {
-                    q.assign(static_cast<const wchar_t*>(cds->lpData));
+                    arg.assign(static_cast<const wchar_t*>(cds->lpData));
                 }
-                ExpandFromQuickSearch(q);
-                return TRUE;
-            }
-            if (cds && cds->dwData == 0x424C4B33u) {
-                std::wstring target;
-                if (cds->lpData && cds->cbData >= sizeof(wchar_t)) {
-                    target.assign(static_cast<const wchar_t*>(cds->lpData));
+                {
+                    std::lock_guard<std::mutex> lk(data_mutex_);
+                    pending_ext_reqs_.push_back({static_cast<uint32_t>(cds->dwData), std::move(arg)});
                 }
-                if (!IsWindowVisible(hwnd_)) {
-                    RevealTargetInBlink(target);
-                } else {
-                    StartupOptions copts;
-                    copts.initial_select = target;
-                    SpawnInProcessWindowWithOptions(std::move(copts));
-                }
-                return TRUE;
-            }
-            if (cds && cds->dwData == 0x424C4B31u) {
-                std::wstring req_path;
-                if (cds->lpData && cds->cbData >= sizeof(wchar_t)) {
-                    req_path.assign(static_cast<const wchar_t*>(cds->lpData));
-                }
-                if (!IsWindowVisible(hwnd_)) {
-                    ShowWindow(hwnd_, SW_SHOW);
-                    if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
-                    SetForegroundWindow(hwnd_);
-                    NavigatePane(active_tab_, 0, req_path, true);
-                    Render();
-                } else {
-                    StartupOptions copts;
-                    copts.initial_path = req_path;
-                    SpawnInProcessWindowWithOptions(std::move(copts));
-                }
+                PostMessageW(hwnd_, kMsgExternalOpen, 0, 0);
                 return TRUE;
             }
             if (cds && cds->dwData == 0x424C4B34u) {
@@ -3609,16 +3634,126 @@ void BlinkWindow::SpawnInProcessWindow() {
 BlinkWindow* BlinkWindow::SpawnInProcessWindowWithOptions(StartupOptions child_opts) {
     child_opts.is_primary_instance = false;
     child_opts.is_inprocess_child = true;
+    child_opts.has_shared_state = true;
+    child_opts.shared_settings = settings_;
+    child_opts.shared_remotes = remotes_;
+    child_opts.shared_share_cfg = share_cfg_;
+    child_opts.shared_is_default_fm = is_default_fm_;
+    child_opts.shared_wallpaper_bmp = wallpaper_bmp_;
+    child_opts.shared_logo_bmp = app_logo_bmp_;
     auto* child = new BlinkWindow(std::move(child_opts));
     if (child->Create(GetModuleHandleW(nullptr), SW_SHOWNORMAL)) {
         if (child->hwnd_) {
-            SetForegroundWindow(child->hwnd_);
-            BringWindowToTop(child->hwnd_);
+            ForceWindowToForeground(child->hwnd_);
         }
         return child;
     }
     delete child;
     return nullptr;
+}
+
+void BlinkWindow::DrainPendingExternalRequests() {
+    std::vector<PendingExternalRequest> reqs;
+    {
+        std::lock_guard<std::mutex> lk(data_mutex_);
+        reqs.swap(pending_ext_reqs_);
+    }
+    for (const auto& r : reqs) {
+        if (r.kind == 0x424C4B32u) {
+            ExpandFromQuickSearch(r.arg);
+            ForceWindowToForeground(hwnd_);
+        } else if (r.kind == 0x424C4B33u) {
+            if (!IsWindowVisible(hwnd_)) {
+                RevealTargetInBlink(r.arg);
+                ForceWindowToForeground(hwnd_);
+            } else {
+                StartupOptions copts;
+                copts.initial_select = r.arg;
+                SpawnInProcessWindowWithOptions(std::move(copts));
+            }
+        } else if (r.kind == 0x424C4B31u) {
+            std::wstring open_path = r.arg;
+            std::wstring select_path;
+            if (!open_path.empty()) {
+                const DWORD fattr = GetFileAttributesW(open_path.c_str());
+                if (fattr != INVALID_FILE_ATTRIBUTES && !(fattr & FILE_ATTRIBUTE_DIRECTORY)) {
+                    select_path = open_path;
+                    open_path.clear();
+                }
+            }
+            if (!IsWindowVisible(hwnd_)) {
+                if (!select_path.empty()) {
+                    RevealTargetInBlink(select_path);
+                } else {
+                    ShowWindow(hwnd_, SW_SHOW);
+                    NavigatePane(active_tab_, 0, open_path, true);
+                    Render();
+                }
+                ForceWindowToForeground(hwnd_);
+            } else {
+                StartupOptions copts;
+                copts.initial_path = open_path;
+                copts.initial_select = select_path;
+                SpawnInProcessWindowWithOptions(std::move(copts));
+            }
+        }
+    }
+}
+
+void BlinkWindow::RunPostFirstFrameInit() {
+    QueryDrivesAsync();
+    LoadIndexAsync();
+    if (opts_.measure_startup || !opts_.is_primary_instance) return;
+    if (share_cfg_.enabled) {
+        const auto cfg_copy = share_cfg_;
+        pool_.Post(core::TaskLane::BackgroundUi, [cfg_copy]() {
+            remote::StartOrUpdateShareServer(cfg_copy);
+        });
+    }
+    if (share_cfg_.clipboard_sync_enabled) {
+        SyncClipboardService();
+    }
+    shell_menu_bridge_.Prewarm();
+    const std::wstring rcache_dir = core::ResolveRemoteFileCacheDir(settings_);
+    const int rcache_days = std::clamp(settings_.remote_cache_days, 1, 7);
+    pool_.Post(core::TaskLane::BackgroundUi, [rcache_dir, rcache_days]() {
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((rcache_dir + L"\\*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return;
+        FILETIME now_ft{};
+        GetSystemTimeAsFileTime(&now_ft);
+        const uint64_t now_100ns = (static_cast<uint64_t>(now_ft.dwHighDateTime) << 32) | now_ft.dwLowDateTime;
+        const uint64_t max_age = static_cast<uint64_t>(rcache_days) * 86400ULL * 10000000ULL;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            const uint64_t f_100ns = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime;
+            if (now_100ns > f_100ns && (now_100ns - f_100ns) > max_age) {
+                DeleteFileW((rcache_dir + L"\\" + fd.cFileName).c_str());
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    });
+    if (!settings_.auto_mount_remotes.empty() && remote::IsWinFspAvailable()) {
+        const auto saved_mounts = settings_.auto_mount_remotes;
+        const auto saved_remotes = remotes_;
+        pool_.Post(core::TaskLane::BackgroundUi, [this, saved_mounts, saved_remotes]() {
+            bool any_ok = false;
+            for (const auto& [pname, pref_drv] : saved_mounts) {
+                for (const auto& prof : saved_remotes) {
+                    if (prof.name == pname &&
+                        (prof.protocol == remote::RemoteProtocol::WebDav ||
+                         prof.protocol == remote::RemoteProtocol::Sftp)) {
+                        std::wstring actual_drv;
+                        if (remote::MountRemoteDrive(prof, actual_drv, nullptr, pref_drv)) {
+                            any_ok = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (any_ok) QueryDrivesAsync();
+        });
+    }
 }
 
 void BlinkWindow::CloseTabAt(int tab_idx, bool record_history) {
@@ -3711,12 +3846,9 @@ void BlinkWindow::DetachTabToNewWindow(int tab_idx, POINT screen_pt, bool begin_
     }
 }
 
-void BlinkWindow::TryMergeIntoOtherBlinkWindow() {
-    if (opts_.is_primary_instance || tabs_.size() != 1 || !hwnd_) return;
-    POINT pt{};
-    GetCursorPos(&pt);
+static HWND FindMergeTargetBlinkWindow(HWND self, POINT pt) {
     struct EnumCtx { HWND self; POINT pt; HWND target; };
-    EnumCtx ctx{hwnd_, pt, nullptr};
+    EnumCtx ctx{self, pt, nullptr};
     EnumWindows([](HWND hw, LPARAM lp) -> BOOL {
         auto* c = reinterpret_cast<EnumCtx*>(lp);
         if (hw == c->self || !IsWindowVisible(hw) || IsIconic(hw)) return TRUE;
@@ -3726,15 +3858,35 @@ void BlinkWindow::TryMergeIntoOtherBlinkWindow() {
         RECT wr{};
         if (!GetWindowRect(hw, &wr)) return TRUE;
         const float dpi_sc = static_cast<float>(GetDpiForWindow(hw)) / 96.0f;
-        const int strip_h = static_cast<int>((kTitleBarHeight + 10.0f) * dpi_sc);
+        const int strip_h = static_cast<int>((40.0f + 48.0f) * dpi_sc);
         if (c->pt.x >= wr.left && c->pt.x <= wr.right &&
-            c->pt.y >= wr.top && c->pt.y <= wr.top + strip_h) {
+            c->pt.y >= wr.top - 16 && c->pt.y <= wr.top + strip_h) {
             c->target = hw;
             return FALSE;
         }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
-    if (!ctx.target) return;
+    return ctx.target;
+}
+
+void BlinkWindow::UpdateTabMergeHintDuringMove() {
+    if (tabs_.size() != 1 || !hwnd_) return;
+    POINT pt{};
+    GetCursorPos(&pt);
+    const bool over_target = (FindMergeTargetBlinkWindow(hwnd_, pt) != nullptr);
+    if (over_target != merge_hint_active_) {
+        merge_hint_active_ = over_target;
+        status_toast_ = over_target ? L"松开鼠标即可合并到目标窗口标签栏" : L"";
+        Render();
+    }
+}
+
+void BlinkWindow::TryMergeIntoOtherBlinkWindow() {
+    if (tabs_.size() != 1 || !hwnd_) return;
+    POINT pt{};
+    GetCursorPos(&pt);
+    HWND target = FindMergeTargetBlinkWindow(hwnd_, pt);
+    if (!target) return;
     const auto& p = tabs_[0].Active();
     std::wstring payload = IsPaneRemote(p)
         ? (L"R|" + std::to_wstring(p.remote_idx) + L"|" + p.remote_dir)
@@ -3744,9 +3896,14 @@ void BlinkWindow::TryMergeIntoOtherBlinkWindow() {
     cds.cbData = static_cast<DWORD>((payload.size() + 1) * sizeof(wchar_t));
     cds.lpData = const_cast<wchar_t*>(payload.c_str());
     DWORD_PTR res = 0;
-    if (SendMessageTimeoutW(ctx.target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+    if (SendMessageTimeoutW(target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
                             SMTO_ABORTIFHUNG, 1500, &res) && res == TRUE) {
-        PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+        ForceWindowToForeground(target);
+        if (opts_.is_primary_instance) {
+            ShowWindow(hwnd_, SW_HIDE);
+        } else {
+            PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+        }
     }
 }
 

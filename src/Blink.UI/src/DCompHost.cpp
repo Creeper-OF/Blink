@@ -113,7 +113,6 @@ void ShowGlassWindow(HWND hwnd, int cmd_show,
 
     cloak = FALSE;
     DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
-    DwmFlush();
 
     no_trans = FALSE;
     DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &no_trans, sizeof(no_trans));

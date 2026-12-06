@@ -137,6 +137,19 @@ struct StartupOptions {
     std::wstring initial_remote_dir;
     bool has_initial_view_mode = false;
     core::ViewMode initial_view_mode = core::ViewMode::Details;
+    // Zero-I/O shared state for instant in-process child windows
+    bool has_shared_state = false;
+    core::AppSettings shared_settings;
+    std::vector<remote::RemoteProfile> shared_remotes;
+    remote::ShareConfig shared_share_cfg;
+    bool shared_is_default_fm = false;
+    ui::ComPtr<ID2D1Bitmap1> shared_wallpaper_bmp;
+    ui::ComPtr<ID2D1Bitmap1> shared_logo_bmp;
+};
+
+struct PendingExternalRequest {
+    uint32_t kind = 0;
+    std::wstring arg;
 };
 
 struct ClosedTabEntry {
@@ -298,6 +311,9 @@ private:
     void DuplicateTabAt(int tab_idx);
     void ReopenLastClosedTab();
     void TryMergeIntoOtherBlinkWindow();
+    void UpdateTabMergeHintDuringMove();
+    void RunPostFirstFrameInit();
+    void DrainPendingExternalRequests();
     void OpenBlinkPropertiesForPath(const std::wstring& path);
     void ScanLanPeersAsync();
     void ConnectToLanPeer(int peer_idx);
@@ -341,6 +357,8 @@ private:
     static constexpr UINT kMsgShellMenuReady = WM_APP + 12;
     static constexpr UINT kMsgRemoteMutated = WM_APP + 13;
     static constexpr UINT kMsgUpdateReady = WM_APP + 14;
+    static constexpr UINT kMsgExternalOpen = WM_APP + 15;
+    static constexpr UINT kMsgPostInit = WM_APP + 16;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr int kGlobalSummonHotkeyId = 0x424C;
     static constexpr int kQuickSearchHotkeyId = 0x424D;
@@ -433,6 +451,8 @@ private:
     bool tab_drag_moved_ = false;
     int ctx_tab_idx_ = -1;
     std::vector<ClosedTabEntry> closed_tabs_;
+    std::vector<PendingExternalRequest> pending_ext_reqs_;
+    bool merge_hint_active_ = false;
     int dragging_slider_ = 0; // 0=none, 1=glass, 2=opacity, 3=wp_clarity, 4=wp_opacity
     ui::RectF glass_slider_rect_{};
     ui::RectF opacity_slider_rect_{};
