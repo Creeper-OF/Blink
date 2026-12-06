@@ -14,12 +14,13 @@ namespace blink::remote {
 
 namespace {
 
-constexpr uint16_t kDiscoveryPort = 52441;
+constexpr uint16_t kDiscoveryPorts[] = {52441, 52451, 52461};
 constexpr const char* kProbeMsg = "BLINK_DISCOVER_V1";
 constexpr const char* kReplyPrefix = "BLINK_PEER_V1|";
 
 std::mutex g_beacon_mu;
 std::atomic<bool> g_beacon_running{false};
+std::atomic<uint16_t> g_beacon_port{0};
 std::thread g_beacon_thread;
 SOCKET g_beacon_sock = INVALID_SOCKET;
 ShareConfig g_beacon_cfg;
@@ -92,25 +93,34 @@ void StartOrUpdateLanBeacon(const ShareConfig& cfg) {
     if (!cfg.enabled) return;
     if (g_beacon_running.load()) return;
 
-    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s == INVALID_SOCKET) return;
-    BOOL reuse = TRUE;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(kDiscoveryPort);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+    SOCKET bound_sock = INVALID_SOCKET;
+    uint16_t bound_port = 0;
+    for (uint16_t port : kDiscoveryPorts) {
+        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCKET) continue;
+        BOOL reuse = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0) {
+            bound_sock = s;
+            bound_port = port;
+            break;
+        }
         closesocket(s);
-        return;
     }
-    g_beacon_sock = s;
+    if (bound_sock == INVALID_SOCKET) return;
+    g_beacon_sock = bound_sock;
+    g_beacon_port.store(bound_port);
     g_beacon_running.store(true);
     g_beacon_thread = std::thread(BeaconThreadProc);
 }
 
 void StopLanBeacon() {
     g_beacon_running.store(false);
+    g_beacon_port.store(0);
     {
         std::lock_guard<std::mutex> lock(g_beacon_mu);
         if (g_beacon_sock != INVALID_SOCKET) {
@@ -122,6 +132,14 @@ void StopLanBeacon() {
 }
 
 } // namespace detail
+
+std::vector<uint16_t> LanDiscoveryCandidatePorts() {
+    return {52441, 52451, 52461};
+}
+
+uint16_t ActiveLanBeaconPort() {
+    return g_beacon_running.load() ? g_beacon_port.load() : 0;
+}
 
 std::vector<LanPeerInfo> DiscoverLanPeers(int timeout_ms, bool include_self) {
     std::vector<LanPeerInfo> peers;
@@ -149,29 +167,30 @@ std::vector<LanPeerInfo> DiscoverLanPeers(int timeout_ms, bool include_self) {
             }
         }
         const int plen = static_cast<int>(std::strlen(kProbeMsg));
-        // 1. Global LAN broadcast 255.255.255.255
-        sockaddr_in dst{};
-        dst.sin_family = AF_INET;
-        dst.sin_port = htons(kDiscoveryPort);
-        dst.sin_addr.s_addr = INADDR_BROADCAST;
-        sendto(s, kProbeMsg, plen, 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
-        // 2. Subnet directed broadcast (a.b.c.255) for routers/switches that prefer directed broadcast
-        if (!bind_ip.empty()) {
-            in_addr addr_bin{};
-            if (InetPtonW(AF_INET, bind_ip.c_str(), &addr_bin) == 1) {
+        in_addr addr_bin{};
+        const bool has_sub = !bind_ip.empty() && (InetPtonW(AF_INET, bind_ip.c_str(), &addr_bin) == 1);
+        for (uint16_t port : kDiscoveryPorts) {
+            // 1. Global LAN broadcast 255.255.255.255
+            sockaddr_in dst{};
+            dst.sin_family = AF_INET;
+            dst.sin_port = htons(port);
+            dst.sin_addr.s_addr = INADDR_BROADCAST;
+            sendto(s, kProbeMsg, plen, 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+            // 2. Subnet directed broadcast (a.b.c.255) for routers/switches that prefer directed broadcast
+            if (has_sub) {
                 sockaddr_in sub{};
                 sub.sin_family = AF_INET;
-                sub.sin_port = htons(kDiscoveryPort);
+                sub.sin_port = htons(port);
                 sub.sin_addr.s_addr = (addr_bin.s_addr & htonl(0xFFFFFF00u)) | htonl(0x000000FFu);
                 sendto(s, kProbeMsg, plen, 0, reinterpret_cast<const sockaddr*>(&sub), sizeof(sub));
             }
-        }
-        if (send_loopback) {
-            sockaddr_in lo{};
-            lo.sin_family = AF_INET;
-            lo.sin_port = htons(kDiscoveryPort);
-            InetPtonA(AF_INET, "127.0.0.1", &lo.sin_addr);
-            sendto(s, kProbeMsg, plen, 0, reinterpret_cast<const sockaddr*>(&lo), sizeof(lo));
+            if (send_loopback) {
+                sockaddr_in lo{};
+                lo.sin_family = AF_INET;
+                lo.sin_port = htons(port);
+                InetPtonA(AF_INET, "127.0.0.1", &lo.sin_addr);
+                sendto(s, kProbeMsg, plen, 0, reinterpret_cast<const sockaddr*>(&lo), sizeof(lo));
+            }
         }
         socks.push_back(s);
     };

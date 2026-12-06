@@ -1,3 +1,4 @@
+#include <winsock2.h>
 #include "Blink/Core/BlkIndex.h"
 #include "Blink/Core/DirWatcher.h"
 #include "Blink/Core/FileBrowser.h"
@@ -385,6 +386,14 @@ int wmain(int argc, wchar_t** argv) {
         Check(sub_list.ok && !sub_list.entries.empty() && sub_list.entries[0].name == L"hello_share.txt",
               "ShareServer WebDAV lists files inside shared folder");
 
+        // Verify LAN discovery candidate port pool matches Blink Android v0.3.2 (52441, 52451, 52461)
+        const auto cand_ports = blink::remote::LanDiscoveryCandidatePorts();
+        Check(cand_ports.size() == 3 && cand_ports[0] == 52441 && cand_ports[1] == 52451 && cand_ports[2] == 52461,
+              "LanDiscoveryCandidatePorts exposes exact 3-port pool {52441, 52451, 52461}");
+        const uint16_t active_bp = blink::remote::ActiveLanBeaconPort();
+        Check(active_bp == 52441 || active_bp == 52451 || active_bp == 52461,
+              "ActiveLanBeaconPort binds one of the 3 candidate ports");
+
         // Verify LAN discovery sees our active share server
         const auto peers = blink::remote::DiscoverLanPeers(400, true);
         bool saw_self = false;
@@ -395,7 +404,36 @@ int wmain(int argc, wchar_t** argv) {
 
         // Verify stopping share server makes device invisible on LAN
         blink::remote::StopShareServer();
-        Check(!blink::remote::IsShareServerRunning(), "StopShareServer cleanly shuts down server and beacon");
+        Check(!blink::remote::IsShareServerRunning() && blink::remote::ActiveLanBeaconPort() == 0,
+              "StopShareServer cleanly shuts down server and beacon");
+
+        // Verify fallback to backup port 52451 when primary port 52441 is exclusively occupied
+        {
+            SOCKET blocker = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            BOOL excl = TRUE;
+            setsockopt(blocker, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl), sizeof(excl));
+            sockaddr_in baddr{};
+            baddr.sin_family = AF_INET;
+            baddr.sin_port = htons(52441);
+            baddr.sin_addr.s_addr = htonl(INADDR_ANY);
+            const bool blocked = (blocker != INVALID_SOCKET) &&
+                                 (bind(blocker, reinterpret_cast<const sockaddr*>(&baddr), sizeof(baddr)) == 0);
+            if (blocked) {
+                std::wstring fb_err;
+                Check(blink::remote::StartOrUpdateShareServer(scfg, &fb_err),
+                      "ShareServer starts cleanly when primary UDP 52441 is occupied");
+                Check(blink::remote::ActiveLanBeaconPort() == 52451,
+                      "LanBeacon falls back to backup port 52451 when 52441 is occupied");
+                const auto fb_peers = blink::remote::DiscoverLanPeers(400, true);
+                bool saw_fb = false;
+                for (const auto& p : fb_peers) {
+                    if (p.device_name == L"BlinkUnitTestNAS" && p.port == 52491) saw_fb = true;
+                }
+                Check(saw_fb, "DiscoverLanPeers discovers peer listening on backup port 52451");
+                blink::remote::StopShareServer();
+            }
+            if (blocker != INVALID_SOCKET) closesocket(blocker);
+        }
 
         // 9b. Built-in WinCNG SFTP Server end-to-end test with Blink's native libssh2 SFTP client!
         {
