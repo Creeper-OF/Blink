@@ -448,6 +448,7 @@ struct AsyncIconJob {
     bool is_remote = false;
 };
 RemoteIconFetcherFn g_remote_icon_fetcher;
+SlowPathCheckerFn g_slow_path_checker;
 std::mutex g_async_icon_mu;
 std::condition_variable g_async_icon_cv;
 std::deque<AsyncIconJob> g_async_icon_queue;
@@ -519,6 +520,11 @@ void RegisterIconNotifyWindow(HWND hwnd, UINT msg) {
 void RegisterRemoteIconFetcher(RemoteIconFetcherFn fn) {
     std::lock_guard<std::mutex> lk(g_async_icon_mu);
     g_remote_icon_fetcher = std::move(fn);
+}
+
+void RegisterSlowPathChecker(SlowPathCheckerFn fn) {
+    std::lock_guard<std::mutex> lk(g_async_icon_mu);
+    g_slow_path_checker = std::move(fn);
 }
 
 void UnregisterIconNotifyWindow(HWND hwnd) {
@@ -892,13 +898,22 @@ void DrawSystemFileIcon(
     }
 
     if (is_directory) {
-        const std::wstring ini_icon = (!is_remote && !is_cloud_offline)
+        bool is_slow_net = is_remote || is_cloud_offline || full_path.starts_with(L"\\\\");
+        if (!is_slow_net && !full_path.empty()) {
+            SlowPathCheckerFn chk;
+            {
+                std::lock_guard<std::mutex> lk(g_async_icon_mu);
+                chk = g_slow_path_checker;
+            }
+            if (chk && chk(full_path)) is_slow_net = true;
+        }
+        const std::wstring ini_icon = !is_slow_net
             ? GetFolderDesktopIniIconPath(full_path)
             : std::wstring{};
         const bool has_global_folder = !g_global_icon_style.global_folder_icon.empty();
         const bool force_global = g_global_icon_style.global_icon_override_custom && has_global_folder;
         const bool allow_sandwich = g_global_icon_style.folder_content_preview &&
-                                    bounds.Width() >= 30.0f && !is_remote && !is_cloud_offline && !full_path.empty();
+                                    bounds.Width() >= 30.0f && !is_slow_net && !full_path.empty();
 
         if (!force_global && !ini_icon.empty()) {
             if (ID2D1Bitmap1* bmp = LoadCachedCustomIcon(dc, ini_icon)) {

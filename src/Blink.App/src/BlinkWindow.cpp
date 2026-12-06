@@ -224,6 +224,9 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
             }
             return static_cast<HICON>(remote::ExtractRemoteExeOrIcoIcon(prof, rpath, large));
         });
+        ui::RegisterSlowPathChecker([](const std::wstring& p) -> bool {
+            return remote::IsPathOnMountedRemoteDrive(p);
+        });
     }
     if (opts_.is_primary_instance && !opts_.measure_startup) {
         InitTrayIcon();
@@ -3020,7 +3023,8 @@ void BlinkWindow::SyncPaneWatchers() {
         const bool active_pane_visible = (p == 0) || ws.split_mode;
         const auto& pane = ws.panes[p];
         if (active_pane_visible && !pane.IsRemote() &&
-            !pane.current_path.empty() && !pane.is_search_view) {
+            !pane.current_path.empty() && !pane.is_search_view &&
+            !remote::IsPathOnMountedRemoteDrive(pane.current_path)) {
             pane_watchers_[p].Watch(pane.current_path, [target, p]() {
                 PostMessageW(target, kMsgDirChanged, static_cast<WPARAM>(p), 0);
             });

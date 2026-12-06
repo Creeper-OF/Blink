@@ -88,6 +88,8 @@ void RegisterIconNotifyWindow(HWND hwnd, UINT msg);
 void UnregisterIconNotifyWindow(HWND hwnd);
 using RemoteIconFetcherFn = std::function<HICON(const std::wstring& remote_key, bool large)>;
 void RegisterRemoteIconFetcher(RemoteIconFetcherFn fn);
+using SlowPathCheckerFn = std::function<bool(const std::wstring& path)>;
+void RegisterSlowPathChecker(SlowPathCheckerFn fn);
 
 struct GlobalIconStyle {
     std::wstring global_folder_icon;

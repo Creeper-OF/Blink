@@ -104,6 +104,7 @@ bool UnmountRemoteDrive(const std::wstring& profile_name);
 std::wstring GetMountedRemoteDriveLetter(const std::wstring& profile_name);
 std::vector<MountedDriveInfo> ListMountedRemoteDrives();
 void UnmountAllRemoteDrives();
+bool IsPathOnMountedRemoteDrive(const std::wstring& local_path);
 std::wstring ResolveMountedLaunchPath(const std::wstring& local_path);
 std::wstring ResolveRemoteToMountedLocalPath(const std::wstring& profile_name, const std::wstring& remote_path);
 void* ExtractRemoteExeOrIcoIcon(const RemoteProfile& prof, const std::wstring& remote_path, bool large);

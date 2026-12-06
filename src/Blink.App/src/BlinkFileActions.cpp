@@ -963,14 +963,22 @@ void BlinkWindow::ToggleMountRemoteProfile(int ridx) {
     const auto prof = remotes_[static_cast<size_t>(ridx)];
     const std::wstring cur_drv = remote::GetMountedRemoteDriveLetter(prof.name);
     if (!cur_drv.empty()) {
-        remote::UnmountRemoteDrive(prof.name);
         if (settings_.auto_mount_remotes.erase(prof.name) > 0) {
             core::SaveSettings(settings_);
         }
-        status_toast_ = L"已卸载本地磁盘 " + cur_drv + L"（" + prof.name + L"）";
-        QueryDrivesAsync();
+        status_toast_ = L"正在卸载本地磁盘 " + cur_drv + L"…";
         RefreshRemoteManagerDialogIfOpen(status_toast_);
         Render();
+        HWND target = hwnd_;
+        pool_.Post(core::TaskLane::BackgroundUi, [this, target, prof, cur_drv]() {
+            remote::UnmountRemoteDrive(prof.name);
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                transfer_result_toast_ = L"已卸载本地磁盘 " + cur_drv + L"（" + prof.name + L"）";
+            }
+            QueryDrivesAsync();
+            if (target && IsWindow(target)) PostMessageW(target, kMsgTransferDone, 0, 0);
+        });
         return;
     }
     if (!remote::IsWinFspAvailable()) {

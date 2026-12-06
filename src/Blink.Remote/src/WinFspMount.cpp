@@ -100,8 +100,10 @@ struct VfsSftpConn {
 
     void Close() {
         if (fh) { libssh2_sftp_close(fh); fh = nullptr; }
+        if (sess) { libssh2_session_set_timeout(sess, 400); }
+        if (sock != INVALID_SOCKET) { shutdown(sock, SD_BOTH); }
         if (sftp) { libssh2_sftp_shutdown(sftp); sftp = nullptr; }
-        if (sess) { libssh2_session_disconnect(sess, "bye"); libssh2_session_free(sess); sess = nullptr; }
+        if (sess) { libssh2_session_free(sess); sess = nullptr; }
         if (sock != INVALID_SOCKET) { closesocket(sock); sock = INVALID_SOCKET; }
         pos = UINT64_MAX;
     }
@@ -110,13 +112,13 @@ struct VfsSftpConn {
 
 bool OpenVfsSftpFile(const RemoteProfile& prof, const std::wstring& remote_path, VfsSftpConn& out, uint64_t* out_size = nullptr) {
     out.Close();
-    out.sock = ConnectTcpWithTimeout(WideToUtf8(prof.endpoint), prof.port == 0 ? 22 : prof.port, 8000);
+    out.sock = ConnectTcpWithTimeout(WideToUtf8(prof.endpoint), prof.port == 0 ? 22 : prof.port, 3500);
     if (out.sock == INVALID_SOCKET) return false;
 
     out.sess = libssh2_session_init();
     if (!out.sess) return false;
     libssh2_session_set_blocking(out.sess, 1);
-    libssh2_session_set_timeout(out.sess, 15000);
+    libssh2_session_set_timeout(out.sess, 5000);
     if (libssh2_session_handshake(out.sess, static_cast<libssh2_socket_t>(out.sock)) != 0) return false;
     if (!AuthenticateSshSession(out.sess, prof)) return false;
 
@@ -701,6 +703,7 @@ struct MountedRemoteFs {
     ULONG rw_sd_size = 0;
 
     std::mutex cache_mu;
+    std::chrono::steady_clock::time_point net_fail_until{};
     std::unordered_map<std::wstring, MountDirCacheEntry> dir_cache; // lower remote_dir -> entries
     std::unordered_map<std::wstring, std::shared_ptr<VirtualFileNode>> file_nodes; // lower remote_path -> warm node
     std::deque<std::wstring> file_node_lru;
@@ -781,19 +784,35 @@ struct MountedRemoteFs {
         const std::wstring norm = NormalizeRemotePath(remote_dir);
         const std::wstring key = LowerWide(norm);
         const auto now = std::chrono::steady_clock::now();
+        bool has_stale = false;
+        std::vector<RemoteEntry> stale_entries;
         {
             std::lock_guard<std::mutex> lock(cache_mu);
             auto it = dir_cache.find(key);
-            if (it != dir_cache.end() &&
-                std::chrono::duration_cast<std::chrono::seconds>(now - it->second.fetched_at).count() < 30) {
-                out_entries = it->second.entries;
-                return true;
+            if (it != dir_cache.end()) {
+                if (std::chrono::duration_cast<std::chrono::seconds>(now - it->second.fetched_at).count() < 30) {
+                    out_entries = it->second.entries;
+                    return true;
+                }
+                has_stale = true;
+                stale_entries = it->second.entries;
+            }
+            // Circuit breaker: fail fast for 4s after a timeout/drop instead of stacking hangs
+            if (now < net_fail_until) {
+                if (has_stale) { out_entries = std::move(stale_entries); return true; }
+                return false;
             }
         }
         const auto res = RemoteList(profile, norm, false);
-        if (!res.ok) return false;
+        if (!res.ok) {
+            std::lock_guard<std::mutex> lock(cache_mu);
+            net_fail_until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+            if (has_stale) { out_entries = std::move(stale_entries); return true; }
+            return false;
+        }
         {
             std::lock_guard<std::mutex> lock(cache_mu);
+            net_fail_until = {};
             if (dir_cache.size() > 128) dir_cache.clear();
             dir_cache[key] = {res.entries, std::chrono::steady_clock::now()};
         }
@@ -1541,6 +1560,26 @@ void UnmountAllRemoteDrives() {
             mfs->rw_sd = nullptr;
         }
     }
+}
+
+bool IsPathOnMountedRemoteDrive(const std::wstring& local_path) {
+    if (local_path.empty()) return false;
+    const std::wstring low = LowerWide(local_path);
+    std::lock_guard<std::mutex> lock(g_mnt_mu);
+    for (const auto& [k, mfs] : g_mounted_drives) {
+        if (!mfs || !mfs->fs) continue;
+        if (!mfs->drive_letter.empty() && low.size() >= 2 && low[1] == L':' &&
+            static_cast<wchar_t>(towlower(mfs->drive_letter[0])) == low[0]) {
+            return true;
+        }
+        if (!mfs->mount_dir.empty()) {
+            const std::wstring md = LowerWide(mfs->mount_dir);
+            if (low == md || (low.size() > md.size() && low.rfind(md, 0) == 0 && low[md.size()] == L'\\')) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 std::wstring ResolveMountedLaunchPath(const std::wstring& local_path) {
