@@ -79,6 +79,8 @@ const std::vector<ShortcutActionMeta>& AllShortcutActions() {
         {"split_pane",    L"切换左右分屏",     {VK_F3, false, false, false}},
         {"new_tab",       L"新建标签页",       {'T', true, false, false}},
         {"close_tab",     L"关闭当前标签页",   {'W', true, false, false}},
+        {"reopen_tab",    L"重新打开已关闭标签页", {'T', true, true, false}},
+        {"new_window",    L"打开新窗口",       {'N', true, false, false}},
         {"go_up",         L"返回上一级目录",   {VK_BACK, false, false, false}},
         {"select_all",    L"全选当前列表",     {'A', true, false, false}},
         {"copy",          L"复制选中项",       {'C', true, false, false}},

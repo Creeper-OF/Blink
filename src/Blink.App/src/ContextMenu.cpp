@@ -61,6 +61,7 @@ void CtxMenuState::OpenForItem(int pane_idx, float x, float y, float win_w, floa
     items.push_back({L"▶", L"打开", L"Enter", CtxAction::Open});
     if (is_dir) {
         items.push_back({L"⊞", L"在新标签页中打开", L"", CtxAction::OpenInNewTab});
+        items.push_back({L"❐", L"在新窗口中打开", L"", CtxAction::OpenInNewWindow});
     }
     items.push_back({L"◧", L"快速预览", L"Space", CtxAction::QuickPreview});
     items.push_back({L"⌘", L"复制文件地址", L"", CtxAction::CopyPath});
@@ -455,6 +456,37 @@ void CtxMenuState::OpenForAppPrefs(float x, float y, float win_w, float win_h, i
         {L"✕", L"退出 Blink", L"", CtxAction::PrefExitApp, false, true},
     };
 
+    LayoutPopup(x, y, win_w, win_h);
+}
+
+void CtxMenuState::OpenForTab(int tab_idx, float x, float y, float win_w, float win_h,
+                              int tab_count, bool has_closed_tabs) {
+    open = true;
+    for_items = false;
+    target_pane = tab_idx;
+    hovered_quick = -1;
+    hovered_item = -1;
+    ResetSubmenu();
+    quick_bar.clear();
+    static_verbs.clear();
+    shell_ext_loaded = false;
+    shell_ext_items.clear();
+    items.clear();
+    items.push_back({L"＋", L"新建标签页", L"Ctrl+T", CtxAction::TabNew});
+    items.push_back({L"❐", L"复制标签页", L"", CtxAction::TabDuplicate});
+    items.push_back({L"↗", L"将标签页移动到新窗口", L"", CtxAction::TabMoveToNewWindow});
+    items.push_back({L"", L"", L"", CtxAction::None, true});
+    if (tab_count > 1) {
+        items.push_back({L"✕", L"关闭标签页", L"Ctrl+W", CtxAction::TabClose});
+        items.push_back({L"⊟", L"关闭其他标签页", L"", CtxAction::TabCloseOthers});
+        if (tab_idx + 1 < tab_count) {
+            items.push_back({L"⇥", L"关闭右侧标签页", L"", CtxAction::TabCloseRight});
+        }
+    }
+    if (has_closed_tabs) {
+        if (tab_count > 1) items.push_back({L"", L"", L"", CtxAction::None, true});
+        items.push_back({L"↺", L"重新打开已关闭的标签页", L"Ctrl+Shift+T", CtxAction::TabReopenClosed});
+    }
     LayoutPopup(x, y, win_w, win_h);
 }
 

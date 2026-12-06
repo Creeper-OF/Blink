@@ -143,18 +143,20 @@ bool IsLocalTcpPortOccupied(uint16_t port, uint16_t own_listening_port) {
 
 void UpdatePortOccupancy(ShareDlgState* st) {
     if (!st) return;
+    const bool cur_proto_on = (st->proto_tab >= 0 && st->proto_tab < 5) && ProtoEnabledRef(st->work, st->proto_tab);
+    const bool check_main_port = cur_proto_on && (st->proto_tab != 1 || st->work.webdav_http_enabled);
     const uint16_t p = static_cast<uint16_t>(std::clamp(_wtoi(st->port_str.c_str()), 0, 65535));
-    const uint16_t own_p = (st->proto_tab >= 0 && st->proto_tab < 5 && ProtoEnabledRef(st->work, st->proto_tab))
-        ? st->saved_ports[st->proto_tab] : 0;
-    st->port_in_use = IsLocalTcpPortOccupied(p, own_p);
+    const uint16_t own_p = check_main_port ? st->saved_ports[st->proto_tab] : 0;
+    st->port_in_use = check_main_port && IsLocalTcpPortOccupied(p, own_p);
 
+    const bool check_https_port = (st->proto_tab == 1) && st->work.enable_webdav && st->work.webdav_https_enabled;
     const uint16_t hp = static_cast<uint16_t>(std::clamp(_wtoi(st->dav_https_port_str.c_str()), 0, 65535));
-    const uint16_t own_hp = (st->work.enable_webdav && st->work.webdav_https_enabled) ? st->saved_dav_https_port : 0;
-    st->dav_https_in_use = (st->proto_tab == 1) && IsLocalTcpPortOccupied(hp, own_hp);
+    const uint16_t own_hp = check_https_port ? st->saved_dav_https_port : 0;
+    st->dav_https_in_use = check_https_port && IsLocalTcpPortOccupied(hp, own_hp);
 
     const uint16_t cp = static_cast<uint16_t>(std::clamp(_wtoi(st->clip_port_str.c_str()), 0, 65535));
     const uint16_t own_cp = st->work.clipboard_sync_enabled ? st->saved_clip_port : 0;
-    st->clip_port_in_use = IsLocalTcpPortOccupied(cp, own_cp);
+    st->clip_port_in_use = st->work.clipboard_sync_enabled && IsLocalTcpPortOccupied(cp, own_cp);
 
     st->port_warn_text.clear();
     if (st->port_in_use) {
@@ -695,6 +697,7 @@ void HandleShareClick(HWND hwnd, ShareDlgState* st, float x, float y) {
                 bool& en = ProtoEnabledRef(st->work, st->proto_tab);
                 en = !en;
                 SyncMasterEnabled(st->work);
+                UpdatePortOccupancy(st);
                 break;
             }
             case ShareHitKind::ProtoJumpFolders:
@@ -768,6 +771,7 @@ void HandleShareClick(HWND hwnd, ShareDlgState* st, float x, float y) {
             case ShareHitKind::ToggleClipSync:
                 st->work.clipboard_sync_enabled = !st->work.clipboard_sync_enabled;
                 st->toast = st->work.clipboard_sync_enabled ? L"已开启局域网剪贴板同步（点击保存生效）" : L"已关闭剪贴板同步";
+                UpdatePortOccupancy(st);
                 break;
             case ShareHitKind::ClipProbePeersBtn:
                 if (!remote::IsClipboardSyncRunning()) {
@@ -791,10 +795,12 @@ void HandleShareClick(HWND hwnd, ShareDlgState* st, float x, float y) {
                 break;
             case ShareHitKind::ToggleDavHttp:
                 st->work.webdav_http_enabled = !st->work.webdav_http_enabled;
+                UpdatePortOccupancy(st);
                 st->toast = st->work.webdav_http_enabled ? L"WebDAV HTTP 已开启" : L"WebDAV HTTP 已关闭";
                 break;
             case ShareHitKind::ToggleDavHttps:
                 st->work.webdav_https_enabled = !st->work.webdav_https_enabled;
+                UpdatePortOccupancy(st);
                 st->toast = st->work.webdav_https_enabled ? L"WebDAV HTTPS 已开启" : L"WebDAV HTTPS 已关闭";
                 break;
             case ShareHitKind::BtnSave:

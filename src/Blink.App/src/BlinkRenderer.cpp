@@ -256,6 +256,9 @@ void BlinkWindow::Render() {
         } else if (hov) {
             dc->FillRoundedRectangle(ToRounded(tr, 8.0f), br_hover.Get());
         }
+        if (dragging_tab_ == i && tab_drag_moved_) {
+            dc->DrawRoundedRectangle(ToRounded(tr, 8.0f), br_accent.Get(), 1.6f);
+        }
 
         const std::wstring title = tabs_[static_cast<size_t>(i)].Active().DisplayTitle();
         draw_text(title, {tr.left + 12.0f, tr.top, tr.right - 24.0f, tr.bottom},

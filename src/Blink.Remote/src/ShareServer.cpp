@@ -598,7 +598,7 @@ bool StartOrUpdateShareServer(const ShareConfig& cfg, std::wstring* out_err) {
     detail::StartOrUpdateFtpServer(cfg);
 
     // 2. Built-in HTTP / WebDAV server
-    if (!cfg.enable_webdav) {
+    if (!cfg.enable_webdav || !cfg.webdav_http_enabled) {
         g_srv_running.store(false);
         {
             std::lock_guard<std::mutex> lock(g_srv_mu);

@@ -130,6 +130,20 @@ struct StartupOptions {
     std::wstring initial_path;
     std::wstring initial_search;
     std::wstring initial_select;
+    bool has_initial_pos = false;
+    int initial_x = CW_USEDEFAULT;
+    int initial_y = CW_USEDEFAULT;
+    int initial_remote_idx = -1;
+    std::wstring initial_remote_dir;
+    bool has_initial_view_mode = false;
+    core::ViewMode initial_view_mode = core::ViewMode::Details;
+};
+
+struct ClosedTabEntry {
+    std::wstring path;
+    int remote_idx = -1;
+    std::wstring remote_dir;
+    core::ViewMode view_mode = core::ViewMode::Details;
 };
 
 struct AsyncListingResult {
@@ -278,6 +292,12 @@ private:
     void ExpandFromQuickSearch(const std::wstring& query);
     void RevealTargetInBlink(const std::wstring& target_path);
     void SpawnInProcessWindow();
+    BlinkWindow* SpawnInProcessWindowWithOptions(StartupOptions child_opts);
+    void DetachTabToNewWindow(int tab_idx, POINT screen_pt, bool begin_drag_move);
+    void CloseTabAt(int tab_idx, bool record_history = true);
+    void DuplicateTabAt(int tab_idx);
+    void ReopenLastClosedTab();
+    void TryMergeIntoOtherBlinkWindow();
     void OpenBlinkPropertiesForPath(const std::wstring& path);
     void ScanLanPeersAsync();
     void ConnectToLanPeer(int peer_idx);
@@ -408,8 +428,11 @@ private:
     // Tab drag-reorder & slider drag state
     int dragging_tab_ = -1;
     float drag_start_x_ = 0.0f;
+    float drag_start_y_ = 0.0f;
     float drag_cur_x_ = 0.0f;
     bool tab_drag_moved_ = false;
+    int ctx_tab_idx_ = -1;
+    std::vector<ClosedTabEntry> closed_tabs_;
     int dragging_slider_ = 0; // 0=none, 1=glass, 2=opacity, 3=wp_clarity, 4=wp_opacity
     ui::RectF glass_slider_rect_{};
     ui::RectF opacity_slider_rect_{};

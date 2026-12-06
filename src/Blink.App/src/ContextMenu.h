@@ -16,6 +16,7 @@ enum class CtxAction : uint8_t {
     None = 0,
     Open,
     OpenInNewTab,
+    OpenInNewWindow,
     QuickPreview,
     Cut,
     Copy,
@@ -73,7 +74,14 @@ enum class CtxAction : uint8_t {
     PrefRebuildIndex,
     PrefToggleCloseTray,
     PrefToggleDefaultFm,
-    PrefExitApp
+    PrefExitApp,
+    TabNew,
+    TabDuplicate,
+    TabMoveToNewWindow,
+    TabClose,
+    TabCloseOthers,
+    TabCloseRight,
+    TabReopenClosed
 };
 
 struct CtxMenuItem {
@@ -178,6 +186,7 @@ struct CtxMenuState {
     void OpenForViewDropdown(float x, float y, float win_w, float win_h, int view_mode, bool show_hidden);
     void OpenForColumnHeader(int pane_idx, float x, float y, float win_w, float win_h, uint32_t col_mask);
     void OpenForAppPrefs(float x, float y, float win_w, float win_h, int close_action, bool is_default_fm);
+    void OpenForTab(int tab_idx, float x, float y, float win_w, float win_h, int tab_count, bool has_closed_tabs);
 
     // Stores background COM shell extensions WITHOUT mutating or jumping the main menu!
     bool SetDynamicShellExtItems(uint64_t gen, std::vector<ShellExtItem> ext_items);

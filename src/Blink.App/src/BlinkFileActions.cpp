@@ -339,6 +339,68 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
                 KickAnimation();
             }
             break;
+        case CtxAction::OpenInNewWindow:
+            if (pane.focused_row >= 0) {
+                StartupOptions copts;
+                if (IsPaneRemote(pane)) {
+                    copts.initial_remote_idx = pane.remote_idx;
+                    copts.initial_remote_dir = pane.FullPathAtVisible(pane.focused_row);
+                } else {
+                    copts.initial_path = pane.FullPathAtVisible(pane.focused_row);
+                }
+                SpawnInProcessWindowWithOptions(std::move(copts));
+            }
+            break;
+        case CtxAction::TabNew:
+            if (tabs_.size() < 10) {
+                TabWorkspace nw;
+                nw.panes[0].view_mode = settings_.default_view;
+                nw.panes[1].view_mode = settings_.default_view;
+                tabs_.push_back(std::move(nw));
+                active_tab_ = static_cast<int>(tabs_.size()) - 1;
+                SyncPaneWatchers();
+                KickAnimation();
+                Render();
+            }
+            break;
+        case CtxAction::TabDuplicate:
+            DuplicateTabAt(ctx_tab_idx_ >= 0 ? ctx_tab_idx_ : active_tab_);
+            break;
+        case CtxAction::TabMoveToNewWindow: {
+            const int tidx = (ctx_tab_idx_ >= 0 && ctx_tab_idx_ < static_cast<int>(tabs_.size()))
+                ? ctx_tab_idx_ : active_tab_;
+            POINT pt{};
+            GetCursorPos(&pt);
+            if (tabs_.size() > 1) {
+                DetachTabToNewWindow(tidx, pt, false);
+            } else {
+                DuplicateTabAt(tidx);
+                DetachTabToNewWindow(static_cast<int>(tabs_.size()) - 1, pt, false);
+            }
+            break;
+        }
+        case CtxAction::TabClose:
+            CloseTabAt(ctx_tab_idx_ >= 0 ? ctx_tab_idx_ : active_tab_, true);
+            break;
+        case CtxAction::TabCloseOthers: {
+            const int keep = (ctx_tab_idx_ >= 0 && ctx_tab_idx_ < static_cast<int>(tabs_.size()))
+                ? ctx_tab_idx_ : active_tab_;
+            for (int i = static_cast<int>(tabs_.size()) - 1; i >= 0; --i) {
+                if (i != keep) CloseTabAt(i, true);
+            }
+            break;
+        }
+        case CtxAction::TabCloseRight: {
+            const int anchor = (ctx_tab_idx_ >= 0 && ctx_tab_idx_ < static_cast<int>(tabs_.size()))
+                ? ctx_tab_idx_ : active_tab_;
+            for (int i = static_cast<int>(tabs_.size()) - 1; i > anchor; --i) {
+                CloseTabAt(i, true);
+            }
+            break;
+        }
+        case CtxAction::TabReopenClosed:
+            ReopenLastClosedTab();
+            break;
         case CtxAction::QuickPreview:
             show_preview_pane_ = true;
             preview_anim_.target = 1.0f;
