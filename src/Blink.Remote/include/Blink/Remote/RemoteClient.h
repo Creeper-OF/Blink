@@ -104,6 +104,9 @@ bool UnmountRemoteDrive(const std::wstring& profile_name);
 std::wstring GetMountedRemoteDriveLetter(const std::wstring& profile_name);
 std::vector<MountedDriveInfo> ListMountedRemoteDrives();
 void UnmountAllRemoteDrives();
+std::wstring ResolveMountedLaunchPath(const std::wstring& local_path);
+std::wstring ResolveRemoteToMountedLocalPath(const std::wstring& profile_name, const std::wstring& remote_path);
+void* ExtractRemoteExeOrIcoIcon(const RemoteProfile& prof, const std::wstring& remote_path, bool large);
 
 // Local loopback HTTP/1.1 Range streaming proxy fallback (used when WinFsp is not installed)
 bool IsStreamableMediaExtension(const std::wstring& file_name);

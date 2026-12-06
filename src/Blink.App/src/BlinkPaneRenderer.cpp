@@ -576,8 +576,11 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                     const float ic_s = std::clamp(row.h * 0.42f, 32.0f, 68.0f);
                     const float ic_l = (cr.left + cr.right - ic_s) * 0.5f;
                     const float ic_t = cr.top + (row.h - 24.0f - ic_s) * 0.5f;
+                    const std::wstring icon_path = IsPaneRemote(pane)
+                        ? (L"remote://" + std::to_wstring(pane.remote_idx) + L"|" + full_path)
+                        : full_path;
                     ui::DrawSystemFileIcon(dc, {ic_l, ic_t, ic_l + ic_s, ic_t + ic_s},
-                                           full_path, e.extension, e.category,
+                                           icon_path, e.extension, e.category,
                                            e.is_directory, e.is_reparse, e.is_cloud_offline,
                                            IsPaneRemote(pane), palette_.is_dark, folder_preset_for(e));
                 }
@@ -626,8 +629,11 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                     const float ic_s = std::clamp(46.0f * zoom, 32.0f, 76.0f);
                     const float ic_l = (cr.left + cr.right - ic_s) * 0.5f;
                     const float ic_t = cr.top + std::max(4.0f, (thumb_b - cr.top - ic_s) * 0.5f);
+                    const std::wstring icon_path = IsPaneRemote(pane)
+                        ? (L"remote://" + std::to_wstring(pane.remote_idx) + L"|" + full_path)
+                        : full_path;
                     ui::DrawSystemFileIcon(dc, {ic_l, ic_t, ic_l + ic_s, ic_t + ic_s},
-                                           full_path, e.extension, e.category,
+                                           icon_path, e.extension, e.category,
                                            e.is_directory, e.is_reparse, e.is_cloud_offline,
                                            IsPaneRemote(pane), palette_.is_dark, folder_preset_for(e));
                 }
@@ -686,8 +692,11 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
             const std::wstring full_path = pane.FullPathAtVisible(vi);
             if (!TryDrawEntryThumbnail(dc, icon_rc, full_path, e.name, e.category,
                                        e.size_bytes, e.is_cloud_offline, 4.0f, pane.remote_idx)) {
+                const std::wstring icon_path = IsPaneRemote(pane)
+                    ? (L"remote://" + std::to_wstring(pane.remote_idx) + L"|" + full_path)
+                    : full_path;
                 ui::DrawSystemFileIcon(dc, icon_rc,
-                                       full_path, e.extension, e.category,
+                                       icon_path, e.extension, e.category,
                                        e.is_directory, e.is_reparse, e.is_cloud_offline,
                                        IsPaneRemote(pane), palette_.is_dark, folder_preset_for(e));
             }

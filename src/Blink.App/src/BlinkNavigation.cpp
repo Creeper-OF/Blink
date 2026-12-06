@@ -382,6 +382,22 @@ void BlinkWindow::ActivateVisibleItem(int pane_idx, int vis_idx) {
         if (entry->is_directory) {
             BrowseRemoteProfileInPane(active_tab_, pane_idx, pane.remote_idx, full);
         } else {
+            // If this remote is already mounted locally via WinFsp, launch directly from the mounted
+            // NTFS path so multi-file portable suites (e.g. 图吧工具箱) see all sibling DLLs & tools!
+            if (pane.remote_idx >= 0 && pane.remote_idx < static_cast<int>(remotes_.size())) {
+                const std::wstring mpath = remote::ResolveRemoteToMountedLocalPath(
+                    remotes_[static_cast<size_t>(pane.remote_idx)].name, full);
+                if (!mpath.empty()) {
+                    const std::wstring mdir = core::ParentDirectoryPath(mpath);
+                    ShellExecuteW(hwnd_, nullptr, mpath.c_str(), nullptr, mdir.c_str(), SW_SHOWNORMAL);
+                    return;
+                }
+            }
+            const std::wstring ext_low = core::ToLowerFast(entry->extension);
+            if (ext_low == L".exe" || ext_low == L".msi" || ext_low == L".bat" || ext_low == L".cmd") {
+                status_toast_ = L"提示：多文件绿色软件建议先在「远端与挂载」中挂载为本地盘后运行";
+                Render();
+            }
             DownloadRemoteItem(pane.remote_idx, full, entry->name, entry->size_bytes);
         }
         return;
@@ -389,9 +405,11 @@ void BlinkWindow::ActivateVisibleItem(int pane_idx, int vis_idx) {
     if (entry->is_directory) {
         NavigatePane(active_tab_, pane_idx, full, true);
     } else {
-        // Use nullptr verb so Windows uses the default association or shows "Open With" for
-        // extensionless / dot files (README, Makefile, .env) instead of failing!
-        ShellExecuteW(hwnd_, nullptr, full.c_str(), nullptr, pane.current_path.c_str(), SW_SHOWNORMAL);
+        // Translate dual-mapped WinFsp drive letter (e.g. Z:\...) -> global NTFS mount dir
+        // (%LOCALAPPDATA%\BlinkV2\Mounts\...) so UAC-elevated Admin .exes launch seamlessly!
+        const std::wstring launch_file = remote::ResolveMountedLaunchPath(full);
+        const std::wstring launch_dir = remote::ResolveMountedLaunchPath(pane.current_path);
+        ShellExecuteW(hwnd_, nullptr, launch_file.c_str(), nullptr, launch_dir.c_str(), SW_SHOWNORMAL);
     }
 }
 

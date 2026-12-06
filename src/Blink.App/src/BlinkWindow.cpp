@@ -202,6 +202,28 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     ui::RegisterIconNotifyWindow(hwnd_, kMsgThumbReady);
     if (!opts_.is_inprocess_child) {
         ui::InitThumbnailCache(hwnd_, kMsgThumbReady);
+        ui::RegisterRemoteIconFetcher([this](const std::wstring& key, bool large) -> HICON {
+            if (key.rfind(L"remote://", 0) != 0) return nullptr;
+            const size_t bar = key.find(L'|', 9);
+            if (bar == std::wstring::npos) return nullptr;
+            const int ridx = _wtoi(key.substr(9, bar - 9).c_str());
+            const std::wstring rpath = key.substr(bar + 1);
+            remote::RemoteProfile prof;
+            {
+                std::lock_guard<std::mutex> lk(data_mutex_);
+                if (ridx < 0 || ridx >= static_cast<int>(remotes_.size())) return nullptr;
+                prof = remotes_[static_cast<size_t>(ridx)];
+            }
+            const std::wstring mpath = remote::ResolveRemoteToMountedLocalPath(prof.name, rpath);
+            if (!mpath.empty()) {
+                SHFILEINFOW sfi{};
+                const UINT flags = SHGFI_ICON | (large ? SHGFI_LARGEICON : SHGFI_SMALLICON);
+                if (SHGetFileInfoW(mpath.c_str(), 0, &sfi, sizeof(sfi), flags) && sfi.hIcon) {
+                    return sfi.hIcon;
+                }
+            }
+            return static_cast<HICON>(remote::ExtractRemoteExeOrIcoIcon(prof, rpath, large));
+        });
     }
     if (opts_.is_primary_instance && !opts_.measure_startup) {
         InitTrayIcon();

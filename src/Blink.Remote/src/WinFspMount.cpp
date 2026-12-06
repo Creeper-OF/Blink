@@ -569,7 +569,7 @@ bool EnsureWinFspMountedLocked() {
     vp.ReadOnlyVolume = 1;
     vp.PostCleanupWhenModifiedOnly = 1;
     vp.UmFileContextIsUserContext2 = 1; // CRITICAL: per-handle Open/Close context (prevents double-delete!)
-    wcscpy_s(vp.FileSystemName, L"BlinkVFS");
+    wcscpy_s(vp.FileSystemName, L"NTFS");
 
     FSP_FILE_SYSTEM* fs = nullptr;
     NTSTATUS st = api.Create(const_cast<PWSTR>(L"" FSP_FSCTL_DISK_DEVICE_NAME), &vp, &g_vfs_iface, &fs);
@@ -694,6 +694,8 @@ struct MountDirCacheEntry {
 struct MountedRemoteFs {
     RemoteProfile profile;
     std::wstring drive_letter; // e.g. L"Z:"
+    std::wstring mount_dir;    // e.g. C:\Users\...\BlinkV2\Mounts\Name (UAC-visible NTFS reparse point)
+    bool uses_dos_subst = false;
     FSP_FILE_SYSTEM* fs = nullptr;
     PSECURITY_DESCRIPTOR rw_sd = nullptr;
     ULONG rw_sd_size = 0;
@@ -1013,7 +1015,7 @@ NTSTATUS NTAPI MntCreate(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_opt
     return STATUS_SUCCESS;
 }
 
-NTSTATUS NTAPI MntOpen(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32, UINT32,
+NTSTATUS NTAPI MntOpen(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UINT32,
                        PVOID* out_ctx, FSP_FSCTL_FILE_INFO* info) {
     auto* mfs = static_cast<MountedRemoteFs*>(fs->UserContext);
     if (!mfs) return STATUS_INVALID_DEVICE_REQUEST;
@@ -1023,6 +1025,12 @@ NTSTATUS NTAPI MntOpen(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32, UINT32,
     if (!mfs->ResolveRemote(file_name, is_dir, entry, rpath)) {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
+    constexpr UINT32 kOptDir = 0x00000001u;
+    constexpr UINT32 kOptNonDir = 0x00000040u;
+    constexpr NTSTATUS kStatusNotADir = static_cast<NTSTATUS>(0xC0000103L);
+    constexpr NTSTATUS kStatusIsADir = static_cast<NTSTATUS>(0xC00000BAL);
+    if ((create_options & kOptDir) && !is_dir) return kStatusNotADir;
+    if ((create_options & kOptNonDir) && is_dir) return kStatusIsADir;
     auto* ctx = new MountOpenCtx();
     ctx->is_dir = is_dir;
     ctx->remote_path = rpath;
@@ -1110,7 +1118,10 @@ NTSTATUS NTAPI MntRead(FSP_FILE_SYSTEM*, PVOID file_ctx, PVOID buffer,
         *bytes_transferred = 0;
         return STATUS_END_OF_FILE;
     }
-    const size_t got = ctx->read_node->ReadRange(offset, static_cast<uint8_t*>(buffer), length);
+    size_t got = ctx->read_node->ReadRange(offset, static_cast<uint8_t*>(buffer), length);
+    if (got == 0 && length > 0 && offset < ctx->read_node->file_size) {
+        got = ctx->read_node->ReadRange(offset, static_cast<uint8_t*>(buffer), length);
+    }
     *bytes_transferred = static_cast<ULONG>(got);
     return (got > 0 || length == 0) ? STATUS_SUCCESS : STATUS_END_OF_FILE;
 }
@@ -1370,7 +1381,7 @@ bool MountRemoteDrive(const RemoteProfile& prof, std::wstring& out_drive_letter,
     vp.ReadOnlyVolume = 0;
     vp.PostCleanupWhenModifiedOnly = 1;
     vp.UmFileContextIsUserContext2 = 1;
-    wcscpy_s(vp.FileSystemName, L"BlinkNet");
+    wcscpy_s(vp.FileSystemName, L"NTFS");
 
     FSP_FILE_SYSTEM* fs = nullptr;
     NTSTATUS st = api.Create(const_cast<PWSTR>(L"" FSP_FSCTL_DISK_DEVICE_NAME), &vp, &g_mnt_iface, &fs);
@@ -1392,19 +1403,54 @@ bool MountRemoteDrive(const RemoteProfile& prof, std::wstring& out_drive_letter,
         }
     }
     if (wanted_drive.empty()) wanted_drive = PickFreeDriveLetter();
-    st = api.SetMountPoint(fs, wanted_drive.empty() ? nullptr : const_cast<PWSTR>(wanted_drive.c_str()));
-    if (!NT_SUCCESS(st) && !wanted_drive.empty()) {
-        st = api.SetMountPoint(fs, nullptr);
+    // Prefer NTFS directory mount (%LOCALAPPDATA%\BlinkV2\Mounts\<Name>) + DefineDosDeviceW drive letter
+    // so BOTH regular apps (via Z:) AND UAC-elevated Administrator apps (via NTFS mount dir) work seamlessly!
+    std::wstring mount_dir;
+    bool mounted_via_dir = false;
+    if (!wanted_drive.empty()) {
+        wchar_t local_app[MAX_PATH]{};
+        if (GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH) > 0) {
+            const std::wstring base_dir = std::wstring(local_app) + L"\\BlinkV2\\Mounts";
+            CreateDirectoryW((std::wstring(local_app) + L"\\BlinkV2").c_str(), nullptr);
+            CreateDirectoryW(base_dir.c_str(), nullptr);
+            std::wstring safe_name;
+            for (wchar_t c : prof.name) {
+                if (c == L'\\' || c == L'/' || c == L':' || c == L'*' || c == L'?' ||
+                    c == L'"' || c == L'<' || c == L'>' || c == L'|') safe_name.push_back(L'_');
+                else safe_name.push_back(c);
+            }
+            if (safe_name.empty()) safe_name = L"Remote";
+            mount_dir = base_dir + L"\\" + safe_name;
+            RemoveDirectoryW(mount_dir.c_str());
+            st = api.SetMountPoint(fs, const_cast<PWSTR>(mount_dir.c_str()));
+            if (NT_SUCCESS(st)) {
+                if (DefineDosDeviceW(0, wanted_drive.c_str(), mount_dir.c_str())) {
+                    mounted_via_dir = true;
+                } else {
+                    api.SetMountPoint(fs, nullptr);
+                }
+            }
+        }
     }
-    if (!NT_SUCCESS(st) || !fs->MountPoint) {
-        api.Delete(fs);
-        if (mfs->rw_sd) LocalFree(mfs->rw_sd);
-        if (out_err) *out_err = L"分配本地盘符失败（可能所有盘符已被占用）";
-        return false;
+    std::wstring actual;
+    if (mounted_via_dir) {
+        mfs->mount_dir = mount_dir;
+        mfs->uses_dos_subst = true;
+        actual = wanted_drive;
+    } else {
+        st = api.SetMountPoint(fs, wanted_drive.empty() ? nullptr : const_cast<PWSTR>(wanted_drive.c_str()));
+        if (!NT_SUCCESS(st) && !wanted_drive.empty()) {
+            st = api.SetMountPoint(fs, nullptr);
+        }
+        if (!NT_SUCCESS(st) || !fs->MountPoint) {
+            api.Delete(fs);
+            if (mfs->rw_sd) LocalFree(mfs->rw_sd);
+            if (out_err) *out_err = L"分配本地盘符失败（可能所有盘符已被占用）";
+            return false;
+        }
+        actual = fs->MountPoint;
+        while (actual.size() > 2 && actual.back() == L'\\') actual.pop_back();
     }
-
-    std::wstring actual = fs->MountPoint;
-    while (actual.size() > 2 && actual.back() == L'\\') actual.pop_back();
 
     st = api.StartDispatcher(fs, 0);
     if (!NT_SUCCESS(st)) {
@@ -1433,6 +1479,9 @@ bool UnmountRemoteDrive(const std::wstring& profile_name) {
         g_mounted_drives.erase(it);
     }
     if (mfs) {
+        if (mfs->uses_dos_subst && !mfs->drive_letter.empty()) {
+            DefineDosDeviceW(DDD_REMOVE_DEFINITION, mfs->drive_letter.c_str(), nullptr);
+        }
         auto& api = GetWinFspApi();
         if (mfs->fs && api.loaded) {
             api.StopDispatcher(mfs->fs);
@@ -1479,6 +1528,9 @@ void UnmountAllRemoteDrives() {
     auto& api = GetWinFspApi();
     for (auto& mfs : to_close) {
         if (!mfs) continue;
+        if (mfs->uses_dos_subst && !mfs->drive_letter.empty()) {
+            DefineDosDeviceW(DDD_REMOVE_DEFINITION, mfs->drive_letter.c_str(), nullptr);
+        }
         if (mfs->fs && api.loaded) {
             api.StopDispatcher(mfs->fs);
             api.Delete(mfs->fs);
@@ -1489,6 +1541,197 @@ void UnmountAllRemoteDrives() {
             mfs->rw_sd = nullptr;
         }
     }
+}
+
+std::wstring ResolveMountedLaunchPath(const std::wstring& local_path) {
+    if (local_path.size() < 2 || local_path[1] != L':') return local_path;
+    const wchar_t dl = static_cast<wchar_t>(towupper(local_path[0]));
+    std::lock_guard<std::mutex> lock(g_mnt_mu);
+    for (const auto& [k, mfs] : g_mounted_drives) {
+        if (!mfs || !mfs->fs || mfs->mount_dir.empty() || mfs->drive_letter.empty()) continue;
+        if (static_cast<wchar_t>(towupper(mfs->drive_letter[0])) == dl) {
+            std::wstring rel = local_path.substr(2);
+            if (rel.empty()) return mfs->mount_dir;
+            if (rel[0] != L'\\') rel = L"\\" + rel;
+            return mfs->mount_dir + rel;
+        }
+    }
+    return local_path;
+}
+
+std::wstring ResolveRemoteToMountedLocalPath(const std::wstring& profile_name, const std::wstring& remote_path) {
+    std::lock_guard<std::mutex> lock(g_mnt_mu);
+    auto it = g_mounted_drives.find(LowerWide(profile_name));
+    if (it == g_mounted_drives.end() || !it->second || !it->second->fs) return {};
+    const auto& mfs = it->second;
+    const std::wstring root = !mfs->mount_dir.empty() ? mfs->mount_dir : mfs->drive_letter;
+    if (root.empty()) return {};
+    std::wstring rel = NormalizeRemotePath(remote_path);
+    std::wstring prof_root = NormalizeRemotePath(mfs->profile.remote_root.empty() ? L"/" : mfs->profile.remote_root);
+    if (prof_root != L"/" && LowerWide(rel).rfind(LowerWide(prof_root), 0) == 0) {
+        rel = rel.substr(prof_root.size());
+    }
+    for (wchar_t& ch : rel) if (ch == L'/') ch = L'\\';
+    while (!rel.empty() && rel.front() == L'\\') rel.erase(rel.begin());
+    return rel.empty() ? root : (root + L"\\" + rel);
+}
+
+namespace {
+bool ReadRemoteSlice(const RemoteProfile& prof, const std::wstring& rpath,
+                     uint64_t offset, size_t len, std::vector<uint8_t>& out) {
+    out.clear();
+    if (len == 0) return false;
+    if (prof.protocol == RemoteProtocol::WebDav) {
+        return FetchWebDavChunk(prof, rpath, offset, len, out) && !out.empty();
+    }
+    VfsSftpConn conn;
+    if (!OpenVfsSftpFile(prof, rpath, conn)) return false;
+    libssh2_sftp_seek64(conn.fh, offset);
+    out.resize(len);
+    size_t got = 0;
+    while (got < len) {
+        const ssize_t n = libssh2_sftp_read(conn.fh, reinterpret_cast<char*>(out.data() + got), len - got);
+        if (n <= 0) break;
+        got += static_cast<size_t>(n);
+    }
+    conn.Close();
+    out.resize(got);
+    return !out.empty();
+}
+uint16_t RdU16(const std::vector<uint8_t>& b, size_t off) {
+    return (off + 2 <= b.size()) ? static_cast<uint16_t>(b[off] | (b[off + 1] << 8)) : 0;
+}
+uint32_t RdU32(const std::vector<uint8_t>& b, size_t off) {
+    return (off + 4 <= b.size())
+        ? (static_cast<uint32_t>(b[off]) | (static_cast<uint32_t>(b[off + 1]) << 8) |
+           (static_cast<uint32_t>(b[off + 2]) << 16) | (static_cast<uint32_t>(b[off + 3]) << 24))
+        : 0;
+}
+} // namespace
+
+void* ExtractRemoteExeOrIcoIcon(const RemoteProfile& prof, const std::wstring& remote_path, bool large) {
+    const int desired = large ? 48 : 24;
+    const std::wstring low = LowerWide(remote_path);
+    if (low.ends_with(L".ico")) {
+        std::vector<uint8_t> data;
+        if (!ReadRemoteSlice(prof, remote_path, 0, 262144, data) || data.size() < 22) return nullptr;
+        const uint16_t cnt = RdU16(data, 4);
+        if (cnt == 0 || cnt > 64) return nullptr;
+        int best_idx = -1;
+        int best_score = 999999;
+        for (int i = 0; i < cnt; ++i) {
+            const size_t eo = 6 + static_cast<size_t>(i) * 16;
+            if (eo + 16 > data.size()) break;
+            const int w = data[eo] == 0 ? 256 : data[eo];
+            const int sc = std::abs(w - desired);
+            if (sc < best_score) { best_score = sc; best_idx = i; }
+        }
+        if (best_idx < 0) return nullptr;
+        const size_t eo = 6 + static_cast<size_t>(best_idx) * 16;
+        const uint32_t bytes = RdU32(data, eo + 8);
+        const uint32_t off = RdU32(data, eo + 12);
+        if (bytes == 0 || off + bytes > data.size()) return nullptr;
+        return CreateIconFromResourceEx(const_cast<PBYTE>(data.data() + off), bytes, TRUE,
+                                        0x00030000, desired, desired, LR_DEFAULTCOLOR);
+    }
+    if (!low.ends_with(L".exe")) return nullptr;
+
+    // 1. Read first 4KB PE header & section table
+    std::vector<uint8_t> hdr;
+    if (!ReadRemoteSlice(prof, remote_path, 0, 4096, hdr) || hdr.size() < 256) return nullptr;
+    if (hdr[0] != 'M' || hdr[1] != 'Z') return nullptr;
+    const uint32_t pe_off = RdU32(hdr, 0x3C);
+    if (pe_off + 24 > hdr.size() || RdU32(hdr, pe_off) != 0x00004550u) return nullptr;
+    const uint16_t num_sec = RdU16(hdr, pe_off + 6);
+    const uint16_t opt_sz = RdU16(hdr, pe_off + 20);
+    const size_t sec_off = pe_off + 24 + opt_sz;
+    if (sec_off + static_cast<size_t>(num_sec) * 40 > hdr.size()) return nullptr;
+
+    // Locate .rsrc section
+    uint32_t rsrc_va = 0, rsrc_raw = 0, rsrc_sz = 0;
+    for (uint16_t i = 0; i < num_sec; ++i) {
+        const size_t so = sec_off + static_cast<size_t>(i) * 40;
+        if (std::memcmp(hdr.data() + so, ".rsrc\0\0\0", 8) == 0) {
+            rsrc_va = RdU32(hdr, so + 12);
+            rsrc_sz = RdU32(hdr, so + 16);
+            rsrc_raw = RdU32(hdr, so + 20);
+            break;
+        }
+    }
+    if (rsrc_raw == 0 || rsrc_sz < 32) return nullptr;
+
+    // 2. Read up to 256KB of .rsrc (covers directory tree + standard icons in 1 range read!)
+    const size_t rsrc_read = std::min<size_t>(rsrc_sz, 262144);
+    std::vector<uint8_t> rsrc;
+    if (!ReadRemoteSlice(prof, remote_path, rsrc_raw, rsrc_read, rsrc) || rsrc.size() < 32) return nullptr;
+
+    auto find_dir_entry = [&](size_t dir_off, uint32_t want_id, bool first_any) -> uint32_t {
+        if (dir_off + 16 > rsrc.size()) return 0;
+        const uint16_t named = RdU16(rsrc, dir_off + 12);
+        const uint16_t id_cnt = RdU16(rsrc, dir_off + 14);
+        const size_t total = static_cast<size_t>(named) + static_cast<size_t>(id_cnt);
+        for (size_t i = 0; i < total; ++i) {
+            const size_t eo = dir_off + 16 + i * 8;
+            if (eo + 8 > rsrc.size()) break;
+            const uint32_t id = RdU32(rsrc, eo);
+            const uint32_t val = RdU32(rsrc, eo + 4);
+            if (first_any || id == want_id) return val;
+        }
+        return 0;
+    };
+
+    auto read_data_entry = [&](uint32_t data_off, std::vector<uint8_t>& out_bytes) -> bool {
+        if (data_off + 16 > rsrc.size()) return false;
+        const uint32_t rva = RdU32(rsrc, data_off);
+        const uint32_t sz = RdU32(rsrc, data_off + 4);
+        if (rva < rsrc_va || sz == 0 || sz > 262144) return false;
+        const uint32_t rel = rva - rsrc_va;
+        if (rel + sz <= rsrc.size()) {
+            out_bytes.assign(rsrc.begin() + rel, rsrc.begin() + rel + sz);
+            return true;
+        }
+        return ReadRemoteSlice(prof, remote_path, rsrc_raw + rel, sz, out_bytes);
+    };
+
+    // Walk RT_GROUP_ICON (14) -> first group -> first lang
+    const uint32_t grp_dir = find_dir_entry(0, 14u, false);
+    if ((grp_dir & 0x80000000u) == 0) return nullptr;
+    const uint32_t grp_name = find_dir_entry(grp_dir & 0x7FFFFFFFu, 0, true);
+    if ((grp_name & 0x80000000u) == 0) return nullptr;
+    const uint32_t grp_lang = find_dir_entry(grp_name & 0x7FFFFFFFu, 0, true);
+    if (grp_lang == 0 || (grp_lang & 0x80000000u) != 0) return nullptr;
+
+    std::vector<uint8_t> grp_data;
+    if (!read_data_entry(grp_lang, grp_data) || grp_data.size() < 20) return nullptr;
+    const uint16_t icnt = RdU16(grp_data, 4);
+    if (icnt == 0 || icnt > 64) return nullptr;
+    uint16_t best_icon_id = 0;
+    int best_score = 999999;
+    for (int i = 0; i < icnt; ++i) {
+        const size_t eo = 6 + static_cast<size_t>(i) * 14;
+        if (eo + 14 > grp_data.size()) break;
+        const int w = grp_data[eo] == 0 ? 256 : grp_data[eo];
+        const int sc = std::abs(w - desired);
+        if (sc < best_score) {
+            best_score = sc;
+            best_icon_id = RdU16(grp_data, eo + 12);
+        }
+    }
+    if (best_icon_id == 0) return nullptr;
+
+    // Walk RT_ICON (3) -> best_icon_id -> first lang
+    const uint32_t ico_dir = find_dir_entry(0, 3u, false);
+    if ((ico_dir & 0x80000000u) == 0) return nullptr;
+    const uint32_t ico_name = find_dir_entry(ico_dir & 0x7FFFFFFFu, best_icon_id, false);
+    if ((ico_name & 0x80000000u) == 0) return nullptr;
+    const uint32_t ico_lang = find_dir_entry(ico_name & 0x7FFFFFFFu, 0, true);
+    if (ico_lang == 0 || (ico_lang & 0x80000000u) != 0) return nullptr;
+
+    std::vector<uint8_t> ico_bytes;
+    if (!read_data_entry(ico_lang, ico_bytes) || ico_bytes.empty()) return nullptr;
+    return CreateIconFromResourceEx(const_cast<PBYTE>(ico_bytes.data()),
+                                    static_cast<DWORD>(ico_bytes.size()), TRUE,
+                                    0x00030000, desired, desired, LR_DEFAULTCOLOR);
 }
 
 } // namespace blink::remote

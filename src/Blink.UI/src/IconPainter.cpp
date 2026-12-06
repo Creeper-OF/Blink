@@ -445,7 +445,9 @@ struct AsyncIconJob {
     std::wstring full_path;
     bool large = false;
     bool is_lnk = false;
+    bool is_remote = false;
 };
+RemoteIconFetcherFn g_remote_icon_fetcher;
 std::mutex g_async_icon_mu;
 std::condition_variable g_async_icon_cv;
 std::deque<AsyncIconJob> g_async_icon_queue;
@@ -471,12 +473,21 @@ void EnsureAsyncIconWorkerLocked() {
                 job = std::move(g_async_icon_queue.front());
                 g_async_icon_queue.pop_front();
             }
-            SHFILEINFOW sfi{};
-            UINT flags = SHGFI_ICON | (job.large ? SHGFI_LARGEICON : SHGFI_SMALLICON);
-            if (job.is_lnk) flags |= SHGFI_LINKOVERLAY;
             HICON hico = nullptr;
-            if (SHGetFileInfoW(job.full_path.c_str(), 0, &sfi, sizeof(sfi), flags) && sfi.hIcon) {
-                hico = sfi.hIcon;
+            if (job.is_remote) {
+                RemoteIconFetcherFn fn;
+                {
+                    std::lock_guard<std::mutex> lk(g_async_icon_mu);
+                    fn = g_remote_icon_fetcher;
+                }
+                if (fn) hico = fn(job.full_path, job.large);
+            } else {
+                SHFILEINFOW sfi{};
+                UINT flags = SHGFI_ICON | (job.large ? SHGFI_LARGEICON : SHGFI_SMALLICON);
+                if (job.is_lnk) flags |= SHGFI_LINKOVERLAY;
+                if (SHGetFileInfoW(job.full_path.c_str(), 0, &sfi, sizeof(sfi), flags) && sfi.hIcon) {
+                    hico = sfi.hIcon;
+                }
             }
             std::vector<std::pair<HWND, UINT>> targets;
             {
@@ -503,6 +514,11 @@ void RegisterIconNotifyWindow(HWND hwnd, UINT msg) {
         if (t.first == hwnd) return;
     }
     g_icon_notify_hwnds.push_back({hwnd, msg});
+}
+
+void RegisterRemoteIconFetcher(RemoteIconFetcherFn fn) {
+    std::lock_guard<std::mutex> lk(g_async_icon_mu);
+    g_remote_icon_fetcher = std::move(fn);
 }
 
 void UnregisterIconNotifyWindow(HWND hwnd) {
@@ -926,10 +942,13 @@ void DrawSystemFileIcon(
     if (!ext_clean.empty() && ext_clean.front() == L'.') ext_clean.erase(ext_clean.begin());
 
     const bool large = (bounds.Width() >= 30.0f);
-    const bool per_file_icon = !is_remote && !is_cloud_offline && !full_path.empty() &&
-                               (ext_clean == L"lnk" || ext_clean == L"exe" ||
-                                ext_clean == L"ico" || ext_clean == L"url" ||
-                                ext_clean == L"msc" || ext_clean == L"appref-ms");
+    const bool remote_per_file_icon = is_remote && !full_path.empty() &&
+                                      (ext_clean == L"exe" || ext_clean == L"ico");
+    const bool per_file_icon = remote_per_file_icon ||
+                               (!is_remote && !is_cloud_offline && !full_path.empty() &&
+                                (ext_clean == L"lnk" || ext_clean == L"exe" ||
+                                 ext_clean == L"ico" || ext_clean == L"url" ||
+                                 ext_clean == L"msc" || ext_clean == L"appref-ms"));
 
     if (!g_global_icon_style.global_file_icon.empty() &&
         (g_global_icon_style.global_icon_override_custom || !per_file_icon)) {
@@ -963,7 +982,7 @@ void DrawSystemFileIcon(
             } else if (g_async_icon_inflight.find(key) == g_async_icon_inflight.end() &&
                        g_async_icon_queue.size() < 256) {
                 g_async_icon_inflight.insert(key);
-                g_async_icon_queue.push_back({key, full_path, large, ext_clean == L"lnk"});
+                g_async_icon_queue.push_back({key, full_path, large, ext_clean == L"lnk", remote_per_file_icon});
                 EnsureAsyncIconWorkerLocked();
                 g_async_icon_cv.notify_one();
             }

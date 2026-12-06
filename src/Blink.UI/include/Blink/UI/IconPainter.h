@@ -86,6 +86,8 @@ void DrawSystemFileIcon(
 void ClearSystemIconCache();
 void RegisterIconNotifyWindow(HWND hwnd, UINT msg);
 void UnregisterIconNotifyWindow(HWND hwnd);
+using RemoteIconFetcherFn = std::function<HICON(const std::wstring& remote_key, bool large)>;
+void RegisterRemoteIconFetcher(RemoteIconFetcherFn fn);
 
 struct GlobalIconStyle {
     std::wstring global_folder_icon;
