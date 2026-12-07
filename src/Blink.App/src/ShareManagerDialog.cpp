@@ -923,8 +923,8 @@ LRESULT CALLBACK ShareDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     else if (h.kind == ShareHitKind::FieldDomain) fid = 2;
                     else if (h.kind == ShareHitKind::FieldUser) fid = 3;
                     else if (h.kind == ShareHitKind::FieldPass) { fid = 4; mask = true; }
-                    else if (h.kind == ShareHitKind::FieldPasv) fid = 5;
-                    else if (h.kind == ShareHitKind::FieldIdle) fid = 6;
+                    else if (h.kind == ShareHitKind::FieldPasvRange) fid = 5;
+                    else if (h.kind == ShareHitKind::FieldIdleSec) fid = 6;
                     else if (h.kind == ShareHitKind::FieldClipPort) fid = 7;
                     else if (h.kind == ShareHitKind::FieldClipRoom) fid = 8;
                     else if (h.kind == ShareHitKind::FieldClipRelay) fid = 9;
@@ -934,7 +934,7 @@ LRESULT CALLBACK ShareDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         BeginFieldEdit(st, fid);
                         st->edit_drag.active_rect = h.r;
                         st->edit_drag.active_mask = mask;
-                        const auto* fp = ActiveFieldString(st, fid);
+                        const auto* fp = FieldStorage(st, fid);
                         st->edit_drag.BeginMouseSelect(hwnd, st->edit_hwnd, st->host.DWrite(),
                                                        st->f_body.Get(), fp ? *fp : L"", x);
                         RenderShareDlg(st);
@@ -950,7 +950,7 @@ LRESULT CALLBACK ShareDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const float x = GET_X_LPARAM(lp) * sc, y = GET_Y_LPARAM(lp) * sc;
                 const auto& ar = st->edit_drag.active_rect;
                 if (x >= ar.left && x <= ar.right && y >= ar.top && y <= ar.bottom) {
-                    const auto* fp = ActiveFieldString(st, st->active_field);
+                    const auto* fp = FieldStorage(st, st->active_field);
                     st->edit_drag.DoubleClickSelect(st->edit_hwnd, st->host.DWrite(),
                                                     st->f_body.Get(), fp ? *fp : L"", x);
                     RenderShareDlg(st);
@@ -963,7 +963,7 @@ LRESULT CALLBACK ShareDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const float sc = 96.0f / st->host.Dpi();
                 const float x = GET_X_LPARAM(lp) * sc, y = GET_Y_LPARAM(lp) * sc;
                 if (st->edit_drag.dragging && st->active_field != 0) {
-                    const auto* fp = ActiveFieldString(st, st->active_field);
+                    const auto* fp = FieldStorage(st, st->active_field);
                     if (st->edit_drag.UpdateMouseSelect(st->edit_hwnd, st->host.DWrite(),
                                                         st->f_body.Get(), fp ? *fp : L"", x)) {
                         RenderShareDlg(st);
