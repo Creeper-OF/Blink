@@ -45,7 +45,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
     if (argv) {
         for (int i = 1; i < argc; ++i) {
             const std::wstring arg = argv[i];
-            if (arg == L"--measure-startup") {
+            if (arg == L"--debug-mount-log") {
+                blink::remote::SetMountDebugLogEnabled(true);
+            } else if (arg == L"--measure-startup") {
                 opts.measure_startup = true;
             } else if (arg == L"--minimized") {
                 opts.start_minimized = true;
@@ -154,6 +156,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
         }
     }
 
+    wchar_t dbg_env[8]{};
+    if (GetEnvironmentVariableW(L"BLINK_DEBUG_MOUNT_LOG", dbg_env, 8) > 0 && dbg_env[0] == L'1') {
+        blink::remote::SetMountDebugLogEnabled(true);
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     OleInitialize(nullptr);
 

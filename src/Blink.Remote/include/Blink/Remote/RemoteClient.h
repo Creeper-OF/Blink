@@ -108,6 +108,9 @@ bool IsPathOnMountedRemoteDrive(const std::wstring& local_path);
 std::wstring ResolveMountedLaunchPath(const std::wstring& local_path);
 std::wstring ResolveRemoteToMountedLocalPath(const std::wstring& profile_name, const std::wstring& remote_path);
 void* ExtractRemoteExeOrIcoIcon(const RemoteProfile& prof, const std::wstring& remote_path, bool large);
+void SetMountDebugLogEnabled(bool enabled);
+bool IsMountDebugLogEnabled();
+void AppendMountDebugLog(const std::wstring& msg);
 
 // Local loopback HTTP/1.1 Range streaming proxy fallback (used when WinFsp is not installed)
 bool IsStreamableMediaExtension(const std::wstring& file_name);

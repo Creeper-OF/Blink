@@ -1144,6 +1144,19 @@ void BlinkWindow::RefreshPreviewForSelection() {
     }
     const std::wstring full = pane.FullPathAtVisible(pane.focused_row);
     if (full == preview_data_.full_path && preview_data_.kind != PreviewKind::Empty) return;
+    if (IsPaneRemote(pane) || full.starts_with(L"\\\\") || remote::IsPathOnMountedRemoteDrive(full)) {
+        PreviewData meta;
+        meta.full_path = full;
+        meta.name = e->name;
+        meta.extension = e->extension;
+        meta.category = e->category;
+        meta.is_directory = e->is_directory;
+        meta.size_bytes = e->size_bytes;
+        meta.kind = PreviewKind::Generic;
+        meta.text_snippet = L"远端/挂载盘文件已跳过同步预读（避免弱网阻塞界面）";
+        preview_data_ = std::move(meta);
+        return;
+    }
     preview_data_ = BuildPreviewData(host_.Context(), full, *e);
 }
 

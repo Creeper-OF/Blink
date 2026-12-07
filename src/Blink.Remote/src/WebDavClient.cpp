@@ -177,7 +177,7 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
         res.error = L"WinHTTP 初始化失败";
         return res;
     }
-    WinHttpSetTimeouts(hSession, 8000, 10000, 30000, 60000);
+    WinHttpSetTimeouts(hSession, 4000, 5000, 8000, 10000);
 
     for (int hop = 0; hop < 5; ++hop) {
         ParsedUrl u = ParseEndpointUrl(cur_url);

@@ -803,7 +803,13 @@ struct MountedRemoteFs {
                 return false;
             }
         }
+        const auto t0 = std::chrono::steady_clock::now();
         const auto res = RemoteList(profile, norm, false);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        if (IsMountDebugLogEnabled() && (!res.ok || ms > 100)) {
+            AppendMountDebugLog(L"WinFsp GetDirEntries(" + norm + L") ok=" + (res.ok ? L"1" : L"0") +
+                                L" ms=" + std::to_wstring(ms) + (res.ok ? L"" : (L" err=" + res.message)));
+        }
         if (!res.ok) {
             std::lock_guard<std::mutex> lock(cache_mu);
             net_fail_until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
@@ -1559,6 +1565,43 @@ void UnmountAllRemoteDrives() {
             LocalFree(mfs->rw_sd);
             mfs->rw_sd = nullptr;
         }
+    }
+}
+
+namespace {
+std::atomic<bool> g_mount_debug_log{false};
+std::mutex g_mount_log_mu;
+} // namespace
+
+void SetMountDebugLogEnabled(bool enabled) {
+    g_mount_debug_log.store(enabled, std::memory_order_release);
+    if (enabled) AppendMountDebugLog(L"=== Blink Mount Debug Log Started ===");
+}
+
+bool IsMountDebugLogEnabled() {
+    return g_mount_debug_log.load(std::memory_order_acquire);
+}
+
+void AppendMountDebugLog(const std::wstring& msg) {
+    if (!g_mount_debug_log.load(std::memory_order_acquire)) return;
+    wchar_t local_app[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH) == 0) return;
+    const std::wstring dir = std::wstring(local_app) + L"\\BlinkV2";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    const std::wstring log_path = dir + L"\\mount_debug.log";
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t prefix[64]{};
+    swprintf_s(prefix, L"[%02u:%02u:%02u.%03u][tid=%lu] ",
+               st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, GetCurrentThreadId());
+    const std::string utf8 = WideToUtf8(std::wstring(prefix) + msg + L"\r\n");
+    std::lock_guard<std::mutex> lk(g_mount_log_mu);
+    HANDLE fh = CreateFileW(log_path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(fh, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+        CloseHandle(fh);
     }
 }
 

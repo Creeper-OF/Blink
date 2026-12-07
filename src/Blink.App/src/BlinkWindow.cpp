@@ -396,7 +396,15 @@ LRESULT CALLBACK BlinkWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
     } else {
         self = reinterpret_cast<BlinkWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     }
-    return self ? self->WndProc(msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+    if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+    if (!remote::IsMountDebugLogEnabled()) return self->WndProc(msg, wp, lp);
+    const ULONGLONG t0 = GetTickCount64();
+    const LRESULT res = self->WndProc(msg, wp, lp);
+    const ULONGLONG dt = GetTickCount64() - t0;
+    if (dt >= 100 && msg != WM_SYSCOMMAND && msg != WM_NCLBUTTONDOWN && msg != WM_ENTERSIZEMOVE) {
+        remote::AppendMountDebugLog(L"UI WndProc slow msg=0x" + std::to_wstring(msg) + L" dt=" + std::to_wstring(dt) + L"ms");
+    }
+    return res;
 }
 
 LRESULT CALLBACK BlinkWindow::StaticEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -3397,8 +3405,13 @@ void BlinkWindow::RevealTargetInBlink(const std::wstring& target_path) {
         BringWindowToTop(hwnd_);
     }
     global_search_mode_ = false;
-    const DWORD attrs = GetFileAttributesW(target_path.c_str());
-    const bool is_dir = (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    bool is_dir = false;
+    if (remote::IsPathOnMountedRemoteDrive(target_path)) {
+        is_dir = target_path.ends_with(L"\\") || target_path.ends_with(L"/");
+    } else {
+        const DWORD attrs = GetFileAttributesW(target_path.c_str());
+        is_dir = (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    }
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     const int p_idx = ws.split_mode ? ws.active_pane : 0;
     if (is_dir) {
@@ -4012,7 +4025,7 @@ void BlinkWindow::DrainPendingExternalRequests() {
         } else if (r.kind == 0x424C4B31u) {
             std::wstring open_path = r.arg;
             std::wstring select_path;
-            if (!open_path.empty()) {
+            if (!open_path.empty() && !remote::IsPathOnMountedRemoteDrive(open_path)) {
                 const DWORD fattr = GetFileAttributesW(open_path.c_str());
                 if (fattr != INVALID_FILE_ATTRIBUTES && !(fattr & FILE_ATTRIBUTE_DIRECTORY)) {
                     select_path = open_path;

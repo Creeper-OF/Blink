@@ -94,7 +94,7 @@ bool EnsureSftpSessionLocked(const RemoteProfile& prof, std::wstring& err_out, b
 
     const std::string host_utf8 = WideToUtf8(prof.endpoint);
     const uint16_t port = prof.port == 0 ? 22 : prof.port;
-    SOCKET sock = ConnectTcpWithTimeout(host_utf8, port, 8000);
+    SOCKET sock = ConnectTcpWithTimeout(host_utf8, port, 4000);
     if (sock == INVALID_SOCKET) {
         err_out = L"无法连接到 SFTP 服务器 (" + prof.endpoint + L":" + std::to_wstring(port) + L")";
         out_disconnected = true;
@@ -109,7 +109,7 @@ bool EnsureSftpSessionLocked(const RemoteProfile& prof, std::wstring& err_out, b
         return false;
     }
     libssh2_session_set_blocking(sess, 1);
-    libssh2_session_set_timeout(sess, 12000);
+    libssh2_session_set_timeout(sess, 6000);
 
     if (libssh2_session_handshake(sess, static_cast<libssh2_socket_t>(sock)) != 0) {
         char* msg = nullptr;
