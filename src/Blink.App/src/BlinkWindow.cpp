@@ -891,6 +891,11 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         case kMsgThumbReady:
             Render();
             return 0;
+        case kMsgWallpaperFrame:
+            if (animated_wallpaper_.SyncToBitmap(host_.Context(), wallpaper_bmp_)) {
+                Render();
+            }
+            return 0;
         case kMsgRemoteMutated:
             ApplyRemoteMutations();
             return 0;
@@ -1011,6 +1016,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 KillTimer(hwnd_, kAnimTimerId);
                 animating_ = false;
             }
+            animated_wallpaper_.Stop();
             shell_menu_bridge_.Shutdown();
             pane_watchers_[0].Stop();
             pane_watchers_[1].Stop();
@@ -1461,11 +1467,13 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
             return;
         }
         if (h.kind == HitKind::DrawerGlassSlider || h.kind == HitKind::DrawerOpacitySlider ||
-            h.kind == HitKind::DrawerWallpaperClaritySlider || h.kind == HitKind::DrawerWallpaperOpacitySlider) {
+            h.kind == HitKind::DrawerWallpaperClaritySlider || h.kind == HitKind::DrawerWallpaperOpacitySlider ||
+            h.kind == HitKind::DrawerWallpaperFpsSlider) {
             if (h.kind == HitKind::DrawerGlassSlider) dragging_slider_ = 1;
             else if (h.kind == HitKind::DrawerOpacitySlider) dragging_slider_ = 2;
             else if (h.kind == HitKind::DrawerWallpaperClaritySlider) dragging_slider_ = 3;
-            else dragging_slider_ = 4;
+            else if (h.kind == HitKind::DrawerWallpaperOpacitySlider) dragging_slider_ = 4;
+            else dragging_slider_ = 5;
             SetCapture(hwnd_);
             ApplySliderDrag(dragging_slider_, x, false);
             return;
@@ -1889,7 +1897,32 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                 return;
             case HitKind::DrawerWallpaperClear:
                 settings_.theme.background_image_path.clear();
+                show_video_settings_ = false;
                 ReloadWallpaperBitmap();
+                core::SaveSettings(settings_);
+                Render();
+                return;
+            case HitKind::DrawerVideoSettingsToggle:
+                show_video_settings_ = !show_video_settings_;
+                Render();
+                return;
+            case HitKind::DrawerVideoAudioToggle:
+                settings_.wallpaper_video_audio = !settings_.wallpaper_video_audio;
+                animated_wallpaper_.UpdateConfig({
+                    (!opts_.is_inprocess_child) && settings_.wallpaper_video_audio,
+                    settings_.wallpaper_pause_mode,
+                    settings_.wallpaper_fps
+                });
+                core::SaveSettings(settings_);
+                Render();
+                return;
+            case HitKind::DrawerVideoPauseMode:
+                settings_.wallpaper_pause_mode = static_cast<core::WallpaperPauseMode>(std::clamp(h.param, 0, 3));
+                animated_wallpaper_.UpdateConfig({
+                    (!opts_.is_inprocess_child) && settings_.wallpaper_video_audio,
+                    settings_.wallpaper_pause_mode,
+                    settings_.wallpaper_fps
+                });
                 core::SaveSettings(settings_);
                 Render();
                 return;
@@ -2687,6 +2720,7 @@ void BlinkWindow::ApplySliderDrag(int slider_id, float x_dip, bool persist) {
     else if (slider_id == 2) tr = &opacity_slider_rect_;
     else if (slider_id == 3) tr = &wp_clarity_slider_rect_;
     else if (slider_id == 4) tr = &wp_opacity_slider_rect_;
+    else if (slider_id == 5) tr = &wp_fps_slider_rect_;
     if (!tr || tr->Width() <= 1.0f) return;
 
     const float t = std::clamp((x_dip - tr->left) / tr->Width(), 0.0f, 1.0f);
@@ -2698,6 +2732,13 @@ void BlinkWindow::ApplySliderDrag(int slider_id, float x_dip, bool persist) {
         settings_.wallpaper_clarity = t; // 0.0 = max blur, 1.0 = 100% razor sharp
     } else if (slider_id == 4) {
         settings_.wallpaper_opacity = 0.10f + 0.90f * t;
+    } else if (slider_id == 5) {
+        settings_.wallpaper_fps = std::clamp(10 + static_cast<int>(t * 110.0f + 0.5f), 10, 120);
+        animated_wallpaper_.UpdateConfig({
+            (!opts_.is_inprocess_child) && settings_.wallpaper_video_audio,
+            settings_.wallpaper_pause_mode,
+            settings_.wallpaper_fps
+        });
     }
     palette_ = core::ResolvePalette(settings_.theme);
     if (persist) {

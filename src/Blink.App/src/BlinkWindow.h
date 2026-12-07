@@ -16,6 +16,7 @@
 #include "Blink/Remote/ClipboardSync.h"
 #include "Blink/UI/Animation.h"
 #include "Blink/QuickSearch/QuickSearchBar.h"
+#include "Blink/UI/AnimatedWallpaper.h"
 #include "Blink/UI/DCompHost.h"
 
 #include <atomic>
@@ -83,6 +84,10 @@ enum class HitKind : uint8_t {
     DrawerAnim,
     DrawerWallpaperPick,
     DrawerWallpaperClear,
+    DrawerVideoSettingsToggle,
+    DrawerVideoAudioToggle,
+    DrawerVideoPauseMode,
+    DrawerWallpaperFpsSlider,
     DrawerWallpaperClaritySlider,
     DrawerWallpaperOpacitySlider,
     DrawerFolderColor,
@@ -366,6 +371,7 @@ private:
     static constexpr UINT kMsgUpdateReady = WM_APP + 14;
     static constexpr UINT kMsgExternalOpen = WM_APP + 15;
     static constexpr UINT kMsgPostInit = WM_APP + 16;
+    static constexpr UINT kMsgWallpaperFrame = WM_APP + 17;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr UINT_PTR kSpareWarmTimerId = 2;
     static constexpr int kGlobalSummonHotkeyId = 0x424C;
@@ -393,6 +399,8 @@ private:
     core::ThemePalette palette_;
     ui::DCompHost host_;
     ui::ComPtr<ID2D1Bitmap1> wallpaper_bmp_;
+    ui::AnimatedWallpaper animated_wallpaper_;
+    bool show_video_settings_ = false;
     ui::ComPtr<ID2D1Bitmap1> app_logo_bmp_;
 
     std::vector<TabWorkspace> tabs_;
@@ -468,11 +476,12 @@ private:
     std::vector<ClosedTabEntry> closed_tabs_;
     std::vector<PendingExternalRequest> pending_ext_reqs_;
     bool merge_hint_active_ = false;
-    int dragging_slider_ = 0; // 0=none, 1=glass, 2=opacity, 3=wp_clarity, 4=wp_opacity
+    int dragging_slider_ = 0; // 0=none, 1=glass, 2=opacity, 3=wp_clarity, 4=wp_opacity, 5=wp_fps
     ui::RectF glass_slider_rect_{};
     ui::RectF opacity_slider_rect_{};
     ui::RectF wp_clarity_slider_rect_{};
     ui::RectF wp_opacity_slider_rect_{};
+    ui::RectF wp_fps_slider_rect_{};
     ui::RectF drawer_rect_{};
     ui::RectF drawer_scroll_track_{};
     ui::RectF drawer_scroll_thumb_{};

@@ -16,6 +16,13 @@ enum class ViewMode : uint8_t {
     PhotoWall = 3
 };
 
+enum class WallpaperPauseMode : uint8_t {
+    NeverPlay = 0,
+    AlwaysPlay = 1,
+    PauseOnOtherMaximizedOrFullscreen = 2,
+    PauseOnUnfocused = 3
+};
+
 struct ShortcutBinding {
     uint32_t vk = 0;
     bool ctrl = false;
@@ -40,6 +47,9 @@ struct AppSettings {
     bool split_pane = false;
     float wallpaper_opacity = 0.55f; // 0.10..1.00
     float wallpaper_clarity = 1.00f; // 1.00 = crystal sharp (0 blur), 0.00 = max blur
+    bool wallpaper_video_audio = false; // Default muted for video wallpaper
+    WallpaperPauseMode wallpaper_pause_mode = WallpaperPauseMode::PauseOnOtherMaximizedOrFullscreen;
+    int wallpaper_fps = 30;          // 10..120 FPS background render rate (never changes video speed or UI FPS)
     float view_zoom = 1.00f;         // 0.75..1.60 (Ctrl+Wheel view zoom)
     bool ctrl_wheel_zoom = true;     // Ctrl + Wheel zooms grid/list view
     bool shift_wheel_view = true;    // Shift + Wheel cycles Details / Grid / Compact

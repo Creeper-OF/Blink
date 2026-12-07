@@ -1770,7 +1770,7 @@ void BlinkWindow::PickWallpaperFile() {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd_;
-    ofn.lpstrFilter = L"图片文件 (*.png;*.jpg;*.jpeg;*.webp;*.bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFilter = L"图片与动态背景 (*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.mp4;*.mov;*.mkv;*.wmv;*.avi;*.webm;*.m4v)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.mp4;*.mov;*.mkv;*.wmv;*.avi;*.webm;*.m4v\0图片与动图 (*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif\0视频文件 (*.mp4;*.mov;*.mkv;*.wmv;*.avi;*.webm;*.m4v)\0*.mp4;*.mov;*.mkv;*.wmv;*.avi;*.webm;*.m4v\0所有文件 (*.*)\0*.*\0";
     ofn.lpstrFile = file_buf;
     ofn.nMaxFile = static_cast<DWORD>(std::size(file_buf));
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
@@ -1783,10 +1783,27 @@ void BlinkWindow::PickWallpaperFile() {
 }
 
 void BlinkWindow::ReloadWallpaperBitmap() {
+    animated_wallpaper_.Stop();
     wallpaper_bmp_.Reset();
-    if (!settings_.theme.background_image_path.empty() && host_.Context()) {
-        wallpaper_bmp_ = ui::LoadBitmapFromFile(host_.Context(), settings_.theme.background_image_path);
+    const std::wstring& path = settings_.theme.background_image_path;
+    if (path.empty() || !host_.Context()) {
+        show_video_settings_ = false;
+        return;
     }
+    const auto kind = ui::DetectWallpaperMediaKind(path);
+    if (kind != ui::WallpaperMediaKind::Video) {
+        show_video_settings_ = false;
+    }
+    if (kind == ui::WallpaperMediaKind::Gif || kind == ui::WallpaperMediaKind::Video) {
+        ui::WallpaperPlaybackConfig cfg;
+        cfg.audio_enabled = (!opts_.is_inprocess_child) && settings_.wallpaper_video_audio;
+        cfg.pause_mode = settings_.wallpaper_pause_mode;
+        cfg.target_fps = settings_.wallpaper_fps;
+        if (animated_wallpaper_.Start(path, hwnd_, kMsgWallpaperFrame, cfg)) {
+            return;
+        }
+    }
+    wallpaper_bmp_ = ui::LoadBitmapFromFile(host_.Context(), path);
 }
 
 void BlinkWindow::ApplyCustomFolderColor(const std::wstring& color_key) {

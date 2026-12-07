@@ -1122,18 +1122,107 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
     dc->DrawLine(D2D1::Point2F(x, y + 2.0f), D2D1::Point2F(x + cw, y + 2.0f), br_border.Get(), 1.0f);
     y += 12.0f;
 
-    // 5. Custom Background Wallpaper + Dedicated Clarity & Opacity Sliders
-    label(L"自定义背景壁纸", x, y, cw, fmt_small_.Get(), br_muted.Get());
+    // 5. Custom Background Wallpaper (Static Image / GIF / Video) + Video Settings + Sliders
+    label(L"自定义背景壁纸（支持图片 / GIF / 视频）", x, y, cw, fmt_small_.Get(), br_muted.Get());
     y += 22.0f;
     const ui::RectF pick_r{x, y, x + cw * 0.62f, y + 26.0f};
     const ui::RectF clr_r{x + cw * 0.62f + 8.0f, y, x + cw, y + 26.0f};
     dc->FillRoundedRectangle(ToRounded(pick_r, 6.0f), push_hit_clipped(pick_r, HitKind::DrawerWallpaperPick) ? br_hover.Get() : br_card.Get());
     dc->FillRoundedRectangle(ToRounded(clr_r, 6.0f), push_hit_clipped(clr_r, HitKind::DrawerWallpaperClear) ? br_hover.Get() : br_card.Get());
-    dc->DrawTextW(L"选择图片", 4, fmt_center_.Get(), ToD2D(pick_r), br_text.Get());
+    dc->DrawTextW(L"选择图片/视频", 7, fmt_center_.Get(), ToD2D(pick_r), br_text.Get());
     dc->DrawTextW(L"清除壁纸", 4, fmt_center_.Get(), ToD2D(clr_r), br_text.Get());
     y += 34.0f;
 
-    if (wallpaper_bmp_) {
+    const bool is_video_wp = ui::IsVideoWallpaperPath(settings_.theme.background_image_path);
+    auto br_accent_sub_wp = host_.CreateBrush(palette_.accent_subtle);
+    if (is_video_wp) {
+        const ui::RectF vs_btn{x, y, x + cw, y + 26.0f};
+        const bool vs_hov = push_hit_clipped(vs_btn, HitKind::DrawerVideoSettingsToggle);
+        dc->FillRoundedRectangle(ToRounded(vs_btn, 6.0f),
+            show_video_settings_ ? br_accent_sub_wp.Get() : (vs_hov ? br_hover.Get() : br_card.Get()));
+        dc->DrawRoundedRectangle(ToRounded(vs_btn, 6.0f), br_border.Get(), 0.8f);
+        const wchar_t* vs_lbl = show_video_settings_ ? L"视频设置 ▴" : L"视频设置 ▾";
+        dc->DrawTextW(vs_lbl, static_cast<UINT32>(wcslen(vs_lbl)), fmt_center_.Get(), ToD2D(vs_btn),
+                      show_video_settings_ ? br_accent.Get() : br_text.Get());
+        y += 32.0f;
+
+        if (show_video_settings_) {
+            const float card_top = y;
+            const float pad = 8.0f;
+            const float ix = x + pad;
+            const float icw = cw - pad * 2.0f;
+            const float card_h = 224.0f;
+            const ui::RectF card_r{x, card_top, x + cw, card_top + card_h};
+            dc->FillRoundedRectangle(ToRounded(card_r, 8.0f), br_card.Get());
+            dc->DrawRoundedRectangle(ToRounded(card_r, 8.0f), br_border.Get(), 0.9f);
+            float cy = card_top + 8.0f;
+
+            // (a) Audio toggle (default OFF)
+            const ui::RectF aud_r{ix, cy, ix + icw, cy + 26.0f};
+            const bool aud_hov = push_hit_clipped(aud_r, HitKind::DrawerVideoAudioToggle);
+            dc->FillRoundedRectangle(ToRounded(aud_r, 6.0f),
+                settings_.wallpaper_video_audio ? br_accent_sub_wp.Get() : (aud_hov ? br_hover.Get() : br_track.Get()));
+            dc->DrawTextW(L"播放视频声音", 6, fmt_small_.Get(),
+                          D2D1::RectF(aud_r.left + 8.0f, aud_r.top + 3.0f, aud_r.right - 34.0f, aud_r.bottom), br_text.Get());
+            const wchar_t* aud_st = settings_.wallpaper_video_audio ? L"开" : L"关";
+            dc->DrawTextW(aud_st, 1, fmt_center_.Get(),
+                          D2D1::RectF(aud_r.right - 30.0f, aud_r.top, aud_r.right - 4.0f, aud_r.bottom),
+                          settings_.wallpaper_video_audio ? br_accent.Get() : br_muted.Get());
+            cy += 32.0f;
+
+            // (b) Pause policy (4 explicit options)
+            label(L"失焦 / 后台播放策略", ix, cy, icw, fmt_small_.Get(), br_muted.Get());
+            cy += 19.0f;
+            static const wchar_t* kPauseOpts[4] = {
+                L"不播放",
+                L"继续播放",
+                L"其他窗口全屏或最大化停止播放",
+                L"焦点失去停止播放"
+            };
+            const int cur_pm = static_cast<int>(settings_.wallpaper_pause_mode);
+            for (int pi = 0; pi < 4; ++pi) {
+                const ui::RectF pr{ix, cy, ix + icw, cy + 24.0f};
+                const bool sel = (cur_pm == pi);
+                const bool hov = push_hit_clipped(pr, HitKind::DrawerVideoPauseMode, pi);
+                if (sel) dc->FillRoundedRectangle(ToRounded(pr, 5.0f), br_accent.Get());
+                else if (hov) dc->FillRoundedRectangle(ToRounded(pr, 5.0f), br_hover.Get());
+                else dc->FillRoundedRectangle(ToRounded(pr, 5.0f), br_track.Get());
+                dc->DrawTextW(kPauseOpts[pi], static_cast<UINT32>(wcslen(kPauseOpts[pi])),
+                              fmt_small_.Get(),
+                              D2D1::RectF(pr.left + 8.0f, pr.top + 2.0f, pr.right - 6.0f, pr.bottom),
+                              sel ? br_white.Get() : br_text.Get());
+                cy += 27.0f;
+            }
+            cy += 4.0f;
+
+            // (c) Background render FPS slider (10..120 FPS, independent of video speed & UI FPS)
+            const int cur_fps = std::clamp(settings_.wallpaper_fps, 10, 120);
+            wchar_t fps_buf[24]{};
+            std::swprintf(fps_buf, std::size(fps_buf), L"%d FPS", cur_fps);
+            label(L"背景渲染帧数（不改流速）", ix, cy, icw - 58.0f, fmt_small_.Get(), br_muted.Get());
+            dc->DrawTextW(fps_buf, static_cast<UINT32>(wcslen(fps_buf)), fmt_right_.Get(),
+                          D2D1::RectF(ix + icw - 58.0f, cy, ix + icw, cy + 20.0f), br_text.Get());
+            cy += 20.0f;
+
+            wp_fps_slider_rect_ = {ix + 2.0f, cy - 5.0f, ix + icw - 2.0f, cy + 15.0f};
+            push_hit_clipped(wp_fps_slider_rect_, HitKind::DrawerWallpaperFpsSlider);
+            const ui::RectF fbar{wp_fps_slider_rect_.left, cy + 3.0f, wp_fps_slider_rect_.right, cy + 7.0f};
+            dc->FillRoundedRectangle(ToRounded(fbar, 2.0f), br_track.Get());
+            const float fps_t = std::clamp(static_cast<float>(cur_fps - 10) / 110.0f, 0.0f, 1.0f);
+            const float ffill_x = fbar.left + fbar.Width() * fps_t;
+            dc->FillRoundedRectangle(ToRounded({fbar.left, fbar.top, ffill_x, fbar.bottom}, 2.0f), br_accent.Get());
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ffill_x, cy + 5.0f), 7.5f, 7.5f), br_accent.Get());
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ffill_x, cy + 5.0f), 3.6f, 3.6f), br_white.Get());
+
+            y = card_top + card_h + 10.0f;
+        } else {
+            wp_fps_slider_rect_ = {};
+        }
+    } else {
+        wp_fps_slider_rect_ = {};
+    }
+
+    if (wallpaper_bmp_ || animated_wallpaper_.IsRunning()) {
         const float cl = std::clamp(settings_.wallpaper_clarity, 0.0f, 1.0f);
         draw_slider(L"壁纸清晰度（100% 原图无模糊）", cl, static_cast<int>(cl * 100.0f + 0.5f),
                     HitKind::DrawerWallpaperClaritySlider, wp_clarity_slider_rect_);

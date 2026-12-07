@@ -208,6 +208,12 @@ AppSettings LoadSettings() {
                 s.wallpaper_opacity = std::clamp(std::stof(v), 0.10f, 1.0f);
             } else if (k == "wallpaper_clarity") {
                 s.wallpaper_clarity = std::clamp(std::stof(v), 0.0f, 1.0f);
+            } else if (k == "wallpaper_video_audio") {
+                s.wallpaper_video_audio = (v == "1");
+            } else if (k == "wallpaper_pause_mode") {
+                s.wallpaper_pause_mode = static_cast<WallpaperPauseMode>(std::clamp(std::stoi(v), 0, 3));
+            } else if (k == "wallpaper_fps") {
+                s.wallpaper_fps = std::clamp(std::stoi(v), 10, 120);
             } else if (k == "view_zoom") {
                 s.view_zoom = std::clamp(std::stof(v), 0.75f, 1.60f);
             } else if (k == "ctrl_wheel_zoom") {
@@ -337,6 +343,9 @@ bool SaveSettings(const AppSettings& s) {
     out << "surface_opacity=" << s.theme.surface_opacity << "\n";
     out << "wallpaper_opacity=" << s.wallpaper_opacity << "\n";
     out << "wallpaper_clarity=" << s.wallpaper_clarity << "\n";
+    out << "wallpaper_video_audio=" << (s.wallpaper_video_audio ? 1 : 0) << "\n";
+    out << "wallpaper_pause_mode=" << static_cast<int>(s.wallpaper_pause_mode) << "\n";
+    out << "wallpaper_fps=" << std::clamp(s.wallpaper_fps, 10, 120) << "\n";
     out << "view_zoom=" << s.view_zoom << "\n";
     out << "ctrl_wheel_zoom=" << (s.ctrl_wheel_zoom ? 1 : 0) << "\n";
     out << "shift_wheel_view=" << (s.shift_wheel_view ? 1 : 0) << "\n";

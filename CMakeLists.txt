@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlinkV2 VERSION 2.7.0 LANGUAGES C CXX)
+project(BlinkV2 VERSION 2.8.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -81,6 +81,7 @@ add_library(Blink.UI STATIC
     src/Blink.UI/src/ThumbnailCache.cpp
     src/Blink.UI/src/RemoteThumbnailDecoder.cpp
     src/Blink.UI/src/GlassTextInput.cpp
+    src/Blink.UI/src/AnimatedWallpaper.cpp
 )
 target_include_directories(Blink.UI PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.UI/include
@@ -104,6 +105,7 @@ target_link_libraries(Blink.UI PUBLIC
     mfplat
     mfreadwrite
     mfuuid
+    winmm
 )
 
 # ---------------------------------------------------------------------------
