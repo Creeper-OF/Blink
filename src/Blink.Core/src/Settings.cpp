@@ -290,6 +290,8 @@ AppSettings LoadSettings() {
                 if (!rv.empty()) s.remote_order.push_back(rv);
             } else if (k == "auto_check_update") {
                 s.auto_check_update = (v != "0");
+            } else if (k == "full_debug_log") {
+                s.full_debug_log = (v != "0");
             } else if (k == "ignored_update_version") {
                 s.ignored_update_version = Utf8ToWide(v);
             } else if (k == "update_feed_url") {
@@ -375,6 +377,7 @@ bool SaveSettings(const AppSettings& s) {
         << s.quick_search_hotkey.vk << "\n";
     out << "detail_columns_mask=" << s.detail_columns_mask << "\n";
     out << "auto_check_update=" << (s.auto_check_update ? 1 : 0) << "\n";
+    out << "full_debug_log=" << (s.full_debug_log ? 1 : 0) << "\n";
     out << "ignored_update_version=" << WideToUtf8(s.ignored_update_version) << "\n";
     out << "update_feed_url=" << WideToUtf8(s.update_feed_url) << "\n";
     for (const auto& po : s.place_order) out << "place_order=" << WideToUtf8(po) << "\n";

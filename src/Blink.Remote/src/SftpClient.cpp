@@ -1,5 +1,6 @@
 #include "Blink/Remote/RemoteClient.h"
 #include "RemoteInternal.h"
+#include "Blink/Core/Logger.h"
 
 #include <wincred.h>
 #include <winnetwk.h>
@@ -94,7 +95,12 @@ bool EnsureSftpSessionLocked(const RemoteProfile& prof, std::wstring& err_out, b
 
     const std::string host_utf8 = WideToUtf8(prof.endpoint);
     const uint16_t port = prof.port == 0 ? 22 : prof.port;
+    const ULONGLONG t_conn = GetTickCount64();
+    core::SetLastRemoteOp(L"SFTP TCP connect " + prof.endpoint + L":" + std::to_wstring(port));
+    core::LogLine(L"SFTP", L"-> ConnectTcp " + prof.endpoint + L":" + std::to_wstring(port));
     SOCKET sock = ConnectTcpWithTimeout(host_utf8, port, 4000);
+    core::LogLine(L"SFTP", L"<- ConnectTcp " + std::wstring(sock != INVALID_SOCKET ? L"OK" : L"FAIL") +
+                           L" (" + std::to_wstring(GetTickCount64() - t_conn) + L"ms)");
     if (sock == INVALID_SOCKET) {
         err_out = L"无法连接到 SFTP 服务器 (" + prof.endpoint + L":" + std::to_wstring(port) + L")";
         out_disconnected = true;
@@ -111,7 +117,12 @@ bool EnsureSftpSessionLocked(const RemoteProfile& prof, std::wstring& err_out, b
     libssh2_session_set_blocking(sess, 1);
     libssh2_session_set_timeout(sess, 6000);
 
-    if (libssh2_session_handshake(sess, static_cast<libssh2_socket_t>(sock)) != 0) {
+    const ULONGLONG t_hs = GetTickCount64();
+    core::SetLastRemoteOp(L"SFTP SSH handshake " + prof.endpoint);
+    const int hs_rc = libssh2_session_handshake(sess, static_cast<libssh2_socket_t>(sock));
+    core::LogLine(L"SFTP", L"<- SSH handshake rc=" + std::to_wstring(hs_rc) +
+                           L" (" + std::to_wstring(GetTickCount64() - t_hs) + L"ms)");
+    if (hs_rc != 0) {
         char* msg = nullptr;
         libssh2_session_last_error(sess, &msg, nullptr, 0);
         err_out = msg ? (L"SSH 握手失败：" + Utf8ToWide(msg)) : L"SSH 握手失败";
@@ -137,7 +148,11 @@ bool EnsureSftpSessionLocked(const RemoteProfile& prof, std::wstring& err_out, b
         return false;
     }
 
+    const ULONGLONG t_si = GetTickCount64();
+    core::SetLastRemoteOp(L"SFTP init " + prof.endpoint);
     LIBSSH2_SFTP* sftp = libssh2_sftp_init(sess);
+    core::LogLine(L"SFTP", L"<- SFTP init " + std::wstring(sftp ? L"OK" : L"FAIL") +
+                           L" (" + std::to_wstring(GetTickCount64() - t_si) + L"ms)");
     if (!sftp) {
         err_out = L"初始化 SFTP 子系统失败";
         libssh2_session_disconnect(sess, "SFTP init failed");
@@ -189,6 +204,9 @@ RemoteOpResult SftpList(const RemoteProfile& prof, const std::wstring& remote_di
     RemoteOpResult out;
     const auto t0 = std::chrono::steady_clock::now();
     const std::wstring target = NormalizeRemotePath(remote_dir);
+    const ULONGLONG t_list = GetTickCount64();
+    core::SetLastRemoteOp(L"SftpList " + prof.name + L":" + target);
+    core::LogLine(L"SFTP", L"-> SftpList(" + prof.name + L", " + target + L")");
     const std::string target_utf8 = WideToUtf8(target);
 
     std::lock_guard<std::mutex> lock(g_sftp_mu);
@@ -263,6 +281,8 @@ RemoteOpResult SftpList(const RemoteProfile& prof, const std::wstring& remote_di
         out.elapsed_ms = std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - t0).count();
         SaveCachedRemoteDir(prof, target, out.entries);
+        core::LogLine(L"SFTP", L"<- SftpList(" + target + L") OK entries=" + std::to_wstring(out.entries.size()) +
+                               L" (" + std::to_wstring(GetTickCount64() - t_list) + L"ms)");
         return out;
     }
     return out;

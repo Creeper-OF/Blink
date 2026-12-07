@@ -1,4 +1,5 @@
 #include "Blink/Remote/RemoteClient.h"
+#include "Blink/Core/Logger.h"
 #include "RemoteInternal.h"
 
 #include <sddl.h>
@@ -806,8 +807,9 @@ struct MountedRemoteFs {
         const auto t0 = std::chrono::steady_clock::now();
         const auto res = RemoteList(profile, norm, false);
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-        if (IsMountDebugLogEnabled() && (!res.ok || ms > 100)) {
+        if (IsMountDebugLogEnabled() && (blink::core::IsFullLogEnabled() || !res.ok || ms > 100)) {
             AppendMountDebugLog(L"WinFsp GetDirEntries(" + norm + L") ok=" + (res.ok ? L"1" : L"0") +
+                                L" entries=" + std::to_wstring(res.entries.size()) +
                                 L" ms=" + std::to_wstring(ms) + (res.ok ? L"" : (L" err=" + res.message)));
         }
         if (!res.ok) {
@@ -1579,10 +1581,13 @@ void SetMountDebugLogEnabled(bool enabled) {
 }
 
 bool IsMountDebugLogEnabled() {
-    return g_mount_debug_log.load(std::memory_order_acquire);
+    return g_mount_debug_log.load(std::memory_order_acquire) || blink::core::IsFullLogEnabled();
 }
 
 void AppendMountDebugLog(const std::wstring& msg) {
+    if (blink::core::IsFullLogEnabled()) {
+        blink::core::LogLine(L"WINFSP", msg);
+    }
     if (!g_mount_debug_log.load(std::memory_order_acquire)) return;
     wchar_t local_app[MAX_PATH]{};
     if (GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH) == 0) return;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlinkV2 VERSION 2.6.7 LANGUAGES C CXX)
+project(BlinkV2 VERSION 2.7.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -65,6 +65,7 @@ add_library(Blink.Core STATIC
     src/Blink.Core/src/BlkIndex.cpp
     src/Blink.Core/src/BlkBuilder.cpp
     src/Blink.Core/src/DirWatcher.cpp
+    src/Blink.Core/src/Logger.cpp
 )
 target_include_directories(Blink.Core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.Core/include

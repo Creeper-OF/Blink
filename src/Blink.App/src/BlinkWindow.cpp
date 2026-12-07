@@ -1,4 +1,5 @@
 #include "BlinkWindow.h"
+#include "Blink/Core/Logger.h"
 #include <commdlg.h>
 #include <dbt.h>
 #include "DragDrop.h"
@@ -200,6 +201,13 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
 
     if (!host_.Initialize(hwnd_, w, h, dpi)) return false;
     ui::RegisterIconNotifyWindow(hwnd_, kMsgThumbReady);
+    if (settings_.full_debug_log || core::IsFullLogEnabled()) {
+        core::SetFullLogEnabled(true);
+        if (!opts_.is_inprocess_child) {
+            core::StartUiWatchdog(hwnd_);
+            core::LogLine(L"APP", L"BlinkWindow initialized (full_debug_log=1, watchdog=500ms)");
+        }
+    }
     if (!opts_.is_inprocess_child) {
         ui::InitThumbnailCache(hwnd_, kMsgThumbReady);
         ui::RegisterRemoteIconFetcher([this](const std::wstring& key, bool large) -> HICON {
@@ -208,6 +216,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
             if (bar == std::wstring::npos) return nullptr;
             const int ridx = _wtoi(key.substr(9, bar - 9).c_str());
             const std::wstring rpath = key.substr(bar + 1);
+            const ULONGLONG icon_t0 = GetTickCount64();
             remote::RemoteProfile prof;
             {
                 std::lock_guard<std::mutex> lk(data_mutex_);
@@ -219,10 +228,20 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
                 SHFILEINFOW sfi{};
                 const UINT flags = SHGFI_ICON | (large ? SHGFI_LARGEICON : SHGFI_SMALLICON);
                 if (SHGetFileInfoW(mpath.c_str(), 0, &sfi, sizeof(sfi), flags) && sfi.hIcon) {
+                    if (core::IsFullLogEnabled()) {
+                        core::LogLine(L"ICON", L"RemoteIcon mounted-hit path=" + rpath +
+                            L" dt=" + std::to_wstring(GetTickCount64() - icon_t0) + L"ms");
+                    }
                     return sfi.hIcon;
                 }
             }
-            return static_cast<HICON>(remote::ExtractRemoteExeOrIcoIcon(prof, rpath, large));
+            HICON ico = static_cast<HICON>(remote::ExtractRemoteExeOrIcoIcon(prof, rpath, large));
+            if (core::IsFullLogEnabled()) {
+                core::LogLine(L"ICON", L"RemoteIcon extract path=" + rpath +
+                    L" got=" + (ico ? L"1" : L"0") +
+                    L" dt=" + std::to_wstring(GetTickCount64() - icon_t0) + L"ms");
+            }
+            return ico;
         });
         ui::RegisterSlowPathChecker([](const std::wstring& p) -> bool {
             return remote::IsPathOnMountedRemoteDrive(p);
@@ -397,12 +416,33 @@ LRESULT CALLBACK BlinkWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
         self = reinterpret_cast<BlinkWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     }
     if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
-    if (!remote::IsMountDebugLogEnabled()) return self->WndProc(msg, wp, lp);
+    if (!core::IsFullLogEnabled() && !remote::IsMountDebugLogEnabled()) return self->WndProc(msg, wp, lp);
+    const wchar_t* scope_name = L"WndProc";
+    switch (msg) {
+        case WM_PAINT: scope_name = L"WM_PAINT"; break;
+        case WM_LBUTTONDOWN: scope_name = L"WM_LBUTTONDOWN"; break;
+        case WM_LBUTTONDBLCLK: scope_name = L"WM_LBUTTONDBLCLK"; break;
+        case WM_RBUTTONDOWN: scope_name = L"WM_RBUTTONDOWN"; break;
+        case WM_RBUTTONUP: scope_name = L"WM_RBUTTONUP"; break;
+        case WM_KEYDOWN: scope_name = L"WM_KEYDOWN"; break;
+        case WM_TIMER: scope_name = L"WM_TIMER"; break;
+        case WM_COPYDATA: scope_name = L"WM_COPYDATA"; break;
+        case kMsgListingReady: scope_name = L"kMsgListingReady"; break;
+        case kMsgThumbReady: scope_name = L"kMsgThumbReady"; break;
+        case kMsgTransferDone: scope_name = L"kMsgTransferDone"; break;
+        case kMsgRemoteClipboard: scope_name = L"kMsgRemoteClipboard"; break;
+        case kMsgRemoteMutated: scope_name = L"kMsgRemoteMutated"; break;
+        default: break;
+    }
+    core::UiScopeGuard ui_guard(scope_name);
     const ULONGLONG t0 = GetTickCount64();
     const LRESULT res = self->WndProc(msg, wp, lp);
     const ULONGLONG dt = GetTickCount64() - t0;
-    if (dt >= 100 && msg != WM_SYSCOMMAND && msg != WM_NCLBUTTONDOWN && msg != WM_ENTERSIZEMOVE) {
-        remote::AppendMountDebugLog(L"UI WndProc slow msg=0x" + std::to_wstring(msg) + L" dt=" + std::to_wstring(dt) + L"ms");
+    if (dt >= 50 && msg != WM_SYSCOMMAND && msg != WM_NCLBUTTONDOWN && msg != WM_ENTERSIZEMOVE) {
+        const std::wstring slow_msg = std::wstring(L"UI WndProc slow scope=") + scope_name +
+            L" msg=" + std::to_wstring(msg) + L" dt=" + std::to_wstring(dt) + L"ms";
+        if (core::IsFullLogEnabled()) core::LogLine(L"UI", slow_msg);
+        else remote::AppendMountDebugLog(slow_msg);
     }
     return res;
 }
@@ -987,6 +1027,8 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 ClearRemoteClipboardIfOwned();
                 RemoveTrayIcon();
                 SaveTabSession();
+                core::LogLine(L"APP", L"BlinkWindow WM_DESTROY stopping watchdog");
+                core::StopUiWatchdog();
                 PostQuitMessage(0);
             }
             return 0;
@@ -3284,8 +3326,18 @@ void BlinkWindow::OpenSettingsCenter() {
             !(settings_.global_summon_hotkey == updated.global_summon_hotkey) ||
             (settings_.quick_search_enabled != updated.quick_search_enabled) ||
             !(settings_.quick_search_hotkey == updated.quick_search_hotkey);
+        const bool old_full_log = settings_.full_debug_log;
         settings_ = updated;
         core::SaveSettings(settings_);
+        if (settings_.full_debug_log != old_full_log) {
+            core::SetFullLogEnabled(settings_.full_debug_log);
+            if (settings_.full_debug_log) {
+                core::StartUiWatchdog(hwnd_);
+                core::LogLine(L"APP", L"Full diagnostic log enabled from Settings Center");
+            } else {
+                core::StopUiWatchdog();
+            }
+        }
         if (hotkey_changed) {
             SyncGlobalSummonHotkey();
         }

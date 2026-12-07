@@ -1,4 +1,5 @@
 #include "Blink/Remote/RemoteClient.h"
+#include "Blink/Core/Logger.h"
 
 #include <algorithm>
 #include <cstring>
@@ -156,8 +157,15 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
                             const void* upload_data, DWORD upload_len,
                             const std::wstring* download_file_path = nullptr) {
     HttpResponse res;
+    const ULONGLONG req_t0 = GetTickCount64();
     std::wstring cur_url = target_url;
     const ParsedUrl orig = ParseEndpointUrl(target_url);
+    if (blink::core::IsFullLogEnabled()) {
+        blink::core::SetLastRemoteOp(std::wstring(L"WebDAV ") + verb + L" " + orig.host + orig.path);
+        blink::core::LogLine(L"WEBDAV", std::wstring(L"REQ ") + verb + L" host=" + orig.host +
+            L":" + std::to_wstring(orig.port) + L" path=" + orig.path +
+            L" https=" + (orig.is_https ? L"1" : L"0") + L" upload_bytes=" + std::to_wstring(upload_len));
+    }
     if (!orig.ok) {
         res.error = L"WebDAV URL 格式无效";
         return res;
@@ -243,6 +251,11 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
             res.error = (err == ERROR_WINHTTP_SECURE_FAILURE)
                 ? L"HTTPS 证书校验未通过（如为自签证书，请勾选「信任自签证书」）"
                 : (L"网络请求失败 (WinHTTP " + std::to_wstring(err) + L")");
+            if (blink::core::IsFullLogEnabled()) {
+                blink::core::LogLine(L"WEBDAV", std::wstring(L"ERR ") + verb + L" host=" + u.host +
+                    L" winhttp_err=" + std::to_wstring(err) +
+                    L" dt=" + std::to_wstring(GetTickCount64() - req_t0) + L"ms");
+            }
             break;
         }
 
@@ -297,6 +310,11 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
             res.error = (download_file_path && !dl_out.good())
                 ? L"写入本地文件失败"
                 : (L"服务器返回 HTTP " + std::to_wstring(status));
+        }
+        if (blink::core::IsFullLogEnabled()) {
+            blink::core::LogLine(L"WEBDAV", std::wstring(L"RESP ") + verb + L" status=" + std::to_wstring(status) +
+                L" ok=" + (res.ok ? L"1" : L"0") + L" body_bytes=" + std::to_wstring(res.body.size()) +
+                L" dt=" + std::to_wstring(GetTickCount64() - req_t0) + L"ms");
         }
         break;
     }

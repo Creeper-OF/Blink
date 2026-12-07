@@ -1,4 +1,5 @@
 #include "SettingsDialog.h"
+#include "Blink/Core/Logger.h"
 #include "FolderPickerDialog.h"
 #include "ShellMenuBridge.h"
 #include "Blink/UI/DCompHost.h"
@@ -40,6 +41,9 @@ enum class SetHitKind : uint8_t {
     BtnCopyQq,
     BtnOpenBilibili,
     BtnCheckUpdate,
+    ToggleFullDebugLog,
+    BtnOpenLogDir,
+    BtnCopyLogPath,
     BtnCreateDesktopShortcut,
     ToggleManagedCtx,
     BtnRefreshCtxList,
@@ -520,7 +524,7 @@ void RenderSettingsDlg(SettingsDlgState* st) {
                            1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
         }
         txt(L"Blink 文件管理器", D2D1::RectF(c1.left + 98, c1.top + 18, c1.right - 16, c1.top + 44), st->f_title.Get(), b_txt.Get());
-        txt(L"版本：v2.6.7（x64 原生单文件版）", D2D1::RectF(c1.left + 98, c1.top + 46, c1.right - 134, c1.top + 68), st->f_body.Get(), b_acc.Get());
+        txt(L"版本：v2.7.0（x64 原生单文件版）", D2D1::RectF(c1.left + 98, c1.top + 46, c1.right - 134, c1.top + 68), st->f_body.Get(), b_acc.Get());
         pill({c1.right - 124, c1.top + 38, c1.right - 16, c1.top + 68}, L"↻ 检查更新", SetHitKind::BtnCheckUpdate, 0, true);
         txt(L"C++20 · Win32 · Direct2D 1.1 · DirectComposition · 零运行库依赖",
             D2D1::RectF(c1.left + 98, c1.top + 72, c1.right - 16, c1.top + 92), st->f_small.Get(), b_mut.Get());
@@ -539,6 +543,17 @@ void RenderSettingsDlg(SettingsDlgState* st) {
         txt(L"Bilibili", D2D1::RectF(c2.left + 16, c2.top + 122, c2.left + 88, c2.top + 144), st->f_small.Get(), b_mut.Get());
         txt(L"https://space.bilibili.com/326214", D2D1::RectF(c2.left + 92, c2.top + 120, c2.right - 118, c2.top + 144), st->f_small.Get(), b_acc.Get());
         pill({c2.right - 110, c2.top + 118, c2.right - 16, c2.top + 146}, L"访问主页 ↗", SetHitKind::BtnOpenBilibili, 0, true);
+
+        // Full Diagnostic Logger & UI Freeze Watchdog Card
+        const D2D1_RECT_F c3{cx, 356, cx + cw, 468};
+        card(c3);
+        txt(L"全量运行与网络诊断日志（含 500ms 卡死看门狗）",
+            D2D1::RectF(c3.left + 16, c3.top + 14, c3.right - 72, c3.top + 36), st->f_h2.Get(), b_txt.Get());
+        toggle(c3.right - 58, c3.top + 14, st->work.full_debug_log, SetHitKind::ToggleFullDebugLog);
+        txt(L"开启后完整记录每步 UI / SFTP / WebDAV / WinFsp 调用与返回耗时，卡死时自动落盘精确现场",
+            D2D1::RectF(c3.left + 16, c3.top + 42, c3.right - 16, c3.top + 64), st->f_small.Get(), b_mut.Get());
+        pill({c3.left + 16, c3.top + 72, c3.left + 148, c3.top + 100}, L"打开日志目录 ↗", SetHitKind::BtnOpenLogDir, 0, false);
+        pill({c3.left + 158, c3.top + 72, c3.left + 298, c3.top + 100}, L"复制最新日志路径", SetHitKind::BtnCopyLogPath, 0, false);
     }
 
     // Bottom footer
@@ -820,6 +835,37 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             st->toast = L"已在浏览器打开 Bilibili 主页";
                             RenderSettingsDlg(st);
                             return 0;
+                        case SetHitKind::ToggleFullDebugLog:
+                            st->work.full_debug_log = !st->work.full_debug_log;
+                            core::SetFullLogEnabled(st->work.full_debug_log);
+                            st->toast = st->work.full_debug_log
+                                ? L"已开启全量诊断日志（立即生效，日志位于 LocalAppData\\BlinkV2\\logs）"
+                                : L"已关闭全量诊断日志";
+                            break;
+                        case SetHitKind::BtnOpenLogDir: {
+                            const std::wstring dir = core::GetLogDirectory();
+                            if (!dir.empty()) {
+                                CreateDirectoryW(dir.c_str(), nullptr);
+                                ShellExecuteW(hwnd, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                            }
+                            break;
+                        }
+                        case SetHitKind::BtnCopyLogPath: {
+                            const std::wstring lp_path = core::GetCurrentLogFilePath();
+                            const std::wstring copy_s = lp_path.empty() ? core::GetLogDirectory() : lp_path;
+                            if (!copy_s.empty() && OpenClipboard(hwnd)) {
+                                EmptyClipboard();
+                                const size_t bytes = (copy_s.size() + 1) * sizeof(wchar_t);
+                                if (HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+                                    std::memcpy(GlobalLock(hg), copy_s.c_str(), bytes);
+                                    GlobalUnlock(hg);
+                                    SetClipboardData(CF_UNICODETEXT, hg);
+                                }
+                                CloseClipboard();
+                                st->toast = L"已复制日志路径：" + copy_s;
+                            }
+                            break;
+                        }
                         case SetHitKind::BtnCheckUpdate:
                             st->toast = L"正在检查最新版本…";
                             SetTimer(hwnd, kTimerSettingsUpdTimeout, 10000, nullptr);

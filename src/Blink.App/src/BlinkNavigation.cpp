@@ -1,4 +1,5 @@
 #include "BlinkWindow.h"
+#include "Blink/Core/Logger.h"
 #include "FolderPickerDialog.h"
 #include "RemoteDialog.h"
 
@@ -963,10 +964,31 @@ void BlinkWindow::BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remot
     } else {
         pane.is_loading = !(same_remote_dir && !pane.entries.empty());
     }
+    if (core::IsFullLogEnabled()) {
+        core::LogLine(L"REMOTE", L"BrowseRemoteProfileInPane UI start name=" + prof.name +
+            L" proto=" + (prof.protocol == remote::RemoteProtocol::Sftp ? L"SFTP" : L"WebDAV") +
+            L" dir=" + dir_copy + L" gen=" + std::to_wstring(gen) +
+            L" had_cache=" + (had_cache ? L"1" : L"0") +
+            L" cached_cnt=" + std::to_wstring(cached_entries.size()));
+    }
     Render();
 
     pool_.Post(core::TaskLane::HeavyIo, [this, target, t, p, gen, prof, dir_copy, had_cache, remote_idx]() {
+        const ULONGLONG list_t0 = GetTickCount64();
+        if (core::IsFullLogEnabled()) {
+            core::SetLastRemoteOp(L"RemoteList " + prof.name + L" " + dir_copy);
+            core::LogLine(L"REMOTE", L"Worker HeavyIo RemoteList start name=" + prof.name +
+                L" dir=" + dir_copy + L" gen=" + std::to_wstring(gen));
+        }
         const auto res = remote::RemoteList(prof, dir_copy);
+        if (core::IsFullLogEnabled()) {
+            core::LogLine(L"REMOTE", L"Worker HeavyIo RemoteList done name=" + prof.name +
+                L" dir=" + dir_copy + L" ok=" + (res.ok ? L"1" : L"0") +
+                L" entries=" + std::to_wstring(res.entries.size()) +
+                L" status=" + std::to_wstring(res.status_code) +
+                L" disconn=" + (res.disconnected ? L"1" : L"0") +
+                L" dt=" + std::to_wstring(GetTickCount64() - list_t0) + L"ms msg=" + res.message);
+        }
         if (!res.ok && res.disconnected && had_cache) {
             {
                 std::lock_guard<std::mutex> lock(data_mutex_);

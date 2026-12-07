@@ -63,6 +63,7 @@ struct AppSettings {
     std::vector<std::wstring> drive_order;
     std::vector<std::wstring> remote_order;
     bool auto_check_update = true;
+    bool full_debug_log = false;
     std::wstring ignored_update_version;
     std::wstring update_feed_url; // Optional custom Nginx latest.json URL (empty = GitHub Releases)
     std::unordered_map<std::string, ShortcutBinding> shortcuts;
