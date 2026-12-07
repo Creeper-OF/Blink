@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include "ShareManagerDialog.h"
+#include "Blink/UI/GlassTextInput.h"
 #include "FolderPickerDialog.h"
 #include "Blink/Remote/ClipboardSync.h"
 #include "Blink/UI/DCompHost.h"
@@ -98,6 +99,7 @@ struct ShareDlgState {
     HWND hwnd = nullptr;
     HWND edit_hwnd = nullptr;
     WNDPROC orig_edit_proc = nullptr;
+    ui::GlassEditDragState edit_drag;
     ui::DCompHost host;
     ui::ComPtr<IDWriteTextFormat> f_title, f_h2, f_body, f_small, f_small_wrap, f_center, f_tab_active;
 };
@@ -338,11 +340,14 @@ void RenderShareDlg(ShareDlgState* st) {
         const bool hov = hit(r, k);
         dc->FillRoundedRectangle(D2D1::RoundedRect(r, 7, 7), hov && !focused ? b_hov.Get() : b_in.Get());
         dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 7, 7), focused ? b_acc.Get() : b_bdr.Get(), focused ? 1.5f : 1.0f);
-        std::wstring shown = val.empty() ? ph : (mask ? std::wstring(val.size(), L'•') : val);
-        if (focused && !val.empty()) shown += L"|";
-        else if (focused) shown = L"|";
-        txt(shown, D2D1::RectF(r.left + 10, r.top, r.right - 10, r.bottom), st->f_body.Get(),
-            (val.empty() && !focused) ? b_mut.Get() : b_txt.Get());
+        float sx = 0.0f;
+        ui::DrawGlassEditField(dc, st->host.DWrite(), st->f_body.Get(), r, val, ph, focused, mask,
+                               st->edit_hwnd, b_txt.Get(), b_mut.Get(), b_acc.Get(), b_asub.Get(), &sx);
+        if (focused) {
+            st->edit_drag.active_rect = r;
+            st->edit_drag.active_scroll_x = sx;
+            st->edit_drag.active_mask = mask;
+        }
     };
 
     // 1. Left Translucent Navigation Rail
@@ -838,13 +843,23 @@ void HandleShareClick(HWND hwnd, ShareDlgState* st, float x, float y) {
 
 LRESULT CALLBACK ShareEditProc(HWND ed, UINT msg, WPARAM wp, LPARAM lp) {
     auto* st = reinterpret_cast<ShareDlgState*>(GetWindowLongPtrW(ed, GWLP_USERDATA));
-    if (msg == WM_KEYDOWN && (wp == VK_RETURN || wp == VK_ESCAPE)) {
-        if (st) { CommitFieldEdit(st); RenderShareDlg(st); }
-        return 0;
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_RETURN || wp == VK_ESCAPE) {
+            if (st) { CommitFieldEdit(st); RenderShareDlg(st); }
+            return 0;
+        }
+        if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            SendMessageW(ed, EM_SETSEL, 0, -1);
+            if (st) RenderShareDlg(st);
+            return 0;
+        }
     }
+    if (msg == WM_CHAR && wp == 1) return 0;
     const LRESULT r = (st && st->orig_edit_proc) ? CallWindowProcW(st->orig_edit_proc, ed, msg, wp, lp)
                                                  : DefWindowProcW(ed, msg, wp, lp);
-    if (st && (msg == WM_CHAR || msg == WM_KEYUP || msg == WM_PASTE || msg == WM_CUT || msg == WM_IME_COMPOSITION)) {
+    if (st && (msg == WM_CHAR || msg == WM_KEYDOWN || msg == WM_KEYUP ||
+               msg == WM_PASTE || msg == WM_CUT || msg == WM_CLEAR || msg == WM_UNDO ||
+               msg == EM_SETSEL || msg == WM_IME_COMPOSITION || msg == WM_IME_ENDCOMPOSITION)) {
         SyncEditToField(st);
         if (st->active_field == 1 || st->active_field == 10 || st->active_field == 7) {
             UpdatePortOccupancy(st);
@@ -895,10 +910,66 @@ LRESULT CALLBACK ShareDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             EndPaint(hwnd, &ps);
             return 0;
         }
+        case WM_LBUTTONDOWN:
+            if (st) {
+                const float sc = 96.0f / st->host.Dpi();
+                const float x = GET_X_LPARAM(lp) * sc, y = GET_Y_LPARAM(lp) * sc;
+                for (int i = static_cast<int>(st->hits.size()) - 1; i >= 0; --i) {
+                    const auto& h = st->hits[static_cast<size_t>(i)];
+                    if (x < h.r.left || x > h.r.right || y < h.r.top || y > h.r.bottom) continue;
+                    int fid = 0;
+                    bool mask = false;
+                    if (h.kind == ShareHitKind::FieldPort) fid = 1;
+                    else if (h.kind == ShareHitKind::FieldDomain) fid = 2;
+                    else if (h.kind == ShareHitKind::FieldUser) fid = 3;
+                    else if (h.kind == ShareHitKind::FieldPass) { fid = 4; mask = true; }
+                    else if (h.kind == ShareHitKind::FieldPasv) fid = 5;
+                    else if (h.kind == ShareHitKind::FieldIdle) fid = 6;
+                    else if (h.kind == ShareHitKind::FieldClipPort) fid = 7;
+                    else if (h.kind == ShareHitKind::FieldClipRoom) fid = 8;
+                    else if (h.kind == ShareHitKind::FieldClipRelay) fid = 9;
+                    else if (h.kind == ShareHitKind::FieldDavHttpsPort) fid = 10;
+                    else if (h.kind == ShareHitKind::FieldDavCert) fid = 11;
+                    if (fid != 0) {
+                        BeginFieldEdit(st, fid);
+                        st->edit_drag.active_rect = h.r;
+                        st->edit_drag.active_mask = mask;
+                        const auto* fp = ActiveFieldString(st, fid);
+                        st->edit_drag.BeginMouseSelect(hwnd, st->edit_hwnd, st->host.DWrite(),
+                                                       st->f_body.Get(), fp ? *fp : L"", x);
+                        RenderShareDlg(st);
+                        return 0;
+                    }
+                    break;
+                }
+            }
+            return 0;
+        case WM_LBUTTONDBLCLK:
+            if (st && st->active_field != 0) {
+                const float sc = 96.0f / st->host.Dpi();
+                const float x = GET_X_LPARAM(lp) * sc, y = GET_Y_LPARAM(lp) * sc;
+                const auto& ar = st->edit_drag.active_rect;
+                if (x >= ar.left && x <= ar.right && y >= ar.top && y <= ar.bottom) {
+                    const auto* fp = ActiveFieldString(st, st->active_field);
+                    st->edit_drag.DoubleClickSelect(st->edit_hwnd, st->host.DWrite(),
+                                                    st->f_body.Get(), fp ? *fp : L"", x);
+                    RenderShareDlg(st);
+                    return 0;
+                }
+            }
+            return 0;
         case WM_MOUSEMOVE:
             if (st) {
                 const float sc = 96.0f / st->host.Dpi();
                 const float x = GET_X_LPARAM(lp) * sc, y = GET_Y_LPARAM(lp) * sc;
+                if (st->edit_drag.dragging && st->active_field != 0) {
+                    const auto* fp = ActiveFieldString(st, st->active_field);
+                    if (st->edit_drag.UpdateMouseSelect(st->edit_hwnd, st->host.DWrite(),
+                                                        st->f_body.Get(), fp ? *fp : L"", x)) {
+                        RenderShareDlg(st);
+                    }
+                    return 0;
+                }
                 int nh = -1;
                 for (int i = static_cast<int>(st->hits.size()) - 1; i >= 0; --i) {
                     const auto& r = st->hits[static_cast<size_t>(i)].r;
@@ -907,8 +978,16 @@ LRESULT CALLBACK ShareDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (nh != st->hover_idx) { st->hover_idx = nh; RenderShareDlg(st); }
             }
             return 0;
+        case WM_CAPTURECHANGED:
+            if (st) st->edit_drag.dragging = false;
+            return 0;
         case WM_LBUTTONUP:
             if (st) {
+                if (st->edit_drag.dragging) {
+                    st->edit_drag.EndMouseSelect(hwnd);
+                    RenderShareDlg(st);
+                    return 0;
+                }
                 const float sc = 96.0f / st->host.Dpi();
                 HandleShareClick(hwnd, st, GET_X_LPARAM(lp) * sc, GET_Y_LPARAM(lp) * sc);
             }
@@ -982,6 +1061,7 @@ void OpenModelessShareManagerDialog(
     static bool reg = false;
     if (!reg) {
         WNDCLASSEXW wc{sizeof(wc)};
+        wc.style = CS_DBLCLKS;
         wc.lpfnWndProc = ShareDlgProc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);

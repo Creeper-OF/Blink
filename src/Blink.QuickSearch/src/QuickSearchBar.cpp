@@ -707,16 +707,24 @@ LRESULT QuickSearchBar::EditProc(UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            SendMessageW(edit_hwnd_, EM_SETSEL, 0, -1);
+            Render();
+            return 0;
+        }
         // Left / Right / Home / End / Backspace / Delete pass through to EDIT so cursor moves naturally!
         const LRESULT r = CallWindowProcW(orig_edit_proc_, edit_hwnd_, msg, wp, lp);
         Render();
         return r;
     }
     if (msg == WM_CHAR) {
-        if (wp == VK_TAB || wp == VK_RETURN || wp == VK_ESCAPE) return 0; // Suppress system beep
+        if (wp == VK_TAB || wp == VK_RETURN || wp == VK_ESCAPE || wp == 1) return 0; // Suppress system beep
     }
     const LRESULT r = CallWindowProcW(orig_edit_proc_, edit_hwnd_, msg, wp, lp);
-    if (msg == WM_KEYUP || msg == WM_LBUTTONUP || msg == WM_IME_ENDCOMPOSITION) {
+    if (msg == WM_KEYUP || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK ||
+        msg == WM_LBUTTONUP || (msg == WM_MOUSEMOVE && (wp & MK_LBUTTON)) ||
+        msg == WM_PASTE || msg == WM_CUT || msg == WM_CLEAR || msg == WM_UNDO ||
+        msg == EM_SETSEL || msg == WM_IME_COMPOSITION || msg == WM_IME_ENDCOMPOSITION) {
         Render();
     }
     return r;

@@ -1,4 +1,5 @@
 #include "PropertiesDialog.h"
+#include "Blink/UI/GlassTextInput.h"
 #include "Blink/Core/FileBrowser.h"
 #include "Blink/UI/DCompHost.h"
 #include "Blink/UI/IconPainter.h"
@@ -64,6 +65,7 @@ struct PropsDlgState {
 
     HWND hwnd = nullptr, edit_hwnd = nullptr;
     WNDPROC orig_edit_proc = nullptr;
+    ui::GlassEditDragState edit_drag;
     int hover_idx = -1;
     std::vector<PropHit> hits;
     ui::DCompHost host;
@@ -263,8 +265,14 @@ void RenderPropsDlg(PropsDlgState* st) {
             const bool ahov = hit(air, PropHitKind::FieldAlias);
             dc->FillRoundedRectangle(D2D1::RoundedRect(air, 7, 7), ahov && !st->editing_alias ? b_hov.Get() : b_in.Get());
             dc->DrawRoundedRectangle(D2D1::RoundedRect(air, 7, 7), st->editing_alias ? b_acc.Get() : b_bdr.Get(), st->editing_alias ? 1.5f : 1.0f);
-            std::wstring shown = st->alias_str + (st->editing_alias ? L"|" : L"");
-            txt(shown, D2D1::RectF(air.left + 10, air.top, air.right - 10, air.bottom), st->f_body.Get(), b_txt.Get());
+            float sx = 0.0f;
+            ui::DrawGlassEditField(dc, st->host.DWrite(), st->f_body.Get(), air, st->alias_str, L"输入共享别名",
+                                   st->editing_alias, false, st->edit_hwnd, b_txt.Get(), b_mut.Get(), b_acc.Get(), b_asub.Get(), &sx);
+            if (st->editing_alias) {
+                st->edit_drag.active_rect = air;
+                st->edit_drag.active_scroll_x = sx;
+                st->edit_drag.active_mask = false;
+            }
             pill({344, 320, 418, 350}, L"局域网", PropHitKind::CopyLan, false);
             pill({426, 320, scard.right - 14, 350}, L"公网", PropHitKind::CopyPub, false);
         }
@@ -414,13 +422,23 @@ void HandlePropClick(HWND hwnd, PropsDlgState* st, float x, float y) {
 
 LRESULT CALLBACK PropEditProc(HWND ed, UINT msg, WPARAM wp, LPARAM lp) {
     auto* st = reinterpret_cast<PropsDlgState*>(GetWindowLongPtrW(ed, GWLP_USERDATA));
-    if (msg == WM_KEYDOWN && (wp == VK_RETURN || wp == VK_ESCAPE)) {
-        if (st) { CommitAliasEdit(st); RenderPropsDlg(st); }
-        return 0;
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_RETURN || wp == VK_ESCAPE) {
+            if (st) { CommitAliasEdit(st); RenderPropsDlg(st); }
+            return 0;
+        }
+        if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            SendMessageW(ed, EM_SETSEL, 0, -1);
+            if (st) RenderPropsDlg(st);
+            return 0;
+        }
     }
+    if (msg == WM_CHAR && wp == 1) return 0;
     const LRESULT r = (st && st->orig_edit_proc) ? CallWindowProcW(st->orig_edit_proc, ed, msg, wp, lp)
                                                  : DefWindowProcW(ed, msg, wp, lp);
-    if (st && (msg == WM_CHAR || msg == WM_KEYUP || msg == WM_PASTE || msg == WM_CUT || msg == WM_IME_COMPOSITION)) {
+    if (st && (msg == WM_CHAR || msg == WM_KEYDOWN || msg == WM_KEYUP ||
+               msg == WM_PASTE || msg == WM_CUT || msg == WM_CLEAR || msg == WM_UNDO ||
+               msg == EM_SETSEL || msg == WM_IME_COMPOSITION || msg == WM_IME_ENDCOMPOSITION)) {
         SyncAliasFromEdit(st);
         RenderPropsDlg(st);
     }
@@ -460,10 +478,50 @@ LRESULT CALLBACK PropsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             EndPaint(hwnd, &ps);
             return 0;
         }
+        case WM_LBUTTONDOWN:
+            if (st) {
+                const float sc = 96.0f / st->host.Dpi();
+                const float x = GET_X_LPARAM(lp) * sc, y = GET_Y_LPARAM(lp) * sc;
+                for (int i = static_cast<int>(st->hits.size()) - 1; i >= 0; --i) {
+                    const auto& h = st->hits[static_cast<size_t>(i)];
+                    if (x < h.r.left || x > h.r.right || y < h.r.top || y > h.r.bottom) continue;
+                    if (h.kind == PropHitKind::FieldAlias) {
+                        BeginAliasEdit(st);
+                        st->edit_drag.active_rect = h.r;
+                        st->edit_drag.active_mask = false;
+                        st->edit_drag.BeginMouseSelect(hwnd, st->edit_hwnd, st->host.DWrite(),
+                                                       st->f_body.Get(), st->alias_str, x);
+                        RenderPropsDlg(st);
+                        return 0;
+                    }
+                    break;
+                }
+            }
+            return 0;
+        case WM_LBUTTONDBLCLK:
+            if (st && st->editing_alias) {
+                const float sc = 96.0f / st->host.Dpi();
+                const float x = GET_X_LPARAM(lp) * sc, y = GET_Y_LPARAM(lp) * sc;
+                const auto& ar = st->edit_drag.active_rect;
+                if (x >= ar.left && x <= ar.right && y >= ar.top && y <= ar.bottom) {
+                    st->edit_drag.DoubleClickSelect(st->edit_hwnd, st->host.DWrite(),
+                                                    st->f_body.Get(), st->alias_str, x);
+                    RenderPropsDlg(st);
+                    return 0;
+                }
+            }
+            return 0;
         case WM_MOUSEMOVE:
             if (st) {
                 const float sc = 96.0f / st->host.Dpi();
                 const float x = GET_X_LPARAM(lp) * sc, y = GET_Y_LPARAM(lp) * sc;
+                if (st->edit_drag.dragging && st->editing_alias) {
+                    if (st->edit_drag.UpdateMouseSelect(st->edit_hwnd, st->host.DWrite(),
+                                                        st->f_body.Get(), st->alias_str, x)) {
+                        RenderPropsDlg(st);
+                    }
+                    return 0;
+                }
                 int nh = -1;
                 for (int i = static_cast<int>(st->hits.size()) - 1; i >= 0; --i) {
                     const auto& r = st->hits[static_cast<size_t>(i)].r;
@@ -472,8 +530,16 @@ LRESULT CALLBACK PropsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (nh != st->hover_idx) { st->hover_idx = nh; RenderPropsDlg(st); }
             }
             return 0;
+        case WM_CAPTURECHANGED:
+            if (st) st->edit_drag.dragging = false;
+            return 0;
         case WM_LBUTTONUP:
             if (st) {
+                if (st->edit_drag.dragging) {
+                    st->edit_drag.EndMouseSelect(hwnd);
+                    RenderPropsDlg(st);
+                    return 0;
+                }
                 const float sc = 96.0f / st->host.Dpi();
                 HandlePropClick(hwnd, st, GET_X_LPARAM(lp) * sc, GET_Y_LPARAM(lp) * sc);
             }
@@ -500,6 +566,7 @@ bool ShowBlinkPropertiesDialog(
     static bool reg = false;
     if (!reg) {
         WNDCLASSEXW wc{sizeof(wc)};
+        wc.style = CS_DBLCLKS;
         wc.lpfnWndProc = PropsDlgProc;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);

@@ -422,6 +422,14 @@ LRESULT CALLBACK BlinkWindow::StaticEditProc(HWND hwnd, UINT msg, WPARAM wp, LPA
             self->CommitEditOverlay(false);
             return 0;
         }
+        if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            SendMessageW(hwnd, EM_SETSEL, 0, -1);
+            self->Render();
+            return 0;
+        }
+    }
+    if (self && msg == WM_CHAR && wp == 1) {
+        return 0; // Suppress Ctrl+A beep
     }
     if (self && msg == WM_KILLFOCUS) {
         self->CommitEditOverlay(self->edit_mode_ == EditOverlayMode::FilterBox);
@@ -430,10 +438,16 @@ LRESULT CALLBACK BlinkWindow::StaticEditProc(HWND hwnd, UINT msg, WPARAM wp, LPA
         ? CallWindowProcW(self->orig_edit_proc_, hwnd, msg, wp, lp)
         : DefWindowProcW(hwnd, msg, wp, lp);
 
-    if (self && (msg == WM_CHAR || msg == WM_KEYDOWN || msg == WM_KEYUP ||
-                 msg == WM_PASTE || msg == WM_CUT || msg == WM_LBUTTONUP ||
-                 msg == WM_IME_COMPOSITION || msg == WM_IME_ENDCOMPOSITION)) {
-        PostMessageW(self->hwnd_, kMsgEditRedraw, 0, 0);
+    if (self) {
+        if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK ||
+            (msg == WM_MOUSEMOVE && (wp & MK_LBUTTON))) {
+            self->Render();
+        } else if (msg == WM_CHAR || msg == WM_KEYDOWN || msg == WM_KEYUP ||
+                   msg == WM_PASTE || msg == WM_CUT || msg == WM_CLEAR || msg == WM_UNDO ||
+                   msg == WM_LBUTTONUP || msg == EM_SETSEL ||
+                   msg == WM_IME_COMPOSITION || msg == WM_IME_ENDCOMPOSITION) {
+            PostMessageW(self->hwnd_, kMsgEditRedraw, 0, 0);
+        }
     }
     return res;
 }

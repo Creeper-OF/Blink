@@ -1,4 +1,5 @@
 #include "RemoteDialog.h"
+#include "Blink/UI/GlassTextInput.h"
 #include "Blink/UI/DCompHost.h"
 
 #include <commdlg.h>
@@ -57,6 +58,7 @@ struct RemoteDlgState {
     HWND hwnd = nullptr;
     HWND edit_hwnd = nullptr;
     WNDPROC orig_edit_proc = nullptr;
+    ui::GlassEditDragState edit_drag;
     ui::DCompHost host_ui;
     ui::ComPtr<IDWriteTextFormat> f_title, f_h2, f_body, f_small, f_small_wrap, f_center;
 };
@@ -259,10 +261,14 @@ void RenderRemoteDlg(RemoteDlgState* st) {
         const bool hov = hit(r, k);
         dc->FillRoundedRectangle(D2D1::RoundedRect(r, 7, 7), hov && !foc ? b_hov.Get() : b_in.Get());
         dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 7, 7), foc ? b_acc.Get() : b_bdr.Get(), foc ? 1.5f : 1.0f);
-        std::wstring shown = val.empty() ? ph : (mask ? std::wstring(val.size(), L'•') : val);
-        if (foc) shown = (val.empty() ? L"|" : (shown + L"|"));
-        txt(shown, D2D1::RectF(r.left + 10, r.top, r.right - 10, r.bottom), st->f_body.Get(),
-            (val.empty() && !foc) ? b_mut.Get() : b_txt.Get());
+        float sx = 0.0f;
+        ui::DrawGlassEditField(dc, st->host_ui.DWrite(), st->f_body.Get(), r, val, ph, foc, mask,
+                               st->edit_hwnd, b_txt.Get(), b_mut.Get(), b_acc.Get(), b_asub.Get(), &sx);
+        if (foc) {
+            st->edit_drag.active_rect = r;
+            st->edit_drag.active_scroll_x = sx;
+            st->edit_drag.active_mask = mask;
+        }
     };
 
     const float pad = 18.0f;
@@ -480,13 +486,23 @@ void HandleRemoteClick(HWND hwnd, RemoteDlgState* st, float x, float y) {
 
 LRESULT CALLBACK RemEditProc(HWND ed, UINT msg, WPARAM wp, LPARAM lp) {
     auto* st = reinterpret_cast<RemoteDlgState*>(GetWindowLongPtrW(ed, GWLP_USERDATA));
-    if (msg == WM_KEYDOWN && (wp == VK_RETURN || wp == VK_ESCAPE)) {
-        if (st) { CommitEdit(st); RenderRemoteDlg(st); }
-        return 0;
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_RETURN || wp == VK_ESCAPE) {
+            if (st) { CommitEdit(st); RenderRemoteDlg(st); }
+            return 0;
+        }
+        if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            SendMessageW(ed, EM_SETSEL, 0, -1);
+            if (st) RenderRemoteDlg(st);
+            return 0;
+        }
     }
+    if (msg == WM_CHAR && wp == 1) return 0;
     const LRESULT r = (st && st->orig_edit_proc) ? CallWindowProcW(st->orig_edit_proc, ed, msg, wp, lp)
                                                  : DefWindowProcW(ed, msg, wp, lp);
-    if (st && (msg == WM_CHAR || msg == WM_KEYUP || msg == WM_PASTE || msg == WM_CUT || msg == WM_IME_COMPOSITION)) {
+    if (st && (msg == WM_CHAR || msg == WM_KEYDOWN || msg == WM_KEYUP ||
+               msg == WM_PASTE || msg == WM_CUT || msg == WM_CLEAR || msg == WM_UNDO ||
+               msg == EM_SETSEL || msg == WM_IME_COMPOSITION || msg == WM_IME_ENDCOMPOSITION)) {
         SyncEdit(st);
         RenderRemoteDlg(st);
     }
@@ -525,10 +541,61 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             EndPaint(hwnd, &ps);
             return 0;
         }
+        case WM_LBUTTONDOWN:
+            if (st) {
+                const float sc = 96.0f / st->host_ui.Dpi();
+                const float x = GET_X_LPARAM(lp) * sc, y = GET_Y_LPARAM(lp) * sc;
+                for (int i = static_cast<int>(st->hits.size()) - 1; i >= 0; --i) {
+                    const auto& h = st->hits[static_cast<size_t>(i)];
+                    if (x < h.r.left || x > h.r.right || y < h.r.top || y > h.r.bottom) continue;
+                    int fid = 0;
+                    bool mask = false;
+                    if (h.kind == RemHitKind::FieldName) fid = 1;
+                    else if (h.kind == RemHitKind::FieldHost) fid = 2;
+                    else if (h.kind == RemHitKind::FieldPort) fid = 3;
+                    else if (h.kind == RemHitKind::FieldPath) fid = 4;
+                    else if (h.kind == RemHitKind::FieldUser) fid = 5;
+                    else if (h.kind == RemHitKind::FieldPass) { fid = 6; mask = !st->show_pass; }
+                    if (fid != 0) {
+                        BeginEdit(st, fid);
+                        st->edit_drag.active_rect = h.r;
+                        st->edit_drag.active_mask = mask;
+                        const auto* fp = FieldPtr(st, fid);
+                        st->edit_drag.BeginMouseSelect(hwnd, st->edit_hwnd, st->host_ui.DWrite(),
+                                                       st->f_body.Get(), fp ? *fp : L"", x);
+                        RenderRemoteDlg(st);
+                        return 0;
+                    }
+                    break;
+                }
+            }
+            return 0;
+        case WM_LBUTTONDBLCLK:
+            if (st && st->active_field != 0) {
+                const float sc = 96.0f / st->host_ui.Dpi();
+                const float x = GET_X_LPARAM(lp) * sc, y = GET_Y_LPARAM(lp) * sc;
+                const auto& ar = st->edit_drag.active_rect;
+                if (x >= ar.left && x <= ar.right && y >= ar.top && y <= ar.bottom) {
+                    const auto* fp = FieldPtr(st, st->active_field);
+                    st->edit_drag.DoubleClickSelect(st->edit_hwnd, st->host_ui.DWrite(),
+                                                    st->f_body.Get(), fp ? *fp : L"", x);
+                    RenderRemoteDlg(st);
+                    return 0;
+                }
+            }
+            return 0;
         case WM_MOUSEMOVE:
             if (st) {
                 const float sc = 96.0f / st->host_ui.Dpi();
                 const float x = GET_X_LPARAM(lp) * sc, y = GET_Y_LPARAM(lp) * sc;
+                if (st->edit_drag.dragging && st->active_field != 0) {
+                    const auto* fp = FieldPtr(st, st->active_field);
+                    if (st->edit_drag.UpdateMouseSelect(st->edit_hwnd, st->host_ui.DWrite(),
+                                                        st->f_body.Get(), fp ? *fp : L"", x)) {
+                        RenderRemoteDlg(st);
+                    }
+                    return 0;
+                }
                 int nh = -1;
                 for (int i = static_cast<int>(st->hits.size()) - 1; i >= 0; --i) {
                     const auto& r = st->hits[static_cast<size_t>(i)].r;
@@ -537,8 +604,16 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (nh != st->hover_idx) { st->hover_idx = nh; RenderRemoteDlg(st); }
             }
             return 0;
+        case WM_CAPTURECHANGED:
+            if (st) st->edit_drag.dragging = false;
+            return 0;
         case WM_LBUTTONUP:
             if (st) {
+                if (st->edit_drag.dragging) {
+                    st->edit_drag.EndMouseSelect(hwnd);
+                    RenderRemoteDlg(st);
+                    return 0;
+                }
                 const float sc = 96.0f / st->host_ui.Dpi();
                 HandleRemoteClick(hwnd, st, GET_X_LPARAM(lp) * sc, GET_Y_LPARAM(lp) * sc);
             }
@@ -564,6 +639,7 @@ bool ShowAddRemoteConnectionDialog(HWND owner, remote::RemoteProfile& out_profil
     static bool reg = false;
     if (!reg) {
         WNDCLASSEXW wc{sizeof(wc)};
+        wc.style = CS_DBLCLKS;
         wc.lpfnWndProc = RemoteDlgProc;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
