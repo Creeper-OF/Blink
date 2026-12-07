@@ -555,7 +555,7 @@ LRESULT CALLBACK RemoteDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     else if (h.kind == RemHitKind::FieldPort) fid = 3;
                     else if (h.kind == RemHitKind::FieldPath) fid = 4;
                     else if (h.kind == RemHitKind::FieldUser) fid = 5;
-                    else if (h.kind == RemHitKind::FieldPass) { fid = 6; mask = !st->show_pass; }
+                    else if (h.kind == RemHitKind::FieldPass) { fid = 6; mask = true; }
                     if (fid != 0) {
                         BeginEdit(st, fid);
                         st->edit_drag.active_rect = h.r;
