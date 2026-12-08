@@ -54,6 +54,7 @@ public:
                const WallpaperPlaybackConfig& cfg, ID3D11Device* d3d_device = nullptr);
 
     void UpdateConfig(const WallpaperPlaybackConfig& cfg);
+    void NotifyWindowSize(uint32_t width_px, uint32_t height_px);
     void Stop();
 
     // Called on UI thread when notify_msg arrives:
@@ -93,6 +94,8 @@ private:
     std::atomic<bool> direct_out_mode_{true};
     std::atomic<uint32_t> out_w_{0};
     std::atomic<uint32_t> out_h_{0};
+    std::atomic<uint32_t> win_w_{1920};
+    std::atomic<uint32_t> win_h_{1080};
 
     std::thread worker_thread_;
     Microsoft::WRL::ComPtr<ID3D11Device> d3d_device_;

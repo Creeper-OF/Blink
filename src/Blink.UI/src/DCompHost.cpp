@@ -209,18 +209,16 @@ void DCompHost::UpdateVideoLayerLayout(uint32_t video_w, uint32_t video_h, float
 
     const float W = static_cast<float>(std::max(1u, width_px_));
     const float H = static_cast<float>(std::max(1u, height_px_));
-    video_visual_->SetClip(D2D1::RectF(0.0f, 0.0f, W, H));
+    video_visual_->SetClip(static_cast<IDCompositionClip*>(nullptr));
 
-    if (video_w > 0 && video_h > 0) {
-        const float bw = static_cast<float>(video_w);
-        const float bh = static_cast<float>(video_h);
-        const float scale = std::max(W / bw, H / bh);
-        const float ox = (W - bw * scale) * 0.5f;
-        const float oy = (H - bh * scale) * 0.5f;
+    // Surface is already aspect-fill cropped to the window's aspect ratio via MFVideoNormalizedRect,
+    // so we scale cleanly from (0,0)-(video_w,video_h) to (0,0)-(W,H) with zero negative offset or clipping!
+    if (video_w > 0 && video_h > 0 && (video_w != width_px_ || video_h != height_px_)) {
+        const float sx = W / static_cast<float>(video_w);
+        const float sy = H / static_cast<float>(video_h);
         ComPtr<IDCompositionMatrixTransform> mtx;
         if (SUCCEEDED(dcomp_device_->CreateMatrixTransform(&mtx)) && mtx) {
-            D2D_MATRIX_3X2_F m = D2D1::Matrix3x2F::Scale(scale, scale) * D2D1::Matrix3x2F::Translation(ox, oy);
-            mtx->SetMatrix(m);
+            mtx->SetMatrix(D2D1::Matrix3x2F::Scale(sx, sy));
             video_visual_->SetTransform(mtx.Get());
         }
     } else {

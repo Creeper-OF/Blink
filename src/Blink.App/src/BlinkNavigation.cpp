@@ -1800,6 +1800,7 @@ void BlinkWindow::ReloadWallpaperBitmap() {
         cfg.audio_enabled = (!opts_.is_inprocess_child) && settings_.wallpaper_video_audio;
         cfg.pause_mode = settings_.wallpaper_pause_mode;
         cfg.target_fps = settings_.wallpaper_fps;
+        animated_wallpaper_.NotifyWindowSize(host_.WidthPx(), host_.HeightPx());
         if (animated_wallpaper_.Start(path, hwnd_, kMsgWallpaperFrame, cfg, host_.D3DDevice())) {
             return;
         }

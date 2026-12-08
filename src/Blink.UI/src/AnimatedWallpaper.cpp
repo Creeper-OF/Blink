@@ -251,6 +251,13 @@ void AnimatedWallpaper::UpdateConfig(const WallpaperPlaybackConfig& cfg) {
     target_fps_.store(std::clamp(cfg.target_fps, 10, 120), std::memory_order_release);
 }
 
+void AnimatedWallpaper::NotifyWindowSize(uint32_t width_px, uint32_t height_px) {
+    if (width_px > 0 && height_px > 0) {
+        win_w_.store(width_px, std::memory_order_release);
+        win_h_.store(height_px, std::memory_order_release);
+    }
+}
+
 bool AnimatedWallpaper::Start(const std::wstring& path, HWND notify_hwnd, UINT notify_msg,
                               const WallpaperPlaybackConfig& cfg, ID3D11Device* d3d_device) {
     Stop();
@@ -602,17 +609,44 @@ void AnimatedWallpaper::RunMediaEngineLoop(std::wstring path) {
 
         DWORD dw = 0, dh = 0;
         if (SUCCEEDED(engine->GetNativeVideoSize(&dw, &dh)) && dw > 0 && dh > 0) {
-            ComputeCappedDimensions(dw, dh, dcomp_active ? 2560 : 1920, ow, oh);
-            out_w_.store(ow, std::memory_order_release);
-            out_h_.store(oh, std::memory_order_release);
+            nat_w = dw;
+            nat_h = dh;
         }
 
+        auto calc_cover_rect = [&](uint32_t target_w, uint32_t target_h) -> MFVideoNormalizedRect {
+            MFVideoNormalizedRect nr{0.0f, 0.0f, 1.0f, 1.0f};
+            if (nat_w == 0 || nat_h == 0 || target_w == 0 || target_h == 0) return nr;
+            const double vid_ar = static_cast<double>(nat_w) / static_cast<double>(nat_h);
+            const double win_ar = static_cast<double>(target_w) / static_cast<double>(target_h);
+            if (vid_ar > win_ar * 1.001) {
+                // Video is wider than window -> crop left/right equally for exact cover fill
+                const float keep = static_cast<float>(win_ar / vid_ar);
+                const float m = (1.0f - keep) * 0.5f;
+                nr.left = m;
+                nr.right = 1.0f - m;
+            } else if (win_ar > vid_ar * 1.001) {
+                // Video is taller than window -> crop top/bottom equally for exact cover fill
+                const float keep = static_cast<float>(vid_ar / win_ar);
+                const float m = (1.0f - keep) * 0.5f;
+                nr.top = m;
+                nr.bottom = 1.0f - m;
+            }
+            return nr;
+        };
+
+        uint32_t cur_ww = std::max(1u, win_w_.load(std::memory_order_acquire));
+        uint32_t cur_wh = std::max(1u, win_h_.load(std::memory_order_acquire));
+        ComputeCappedDimensions(cur_ww, cur_wh, dcomp_active ? 2560 : 1920, ow, oh);
+        out_w_.store(ow, std::memory_order_release);
+        out_h_.store(oh, std::memory_order_release);
+
+        MFVideoNormalizedRect src_nr = calc_cover_rect(ow, oh);
         RECT dest_rc{0, 0, static_cast<LONG>(ow), static_cast<LONG>(oh)};
         MFARGB border_bg{0, 0, 0, 0};
 
         ComPtr<IDXGISwapChain1> video_sc;
         if (dcomp_active) {
-            engine_ex->UpdateVideoStream(nullptr, &dest_rc, &border_bg);
+            engine_ex->UpdateVideoStream(&src_nr, &dest_rc, &border_bg);
             HANDLE sh = nullptr;
             if (SUCCEEDED(engine_ex->GetVideoSwapchainHandle(&sh)) && sh) {
                 {
@@ -683,6 +717,19 @@ void AnimatedWallpaper::RunMediaEngineLoop(std::wstring path) {
                     mode_switched = true;
                     break;
                 }
+                const uint32_t nw = std::max(1u, win_w_.load(std::memory_order_acquire));
+                const uint32_t nh = std::max(1u, win_h_.load(std::memory_order_acquire));
+                if (nw != cur_ww || nh != cur_wh) {
+                    cur_ww = nw;
+                    cur_wh = nh;
+                    ComputeCappedDimensions(cur_ww, cur_wh, 2560, ow, oh);
+                    out_w_.store(ow, std::memory_order_release);
+                    out_h_.store(oh, std::memory_order_release);
+                    src_nr = calc_cover_rect(ow, oh);
+                    dest_rc = {0, 0, static_cast<LONG>(ow), static_cast<LONG>(oh)};
+                    engine_ex->UpdateVideoStream(&src_nr, &dest_rc, &border_bg);
+                    if (notify_hwnd_ && notify_msg_ != 0) PostMessageW(notify_hwnd_, notify_msg_, 0, 0);
+                }
                 const bool want_aud = audio_enabled_.load(std::memory_order_acquire);
                 if (want_aud != last_audio) {
                     last_audio = want_aud;
@@ -741,7 +788,10 @@ void AnimatedWallpaper::RunMediaEngineLoop(std::wstring path) {
                     if (engine->OnVideoStreamTick(&pts) == S_OK) {
                         ComPtr<ID3D11Texture2D> back_tex;
                         if (SUCCEEDED(video_sc->GetBuffer(0, IID_PPV_ARGS(&back_tex))) && back_tex) {
-                            if (SUCCEEDED(engine->TransferVideoFrame(back_tex.Get(), nullptr, &dest_rc, &border_bg))) {
+                            const uint32_t nw = std::max(1u, win_w_.load(std::memory_order_acquire));
+                            const uint32_t nh = std::max(1u, win_h_.load(std::memory_order_acquire));
+                            const MFVideoNormalizedRect cur_nr = calc_cover_rect(nw, nh);
+                            if (SUCCEEDED(engine->TransferVideoFrame(back_tex.Get(), &cur_nr, &dest_rc, &border_bg))) {
                                 video_sc->Present(0, 0);
                                 first_frame_done = true;
                                 ++fps_win_cnt;

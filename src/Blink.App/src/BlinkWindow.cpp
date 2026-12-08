@@ -896,6 +896,9 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             const float blur_sigma = (1.0f - std::clamp(settings_.wallpaper_clarity, 0.0f, 1.0f)) * 18.0f;
             if (animated_wallpaper_.SyncToHostAndBitmap(host_, wallpaper_bmp_, settings_.wallpaper_opacity, blur_sigma)) {
                 Render();
+            } else if (host_.HasVideoLayer()) {
+                host_.UpdateVideoLayerLayout(animated_wallpaper_.OutputWidth(), animated_wallpaper_.OutputHeight(),
+                                             settings_.wallpaper_opacity, blur_sigma);
             }
             return 0;
         }
@@ -1106,6 +1109,7 @@ void BlinkWindow::OnSize(uint32_t w, uint32_t h) {
     if (w == 0 || h == 0) return;
     CommitEditOverlay(false);
     host_.Resize(w, h, static_cast<float>(GetDpiForWindow(hwnd_)));
+    animated_wallpaper_.NotifyWindowSize(host_.WidthPx(), host_.HeightPx());
     Render();
 }
 
