@@ -1448,6 +1448,7 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
         if (!h.rect.Contains(x, y)) continue;
         if (h.kind == HitKind::None) return; // Swallow clicks on overlay drawer background!
         if (h.kind == HitKind::TransferCancelBtn) return; // Prevent PaneActivate marquee from swallowing single-click cancel!
+        if (h.kind == HitKind::SortHeader || h.kind == HitKind::ColHeaderBar) return; // Single-click column header sort without starting marquee!
         if (h.kind == HitKind::HomePlaceCard || h.kind == HitKind::HomeDriveCard || h.kind == HitKind::HomeRemoteCard) {
             home_drag_group_ = (h.kind == HitKind::HomePlaceCard) ? 1 : (h.kind == HitKind::HomeDriveCard ? 2 : 3);
             home_drag_src_slot_ = (h.kind == HitKind::HomePlaceCard) ? (h.param - 1) : h.param;
@@ -1866,6 +1867,7 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                 }
                 return;
             case HitKind::SortHeader:
+                ws.active_pane = h.param2;
                 ws.panes[h.param2].ToggleSort(static_cast<core::SortField>(h.param));
                 Render();
                 return;
