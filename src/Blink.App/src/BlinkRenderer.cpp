@@ -126,7 +126,7 @@ void BlinkWindow::Render() {
     dc->Clear(D2D1::ColorF(0, 0.0f));
     if (host_.HasVideoLayer()) {
         // Let the underlying DirectComposition hardware video layer shine through cleanly in all backdrop modes
-        core::ColorRgba vt = palette_.backdrop_tint;
+        core::ColorRgba vt = palette_.window_tint;
         vt.a *= (1.0f - std::clamp(settings_.wallpaper_opacity, 0.10f, 1.0f) * 0.88f);
         auto br_vt = host_.CreateBrush(vt);
         dc->FillRectangle(D2D1::RectF(0, 0, W, H), br_vt.Get());
