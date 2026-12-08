@@ -194,6 +194,13 @@ void AnimatedWallpaper::Stop() {
     notify_pending_.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(frame_mu_);
+        vp_out_view_.Reset();
+        vp_.Reset();
+        vp_enum_.Reset();
+        vp_ctx_.Reset();
+        vp_dev_.Reset();
+        vp_w_ = 0;
+        vp_h_ = 0;
         gpu_tex_.Reset();
         gpu_tex_gen_ = 0;
         bound_gpu_tex_gen_ = 0;
@@ -269,9 +276,9 @@ bool AnimatedWallpaper::SubmitGpuTexture(ID3D11Texture2D* src_tex, UINT src_subr
     D3D11_TEXTURE2D_DESC sd{};
     src_tex->GetDesc(&sd);
     if (sd.Width == 0 || sd.Height == 0) return false;
-    if (sd.Format != DXGI_FORMAT_B8G8R8A8_UNORM && sd.Format != DXGI_FORMAT_B8G8R8X8_UNORM) {
-        return false; // Fall back to CPU staging if MF returned a non-BGRA/BGRX surface
-    }
+
+    const bool direct_rgb = (sd.Format == DXGI_FORMAT_B8G8R8A8_UNORM || sd.Format == DXGI_FORMAT_B8G8R8X8_UNORM);
+    const DXGI_FORMAT dst_fmt = direct_rgb ? sd.Format : DXGI_FORMAT_B8G8R8A8_UNORM;
 
     {
         std::lock_guard<std::mutex> lk(frame_mu_);
@@ -279,26 +286,75 @@ bool AnimatedWallpaper::SubmitGpuTexture(ID3D11Texture2D* src_tex, UINT src_subr
         if (gpu_tex_) {
             D3D11_TEXTURE2D_DESC gd{};
             gpu_tex_->GetDesc(&gd);
-            if (gd.Width != sd.Width || gd.Height != sd.Height || gd.Format != sd.Format) need_new = true;
+            if (gd.Width != sd.Width || gd.Height != sd.Height || gd.Format != dst_fmt) need_new = true;
         }
         if (need_new) {
+            vp_out_view_.Reset();
             gpu_tex_.Reset();
             D3D11_TEXTURE2D_DESC desc{};
             desc.Width = sd.Width;
             desc.Height = sd.Height;
             desc.MipLevels = 1;
             desc.ArraySize = 1;
-            desc.Format = sd.Format;
+            desc.Format = dst_fmt;
             desc.SampleDesc.Count = 1;
             desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | (direct_rgb ? 0u : D3D11_BIND_RENDER_TARGET);
             if (FAILED(d3d_device_->CreateTexture2D(&desc, nullptr, &gpu_tex_)) || !gpu_tex_) {
                 return false;
             }
             ++gpu_tex_gen_;
         }
-        // VRAM-to-VRAM GPU copy (<0.05ms, 0% CPU, zero PCIe transfer!)
-        d3d_ctx_->CopySubresourceRegion(gpu_tex_.Get(), 0, 0, 0, 0, src_tex, src_subresource, nullptr);
+
+        if (direct_rgb) {
+            // Direct VRAM-to-VRAM GPU copy (<0.05ms, 0% CPU, zero PCIe transfer!)
+            d3d_ctx_->CopySubresourceRegion(gpu_tex_.Get(), 0, 0, 0, 0, src_tex, src_subresource, nullptr);
+        } else {
+            // Hardware GPU VideoProcessorBlt (NV12 / P010 / YUY2 -> B8G8R8A8_UNORM in VRAM, 0% CPU!)
+            if (!vp_dev_) d3d_device_.As(&vp_dev_);
+            if (!vp_ctx_) d3d_ctx_.As(&vp_ctx_);
+            if (!vp_dev_ || !vp_ctx_) return false;
+
+            if (!vp_ || !vp_enum_ || vp_w_ != sd.Width || vp_h_ != sd.Height) {
+                vp_out_view_.Reset();
+                vp_.Reset();
+                vp_enum_.Reset();
+                D3D11_VIDEO_PROCESSOR_CONTENT_DESC cdesc{};
+                cdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+                cdesc.InputWidth = sd.Width;
+                cdesc.InputHeight = sd.Height;
+                cdesc.OutputWidth = sd.Width;
+                cdesc.OutputHeight = sd.Height;
+                cdesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+                if (FAILED(vp_dev_->CreateVideoProcessorEnumerator(&cdesc, &vp_enum_)) || !vp_enum_) return false;
+                if (FAILED(vp_dev_->CreateVideoProcessor(vp_enum_.Get(), 0, &vp_)) || !vp_) return false;
+                vp_w_ = sd.Width;
+                vp_h_ = sd.Height;
+            }
+            if (!vp_out_view_) {
+                D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+                ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+                ovd.Texture2D.MipSlice = 0;
+                if (FAILED(vp_dev_->CreateVideoProcessorOutputView(gpu_tex_.Get(), vp_enum_.Get(), &ovd, &vp_out_view_)) || !vp_out_view_) {
+                    return false;
+                }
+            }
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+            ivd.FourCC = 0;
+            ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            ivd.Texture2D.MipSlice = 0;
+            ivd.Texture2D.ArraySlice = src_subresource;
+            ComPtr<ID3D11VideoProcessorInputView> in_view;
+            if (FAILED(vp_dev_->CreateVideoProcessorInputView(src_tex, vp_enum_.Get(), &ivd, &in_view)) || !in_view) {
+                return false;
+            }
+            D3D11_VIDEO_PROCESSOR_STREAM stream{};
+            stream.Enable = TRUE;
+            stream.pInputSurface = in_view.Get();
+            if (FAILED(vp_ctx_->VideoProcessorBlt(vp_.Get(), vp_out_view_.Get(), 0, 1, &stream))) {
+                return false;
+            }
+        }
         gpu_frame_dirty_ = true;
     }
 
@@ -529,11 +585,29 @@ void AnimatedWallpaper::RunVideoLoop(std::wstring path) {
         reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
         reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE);
 
-        ComPtr<IMFMediaType> req_type;
-        if (SUCCEEDED(MFCreateMediaType(&req_type)) && req_type) {
-            req_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-            req_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-            reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, req_type.Get());
+        HRESULT hr_fmt = E_FAIL;
+        const wchar_t* chosen_fmt = L"native";
+        auto try_set_fmt = [&](const GUID& subtype, const wchar_t* name) -> bool {
+            ComPtr<IMFMediaType> req_type;
+            if (SUCCEEDED(MFCreateMediaType(&req_type)) && req_type) {
+                req_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                req_type->SetGUID(MF_MT_SUBTYPE, subtype);
+                hr_fmt = reader->SetCurrentMediaType(
+                    static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, req_type.Get());
+                if (SUCCEEDED(hr_fmt)) {
+                    chosen_fmt = name;
+                    return true;
+                }
+            }
+            return false;
+        };
+        // With D3D11 Manager, ARGB32 is the official hardware XVP format; NV12 is converted on GPU via VideoProcessorBlt!
+        if (!try_set_fmt(MFVideoFormat_ARGB32, L"ARGB32")) {
+            if (!try_set_fmt(MFVideoFormat_RGB32, L"RGB32")) {
+                if (hw_d3d_bound) {
+                    try_set_fmt(MFVideoFormat_NV12, L"NV12_GPU");
+                }
+            }
         }
 
         uint32_t vw = 0, vh = 0;
@@ -558,7 +632,7 @@ void AnimatedWallpaper::RunVideoLoop(std::wstring path) {
 
         if (core::IsFullLogEnabled()) {
             core::LogLine(L"WALLPAPER", L"Video started w=" + std::to_wstring(vw) + L" h=" + std::to_wstring(vh) +
-                L" hw_dxva_d3d=" + (hw_d3d_bound ? L"1" : L"0"));
+                L" hw_dxva_d3d=" + (hw_d3d_bound ? L"1" : L"0") + L" fmt=" + chosen_fmt);
         }
 
         std::vector<uint8_t> flip_buf;
@@ -652,12 +726,18 @@ void AnimatedWallpaper::RunVideoLoop(std::wstring path) {
                 UINT subres = 0;
                 if (hw_d3d_bound && SUCCEEDED(buf.As(&dxgi_buf)) && dxgi_buf &&
                     SUCCEEDED(dxgi_buf->GetResource(IID_PPV_ARGS(&src_tex))) && src_tex &&
-                    SUCCEEDED(dxgi_buf->GetSubresourceIndex(&subres)) &&
-                    SubmitGpuTexture(src_tex.Get(), subres)) {
-                    first_frame_shown = true;
-                    const int fps = std::clamp(target_fps_.load(std::memory_order_acquire), 10, 120);
-                    next_upload = now + std::chrono::microseconds(1000000 / fps);
-                    continue;
+                    SUCCEEDED(dxgi_buf->GetSubresourceIndex(&subres))) {
+                    if (SubmitGpuTexture(src_tex.Get(), subres)) {
+                        if (!first_frame_shown && core::IsFullLogEnabled()) {
+                            D3D11_TEXTURE2D_DESC sd{};
+                            src_tex->GetDesc(&sd);
+                            core::LogLine(L"WALLPAPER", L"First GPU frame OK dxgi_fmt=" + std::to_wstring(static_cast<int>(sd.Format)));
+                        }
+                        first_frame_shown = true;
+                        const int fps = std::clamp(target_fps_.load(std::memory_order_acquire), 10, 120);
+                        next_upload = now + std::chrono::microseconds(1000000 / fps);
+                        continue;
+                    }
                 }
             }
             buf.Reset();

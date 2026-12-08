@@ -94,6 +94,13 @@ private:
 
     std::mutex frame_mu_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> gpu_tex_;
+    Microsoft::WRL::ComPtr<ID3D11VideoDevice> vp_dev_;
+    Microsoft::WRL::ComPtr<ID3D11VideoContext> vp_ctx_;
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> vp_enum_;
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessor> vp_;
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> vp_out_view_;
+    uint32_t vp_w_ = 0;
+    uint32_t vp_h_ = 0;
     uint64_t gpu_tex_gen_ = 0;
     uint64_t bound_gpu_tex_gen_ = 0;
     bool gpu_frame_dirty_ = false;

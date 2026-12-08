@@ -10,8 +10,8 @@
 
 namespace blink::app {
 
-inline constexpr const wchar_t* kAppVersion = L"2.8.3";
-inline constexpr const wchar_t* kAppBuildTimestamp = L"202612081122";
+inline constexpr const wchar_t* kAppVersion = L"2.8.4";
+inline constexpr const wchar_t* kAppBuildTimestamp = L"202612081140";
 
 struct UpdateCheckResult {
     bool ok = false;

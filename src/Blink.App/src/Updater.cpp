@@ -105,7 +105,7 @@ bool HttpGetText(const std::wstring& url, std::string& out_body, std::wstring& o
     }
     const bool is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
 
-    HINTERNET hSess = WinHttpOpen(L"Blink-Updater/2.8.3", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HINTERNET hSess = WinHttpOpen(L"Blink-Updater/2.8.4", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess) { out_err = L"初始化网络会话失败"; return false; }
     WinHttpSetTimeouts(hSess, 4000, 4000, 5000, 5000);
@@ -407,7 +407,7 @@ bool DownloadAndSelfReplaceUpdate(const std::wstring& download_url,
     }
     const bool is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
 
-    HINTERNET hSess = WinHttpOpen(L"Blink-Updater/2.8.3", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HINTERNET hSess = WinHttpOpen(L"Blink-Updater/2.8.4", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess) { out_err = L"初始化下载会话失败"; return false; }
     WinHttpSetTimeouts(hSess, 5000, 8000, 10000, 10000);
