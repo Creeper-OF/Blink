@@ -244,7 +244,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
             return ico;
         });
         ui::RegisterSlowPathChecker([](const std::wstring& p) -> bool {
-            return remote::IsPathOnMountedRemoteDrive(p);
+            return core::IsPotentiallySlowOrVirtualPath(p) || remote::IsPathOnMountedRemoteDrive(p);
         });
     }
     if (opts_.is_primary_instance && !opts_.measure_startup) {
@@ -3168,6 +3168,7 @@ void BlinkWindow::SyncPaneWatchers() {
         const auto& pane = ws.panes[p];
         if (active_pane_visible && !pane.IsRemote() &&
             !pane.current_path.empty() && !pane.is_search_view &&
+            !core::IsPotentiallySlowOrVirtualPath(pane.current_path) &&
             !remote::IsPathOnMountedRemoteDrive(pane.current_path)) {
             pane_watchers_[p].Watch(pane.current_path, [target, p]() {
                 PostMessageW(target, kMsgDirChanged, static_cast<WPARAM>(p), 0);
@@ -3552,7 +3553,7 @@ void BlinkWindow::RevealTargetInBlink(const std::wstring& target_path) {
     }
     global_search_mode_ = false;
     bool is_dir = false;
-    if (remote::IsPathOnMountedRemoteDrive(target_path)) {
+    if (core::IsPotentiallySlowOrVirtualPath(target_path) || remote::IsPathOnMountedRemoteDrive(target_path)) {
         is_dir = target_path.ends_with(L"\\") || target_path.ends_with(L"/");
     } else {
         const DWORD attrs = GetFileAttributesW(target_path.c_str());
@@ -4171,7 +4172,7 @@ void BlinkWindow::DrainPendingExternalRequests() {
         } else if (r.kind == 0x424C4B31u) {
             std::wstring open_path = r.arg;
             std::wstring select_path;
-            if (!open_path.empty() && !remote::IsPathOnMountedRemoteDrive(open_path)) {
+            if (!open_path.empty() && !core::IsPotentiallySlowOrVirtualPath(open_path) && !remote::IsPathOnMountedRemoteDrive(open_path)) {
                 const DWORD fattr = GetFileAttributesW(open_path.c_str());
                 if (fattr != INVALID_FILE_ATTRIBUTES && !(fattr & FILE_ATTRIBUTE_DIRECTORY)) {
                     select_path = open_path;

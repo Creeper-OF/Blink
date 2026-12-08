@@ -4,6 +4,10 @@
 #include <cwchar>
 #include <cwctype>
 #include <shlobj.h>
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <windows.h>
 
 namespace blink::core {
@@ -218,9 +222,66 @@ DirectoryListing EnumerateDirectory(const std::wstring& dir_path, bool show_hidd
     return out;
 }
 
+bool IsPotentiallySlowOrVirtualPath(const std::wstring& path) {
+    if (path.empty()) return false;
+    if (path.starts_with(L"\\\\")) return true;
+    if (path.size() < 2 || path[1] != L':') return false;
+    wchar_t ch = path[0];
+    if (ch >= L'a' && ch <= L'z') ch = static_cast<wchar_t>(ch - L'a' + L'A');
+    if (ch < L'A' || ch > L'Z') return false;
+    const int idx = ch - L'A';
+
+    struct DriveSlowCacheEntry {
+        ULONGLONG ts = 0;
+        bool slow = false;
+    };
+    static std::mutex s_mu;
+    static DriveSlowCacheEntry s_cache[26]{};
+    const ULONGLONG now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lk(s_mu);
+        if (s_cache[idx].ts != 0 && (now - s_cache[idx].ts) < 5000) {
+            return s_cache[idx].slow;
+        }
+    }
+
+    wchar_t root[4] = {ch, L':', L'\\', L'\0'};
+    const UINT dtype = GetDriveTypeW(root);
+    bool slow = (dtype == DRIVE_REMOTE || dtype == DRIVE_CDROM || dtype == DRIVE_UNKNOWN || dtype == DRIVE_NO_ROOT_DIR);
+    if (!slow) {
+        wchar_t dev_name[3] = {ch, L':', L'\0'};
+        wchar_t target[512]{};
+        // Pure kernel object-manager lookup (0 disk/network I/O!):
+        // Physical NVMe/SATA/USB partitions resolve to \Device\HarddiskVolume...
+        // Third-party FUSE/WinFsp/Dokan/Rclone/RaiDrive/CloudDrive2/SMB resolve to \Device\WinFsp / \Device\Dokan / \Device\Mup / \Device\Volume{...}
+        if (QueryDosDeviceW(dev_name, target, static_cast<DWORD>(std::size(target))) > 0) {
+            if (_wcsnicmp(target, L"\\Device\\HarddiskVolume", 22) != 0) {
+                slow = true;
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(s_mu);
+        s_cache[idx] = {now, slow};
+    }
+    return slow;
+}
+
 std::vector<DriveInfo> EnumerateDrives() {
     std::vector<DriveInfo> result;
     const DWORD mask = GetLogicalDrives();
+
+    struct AsyncProbe {
+        size_t idx = 0;
+        std::wstring root;
+        std::shared_ptr<std::atomic<bool>> done;
+        std::shared_ptr<std::wstring> label;
+        std::shared_ptr<uint64_t> total;
+        std::shared_ptr<uint64_t> free_b;
+    };
+    std::vector<AsyncProbe> slow_probes;
+
     for (int i = 0; i < 26; ++i) {
         if ((mask & (1u << i)) == 0) continue;
         wchar_t root[4] = {static_cast<wchar_t>(L'A' + i), L':', L'\\', L'\0'};
@@ -231,20 +292,62 @@ std::vector<DriveInfo> EnumerateDrives() {
         d.root = root;
         d.drive_type = dtype;
         d.type_text = DriveTypeLabel(dtype);
+        d.label = d.type_text;
 
-        wchar_t vol[MAX_PATH]{};
-        if (GetVolumeInformationW(root, vol, MAX_PATH, nullptr, nullptr, nullptr, nullptr, 0) && vol[0]) {
-            d.label = vol;
+        if (IsPotentiallySlowOrVirtualPath(d.root)) {
+            // Probe slow/virtual/third-party mounted drives asynchronously with a strict 500ms budget
+            // so a dead Rclone / CloudDrive2 / RaiDrive / SMB mount NEVER hangs Blink!
+            AsyncProbe p;
+            p.idx = result.size();
+            p.root = d.root;
+            p.done = std::make_shared<std::atomic<bool>>(false);
+            p.label = std::make_shared<std::wstring>();
+            p.total = std::make_shared<uint64_t>(0);
+            p.free_b = std::make_shared<uint64_t>(0);
+            std::thread([root_s = p.root, done = p.done, lbl = p.label, tot = p.total, fr = p.free_b]() {
+                wchar_t vol[MAX_PATH]{};
+                if (GetVolumeInformationW(root_s.c_str(), vol, MAX_PATH, nullptr, nullptr, nullptr, nullptr, 0) && vol[0]) {
+                    *lbl = vol;
+                }
+                ULARGE_INTEGER avail{}, total_u{}, free_u{};
+                if (GetDiskFreeSpaceExW(root_s.c_str(), &avail, &total_u, &free_u)) {
+                    *tot = total_u.QuadPart;
+                    *fr = avail.QuadPart;
+                }
+                done->store(true, std::memory_order_release);
+            }).detach();
+            slow_probes.push_back(std::move(p));
         } else {
-            d.label = d.type_text;
-        }
-
-        ULARGE_INTEGER avail{}, total{}, free_b{};
-        if (GetDiskFreeSpaceExW(root, &avail, &total, &free_b)) {
-            d.total_bytes = total.QuadPart;
-            d.free_bytes = avail.QuadPart;
+            wchar_t vol[MAX_PATH]{};
+            if (GetVolumeInformationW(root, vol, MAX_PATH, nullptr, nullptr, nullptr, nullptr, 0) && vol[0]) {
+                d.label = vol;
+            }
+            ULARGE_INTEGER avail{}, total{}, free_b{};
+            if (GetDiskFreeSpaceExW(root, &avail, &total, &free_b)) {
+                d.total_bytes = total.QuadPart;
+                d.free_bytes = avail.QuadPart;
+            }
         }
         result.push_back(std::move(d));
+    }
+
+    if (!slow_probes.empty()) {
+        const ULONGLONG deadline = GetTickCount64() + 500;
+        while (GetTickCount64() < deadline) {
+            bool all_done = true;
+            for (const auto& p : slow_probes) {
+                if (!p.done->load(std::memory_order_acquire)) { all_done = false; break; }
+            }
+            if (all_done) break;
+            Sleep(15);
+        }
+        for (const auto& p : slow_probes) {
+            if (p.done->load(std::memory_order_acquire)) {
+                if (!p.label->empty()) result[p.idx].label = *p.label;
+                result[p.idx].total_bytes = *p.total;
+                result[p.idx].free_bytes = *p.free_b;
+            }
+        }
     }
     return result;
 }

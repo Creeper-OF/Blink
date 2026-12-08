@@ -410,7 +410,7 @@ void BlinkWindow::ActivateVisibleItem(int pane_idx, int vis_idx) {
         // (%LOCALAPPDATA%\BlinkV2\Mounts\...) so UAC-elevated Admin .exes launch seamlessly!
         const std::wstring launch_file = remote::ResolveMountedLaunchPath(full);
         const std::wstring launch_dir = remote::ResolveMountedLaunchPath(pane.current_path);
-        if (remote::IsPathOnMountedRemoteDrive(full)) {
+        if (core::IsPotentiallySlowOrVirtualPath(full) || remote::IsPathOnMountedRemoteDrive(full)) {
             HWND owner = hwnd_;
             pool_.Post(core::TaskLane::BackgroundUi, [owner, launch_file, launch_dir]() {
                 ShellExecuteW(owner, nullptr, launch_file.c_str(), nullptr, launch_dir.c_str(), SW_SHOWNORMAL);

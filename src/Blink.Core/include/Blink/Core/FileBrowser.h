@@ -69,6 +69,9 @@ struct DirectoryListing {
 DirectoryListing EnumerateDirectory(const std::wstring& dir_path, bool show_hidden = true);
 
 std::vector<DriveInfo> EnumerateDrives();
+// Zero-I/O kernel-only check (GetDriveTypeW + QueryDosDeviceW, cached per drive letter).
+// Detects UNC paths, SMB/WebDAV DRIVE_REMOTE, and ALL third-party FUSE/WinFsp/Dokan/Rclone/RaiDrive/CloudDrive2 mounts!
+bool IsPotentiallySlowOrVirtualPath(const std::wstring& path);
 std::vector<KnownPlace> EnumerateKnownPlaces();
 
 std::wstring NormalizeDirectoryPath(const std::wstring& raw_path);

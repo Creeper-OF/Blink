@@ -1144,7 +1144,7 @@ void BlinkWindow::RefreshPreviewForSelection() {
     }
     const std::wstring full = pane.FullPathAtVisible(pane.focused_row);
     if (full == preview_data_.full_path && preview_data_.kind != PreviewKind::Empty) return;
-    if (IsPaneRemote(pane) || full.starts_with(L"\\\\") || remote::IsPathOnMountedRemoteDrive(full)) {
+    if (IsPaneRemote(pane) || core::IsPotentiallySlowOrVirtualPath(full) || remote::IsPathOnMountedRemoteDrive(full)) {
         PreviewData meta;
         meta.full_path = full;
         meta.name = e->name;
