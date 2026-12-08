@@ -133,6 +133,15 @@ void FilePane::ToggleSort(core::SortField field) {
         sort_asc = true;
     }
     core::SortEntries(entries, sort_field, sort_asc);
+    if (IsRemote()) {
+        entry_full_paths.clear();
+        entry_full_paths.reserve(entries.size());
+        std::wstring base = remote_dir;
+        if (base.empty() || base.back() != L'/') base.push_back(L'/');
+        for (const auto& e : entries) {
+            entry_full_paths.push_back(base + e.name);
+        }
+    }
     RebuildVisible();
 }
 

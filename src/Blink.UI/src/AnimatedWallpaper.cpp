@@ -269,6 +269,9 @@ bool AnimatedWallpaper::SubmitGpuTexture(ID3D11Texture2D* src_tex, UINT src_subr
     D3D11_TEXTURE2D_DESC sd{};
     src_tex->GetDesc(&sd);
     if (sd.Width == 0 || sd.Height == 0) return false;
+    if (sd.Format != DXGI_FORMAT_B8G8R8A8_UNORM && sd.Format != DXGI_FORMAT_B8G8R8X8_UNORM) {
+        return false; // Fall back to CPU staging if MF returned a non-BGRA/BGRX surface
+    }
 
     {
         std::lock_guard<std::mutex> lk(frame_mu_);
@@ -276,7 +279,7 @@ bool AnimatedWallpaper::SubmitGpuTexture(ID3D11Texture2D* src_tex, UINT src_subr
         if (gpu_tex_) {
             D3D11_TEXTURE2D_DESC gd{};
             gpu_tex_->GetDesc(&gd);
-            if (gd.Width != sd.Width || gd.Height != sd.Height) need_new = true;
+            if (gd.Width != sd.Width || gd.Height != sd.Height || gd.Format != sd.Format) need_new = true;
         }
         if (need_new) {
             gpu_tex_.Reset();
@@ -285,7 +288,7 @@ bool AnimatedWallpaper::SubmitGpuTexture(ID3D11Texture2D* src_tex, UINT src_subr
             desc.Height = sd.Height;
             desc.MipLevels = 1;
             desc.ArraySize = 1;
-            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.Format = sd.Format;
             desc.SampleDesc.Count = 1;
             desc.Usage = D3D11_USAGE_DEFAULT;
             desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -315,12 +318,14 @@ bool AnimatedWallpaper::SyncToBitmap(ID2D1DeviceContext* dc, ComPtr<ID2D1Bitmap1
         if (gpu_frame_dirty_ && gpu_tex_) {
             gpu_frame_dirty_ = false;
             if (!in_out_bmp || bound_gpu_tex_gen_ != gpu_tex_gen_) {
+                D3D11_TEXTURE2D_DESC gd{};
+                gpu_tex_->GetDesc(&gd);
                 ComPtr<IDXGISurface> surf;
                 if (SUCCEEDED(gpu_tex_.As(&surf)) && surf) {
                     in_out_bmp.Reset();
                     D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
                         D2D1_BITMAP_OPTIONS_NONE,
-                        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+                        D2D1::PixelFormat(gd.Format, D2D1_ALPHA_MODE_IGNORE),
                         96.0f, 96.0f);
                     if (SUCCEEDED(dc->CreateBitmapFromDxgiSurface(surf.Get(), &props, &in_out_bmp))) {
                         bound_gpu_tex_gen_ = gpu_tex_gen_;

@@ -656,8 +656,11 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
             // In Details view, rows end at cols_right leaving genuine blank background on the right!
             const float row_r = show_cols ? cols_right : (vp.right - 4.0f);
             const ui::RectF rr{vp.left + 2.0f, ry + 1.0f, row_r, ry + row_h - 1.0f};
+            const ui::RectF rr_hit{rr.left, std::max(rr.top, vp.top), rr.right, std::min(rr.bottom, vp.bottom)};
             const int hidx = static_cast<int>(hits_.size());
-            hits_.push_back({rr, HitKind::FileItem, vi, pane_idx});
+            if (rr_hit.bottom > rr_hit.top) {
+                hits_.push_back({rr_hit, HitKind::FileItem, vi, pane_idx});
+            }
 
             const bool sel = pane.selected[static_cast<size_t>(vi)] != 0;
             const wchar_t* diff_badge = nullptr;

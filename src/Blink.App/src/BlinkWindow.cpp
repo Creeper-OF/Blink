@@ -1448,7 +1448,18 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
         if (!h.rect.Contains(x, y)) continue;
         if (h.kind == HitKind::None) return; // Swallow clicks on overlay drawer background!
         if (h.kind == HitKind::TransferCancelBtn) return; // Prevent PaneActivate marquee from swallowing single-click cancel!
-        if (h.kind == HitKind::SortHeader || h.kind == HitKind::ColHeaderBar) return; // Single-click column header sort without starting marquee!
+        if (h.kind == HitKind::SortHeader) {
+            auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+            ws.active_pane = h.param2;
+            ws.panes[h.param2].ToggleSort(static_cast<core::SortField>(h.param));
+            if (core::IsFullLogEnabled()) {
+                core::LogLine(L"UI", L"SortHeader click field=" + std::to_wstring(h.param) +
+                    L" asc=" + (ws.panes[h.param2].sort_asc ? L"1" : L"0"));
+            }
+            Render();
+            return;
+        }
+        if (h.kind == HitKind::ColHeaderBar) return;
         if (h.kind == HitKind::HomePlaceCard || h.kind == HitKind::HomeDriveCard || h.kind == HitKind::HomeRemoteCard) {
             home_drag_group_ = (h.kind == HitKind::HomePlaceCard) ? 1 : (h.kind == HitKind::HomeDriveCard ? 2 : 3);
             home_drag_src_slot_ = (h.kind == HitKind::HomePlaceCard) ? (h.param - 1) : h.param;
@@ -1867,10 +1878,8 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                 }
                 return;
             case HitKind::SortHeader:
-                ws.active_pane = h.param2;
-                ws.panes[h.param2].ToggleSort(static_cast<core::SortField>(h.param));
-                Render();
-                return;
+            case HitKind::ColHeaderBar:
+                return; // Already handled immediately on LButtonDown / LButtonDblClk
             case HitKind::DrawerBackdrop:
                 settings_.theme.backdrop = static_cast<core::BackdropMode>(h.param);
                 RefreshTheme(true);
@@ -2020,6 +2029,14 @@ void BlinkWindow::OnLButtonDblClk(float x, float y) {
         const auto& h = hits_[static_cast<size_t>(i)];
         if (!h.rect.Contains(x, y)) continue;
         if (h.kind == HitKind::None) return; // Never leak dblclk through drawer!
+        if (h.kind == HitKind::SortHeader) {
+            auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+            ws.active_pane = h.param2;
+            ws.panes[h.param2].ToggleSort(static_cast<core::SortField>(h.param));
+            Render();
+            return;
+        }
+        if (h.kind == HitKind::ColHeaderBar) return;
         if (h.kind == HitKind::FileItem) {
             ActivateVisibleItem(h.param2, h.param);
             return;
