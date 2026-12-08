@@ -429,6 +429,7 @@ LRESULT CALLBACK BlinkWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
         case WM_COPYDATA: scope_name = L"WM_COPYDATA"; break;
         case kMsgListingReady: scope_name = L"kMsgListingReady"; break;
         case kMsgThumbReady: scope_name = L"kMsgThumbReady"; break;
+        case kMsgWallpaperFrame: scope_name = L"kMsgWallpaperFrame"; break;
         case kMsgTransferDone: scope_name = L"kMsgTransferDone"; break;
         case kMsgRemoteClipboard: scope_name = L"kMsgRemoteClipboard"; break;
         case kMsgRemoteMutated: scope_name = L"kMsgRemoteMutated"; break;
@@ -891,11 +892,13 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         case kMsgThumbReady:
             Render();
             return 0;
-        case kMsgWallpaperFrame:
-            if (animated_wallpaper_.SyncToBitmap(host_.Context(), wallpaper_bmp_)) {
+        case kMsgWallpaperFrame: {
+            const float blur_sigma = (1.0f - std::clamp(settings_.wallpaper_clarity, 0.0f, 1.0f)) * 18.0f;
+            if (animated_wallpaper_.SyncToHostAndBitmap(host_, wallpaper_bmp_, settings_.wallpaper_opacity, blur_sigma)) {
                 Render();
             }
             return 0;
+        }
         case kMsgRemoteMutated:
             ApplyRemoteMutations();
             return 0;
@@ -1017,6 +1020,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 animating_ = false;
             }
             animated_wallpaper_.Stop();
+            host_.ClearVideoLayer();
             shell_menu_bridge_.Shutdown();
             pane_watchers_[0].Stop();
             pane_watchers_[1].Stop();
@@ -2749,10 +2753,22 @@ void BlinkWindow::ApplySliderDrag(int slider_id, float x_dip, bool persist) {
         settings_.theme.surface_opacity = 0.10f + 0.90f * t;
     } else if (slider_id == 3) {
         settings_.wallpaper_clarity = t; // 0.0 = max blur, 1.0 = 100% razor sharp
+        if (host_.HasVideoLayer()) {
+            const float blur_sigma = (1.0f - std::clamp(settings_.wallpaper_clarity, 0.0f, 1.0f)) * 18.0f;
+            host_.UpdateVideoLayerLayout(animated_wallpaper_.OutputWidth(), animated_wallpaper_.OutputHeight(),
+                                         settings_.wallpaper_opacity, blur_sigma);
+        }
     } else if (slider_id == 4) {
         settings_.wallpaper_opacity = 0.10f + 0.90f * t;
+        if (host_.HasVideoLayer()) {
+            const float blur_sigma = (1.0f - std::clamp(settings_.wallpaper_clarity, 0.0f, 1.0f)) * 18.0f;
+            host_.UpdateVideoLayerLayout(animated_wallpaper_.OutputWidth(), animated_wallpaper_.OutputHeight(),
+                                         settings_.wallpaper_opacity, blur_sigma);
+        }
     } else if (slider_id == 5) {
-        settings_.wallpaper_fps = std::clamp(10 + static_cast<int>(t * 110.0f + 0.5f), 10, 120);
+        const int max_fps = std::clamp(animated_wallpaper_.NativeFps(), 10, 120);
+        const int span = std::max(1, max_fps - 10);
+        settings_.wallpaper_fps = std::clamp(10 + static_cast<int>(t * static_cast<float>(span) + 0.5f), 10, max_fps);
         animated_wallpaper_.UpdateConfig({
             (!opts_.is_inprocess_child) && settings_.wallpaper_video_audio,
             settings_.wallpaper_pause_mode,

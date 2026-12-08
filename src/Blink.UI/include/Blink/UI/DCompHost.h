@@ -38,6 +38,16 @@ public:
     IDWriteFactory* DWrite() const noexcept { return dwrite_factory_.Get(); }
     ID2D1DeviceContext* Context() const noexcept { return d2d_context_.Get(); }
     ID3D11Device* D3DDevice() const noexcept { return d3d_device_.Get(); }
+    IDXGIDevice* DxgiDevice() const noexcept { return dxgi_device_.Get(); }
+    uint32_t WidthPx() const noexcept { return width_px_; }
+    uint32_t HeightPx() const noexcept { return height_px_; }
+
+    // DirectComposition bottom hardware video layer (zero Blink UI redraws!)
+    bool SetVideoSurfaceHandle(HANDLE dcomp_handle);
+    bool SetVideoSwapChain(IDXGISwapChain1* video_swapchain);
+    void ClearVideoLayer();
+    void UpdateVideoLayerLayout(uint32_t video_w, uint32_t video_h, float opacity, float blur_sigma);
+    bool HasVideoLayer() const noexcept { return has_video_layer_; }
     float Dpi() const noexcept { return dpi_; }
     float WidthDip() const noexcept { return static_cast<float>(width_px_) * 96.0f / dpi_; }
     float HeightDip() const noexcept { return static_cast<float>(height_px_) * 96.0f / dpi_; }
@@ -72,7 +82,15 @@ private:
     ComPtr<ID2D1Bitmap1> target_bitmap_;
     ComPtr<IDCompositionDevice> dcomp_device_;
     ComPtr<IDCompositionTarget> dcomp_target_;
+    ComPtr<IDCompositionVisual> root_visual_;
+    ComPtr<IDCompositionVisual> video_visual_;
     ComPtr<IDCompositionVisual> dcomp_visual_;
+    ComPtr<IUnknown> video_surface_;
+    bool has_video_layer_ = false;
+    uint32_t last_video_w_ = 0;
+    uint32_t last_video_h_ = 0;
+    float last_video_opacity_ = 1.0f;
+    float last_video_blur_ = 0.0f;
 
     bool backdrop_applied_ = false;
     core::BackdropMode last_backdrop_mode_ = core::BackdropMode::Mica;

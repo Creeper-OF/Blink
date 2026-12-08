@@ -124,7 +124,15 @@ void BlinkWindow::Render() {
 
     // 1. Backdrop tint + optional custom wallpaper with GPU Gaussian blur
     dc->Clear(D2D1::ColorF(0, 0.0f));
-    dc->FillRectangle(D2D1::RectF(0, 0, W, H), br_tint.Get());
+    if (host_.HasVideoLayer()) {
+        // Let the underlying DirectComposition hardware video layer shine through cleanly in all backdrop modes
+        core::ColorRgba vt = palette_.backdrop_tint;
+        vt.a *= (1.0f - std::clamp(settings_.wallpaper_opacity, 0.10f, 1.0f) * 0.88f);
+        auto br_vt = host_.CreateBrush(vt);
+        dc->FillRectangle(D2D1::RectF(0, 0, W, H), br_vt.Get());
+    } else {
+        dc->FillRectangle(D2D1::RectF(0, 0, W, H), br_tint.Get());
+    }
     if (wallpaper_bmp_) {
         // Wallpaper blur is controlled exclusively by wallpaper_clarity (100% = crisp 0px blur),
         // completely decoupled from window backdrop glass_intensity!
@@ -1195,20 +1203,29 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
             }
             cy += 4.0f;
 
-            // (c) Background render FPS slider (10..120 FPS, independent of video speed & UI FPS)
-            const int cur_fps = std::clamp(settings_.wallpaper_fps, 10, 120);
-            wchar_t fps_buf[24]{};
-            std::swprintf(fps_buf, std::size(fps_buf), L"%d FPS", cur_fps);
-            label(L"背景渲染帧数（不改流速）", ix, cy, icw - 58.0f, fmt_small_.Get(), br_muted.Get());
+            // (c) Background render FPS slider (10..native_fps):
+            //     At max (native_fps) -> DComp zero-redraw hardware direct-out!
+            //     Below native_fps    -> Hardware Frame-Server exact N FPS sampling (still 0 UI redraws!)
+            const int max_fps = std::clamp(animated_wallpaper_.NativeFps(), 10, 120);
+            const int cur_fps = std::clamp(settings_.wallpaper_fps, 10, max_fps);
+            wchar_t fps_buf[36]{};
+            if (cur_fps >= max_fps) {
+                std::swprintf(fps_buf, std::size(fps_buf), L"硬件直出 (%d)", max_fps);
+            } else {
+                std::swprintf(fps_buf, std::size(fps_buf), L"抽帧 %d / %d", cur_fps, max_fps);
+            }
+            label(L"背景帧数（满帧直出）", ix, cy, icw - 92.0f, fmt_small_.Get(), br_muted.Get());
             dc->DrawTextW(fps_buf, static_cast<UINT32>(wcslen(fps_buf)), fmt_right_.Get(),
-                          D2D1::RectF(ix + icw - 58.0f, cy, ix + icw, cy + 20.0f), br_text.Get());
+                          D2D1::RectF(ix + icw - 92.0f, cy, ix + icw, cy + 20.0f), br_text.Get());
             cy += 20.0f;
 
             wp_fps_slider_rect_ = {ix + 2.0f, cy - 5.0f, ix + icw - 2.0f, cy + 15.0f};
             push_hit_clipped(wp_fps_slider_rect_, HitKind::DrawerWallpaperFpsSlider);
             const ui::RectF fbar{wp_fps_slider_rect_.left, cy + 3.0f, wp_fps_slider_rect_.right, cy + 7.0f};
             dc->FillRoundedRectangle(ToRounded(fbar, 2.0f), br_track.Get());
-            const float fps_t = std::clamp(static_cast<float>(cur_fps - 10) / 110.0f, 0.0f, 1.0f);
+            const float fps_t = (max_fps > 10)
+                ? std::clamp(static_cast<float>(cur_fps - 10) / static_cast<float>(max_fps - 10), 0.0f, 1.0f)
+                : 1.0f;
             const float ffill_x = fbar.left + fbar.Width() * fps_t;
             dc->FillRoundedRectangle(ToRounded({fbar.left, fbar.top, ffill_x, fbar.bottom}, 2.0f), br_accent.Get());
             dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ffill_x, cy + 5.0f), 7.5f, 7.5f), br_accent.Get());
@@ -1222,7 +1239,7 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
         wp_fps_slider_rect_ = {};
     }
 
-    if (wallpaper_bmp_ || animated_wallpaper_.IsRunning()) {
+    if (wallpaper_bmp_ || animated_wallpaper_.IsRunning() || host_.HasVideoLayer()) {
         const float cl = std::clamp(settings_.wallpaper_clarity, 0.0f, 1.0f);
         draw_slider(L"壁纸清晰度（100% 原图无模糊）", cl, static_cast<int>(cl * 100.0f + 0.5f),
                     HitKind::DrawerWallpaperClaritySlider, wp_clarity_slider_rect_);

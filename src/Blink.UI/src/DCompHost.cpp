@@ -85,10 +85,10 @@ void DCompHost::PlayOpenAnimation(float duration_sec) {
         scale_tf->SetCenterY(static_cast<float>(height_px_) * 0.5f);
         scale_tf->SetScaleX(sc_anim.Get());
         scale_tf->SetScaleY(sc_anim.Get());
-        dcomp_visual_->SetTransform(scale_tf.Get());
+        (root_visual_ ? root_visual_.Get() : dcomp_visual_.Get())->SetTransform(scale_tf.Get());
     }
 
-    dcomp_visual_->SetEffect(effect_group.Get());
+    (root_visual_ ? root_visual_.Get() : dcomp_visual_.Get())->SetEffect(effect_group.Get());
     dcomp_device_->Commit();
 }
 
@@ -133,16 +133,123 @@ bool DCompHost::Initialize(HWND hwnd, uint32_t width_px, uint32_t height_px, flo
     HRESULT hr = dcomp_device_->CreateTargetForHwnd(hwnd_, TRUE, &dcomp_target_);
     if (FAILED(hr)) return false;
 
+    hr = dcomp_device_->CreateVisual(&root_visual_);
+    if (FAILED(hr)) return false;
+
+    hr = dcomp_device_->CreateVisual(&video_visual_);
+    if (FAILED(hr)) return false;
+
     hr = dcomp_device_->CreateVisual(&dcomp_visual_);
     if (FAILED(hr)) return false;
 
     hr = dcomp_visual_->SetContent(swap_chain_.Get());
     if (FAILED(hr)) return false;
 
-    hr = dcomp_target_->SetRoot(dcomp_visual_.Get());
+    root_visual_->AddVisual(video_visual_.Get(), FALSE, nullptr);
+    root_visual_->AddVisual(dcomp_visual_.Get(), TRUE, video_visual_.Get());
+
+    hr = dcomp_target_->SetRoot(root_visual_.Get());
     if (FAILED(hr)) return false;
 
     return SUCCEEDED(dcomp_device_->Commit());
+}
+
+bool DCompHost::SetVideoSurfaceHandle(HANDLE dcomp_handle) {
+    if (!dcomp_device_ || !video_visual_ || !dcomp_handle) return false;
+    video_surface_.Reset();
+    HRESULT hr = dcomp_device_->CreateSurfaceFromHandle(dcomp_handle, &video_surface_);
+    if (FAILED(hr) || !video_surface_) return false;
+    hr = video_visual_->SetContent(video_surface_.Get());
+    if (FAILED(hr)) {
+        video_surface_.Reset();
+        return false;
+    }
+    has_video_layer_ = true;
+    if (last_video_w_ > 0 && last_video_h_ > 0) {
+        UpdateVideoLayerLayout(last_video_w_, last_video_h_, last_video_opacity_, last_video_blur_);
+    } else {
+        dcomp_device_->Commit();
+    }
+    return true;
+}
+
+bool DCompHost::SetVideoSwapChain(IDXGISwapChain1* video_swapchain) {
+    if (!dcomp_device_ || !video_visual_ || !video_swapchain) return false;
+    video_surface_.Reset();
+    HRESULT hr = video_visual_->SetContent(video_swapchain);
+    if (FAILED(hr)) return false;
+    has_video_layer_ = true;
+    if (last_video_w_ > 0 && last_video_h_ > 0) {
+        UpdateVideoLayerLayout(last_video_w_, last_video_h_, last_video_opacity_, last_video_blur_);
+    } else {
+        dcomp_device_->Commit();
+    }
+    return true;
+}
+
+void DCompHost::ClearVideoLayer() {
+    has_video_layer_ = false;
+    last_video_w_ = 0;
+    last_video_h_ = 0;
+    video_surface_.Reset();
+    if (video_visual_) {
+        video_visual_->SetContent(nullptr);
+        video_visual_->SetEffect(nullptr);
+        video_visual_->SetClip(static_cast<IDCompositionClip*>(nullptr));
+    }
+    if (dcomp_device_) dcomp_device_->Commit();
+}
+
+void DCompHost::UpdateVideoLayerLayout(uint32_t video_w, uint32_t video_h, float opacity, float blur_sigma) {
+    last_video_w_ = video_w;
+    last_video_h_ = video_h;
+    last_video_opacity_ = std::clamp(opacity, 0.0f, 1.0f);
+    last_video_blur_ = std::clamp(blur_sigma, 0.0f, 64.0f);
+    if (!dcomp_device_ || !video_visual_ || !has_video_layer_) return;
+
+    const float W = static_cast<float>(std::max(1u, width_px_));
+    const float H = static_cast<float>(std::max(1u, height_px_));
+    video_visual_->SetClip(D2D1::RectF(0.0f, 0.0f, W, H));
+
+    if (video_w > 0 && video_h > 0) {
+        const float bw = static_cast<float>(video_w);
+        const float bh = static_cast<float>(video_h);
+        const float scale = std::max(W / bw, H / bh);
+        const float ox = (W - bw * scale) * 0.5f;
+        const float oy = (H - bh * scale) * 0.5f;
+        ComPtr<IDCompositionMatrixTransform> mtx;
+        if (SUCCEEDED(dcomp_device_->CreateMatrixTransform(&mtx)) && mtx) {
+            D2D_MATRIX_3X2_F m = D2D1::Matrix3x2F::Scale(scale, scale) * D2D1::Matrix3x2F::Translation(ox, oy);
+            mtx->SetMatrix(m);
+            video_visual_->SetTransform(mtx.Get());
+        }
+    } else {
+        video_visual_->SetTransform(static_cast<IDCompositionTransform*>(nullptr));
+    }
+
+    // Apply opacity via IDCompositionEffectGroup (and optional Gaussian blur via IDCompositionDevice3)
+    ComPtr<IDCompositionVisual3> v3;
+    ComPtr<IDCompositionDevice3> dev3;
+    if (last_video_blur_ > 0.05f &&
+        SUCCEEDED(dcomp_device_.As(&dev3)) && dev3 &&
+        SUCCEEDED(video_visual_.As(&v3)) && v3) {
+        ComPtr<IDCompositionGaussianBlurEffect> blur;
+        if (SUCCEEDED(dev3->CreateGaussianBlurEffect(&blur)) && blur) {
+            blur->SetStandardDeviation(last_video_blur_);
+            blur->SetBorderMode(D2D1_BORDER_MODE_HARD);
+            v3->SetEffect(blur.Get());
+            v3->SetOpacity(last_video_opacity_);
+            dcomp_device_->Commit();
+            return;
+        }
+    }
+
+    ComPtr<IDCompositionEffectGroup> eg;
+    if (SUCCEEDED(dcomp_device_->CreateEffectGroup(&eg)) && eg) {
+        eg->SetOpacity(last_video_opacity_);
+        video_visual_->SetEffect(eg.Get());
+    }
+    dcomp_device_->Commit();
 }
 
 bool DCompHost::CreateDeviceResources() {
@@ -302,7 +409,9 @@ bool DCompHost::Resize(uint32_t width_px, uint32_t height_px, float dpi) {
     if (FAILED(hr)) return false;
 
     if (!BindBackBuffer()) return false;
-    if (dcomp_device_) {
+    if (has_video_layer_) {
+        UpdateVideoLayerLayout(last_video_w_, last_video_h_, last_video_opacity_, last_video_blur_);
+    } else if (dcomp_device_) {
         dcomp_device_->Commit();
     }
     return true;

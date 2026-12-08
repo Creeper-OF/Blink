@@ -49,7 +49,7 @@ struct AppSettings {
     float wallpaper_clarity = 1.00f; // 1.00 = crystal sharp (0 blur), 0.00 = max blur
     bool wallpaper_video_audio = false; // Default muted for video wallpaper
     WallpaperPauseMode wallpaper_pause_mode = WallpaperPauseMode::PauseOnOtherMaximizedOrFullscreen;
-    int wallpaper_fps = 30;          // 10..120 FPS background render rate (never changes video speed or UI FPS)
+    int wallpaper_fps = 120;         // 10..native_fps (>= native_fps uses DComp zero-redraw hardware direct-out)
     float view_zoom = 1.00f;         // 0.75..1.60 (Ctrl+Wheel view zoom)
     bool ctrl_wheel_zoom = true;     // Ctrl + Wheel zooms grid/list view
     bool shift_wheel_view = true;    // Shift + Wheel cycles Details / Grid / Compact

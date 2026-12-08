@@ -1784,6 +1784,7 @@ void BlinkWindow::PickWallpaperFile() {
 
 void BlinkWindow::ReloadWallpaperBitmap() {
     animated_wallpaper_.Stop();
+    host_.ClearVideoLayer();
     wallpaper_bmp_.Reset();
     const std::wstring& path = settings_.theme.background_image_path;
     if (path.empty() || !host_.Context()) {
