@@ -37,6 +37,7 @@ public:
 
     IDWriteFactory* DWrite() const noexcept { return dwrite_factory_.Get(); }
     ID2D1DeviceContext* Context() const noexcept { return d2d_context_.Get(); }
+    ID3D11Device* D3DDevice() const noexcept { return d3d_device_.Get(); }
     float Dpi() const noexcept { return dpi_; }
     float WidthDip() const noexcept { return static_cast<float>(width_px_) * 96.0f / dpi_; }
     float HeightDip() const noexcept { return static_cast<float>(height_px_) * 96.0f / dpi_; }

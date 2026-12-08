@@ -3,6 +3,7 @@
 #include "Blink/Core/Settings.h"
 
 #include <d2d1_1.h>
+#include <d3d11.h>
 #include <windows.h>
 #include <wrl/client.h>
 
@@ -43,9 +44,9 @@ public:
     AnimatedWallpaper(const AnimatedWallpaper&) = delete;
     AnimatedWallpaper& operator=(const AnimatedWallpaper&) = delete;
 
-    // Starts playback for a GIF or Video path. Returns false if path is not GIF/Video.
+    // Starts playback for a GIF or Video path. Pass d3d_device for GPU DXVA zero-copy video decode.
     bool Start(const std::wstring& path, HWND notify_hwnd, UINT notify_msg,
-               const WallpaperPlaybackConfig& cfg);
+               const WallpaperPlaybackConfig& cfg, ID3D11Device* d3d_device = nullptr);
 
     // Hot-updates audio, pause policy, and target FPS without restarting playback.
     void UpdateConfig(const WallpaperPlaybackConfig& cfg);
@@ -66,6 +67,7 @@ private:
     void RunVideoLoop(std::wstring path);
     void RunAudioLoop(std::wstring path);
     void SubmitFrame(const uint8_t* bgra, uint32_t width, uint32_t height, uint32_t stride, bool has_alpha);
+    bool SubmitGpuTexture(ID3D11Texture2D* src_tex, UINT src_subresource);
     bool ShouldPauseNow() const;
 
     std::atomic<bool> stop_{false};
@@ -87,7 +89,15 @@ private:
     mutable std::mutex path_mu_;
     std::wstring current_path_;
 
+    Microsoft::WRL::ComPtr<ID3D11Device> d3d_device_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> d3d_ctx_;
+
     std::mutex frame_mu_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> gpu_tex_;
+    uint64_t gpu_tex_gen_ = 0;
+    uint64_t bound_gpu_tex_gen_ = 0;
+    bool gpu_frame_dirty_ = false;
+
     std::vector<uint8_t> staging_bgra_;
     uint32_t staging_w_ = 0;
     uint32_t staging_h_ = 0;

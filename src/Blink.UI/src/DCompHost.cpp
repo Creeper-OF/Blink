@@ -1,6 +1,7 @@
 #include "Blink/UI/DCompHost.h"
 
 #include <algorithm>
+#include <d3d11_4.h>
 #include <dwmapi.h>
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -151,7 +152,7 @@ bool DCompHost::CreateDeviceResources() {
     }
 
     if (!cache.d3d_device) {
-        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
         D3D_FEATURE_LEVEL levels[] = {
             D3D_FEATURE_LEVEL_11_1,
             D3D_FEATURE_LEVEL_11_0,
@@ -172,9 +173,10 @@ bool DCompHost::CreateDeviceResources() {
             nullptr);
 
         if (FAILED(hr)) {
+            flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
             hr = D3D11CreateDevice(
                 nullptr,
-                D3D_DRIVER_TYPE_WARP,
+                D3D_DRIVER_TYPE_HARDWARE,
                 nullptr,
                 flags,
                 levels,
@@ -184,7 +186,28 @@ bool DCompHost::CreateDeviceResources() {
                 nullptr,
                 nullptr);
         }
+
+        if (FAILED(hr)) {
+            hr = D3D11CreateDevice(
+                nullptr,
+                D3D_DRIVER_TYPE_WARP,
+                nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                levels,
+                ARRAYSIZE(levels),
+                D3D11_SDK_VERSION,
+                &cache.d3d_device,
+                nullptr,
+                nullptr);
+        }
         if (FAILED(hr)) return false;
+
+        // Enable D3D11 multithread protection so Media Foundation DXVA GPU video decode
+        // shares this ID3D11Device safely with Direct2D UI rendering (zero-copy VRAM pipeline).
+        ComPtr<ID3D11Multithread> mt;
+        if (SUCCEEDED(cache.d3d_device.As(&mt)) && mt) {
+            mt->SetMultithreadProtected(TRUE);
+        }
 
         hr = cache.d3d_device.As(&cache.dxgi_device);
         if (FAILED(hr)) { cache.Reset(); return false; }
