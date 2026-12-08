@@ -355,6 +355,7 @@ bool AnimatedWallpaper::SubmitGpuTexture(ID3D11Texture2D* src_tex, UINT src_subr
                 return false;
             }
         }
+        d3d_ctx_->Flush();
         gpu_frame_dirty_ = true;
     }
 
@@ -637,6 +638,8 @@ void AnimatedWallpaper::RunVideoLoop(std::wstring path) {
 
         std::vector<uint8_t> flip_buf;
         bool first_frame_shown = false;
+        uint64_t presented_frames = 0;
+        int consecutive_drops = 0;
         double video_clock_sec = 0.0;
         double base_pts_sec = -1.0;
         auto last_tick = std::chrono::steady_clock::now();
@@ -707,9 +710,17 @@ void AnimatedWallpaper::RunVideoLoop(std::wstring path) {
             }
             if (stop_.load(std::memory_order_acquire)) break;
 
-            // Drop late frames (keeps real 1.0x speed even under heavy load or low target_fps!)
-            if (first_frame_shown && rel_pts + 0.08 < video_clock_sec) {
-                continue;
+            // Drop at most 2 consecutive late frames to stay near 1.0x speed, then resync clock
+            // so heavy 4K/5K videos NEVER enter a permanent drop spiral after Frame 0!
+            if (first_frame_shown && rel_pts + 0.12 < video_clock_sec) {
+                if (consecutive_drops < 2) {
+                    ++consecutive_drops;
+                    continue;
+                }
+                video_clock_sec = rel_pts;
+                consecutive_drops = 0;
+            } else {
+                consecutive_drops = 0;
             }
 
             // Throttle ONLY GPU upload & UI repaint rate to target_fps (10..120), NEVER video speed!
@@ -728,10 +739,13 @@ void AnimatedWallpaper::RunVideoLoop(std::wstring path) {
                     SUCCEEDED(dxgi_buf->GetResource(IID_PPV_ARGS(&src_tex))) && src_tex &&
                     SUCCEEDED(dxgi_buf->GetSubresourceIndex(&subres))) {
                     if (SubmitGpuTexture(src_tex.Get(), subres)) {
-                        if (!first_frame_shown && core::IsFullLogEnabled()) {
+                        ++presented_frames;
+                        if (core::IsFullLogEnabled() && (presented_frames == 1 || presented_frames == 5 || presented_frames == 60)) {
                             D3D11_TEXTURE2D_DESC sd{};
                             src_tex->GetDesc(&sd);
-                            core::LogLine(L"WALLPAPER", L"First GPU frame OK dxgi_fmt=" + std::to_wstring(static_cast<int>(sd.Format)));
+                            core::LogLine(L"WALLPAPER", L"GPU frame #" + std::to_wstring(presented_frames) +
+                                L" OK dxgi_fmt=" + std::to_wstring(static_cast<int>(sd.Format)) +
+                                L" pts=" + std::to_wstring(static_cast<int>(rel_pts * 1000.0)) + L"ms");
                         }
                         first_frame_shown = true;
                         const int fps = std::clamp(target_fps_.load(std::memory_order_acquire), 10, 120);

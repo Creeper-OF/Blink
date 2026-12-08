@@ -144,8 +144,15 @@ void DrawWallpaperCover(ID2D1DeviceContext* dc, ID2D1Bitmap1* bmp,
     const float y = (height - draw_h) * 0.5f;
     const float clamped_op = std::clamp(opacity, 0.0f, 1.0f);
 
-    // Unified transform + single GaussianBlur pipeline (0.0f = exact sharp pass-through):
-    // avoids CLSID_D2D1Scale DPI mismatch and guarantees zero size jump from 0% to 100%!
+    // Fast path when 100% sharp (blur_sigma <= 0.01f): direct GPU DrawBitmap without
+    // allocating a full-resolution GaussianBlur effect + PushLayer offscreen target every frame!
+    if (blur_sigma <= 0.01f) {
+        dc->DrawBitmap(bmp, D2D1::RectF(x, y, x + draw_w, y + draw_h),
+                       clamped_op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        return;
+    }
+
+    // Unified transform + single GaussianBlur pipeline when blur is active:
     ComPtr<ID2D1Effect> blur;
     if (SUCCEEDED(dc->CreateEffect(CLSID_D2D1GaussianBlur, &blur)) && blur) {
         const float eff_sigma = (blur_sigma > 0.0f && scale > 0.01f)
