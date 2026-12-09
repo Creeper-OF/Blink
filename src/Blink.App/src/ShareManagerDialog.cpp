@@ -302,17 +302,17 @@ void AllowBlinkFirewallRulesUac(HWND owner, ShareDlgState* st) {
         tcp_ports += L"," + std::to_wstring(https_port);
     }
 
-    std::wstring cmd = L"/c "
-        L"netsh advfirewall firewall delete rule name="Blink File Manager (Program)" >nul 2>&1 & "
-        L"netsh advfirewall firewall delete rule name="Blink LAN Discovery & Clipboard (UDP)" >nul 2>&1 & "
-        L"netsh advfirewall firewall delete rule name="Blink File Share & Clipboard (TCP)" >nul 2>&1 & ";
+    std::wstring cmd = L"/d /c "
+        L"netsh advfirewall firewall delete rule name=\"Blink File Manager\" >nul 2>&1 & "
+        L"netsh advfirewall firewall delete rule name=\"Blink LAN Discovery and Clipboard UDP\" >nul 2>&1 & "
+        L"netsh advfirewall firewall delete rule name=\"Blink File Share and Clipboard TCP\" >nul 2>&1 & ";
     if (!self_exe.empty()) {
-        cmd += L"netsh advfirewall firewall add rule name="Blink File Manager (Program)" "
-               L"dir=in action=allow program="" + self_exe + L"" enable=yes profile=any >nul & ";
+        cmd += L"netsh advfirewall firewall add rule name=\"Blink File Manager\" "
+               L"dir=in action=allow program=\"" + self_exe + L"\" enable=yes profile=any >nul & ";
     }
-    cmd += L"netsh advfirewall firewall add rule name="Blink LAN Discovery & Clipboard (UDP)" "
+    cmd += L"netsh advfirewall firewall add rule name=\"Blink LAN Discovery and Clipboard UDP\" "
            L"dir=in action=allow protocol=UDP localport=" + udp_ports + L" profile=any >nul & "
-           L"netsh advfirewall firewall add rule name="Blink File Share & Clipboard (TCP)" "
+           L"netsh advfirewall firewall add rule name=\"Blink File Share and Clipboard TCP\" "
            L"dir=in action=allow protocol=TCP localport=" + tcp_ports + L" profile=any >nul";
 
     SHELLEXECUTEINFOW sei{sizeof(sei)};
