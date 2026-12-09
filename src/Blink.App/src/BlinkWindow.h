@@ -120,6 +120,7 @@ enum class EditOverlayMode : uint8_t {
     FilterBox,
     RenameBox,
     RemoteNewFolderBox,
+    RemoteNewTextFileBox,
     CommandPalette
 };
 
@@ -179,12 +180,14 @@ struct RemoteTransferItem {
     std::wstring remote_path;
     bool is_directory = false;
     uint64_t size_bytes = 0;
+    uint64_t modified_ft = 0;
 };
 
 enum class RemoteMutationKind : uint8_t {
     RemovePaths = 0,
     RenamePath,
-    AddFolder
+    AddFolder,
+    AddFile
 };
 
 struct RemotePaneMutation {
@@ -267,7 +270,9 @@ private:
     void RequestRemoteAuthPrompt(int remote_idx, int tab_idx, int pane_idx,
                                  const std::wstring& remote_dir, const std::wstring& reason);
     std::vector<RemoteTransferItem> SelectedRemoteItemsOfPane(const FilePane& pane) const;
-    void DownloadRemoteItem(int remote_idx, const std::wstring& remote_path, const std::wstring& file_name, uint64_t known_size = 0);
+    void DownloadRemoteItem(int remote_idx, const std::wstring& remote_path, const std::wstring& file_name,
+                            uint64_t known_size = 0, uint64_t known_modified_ft = 0);
+    void MarkRemoteFileSavedInOpenPanes(int remote_idx, const std::wstring& remote_path);
     void DownloadSelectedRemoteItemTo();
     void PickAndUploadRemoteFiles();
     void UploadLocalFilesToRemote(std::vector<std::wstring> local_files, std::wstring target_remote_dir,
@@ -277,6 +282,7 @@ private:
     void StartRemoteToRemoteTransfer(const remote::RemoteProfile& src_prof, std::vector<RemoteTransferItem> items,
                                      const remote::RemoteProfile& dst_prof, std::wstring dst_remote_dir, bool is_move);
     void CommitRemoteNewFolder(const std::wstring& folder_name);
+    void CommitRemoteNewTextFile(const std::wstring& file_name);
     void DeleteSelectedRemoteItem();
     void QueryDrivesAsync();
     void ApplyCustomHomeOrdersLocked();
@@ -333,14 +339,17 @@ private:
     void ConnectToLanPeer(int peer_idx);
     bool MigrateRemoteProfileToPeer(remote::RemoteProfile& prof, const remote::LanPeerInfo& peer);
     void SyncClipboardService();
+    void HandleDebouncedLocalClipboard();
     void RefreshPreviewForSelection();
     void ExtractSelectedArchive();
     void RenderPreviewPane(ID2D1DeviceContext* dc, const ui::RectF& bounds);
+    std::wstring BuildEntryThumbCacheKey(int pane_remote_idx, const std::wstring& full_path,
+                                         uint64_t size_bytes, uint64_t modified_ft) const;
     bool TryDrawEntryThumbnail(ID2D1DeviceContext* dc, const ui::RectF& bounds,
                                const std::wstring& full_path, const std::wstring& file_name,
                                core::FileCategory category, uint64_t size_bytes,
                                bool is_cloud_offline, float corner_radius = 6.0f,
-                               int pane_remote_idx = -1);
+                               int pane_remote_idx = -1, uint64_t modified_ft = 0);
 
     // Theme & Animation
     void RefreshTheme(bool persist = false);
@@ -377,8 +386,11 @@ private:
     static constexpr UINT kMsgWallpaperFrame = WM_APP + 17;
     static constexpr UINT kMsgRemoteAuthPrompt = WM_APP + 18;
     static constexpr UINT kMsgSshHostKeyPrompt = WM_APP + 19;
+    static constexpr UINT kMsgRemoteClipboardImage = WM_APP + 20;
+    static constexpr UINT kMsgRemotePreviewReady = WM_APP + 21;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr UINT_PTR kSpareWarmTimerId = 2;
+    static constexpr UINT_PTR kClipDebounceTimerId = 3;
     static constexpr int kGlobalSummonHotkeyId = 0x424C;
     static constexpr int kQuickSearchHotkeyId = 0x424D;
     static constexpr float kTitleBarHeight = 40.0f;
@@ -444,6 +456,17 @@ private:
     std::wstring pending_auth_reason_;
     std::wstring pending_remote_clip_sender_;
     std::wstring pending_remote_clip_text_;
+    std::wstring pending_remote_clip_img_sender_;
+    std::string pending_remote_clip_img_mime_;
+    uint32_t pending_remote_clip_img_w_ = 0;
+    uint32_t pending_remote_clip_img_h_ = 0;
+    std::string pending_remote_clip_img_bytes_;
+    uint64_t preview_req_gen_ = 0;
+    uint64_t ready_remote_preview_gen_ = 0;
+    PreviewKind ready_remote_preview_kind_ = PreviewKind::Generic;
+    std::wstring ready_remote_preview_full_path_;
+    std::wstring ready_remote_preview_text_;
+    std::wstring ready_remote_preview_img_file_;
     RemoteClipboardState remote_clipboard_;
     bool internal_remote_drag_active_ = false;
     bool internal_remote_drag_dropped_ = false;

@@ -1,9 +1,14 @@
 #include "Blink/Remote/RemoteClient.h"
+#include "RemoteInternal.h"
 #include "Blink/Core/Logger.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 #include <windows.h>
 #include <winhttp.h>
@@ -12,43 +17,10 @@ namespace blink::remote {
 
 namespace {
 
-std::string WideToUtf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
-                                      nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string out(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
-    return out;
-}
-
-std::wstring Utf8ToWide(const std::string& s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring out(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
-    return out;
-}
-
-std::string Base64Encode(const std::string& in) {
-    static constexpr char kTbl[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(((in.size() + 2) / 3) * 4);
-    int val = 0, valb = -6;
-    for (unsigned char c : in) {
-        val = (val << 8) + c;
-        valb += 8;
-        while (valb >= 0) {
-            out.push_back(kTbl[(val >> valb) & 0x3F]);
-            valb -= 6;
-        }
-    }
-    if (valb > -6) out.push_back(kTbl[((val << 8) >> (valb + 8)) & 0x3F]);
-    while (out.size() % 4) out.push_back('=');
-    return out;
-}
+using detail::Base64Encode;
+using detail::UrlEncodePath;
+using detail::Utf8ToWide;
+using detail::WideToUtf8;
 
 std::string UrlDecodeUtf8(const std::string& in) {
     std::string out;
@@ -74,20 +46,19 @@ std::string UrlDecodeUtf8(const std::string& in) {
     return out;
 }
 
-std::wstring UrlEncodePath(const std::wstring& path) {
-    const std::string utf8 = WideToUtf8(path);
-    std::wstring out;
-    out.reserve(utf8.size() * 2);
-    static constexpr wchar_t kHex[] = L"0123456789ABCDEF";
-    for (unsigned char c : utf8) {
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-            c == '/' || c == '-' || c == '_' || c == '.' || c == '~') {
-            out.push_back(static_cast<wchar_t>(c));
-        } else {
-            out.push_back(L'%');
-            out.push_back(kHex[(c >> 4) & 0xF]);
-            out.push_back(kHex[c & 0xF]);
+std::string XmlUnescape(const std::string& in) {
+    if (in.find('&') == std::string::npos) return in;
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '&') {
+            if (in.compare(i, 5, "&amp;") == 0) { out.push_back('&'); i += 4; continue; }
+            if (in.compare(i, 4, "&lt;") == 0) { out.push_back('<'); i += 3; continue; }
+            if (in.compare(i, 4, "&gt;") == 0) { out.push_back('>'); i += 3; continue; }
+            if (in.compare(i, 6, "&quot;") == 0) { out.push_back('"'); i += 5; continue; }
+            if (in.compare(i, 6, "&apos;") == 0) { out.push_back('\''); i += 5; continue; }
         }
+        out.push_back(in[i]);
     }
     return out;
 }
@@ -95,10 +66,26 @@ std::wstring UrlEncodePath(const std::wstring& path) {
 struct ParsedUrl {
     bool ok = false;
     bool is_https = false;
+    bool explicit_port_in_url = false;
     std::wstring host;
     INTERNET_PORT port = 80;
     std::wstring path;
 };
+
+bool UrlAuthorityHasExplicitPort(const std::wstring& raw_url) {
+    const size_t scheme_end = raw_url.find(L"://");
+    const size_t auth_start = (scheme_end == std::wstring::npos) ? 0 : (scheme_end + 3);
+    const size_t slash_pos = raw_url.find_first_of(L"/?#", auth_start);
+    const std::wstring authority = (slash_pos == std::wstring::npos)
+        ? raw_url.substr(auth_start)
+        : raw_url.substr(auth_start, slash_pos - auth_start);
+    if (authority.empty()) return false;
+    const size_t rbracket = authority.find(L']');
+    if (rbracket != std::wstring::npos) {
+        return authority.find(L':', rbracket + 1) != std::wstring::npos;
+    }
+    return authority.find(L':') != std::wstring::npos;
+}
 
 ParsedUrl ParseEndpointUrl(const std::wstring& raw_url) {
     ParsedUrl u;
@@ -113,6 +100,7 @@ ParsedUrl ParseEndpointUrl(const std::wstring& raw_url) {
     if (!WinHttpCrackUrl(raw_url.c_str(), 0, 0, &uc)) return u;
     u.ok = (uc.nScheme == INTERNET_SCHEME_HTTP || uc.nScheme == INTERNET_SCHEME_HTTPS);
     u.is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
+    u.explicit_port_in_url = UrlAuthorityHasExplicitPort(raw_url);
     u.host = host;
     u.port = uc.nPort;
     u.path = path[0] ? std::wstring(path) : L"/";
@@ -126,8 +114,26 @@ std::wstring CombineUrlPath(const std::wstring& base_path, const std::wstring& r
     for (auto& ch : r) if (ch == L'\\') ch = L'/';
     if (r.empty() || r == L"/") return p.empty() ? L"/" : p;
     if (r.front() != L'/') r.insert(r.begin(), L'/');
-    if (p == L"/") return r;
+    if (p.empty() || p == L"/") return r;
     return p + r;
+}
+
+std::wstring BuildTargetUrl(const ResolvedWebDavEndpoint& base, const std::wstring& remote_path) {
+    const std::wstring scheme = base.is_https ? L"https://" : L"http://";
+    return scheme + base.host + L":" + std::to_wstring(base.port) +
+           UrlEncodePath(CombineUrlPath(base.base_path, remote_path));
+}
+
+struct WinHttpPoolState {
+    std::mutex mu;
+    HINTERNET sess_no_proxy = nullptr;
+    HINTERNET sess_auto_proxy = nullptr;
+    std::unordered_map<std::wstring, HINTERNET> conns;
+};
+
+WinHttpPoolState& HttpPool() {
+    static WinHttpPoolState s;
+    return s;
 }
 
 struct HttpResponse {
@@ -137,27 +143,19 @@ struct HttpResponse {
     std::wstring error;
 };
 
-bool IsPrivateLanOrLoopbackHost(const std::wstring& host) {
-    if (host.empty()) return false;
-    if (_wcsicmp(host.c_str(), L"localhost") == 0) return true;
-    if (host.starts_with(L"127.") || host.starts_with(L"10.") || host.starts_with(L"192.168.")) return true;
-    if (host.starts_with(L"172.")) {
-        const size_t dot2 = host.find(L'.', 4);
-        if (dot2 != std::wstring::npos) {
-            const int b = _wtoi(host.substr(4, dot2 - 4).c_str());
-            if (b >= 16 && b <= 31) return true;
-        }
-    }
-    if (host.ends_with(L".local") || host.ends_with(L".lan")) return true;
-    return false;
-}
+using UploadChunkReader = std::function<bool(void* buf, size_t max_len, size_t& out_read)>;
+using DownloadChunkWriter = std::function<bool(const void* data, size_t len, uint64_t total_hint)>;
 
 HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
                             const std::wstring& target_url,
                             const std::wstring& extra_headers,
                             const void* upload_data, DWORD upload_len,
                             const std::wstring* download_file_path = nullptr,
-                            const std::wstring* upload_file_path = nullptr) {
+                            const std::wstring* upload_file_path = nullptr,
+                            const DownloadChunkWriter* download_sink = nullptr,
+                            const UploadChunkReader* upload_source = nullptr,
+                            uint64_t upload_source_total = 0,
+                            bool upload_source_known_total = false) {
     HttpResponse res;
     const ULONGLONG req_t0 = GetTickCount64();
     std::wstring cur_url = target_url;
@@ -180,6 +178,8 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
             return res;
         }
         stream_up_total = static_cast<uint64_t>(fsz.QuadPart);
+    } else if (upload_source) {
+        stream_up_total = upload_source_total;
     }
 
     auto close_up_file = [&]() {
@@ -190,7 +190,8 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
     };
 
     if (blink::core::IsFullLogEnabled()) {
-        const uint64_t log_up_bytes = upload_file_path ? stream_up_total : static_cast<uint64_t>(upload_len);
+        const uint64_t log_up_bytes = (upload_file_path || upload_source)
+            ? stream_up_total : static_cast<uint64_t>(upload_len);
         blink::core::SetLastRemoteOp(std::wstring(L"WebDAV ") + verb + L" " + orig.host + orig.path);
         blink::core::LogLine(L"WEBDAV", std::wstring(L"REQ ") + verb + L" host=" + orig.host +
             L":" + std::to_wstring(orig.port) + L" path=" + orig.path +
@@ -207,62 +208,42 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
         return res;
     }
 
-    // Bypass system proxy (e.g. Clash/VPN) for private LAN & loopback hosts to prevent WinHTTP 12029!
-    const DWORD access_type = IsPrivateLanOrLoopbackHost(orig.host)
-        ? WINHTTP_ACCESS_TYPE_NO_PROXY
-        : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-    HINTERNET hSession = WinHttpOpen(L"BlinkV2/2.9.2", access_type,
-                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) {
-        close_up_file();
-        res.error = L"WinHTTP 初始化失败";
-        return res;
-    }
-    const bool is_transfer = (upload_file_path != nullptr || download_file_path != nullptr);
-    WinHttpSetTimeouts(hSession,
-                       is_transfer ? 8000 : 4000,
-                       is_transfer ? 10000 : 5000,
-                       is_transfer ? 120000 : 15000,
-                       is_transfer ? 120000 : 20000);
+    const bool is_transfer = (upload_file_path != nullptr || download_file_path != nullptr ||
+                              download_sink != nullptr || upload_source != nullptr);
 
     std::vector<char> stream_buf;
-    if (upload_file_path) {
-        stream_buf.resize(65536); // 64 KB streaming chunks (supports >4 GB without RAM spike)
+    if (upload_file_path || upload_source) {
+        stream_buf.resize(65536);
     }
 
     for (int hop = 0; hop < 5; ++hop) {
         ParsedUrl u = ParseEndpointUrl(cur_url);
         if (!u.ok) { res.error = L"重定向地址无效"; break; }
-        // If user specified port in the Port box without embedding :port in endpoint URL, honor prof.port!
-        if (hop == 0 && prof.port > 0) {
-            const size_t scheme_end = cur_url.find(L"://");
-            const size_t auth_start = (scheme_end == std::wstring::npos) ? 0 : (scheme_end + 3);
-            const size_t slash_pos = cur_url.find(L'/', auth_start);
-            const std::wstring authority = (slash_pos == std::wstring::npos)
-                ? cur_url.substr(auth_start)
-                : cur_url.substr(auth_start, slash_pos - auth_start);
-            if (authority.find(L':') == std::wstring::npos) {
-                u.port = prof.port;
-            }
+        if (hop == 0 && prof.port > 0 && !u.explicit_port_in_url) {
+            u.port = prof.port;
         }
         if (orig.is_https && !u.is_https) {
             res.error = L"已阻止不安全的 HTTPS -> HTTP 降级重定向";
             break;
         }
 
-        HINTERNET hConn = WinHttpConnect(hSession, u.host.c_str(), u.port, 0);
+        HINTERNET hConn = detail::AcquirePooledWinHttpConnect(u.host, u.port, u.is_https);
         if (!hConn) { res.error = L"无法连接到服务器"; break; }
 
         const DWORD req_flags = u.is_https ? WINHTTP_FLAG_SECURE : 0;
         HINTERNET hReq = WinHttpOpenRequest(hConn, verb, u.path.c_str(), nullptr,
                                             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, req_flags);
         if (!hReq) {
-            WinHttpCloseHandle(hConn);
             res.error = L"创建 HTTP 请求失败";
             break;
         }
 
-        // Handle redirects manually so we allow Alist/reverse-proxy 302s while protecting credentials!
+        WinHttpSetTimeouts(hReq,
+                           is_transfer ? 8000 : 4000,
+                           is_transfer ? 10000 : 5000,
+                           is_transfer ? 120000 : 15000,
+                           is_transfer ? 120000 : 20000);
+
         DWORD disable_red = WINHTTP_DISABLE_REDIRECTS;
         WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disable_red, sizeof(disable_red));
 
@@ -273,13 +254,14 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
         }
 
         std::wstring hdrs = extra_headers;
-        // Only send Basic credentials to the original host (never leak across redirect hosts!)
         const bool same_host = (_wcsicmp(u.host.c_str(), orig.host.c_str()) == 0 && u.port == orig.port);
         if (same_host && !prof.username.empty()) {
             const std::string creds = WideToUtf8(prof.username) + ":" + WideToUtf8(prof.password);
             hdrs += L"Authorization: Basic " + Utf8ToWide(Base64Encode(creds)) + L"\r\n";
         }
-        const bool use_chunked_up = (upload_file_path != nullptr && stream_up_total > 0xFFFFFFFFULL);
+        const bool use_chunked_up =
+            (upload_file_path != nullptr && stream_up_total > 0xFFFFFFFFULL) ||
+            (upload_source != nullptr && (!upload_source_known_total || stream_up_total > 0xFFFFFFFFULL));
         if (use_chunked_up) {
             hdrs += L"Transfer-Encoding: chunked\r\n";
         }
@@ -287,6 +269,16 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
             WinHttpAddRequestHeaders(hReq, hdrs.c_str(), static_cast<DWORD>(-1),
                                      WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
         }
+
+        auto write_all_winhttp = [&](const char* ptr, DWORD len) -> bool {
+            DWORD off = 0;
+            while (off < len) {
+                DWORD written = 0;
+                if (!WinHttpWriteData(hReq, ptr + off, len - off, &written)) return false;
+                off += written;
+            }
+            return true;
+        };
 
         BOOL sent = FALSE;
         bool stream_write_ok = true;
@@ -298,15 +290,6 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
                 : static_cast<DWORD>(stream_up_total);
             sent = WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                                       WINHTTP_NO_REQUEST_DATA, 0, total_dw, 0);
-            auto write_all_winhttp = [&](const char* ptr, DWORD len) -> bool {
-                DWORD off = 0;
-                while (off < len) {
-                    DWORD written = 0;
-                    if (!WinHttpWriteData(hReq, ptr + off, len - off, &written)) return false;
-                    off += written;
-                }
-                return true;
-            };
             if (sent) {
                 uint64_t rem = stream_up_total;
                 while (rem > 0) {
@@ -338,6 +321,41 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
                     }
                 }
             }
+        } else if (upload_source) {
+            const DWORD total_dw = use_chunked_up
+                ? WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH
+                : static_cast<DWORD>(stream_up_total);
+            sent = WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                      WINHTTP_NO_REQUEST_DATA, 0, total_dw, 0);
+            if (sent) {
+                for (;;) {
+                    size_t got = 0;
+                    if (!(*upload_source)(stream_buf.data(), stream_buf.size(), got)) {
+                        stream_write_ok = false;
+                        break;
+                    }
+                    if (got == 0) break;
+                    if (use_chunked_up) {
+                        char chdr[32]{};
+                        const int chdr_len = std::snprintf(chdr, sizeof(chdr), "%lx\r\n", static_cast<unsigned long>(got));
+                        if (chdr_len <= 0 ||
+                            !write_all_winhttp(chdr, static_cast<DWORD>(chdr_len)) ||
+                            !write_all_winhttp(stream_buf.data(), static_cast<DWORD>(got)) ||
+                            !write_all_winhttp("\r\n", 2)) {
+                            stream_write_ok = false;
+                            break;
+                        }
+                    } else if (!write_all_winhttp(stream_buf.data(), static_cast<DWORD>(got))) {
+                        stream_write_ok = false;
+                        break;
+                    }
+                }
+                if (stream_write_ok && use_chunked_up) {
+                    if (!write_all_winhttp("0\r\n\r\n", 5)) {
+                        stream_write_ok = false;
+                    }
+                }
+            }
         } else {
             sent = WinHttpSendRequest(
                 hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
@@ -347,7 +365,6 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
         if (!sent || !stream_write_ok || !WinHttpReceiveResponse(hReq, nullptr)) {
             const DWORD err = GetLastError();
             WinHttpCloseHandle(hReq);
-            WinHttpCloseHandle(hConn);
             res.error = (err == ERROR_WINHTTP_SECURE_FAILURE)
                 ? L"HTTPS 证书校验未通过（如为自签证书，请勾选「信任自签证书」）"
                 : (L"网络请求失败 (WinHTTP " + std::to_wstring(err) + L")");
@@ -364,7 +381,8 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &st_sz, WINHTTP_NO_HEADER_INDEX);
         res.status = status;
 
-        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+        if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) &&
+            upload_source == nullptr) {
             wchar_t loc[2048]{};
             DWORD loc_sz = sizeof(loc);
             if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
@@ -376,8 +394,17 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
                               (cur_url.starts_with(L"/") ? cur_url : (L"/" + cur_url));
                 }
                 WinHttpCloseHandle(hReq);
-                WinHttpCloseHandle(hConn);
                 continue;
+            }
+        }
+
+        uint64_t total_hint = 0;
+        if (download_sink && status >= 200 && status < 300) {
+            wchar_t cl_buf[64]{};
+            DWORD cl_sz = sizeof(cl_buf);
+            if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                                    cl_buf, &cl_sz, WINHTTP_NO_HEADER_INDEX)) {
+                total_hint = _wcstoui64(cl_buf, nullptr, 10);
             }
         }
 
@@ -386,7 +413,6 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
             dl_out.open(*download_file_path, std::ios::binary | std::ios::trunc);
             if (!dl_out.is_open()) {
                 WinHttpCloseHandle(hReq);
-                WinHttpCloseHandle(hConn);
                 res.ok = false;
                 res.error = L"无法创建本地目标文件";
                 break;
@@ -395,22 +421,36 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
 
         char buf[65536];
         DWORD avail = 0;
+        bool sink_aborted = false;
         while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
             DWORD got = 0;
             const DWORD want = std::min<DWORD>(avail, sizeof(buf));
             if (!WinHttpReadData(hReq, buf, want, &got) || got == 0) break;
-            if (dl_out.is_open()) dl_out.write(buf, got);
-            else if (res.body.size() < 8 * 1024 * 1024) res.body.append(buf, got);
+            if (dl_out.is_open()) {
+                dl_out.write(buf, got);
+            } else if (download_sink && status >= 200 && status < 300) {
+                if (!(*download_sink)(buf, got, total_hint)) {
+                    sink_aborted = true;
+                    break;
+                }
+            } else if (res.body.size() < 8 * 1024 * 1024) {
+                res.body.append(buf, got);
+            }
         }
 
         WinHttpCloseHandle(hReq);
-        WinHttpCloseHandle(hConn);
-        res.ok = (status >= 200 && status < 300) && (!download_file_path || dl_out.good());
+        res.ok = (status >= 200 && status < 300) &&
+                 (!download_file_path || dl_out.good()) &&
+                 !sink_aborted;
         if (!res.ok && res.error.empty()) {
-            if (download_file_path && !dl_out.good()) {
+            if (sink_aborted) {
+                res.error = L"流式读取已中止或超出大小限制";
+            } else if (download_file_path && !dl_out.good()) {
                 res.error = L"写入本地文件失败";
             } else if (status == 401) {
                 res.error = L"WebDAV 身份认证失败 (HTTP 401)，请检查用户名和密码";
+            } else if (status == 412) {
+                res.error = L"目标文件已存在 (HTTP 412)";
             } else {
                 res.error = L"服务器返回 HTTP " + std::to_wstring(status);
             }
@@ -424,12 +464,10 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
     }
 
     close_up_file();
-    WinHttpCloseHandle(hSession);
     return res;
 }
 
 std::string ExtractTagValue(const std::string& xml, const std::string& tag_local, size_t start, size_t end) {
-    // Matches <tag>, <D:tag>, <d:tag>, <lp1:tag>, etc. case-insensitively
     std::string low = xml.substr(start, end - start);
     for (auto& c : low) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
 
@@ -454,14 +492,188 @@ std::string ExtractTagValue(const std::string& xml, const std::string& tag_local
 
 } // namespace
 
+namespace detail {
+
+bool IsPrivateLanOrLoopbackHost(const std::wstring& host) {
+    if (host.empty()) return false;
+    if (_wcsicmp(host.c_str(), L"localhost") == 0 || host == L"::1" || host == L"[::1]") return true;
+    if (host.starts_with(L"127.") || host.starts_with(L"10.") ||
+        host.starts_with(L"192.168.") || host.starts_with(L"169.254.")) {
+        return true;
+    }
+    if (host.starts_with(L"172.")) {
+        const size_t dot2 = host.find(L'.', 4);
+        if (dot2 != std::wstring::npos) {
+            const int b = _wtoi(host.substr(4, dot2 - 4).c_str());
+            if (b >= 16 && b <= 31) return true;
+        }
+    }
+    if (host.ends_with(L".local") || host.ends_with(L".lan") || host.ends_with(L".home")) return true;
+    return false;
+}
+
+HINTERNET AcquirePooledWinHttpConnect(const std::wstring& host, INTERNET_PORT port, bool is_https) {
+    if (host.empty()) return nullptr;
+    const bool no_proxy = IsPrivateLanOrLoopbackHost(host);
+
+    std::wstring low_host = host;
+    for (wchar_t& ch : low_host) {
+        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    }
+    const std::wstring key = (is_https ? L"s|" : L"h|") + (no_proxy ? L"np|" : L"ap|") +
+                             low_host + L":" + std::to_wstring(port);
+
+    auto& pool = HttpPool();
+    std::lock_guard<std::mutex> lock(pool.mu);
+    auto it = pool.conns.find(key);
+    if (it != pool.conns.end() && it->second != nullptr) {
+        return it->second;
+    }
+
+    HINTERNET& sess = no_proxy ? pool.sess_no_proxy : pool.sess_auto_proxy;
+    if (!sess) {
+        const DWORD access = no_proxy ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+        sess = WinHttpOpen(L"BlinkV2/2.9.3", access,
+                           WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!sess) return nullptr;
+        DWORD max_conns = 16;
+        WinHttpSetOption(sess, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &max_conns, sizeof(max_conns));
+    }
+
+    HINTERNET hConn = WinHttpConnect(sess, host.c_str(), port, 0);
+    if (hConn) {
+        pool.conns[key] = hConn;
+    }
+    return hConn;
+}
+
+void ShutdownWinHttpPool() {
+    auto& pool = HttpPool();
+    std::lock_guard<std::mutex> lock(pool.mu);
+    for (auto& [_, hc] : pool.conns) {
+        if (hc) WinHttpCloseHandle(hc);
+    }
+    pool.conns.clear();
+    if (pool.sess_no_proxy) {
+        WinHttpCloseHandle(pool.sess_no_proxy);
+        pool.sess_no_proxy = nullptr;
+    }
+    if (pool.sess_auto_proxy) {
+        WinHttpCloseHandle(pool.sess_auto_proxy);
+        pool.sess_auto_proxy = nullptr;
+    }
+}
+
+RemoteOpResult WebDavDownloadStream(
+    const RemoteProfile& prof,
+    const std::wstring& remote_path,
+    const std::function<bool(const void* data, size_t len, uint64_t total_hint)>& sink) {
+    RemoteOpResult out;
+    const auto base = ResolveWebDavEndpoint(prof);
+    if (!base.ok) { out.message = L"WebDAV 地址无效"; return out; }
+    const std::wstring url = BuildTargetUrl(base, remote_path);
+    const auto http = ExecuteWinHttp(prof, L"GET", url, L"", nullptr, 0, nullptr, nullptr, &sink);
+    out.ok = http.ok;
+    out.status_code = http.status;
+    out.auth_failed = (http.status == 401);
+    out.not_found = (http.status == 404);
+    out.disconnected = (http.status == 0);
+    out.message = http.ok ? L"流式读取完成" : http.error;
+    return out;
+}
+
+RemoteOpResult WebDavUploadStream(
+    const RemoteProfile& prof,
+    const std::wstring& remote_path,
+    uint64_t total_bytes,
+    bool known_total,
+    bool allow_overwrite,
+    const std::function<bool(void* buf, size_t max_len, size_t& out_read)>& source) {
+    RemoteOpResult out;
+    const auto base = ResolveWebDavEndpoint(prof);
+    if (!base.ok) { out.message = L"WebDAV 地址无效"; return out; }
+    const std::wstring url = BuildTargetUrl(base, remote_path);
+    const std::wstring hdrs = allow_overwrite ? L"" : L"If-None-Match: *\r\n";
+    const auto http = ExecuteWinHttp(prof, L"PUT", url, hdrs, nullptr, 0,
+                                     nullptr, nullptr, nullptr, &source, total_bytes, known_total);
+    out.ok = http.ok;
+    out.status_code = http.status;
+    out.auth_failed = (http.status == 401);
+    out.disconnected = (http.status == 0);
+    out.message = http.ok ? L"流式上传完成" : http.error;
+    return out;
+}
+
+} // namespace detail
+
+ResolvedWebDavEndpoint ResolveWebDavEndpoint(const RemoteProfile& prof) {
+    ResolvedWebDavEndpoint out;
+    const ParsedUrl p = ParseEndpointUrl(prof.endpoint);
+    if (!p.ok) return out;
+    out.ok = true;
+    out.is_https = p.is_https;
+    out.host = p.host;
+    out.port = (!p.explicit_port_in_url && prof.port > 0) ? prof.port : static_cast<uint16_t>(p.port);
+    out.base_path = p.path;
+    while (out.base_path.size() > 1 && out.base_path.back() == L'/') {
+        out.base_path.pop_back();
+    }
+    if (out.base_path.empty()) out.base_path = L"/";
+    return out;
+}
+
+uint64_t UnixSecondsToFileTime(uint64_t unix_sec) {
+    if (unix_sec == 0) return 0;
+    return (unix_sec + 11644473600ULL) * 10000000ULL;
+}
+
+uint64_t ParseHttpTimeToFileTime(const std::wstring& http_time) {
+    std::wstring clean = http_time;
+    while (!clean.empty() && (clean.front() == L' ' || clean.front() == L'\t' ||
+                              clean.front() == L'\r' || clean.front() == L'\n')) {
+        clean.erase(clean.begin());
+    }
+    while (!clean.empty() && (clean.back() == L' ' || clean.back() == L'\t' ||
+                              clean.back() == L'\r' || clean.back() == L'\n')) {
+        clean.pop_back();
+    }
+    if (clean.empty()) return 0;
+
+    SYSTEMTIME st{};
+    if (WinHttpTimeToSystemTime(clean.c_str(), &st)) {
+        FILETIME ft{};
+        if (SystemTimeToFileTime(&st, &ft)) {
+            return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+        }
+    }
+
+    // Fallback ISO-8601 UTC parser (e.g. "2026-12-09T12:34:56Z") for WebDAV servers emitting ISO dates
+    int y = 0, mo = 0, d = 0, hh = 0, mm = 0, ss = 0;
+    if (swscanf_s(clean.c_str(), L"%d-%d-%dT%d:%d:%d", &y, &mo, &d, &hh, &mm, &ss) == 6 ||
+        swscanf_s(clean.c_str(), L"%d-%d-%d %d:%d:%d", &y, &mo, &d, &hh, &mm, &ss) == 6) {
+        if (y >= 1601 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+            SYSTEMTIME iso{};
+            iso.wYear = static_cast<WORD>(y);
+            iso.wMonth = static_cast<WORD>(mo);
+            iso.wDay = static_cast<WORD>(d);
+            iso.wHour = static_cast<WORD>(std::clamp(hh, 0, 23));
+            iso.wMinute = static_cast<WORD>(std::clamp(mm, 0, 59));
+            iso.wSecond = static_cast<WORD>(std::clamp(ss, 0, 59));
+            FILETIME ft{};
+            if (SystemTimeToFileTime(&iso, &ft)) {
+                return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+            }
+        }
+    }
+    return 0;
+}
+
 RemoteOpResult WebDavList(const RemoteProfile& prof, const std::wstring& remote_dir) {
     RemoteOpResult out;
-    const ParsedUrl base = ParseEndpointUrl(prof.endpoint);
+    const auto base = ResolveWebDavEndpoint(prof);
     if (!base.ok) { out.message = L"WebDAV 地址无效"; return out; }
 
-    const std::wstring full_path = UrlEncodePath(CombineUrlPath(base.path, remote_dir));
-    const std::wstring scheme = base.is_https ? L"https://" : L"http://";
-    const std::wstring url = scheme + base.host + L":" + std::to_wstring(base.port) + full_path;
+    const std::wstring url = BuildTargetUrl(base, remote_dir);
 
     const std::string prop_body =
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
@@ -483,12 +695,11 @@ RemoteOpResult WebDavList(const RemoteProfile& prof, const std::wstring& remote_
         return out;
     }
 
-    // Tolerant PROPFIND XML parsing (accepts reverse-proxy absolute hrefs & missing resourcetype)
     const std::string& xml = http.body;
     std::string low = xml;
     for (auto& c : low) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
 
-    std::string self_path_norm = UrlDecodeUtf8(WideToUtf8(CombineUrlPath(base.path, remote_dir)));
+    std::string self_path_norm = UrlDecodeUtf8(WideToUtf8(CombineUrlPath(base.base_path, remote_dir)));
     while (self_path_norm.size() > 1 && self_path_norm.back() == '/') self_path_norm.pop_back();
 
     size_t pos = 0;
@@ -503,9 +714,8 @@ RemoteOpResult WebDavList(const RemoteProfile& prof, const std::wstring& remote_
         if (r_end == std::string::npos) break;
         r_end += 9;
 
-        std::string href = ExtractTagValue(xml, "href", r_start, r_end);
+        std::string href = XmlUnescape(ExtractTagValue(xml, "href", r_start, r_end));
         if (!href.empty()) {
-            // Strip scheme://host if server/reverse-proxy returned absolute href
             if (href.rfind("http://", 0) == 0 || href.rfind("https://", 0) == 0) {
                 const size_t s = href.find('/', href.find("://") + 3);
                 href = (s != std::string::npos) ? href.substr(s) : "/";
@@ -522,7 +732,7 @@ RemoteOpResult WebDavList(const RemoteProfile& prof, const std::wstring& remote_
                     const bool is_dir = trailing_slash || (rtype.find("collection") != std::string::npos) ||
                                         (rtype.find("COLLECTION") != std::string::npos);
                     const std::string len_str = ExtractTagValue(xml, "getcontentlength", r_start, r_end);
-                    const std::string mod_str = ExtractTagValue(xml, "getlastmodified", r_start, r_end);
+                    const std::string mod_str = XmlUnescape(ExtractTagValue(xml, "getlastmodified", r_start, r_end));
 
                     RemoteEntry e;
                     e.name = Utf8ToWide(name_utf8);
@@ -534,6 +744,7 @@ RemoteOpResult WebDavList(const RemoteProfile& prof, const std::wstring& remote_
                         try { e.size_bytes = std::stoull(len_str); } catch (...) {}
                     }
                     e.modified_text = Utf8ToWide(mod_str);
+                    e.modified_ft = ParseHttpTimeToFileTime(e.modified_text);
                     out.entries.push_back(std::move(e));
                 }
             }
@@ -552,10 +763,9 @@ RemoteOpResult WebDavDownload(const RemoteProfile& prof, const std::wstring& rem
         out.message = L"本地已存在同名文件";
         return out;
     }
-    const ParsedUrl base = ParseEndpointUrl(prof.endpoint);
+    const auto base = ResolveWebDavEndpoint(prof);
     if (!base.ok) { out.message = L"WebDAV 地址无效"; return out; }
-    const std::wstring url = (base.is_https ? L"https://" : L"http://") + base.host + L":" +
-                             std::to_wstring(base.port) + UrlEncodePath(CombineUrlPath(base.path, remote_path));
+    const std::wstring url = BuildTargetUrl(base, remote_path);
     const auto http = ExecuteWinHttp(prof, L"GET", url, L"", nullptr, 0, &local_file);
     out.ok = http.ok;
     out.status_code = http.status;
@@ -569,11 +779,9 @@ RemoteOpResult WebDavDownload(const RemoteProfile& prof, const std::wstring& rem
 RemoteOpResult WebDavUpload(const RemoteProfile& prof, const std::wstring& local_file,
                             const std::wstring& remote_path, bool allow_overwrite) {
     RemoteOpResult out;
-    const ParsedUrl base = ParseEndpointUrl(prof.endpoint);
+    const auto base = ResolveWebDavEndpoint(prof);
     if (!base.ok) { out.message = L"WebDAV 地址无效"; return out; }
-    const std::wstring url = (base.is_https ? L"https://" : L"http://") + base.host + L":" +
-                             std::to_wstring(base.port) + UrlEncodePath(CombineUrlPath(base.path, remote_path));
-    // Never force If-None-Match: * unless caller explicitly forbids overwrite!
+    const std::wstring url = BuildTargetUrl(base, remote_path);
     const std::wstring hdrs = allow_overwrite ? L"" : L"If-None-Match: *\r\n";
     const auto http = ExecuteWinHttp(prof, L"PUT", url, hdrs, nullptr, 0, nullptr, &local_file);
     out.ok = http.ok;
@@ -586,10 +794,9 @@ RemoteOpResult WebDavUpload(const RemoteProfile& prof, const std::wstring& local
 
 RemoteOpResult WebDavMakeDir(const RemoteProfile& prof, const std::wstring& remote_dir) {
     RemoteOpResult out;
-    const ParsedUrl base = ParseEndpointUrl(prof.endpoint);
+    const auto base = ResolveWebDavEndpoint(prof);
     if (!base.ok) return out;
-    const std::wstring url = (base.is_https ? L"https://" : L"http://") + base.host + L":" +
-                             std::to_wstring(base.port) + UrlEncodePath(CombineUrlPath(base.path, remote_dir));
+    const std::wstring url = BuildTargetUrl(base, remote_dir);
     const auto http = ExecuteWinHttp(prof, L"MKCOL", url, L"", nullptr, 0);
     out.ok = http.ok;
     out.status_code = http.status;
@@ -601,10 +808,9 @@ RemoteOpResult WebDavMakeDir(const RemoteProfile& prof, const std::wstring& remo
 
 RemoteOpResult WebDavDelete(const RemoteProfile& prof, const std::wstring& remote_path) {
     RemoteOpResult out;
-    const ParsedUrl base = ParseEndpointUrl(prof.endpoint);
+    const auto base = ResolveWebDavEndpoint(prof);
     if (!base.ok) return out;
-    const std::wstring url = (base.is_https ? L"https://" : L"http://") + base.host + L":" +
-                             std::to_wstring(base.port) + UrlEncodePath(CombineUrlPath(base.path, remote_path));
+    const std::wstring url = BuildTargetUrl(base, remote_path);
     const auto http = ExecuteWinHttp(prof, L"DELETE", url, L"", nullptr, 0);
     out.ok = http.ok;
     out.status_code = http.status;
@@ -618,13 +824,13 @@ RemoteOpResult WebDavDelete(const RemoteProfile& prof, const std::wstring& remot
 RemoteOpResult WebDavMove(const RemoteProfile& prof, const std::wstring& src_remote_path,
                           const std::wstring& dst_remote_path, bool allow_overwrite) {
     RemoteOpResult out;
-    const ParsedUrl base = ParseEndpointUrl(prof.endpoint);
+    const auto base = ResolveWebDavEndpoint(prof);
     if (!base.ok) { out.message = L"WebDAV 地址无效"; return out; }
     const bool default_port = (base.is_https && base.port == 443) || (!base.is_https && base.port == 80);
     const std::wstring origin = (base.is_https ? L"https://" : L"http://") + base.host +
                                 (default_port ? L"" : (L":" + std::to_wstring(base.port)));
-    const std::wstring src_url = origin + UrlEncodePath(CombineUrlPath(base.path, src_remote_path));
-    const std::wstring dst_url = origin + UrlEncodePath(CombineUrlPath(base.path, dst_remote_path));
+    const std::wstring src_url = BuildTargetUrl(base, src_remote_path);
+    const std::wstring dst_url = origin + UrlEncodePath(CombineUrlPath(base.base_path, dst_remote_path));
     const std::wstring hdrs = L"Destination: " + dst_url + L"\r\nOverwrite: " +
                               (allow_overwrite ? L"T" : L"F") + L"\r\n";
     const auto http = ExecuteWinHttp(prof, L"MOVE", src_url, hdrs, nullptr, 0);
@@ -640,13 +846,13 @@ RemoteOpResult WebDavMove(const RemoteProfile& prof, const std::wstring& src_rem
 RemoteOpResult WebDavCopy(const RemoteProfile& prof, const std::wstring& src_remote_path,
                           const std::wstring& dst_remote_path, bool allow_overwrite) {
     RemoteOpResult out;
-    const ParsedUrl base = ParseEndpointUrl(prof.endpoint);
+    const auto base = ResolveWebDavEndpoint(prof);
     if (!base.ok) { out.message = L"WebDAV 地址无效"; return out; }
     const bool default_port = (base.is_https && base.port == 443) || (!base.is_https && base.port == 80);
     const std::wstring origin = (base.is_https ? L"https://" : L"http://") + base.host +
                                 (default_port ? L"" : (L":" + std::to_wstring(base.port)));
-    const std::wstring src_url = origin + UrlEncodePath(CombineUrlPath(base.path, src_remote_path));
-    const std::wstring dst_url = origin + UrlEncodePath(CombineUrlPath(base.path, dst_remote_path));
+    const std::wstring src_url = BuildTargetUrl(base, src_remote_path);
+    const std::wstring dst_url = origin + UrlEncodePath(CombineUrlPath(base.base_path, dst_remote_path));
     const std::wstring hdrs = L"Destination: " + dst_url + L"\r\nOverwrite: " +
                               (allow_overwrite ? L"T" : L"F") + L"\r\nDepth: infinity\r\n";
     const auto http = ExecuteWinHttp(prof, L"COPY", src_url, hdrs, nullptr, 0);

@@ -211,48 +211,36 @@ void StreamSftpToClient(SOCKET client, const StreamEntry& entry,
 
 void StreamWebDavToClient(SOCKET client, const StreamEntry& entry,
                           const std::string& method, const std::string& range_hdr) {
-    URL_COMPONENTS uc{};
-    uc.dwStructSize = sizeof(uc);
-    wchar_t host[256]{};
-    wchar_t base_path[1024]{};
-    uc.lpszHostName = host;
-    uc.dwHostNameLength = static_cast<DWORD>(std::size(host));
-    uc.lpszUrlPath = base_path;
-    uc.dwUrlPathLength = static_cast<DWORD>(std::size(base_path));
-    if (!WinHttpCrackUrl(entry.profile.endpoint.c_str(), 0, 0, &uc)) {
+    const auto ep = ResolveWebDavEndpoint(entry.profile);
+    if (!ep.ok) {
         SendSimpleHttpError(client, 502, "Bad Gateway");
         return;
     }
-    const bool is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
-    if (!is_https && !entry.profile.allow_http) {
+    if (!ep.is_https && !entry.profile.allow_http) {
         SendSimpleHttpError(client, 403, "Forbidden");
         return;
     }
 
-    std::wstring full_path = base_path;
+    std::wstring full_path = ep.base_path;
     while (full_path.size() > 1 && full_path.back() == L'/') full_path.pop_back();
-    std::wstring rel = NormalizeRemotePath(entry.remote_path);
+    const std::wstring rel = NormalizeRemotePath(entry.remote_path);
     if (full_path == L"/") full_path = rel;
     else full_path += rel;
     const std::wstring encoded_path = UrlEncodePath(full_path);
 
-    HINTERNET hSession = WinHttpOpen(L"BlinkV2/2.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) { SendSimpleHttpError(client, 502, "Bad Gateway"); return; }
-    HINTERNET hConn = WinHttpConnect(hSession, host, uc.nPort, 0);
-    if (!hConn) { WinHttpCloseHandle(hSession); SendSimpleHttpError(client, 502, "Bad Gateway"); return; }
+    HINTERNET hConn = detail::AcquirePooledWinHttpConnect(ep.host, ep.port, ep.is_https);
+    if (!hConn) { SendSimpleHttpError(client, 502, "Bad Gateway"); return; }
 
     const std::wstring verb = (method == "HEAD") ? L"HEAD" : L"GET";
     HINTERNET hReq = WinHttpOpenRequest(hConn, verb.c_str(), encoded_path.c_str(), nullptr,
                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                        is_https ? WINHTTP_FLAG_SECURE : 0);
+                                        ep.is_https ? WINHTTP_FLAG_SECURE : 0);
     if (!hReq) {
-        WinHttpCloseHandle(hConn);
-        WinHttpCloseHandle(hSession);
         SendSimpleHttpError(client, 502, "Bad Gateway");
         return;
     }
-    if (is_https && entry.profile.allow_self_signed) {
+    WinHttpSetTimeouts(hReq, 8000, 10000, 120000, 120000);
+    if (ep.is_https && entry.profile.allow_self_signed) {
         DWORD sec = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
                     SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
         WinHttpSetOption(hReq, WINHTTP_OPTION_SECURITY_FLAGS, &sec, sizeof(sec));
@@ -275,8 +263,6 @@ void StreamWebDavToClient(SOCKET client, const StreamEntry& entry,
     if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) ||
         !WinHttpReceiveResponse(hReq, nullptr)) {
         WinHttpCloseHandle(hReq);
-        WinHttpCloseHandle(hConn);
-        WinHttpCloseHandle(hSession);
         SendSimpleHttpError(client, 502, "Bad Gateway");
         return;
     }
@@ -291,8 +277,14 @@ void StreamWebDavToClient(SOCKET client, const StreamEntry& entry,
     const bool has_cr = WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_HEADER_NAME_BY_INDEX,
                                             cr_buf, &cr_sz, WINHTTP_NO_HEADER_INDEX) != FALSE;
 
+    const char* reason = (status == 206) ? " Partial Content\r\n"
+                       : (status == 200) ? " OK\r\n"
+                       : (status == 416) ? " Range Not Satisfiable\r\n"
+                       : (status == 404) ? " Not Found\r\n"
+                       : (status == 401) ? " Unauthorized\r\n"
+                                         : " Error\r\n";
     std::ostringstream resp;
-    resp << "HTTP/1.1 " << status << (status == 206 ? " Partial Content\r\n" : " OK\r\n")
+    resp << "HTTP/1.1 " << status << reason
          << "Content-Type: " << MimeTypeForFile(entry.file_name) << "\r\n"
          << "Accept-Ranges: bytes\r\n";
     if (has_cl) resp << "Content-Length: " << WideToUtf8(cl_buf) << "\r\n";
@@ -300,7 +292,7 @@ void StreamWebDavToClient(SOCKET client, const StreamEntry& entry,
     resp << "Connection: close\r\n\r\n";
     const std::string resp_s = resp.str();
 
-    if (SendAll(client, resp_s.data(), resp_s.size()) && method != "HEAD") {
+    if (SendAll(client, resp_s.data(), resp_s.size()) && method != "HEAD" && (status == 200 || status == 206)) {
         std::vector<char> buf(65536);
         DWORD avail = 0;
         while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
@@ -312,8 +304,6 @@ void StreamWebDavToClient(SOCKET client, const StreamEntry& entry,
     }
 
     WinHttpCloseHandle(hReq);
-    WinHttpCloseHandle(hConn);
-    WinHttpCloseHandle(hSession);
 }
 
 std::mutex g_proxy_mu;
@@ -344,7 +334,6 @@ void HandleClient(SOCKET client) {
         return;
     }
 
-    // URL format: /<token>/<encoded_filename>
     std::string token;
     if (target.size() > 1 && target[0] == '/') {
         const size_t slash = target.find('/', 1);
@@ -399,7 +388,7 @@ bool EnsureProxyServerStartedLocked() {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0; // OS assigns ephemeral port on 127.0.0.1 only
+    addr.sin_port = 0;
     if (bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(ls, 16) != 0) {
         closesocket(ls);
         return false;
@@ -443,7 +432,6 @@ std::wstring RegisterRemoteStreamUrl(const RemoteProfile& prof, const std::wstri
     std::lock_guard<std::mutex> lock(g_proxy_mu);
     if (!EnsureProxyServerStartedLocked()) return {};
 
-    // Generate 16-hex-char unguessable token
     std::random_device rd;
     uint64_t r = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
     char hex[24]{};

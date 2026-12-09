@@ -72,6 +72,15 @@ std::wstring PickSubnetMatchedLocalIp(const ShareConfig& cfg, const sockaddr_in*
         if ((from_h >> 24) != 127) {
             const auto adapters = EnumerateLanAdapters();
             for (const auto& ad : adapters) {
+                if (ad.is_virtual) continue;
+                uint32_t ad_h = 0;
+                if (!ParseIpv4Host(ad.ip, ad_h)) continue;
+                const uint32_t mask_h = PrefixToMaskHost(ad.prefix_len);
+                if ((ad_h & mask_h) == (from_h & mask_h)) {
+                    return ad.ip;
+                }
+            }
+            for (const auto& ad : adapters) {
                 uint32_t ad_h = 0;
                 if (!ParseIpv4Host(ad.ip, ad_h)) continue;
                 const uint32_t mask_h = PrefixToMaskHost(ad.prefix_len);
@@ -210,6 +219,68 @@ void StopLanBeacon() {
 
 } // namespace detail
 
+std::wstring SelectReachablePeerIp(const std::wstring& source_ip,
+                                   const std::wstring& advertised_ip,
+                                   const std::vector<LanAdapterInfo>& adapters) {
+    detail::EnsureNetStackInit();
+    uint32_t adv_h = 0;
+    const bool adv_valid = !advertised_ip.empty() &&
+                           ParseIpv4Host(advertised_ip, adv_h) &&
+                           ((adv_h >> 24) != 127) &&
+                           adv_h != 0;
+    if (!adv_valid) return source_ip;
+    if (source_ip.empty() || source_ip.starts_with(L"127.")) return advertised_ip;
+    if (advertised_ip == source_ip) return advertised_ip;
+
+    uint32_t src_h = 0;
+    if (!ParseIpv4Host(source_ip, src_h)) return advertised_ip;
+
+    struct ActiveSubnet {
+        uint32_t net = 0;
+        uint32_t mask = 0xFFFFFF00u;
+    };
+    std::vector<ActiveSubnet> active_subnets;
+    for (const auto& a : adapters) {
+        if (a.is_virtual) continue;
+        uint32_t ip_h = 0;
+        if (ParseIpv4Host(a.ip, ip_h)) {
+            const uint32_t m = PrefixToMaskHost(a.prefix_len);
+            active_subnets.push_back({ip_h & m, m});
+        }
+    }
+    if (active_subnets.empty()) {
+        for (const auto& a : adapters) {
+            uint32_t ip_h = 0;
+            if (ParseIpv4Host(a.ip, ip_h)) {
+                const uint32_t m = PrefixToMaskHost(a.prefix_len);
+                active_subnets.push_back({ip_h & m, m});
+            }
+        }
+    }
+
+    bool src_in_active = false;
+    bool adv_in_active = false;
+    for (const auto& sn : active_subnets) {
+        const bool s_hit = ((src_h & sn.mask) == sn.net);
+        const bool a_hit = ((adv_h & sn.mask) == sn.net);
+        if (s_hit && a_hit) {
+            return advertised_ip;
+        }
+        if (s_hit) src_in_active = true;
+        if (a_hit) adv_in_active = true;
+    }
+
+    // Peer advertised an unreachable VPN/Tun/secondary-NIC IP while UDP sourceIp is directly on our active LAN subnet
+    if (src_in_active && !adv_in_active) {
+        return source_ip;
+    }
+    // UDP sourceIp was NAT'd outside our subnet while peer's advertised IP is directly on our active LAN subnet
+    if (adv_in_active && !src_in_active) {
+        return advertised_ip;
+    }
+    return source_ip;
+}
+
 std::vector<uint16_t> LanDiscoveryCandidatePorts() {
     return {52441, 52451, 52461};
 }
@@ -238,32 +309,6 @@ std::vector<LanPeerInfo> DiscoverLanPeers(int timeout_ms, bool include_self) {
         self_dev_id = detail::Utf8ToWide(CleanDeviceIdUtf8(FallbackPersistentDeviceId()));
     }
 
-    struct LocalSubnet {
-        uint32_t net = 0;
-        uint32_t mask = 0xFFFFFF00u;
-    };
-    std::vector<LocalSubnet> local_subnets;
-    for (const auto& a : adapters) {
-        uint32_t ip_h = 0;
-        if (ParseIpv4Host(a.ip, ip_h)) {
-            const uint32_t m = PrefixToMaskHost(a.prefix_len);
-            local_subnets.push_back({ip_h & m, m});
-        }
-    }
-
-    auto share_local_subnet = [&](const std::wstring& ip1, const std::wstring& ip2) -> bool {
-        uint32_t h1 = 0, h2 = 0;
-        if (!ParseIpv4Host(ip1, h1) || !ParseIpv4Host(ip2, h2)) return false;
-        for (const auto& sn : local_subnets) {
-            if ((h1 & sn.mask) == sn.net && (h2 & sn.mask) == sn.net) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    // Bind one UDP probe socket per physical / Wi-Fi Direct adapter so Windows multi-NIC routing
-    // never traps broadcasts inside WSL/VMware virtual adapters, using each NIC's real CIDR broadcast IP.
     struct ProbeSocket {
         SOCKET sock = INVALID_SOCKET;
         std::wstring broadcast_ip;
@@ -299,14 +344,12 @@ std::vector<LanPeerInfo> DiscoverLanPeers(int timeout_ms, bool include_self) {
                                  pr.broadcast_ip != L"255.255.255.255" &&
                                  (InetPtonW(AF_INET, pr.broadcast_ip.c_str(), &sub_addr) == 1);
             for (uint16_t port : kDiscoveryPorts) {
-                // 1. Global LAN broadcast 255.255.255.255
                 sockaddr_in dst{};
                 dst.sin_family = AF_INET;
                 dst.sin_port = htons(port);
                 dst.sin_addr.s_addr = INADDR_BROADCAST;
                 sendto(pr.sock, kProbeMsg, plen, 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
 
-                // 2. Real CIDR subnet directed broadcast (from OnLinkPrefixLength)
                 if (has_sub) {
                     sockaddr_in sub{};
                     sub.sin_family = AF_INET;
@@ -315,7 +358,6 @@ std::vector<LanPeerInfo> DiscoverLanPeers(int timeout_ms, bool include_self) {
                     sendto(pr.sock, kProbeMsg, plen, 0, reinterpret_cast<const sockaddr*>(&sub), sizeof(sub));
                 }
 
-                // 3. Optional loopback probe (unit tests / self check)
                 if (pr.send_loopback) {
                     sockaddr_in lo{};
                     lo.sin_family = AF_INET;
@@ -395,24 +437,10 @@ std::vector<LanPeerInfo> DiscoverLanPeers(int timeout_ms, bool include_self) {
             }
             if (parts.size() < 5) continue;
 
-            std::wstring ip = source_ip;
-            if (parts.size() >= 6 && !parts[5].empty() && parts[5] != "127.0.0.1") {
-                const std::wstring adv_ip = detail::Utf8ToWide(parts[5]);
-                uint32_t adv_h = 0;
-                const bool adv_valid = ParseIpv4Host(adv_ip, adv_h) && ((adv_h >> 24) != 127);
-                if (adv_valid) {
-                    if (source_ip.starts_with(L"127.")) {
-                        // Loopback self-probe: accept peer's advertised primary LAN IP
-                        ip = adv_ip;
-                    } else if (adv_ip == source_ip || share_local_subnet(source_ip, adv_ip)) {
-                        ip = adv_ip;
-                    } else {
-                        // Cross-subnet or mismatched NIC advertised IP (e.g. VPN / secondary virtual NIC):
-                        // prefer the actual routable UDP sourceIp that delivered the reply!
-                        ip = source_ip;
-                    }
-                }
-            }
+            const std::wstring adv_ip = (parts.size() >= 6 && !parts[5].empty() && parts[5] != "127.0.0.1")
+                ? detail::Utf8ToWide(parts[5])
+                : std::wstring{};
+            const std::wstring ip = SelectReachablePeerIp(source_ip, adv_ip, adapters);
 
             std::wstring peer_dev_id;
             if (parts.size() >= 9 && !parts[8].empty()) {

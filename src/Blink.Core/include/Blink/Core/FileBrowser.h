@@ -31,6 +31,7 @@ struct FileEntry {
     bool is_hidden = false;
     bool is_reparse = false;
     bool is_cloud_offline = false;
+    bool is_saved_locally = false; // Verified local copy in RemoteSavedRegistry
 };
 
 struct DriveInfo {

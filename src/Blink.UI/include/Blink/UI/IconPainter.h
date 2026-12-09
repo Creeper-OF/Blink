@@ -153,9 +153,16 @@ bool ExtractVideoThumbnailFromUrl(
     uint32_t& out_h,
     std::vector<uint8_t>& out_bgra);
 
-// Extracts a thumbnail from a local image file (up to 320px) into premultiplied BGRA.
+// Extracts a thumbnail from a local image file or in-memory encoded image bytes (up to 320px) into premultiplied BGRA.
 bool ExtractImageThumbnailFromFile(
     const std::wstring& file_path,
+    uint32_t& out_w,
+    uint32_t& out_h,
+    std::vector<uint8_t>& out_bgra);
+
+bool ExtractImageThumbnailFromMemory(
+    const void* data,
+    size_t len,
     uint32_t& out_w,
     uint32_t& out_h,
     std::vector<uint8_t>& out_bgra);

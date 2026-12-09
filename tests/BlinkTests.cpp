@@ -424,6 +424,124 @@ int wmain(int argc, wchar_t** argv) {
         blink::remote::ShutdownRemoteSessions();
     }
 
+    // 7b. v2.9.3 Cross-Platform Alignment: .apk classification, HTTP/Unix FILETIME, ResolveWebDavEndpoint,
+    //     SelectReachablePeerIp multi-NIC routing, BRC2 modified_ft & scoped migration, and RemoteSavedRegistry
+    {
+        blink::core::FileEntry default_fe;
+        Check(!default_fe.is_saved_locally &&
+              blink::core::ClassifyExtension(L"apk", false) == blink::core::FileCategory::Executable,
+              "ClassifyExtension recognizes .apk as Executable and FileEntry::is_saved_locally defaults false");
+
+        // RFC 1123 + ISO-8601 + Unix epoch -> Windows 64-bit FILETIME consistency
+        // 2026-12-09 12:30:00 UTC = Unix 1796819400
+        const uint64_t ft_rfc1123 = blink::remote::ParseHttpTimeToFileTime(L"Wed, 09 Dec 2026 12:30:00 GMT");
+        const uint64_t ft_iso8601 = blink::remote::ParseHttpTimeToFileTime(L"2026-12-09T12:30:00Z");
+        const uint64_t ft_unix = blink::remote::UnixSecondsToFileTime(1796819400ULL);
+        Check(ft_rfc1123 > 0 && ft_rfc1123 == ft_iso8601 && ft_rfc1123 == ft_unix,
+              "ParseHttpTimeToFileTime (RFC 1123 & ISO-8601) matches UnixSecondsToFileTime bit-for-bit");
+
+        // ResolveWebDavEndpoint standalone prof.port override vs explicit URL port & root/subpath normalization
+        blink::remote::RemoteProfile ep_prof;
+        ep_prof.protocol = blink::remote::RemoteProtocol::WebDav;
+        ep_prof.endpoint = L"http://192.168.31.88/dav/";
+        ep_prof.port = 52440;
+        const auto ep_over = blink::remote::ResolveWebDavEndpoint(ep_prof);
+        ep_prof.endpoint = L"http://192.168.31.88:52491";
+        ep_prof.port = 52440;
+        const auto ep_url_wins = blink::remote::ResolveWebDavEndpoint(ep_prof);
+        Check(ep_over.ok && !ep_over.is_https && ep_over.host == L"192.168.31.88" &&
+              ep_over.port == 52440 && ep_over.base_path == L"/dav" &&
+              ep_url_wins.ok && ep_url_wins.port == 52491 && ep_url_wins.base_path == L"/",
+              "ResolveWebDavEndpoint honors standalone prof.port while preserving explicit URL port and mount prefix");
+
+        // Multi-NIC & Virtual-NIC (WSL/Hyper-V/VPN) subnet reachability selection
+        std::vector<blink::remote::LanAdapterInfo> mock_nics;
+        mock_nics.push_back({L"WLAN", L"Intel Wi-Fi 6E", L"192.168.31.10", true, false, 24, L"192.168.31.255"});
+        mock_nics.push_back({L"vEthernet (WSL)", L"Hyper-V Virtual Ethernet Adapter", L"172.24.0.1", false, true, 20, L"172.24.15.255"});
+        Check(blink::remote::SelectReachablePeerIp(L"192.168.31.88", L"10.8.0.5", mock_nics) == L"192.168.31.88",
+              "SelectReachablePeerIp prefers UDP source_ip when peer advertised_ip is on unreachable VPN/tunnel subnet");
+        Check(blink::remote::SelectReachablePeerIp(L"172.24.0.1", L"192.168.31.88", mock_nics) == L"192.168.31.88",
+              "SelectReachablePeerIp ignores virtual NIC subnet and picks physical LAN advertised_ip");
+
+        // BRC2 RemoteCache modified_ft persistence + scoped DHCP migration preserving unrelated NAS caches
+        blink::remote::RemoteProfile old_peer_p;
+        old_peer_p.protocol = blink::remote::RemoteProtocol::WebDav;
+        old_peer_p.endpoint = L"http://192.168.31.50:52440";
+        old_peer_p.port = 52440;
+
+        blink::remote::RemoteProfile new_peer_p = old_peer_p;
+        new_peer_p.endpoint = L"http://192.168.31.99:52440";
+
+        blink::remote::RemoteProfile other_nas_p;
+        other_nas_p.protocol = blink::remote::RemoteProtocol::WebDav;
+        other_nas_p.endpoint = L"http://192.168.31.200:5005/dav";
+        other_nas_p.port = 5005;
+
+        blink::remote::RemoteEntry ce_peer{L"shot.png", L"/DCIM/shot.png", false, 123456, L"Wed, 09 Dec 2026 12:30:00 GMT", ft_rfc1123};
+        blink::remote::RemoteEntry ce_nas{L"keep.mkv", L"/Movies/keep.mkv", false, 987654321, L"", ft_rfc1123 - 600000000ULL};
+        blink::remote::SaveCachedRemoteDir(old_peer_p, L"/DCIM", {ce_peer});
+        blink::remote::SaveCachedRemoteDir(other_nas_p, L"/Movies", {ce_nas});
+
+        blink::remote::MigrateCachedProfileDirs(old_peer_p, new_peer_p);
+        std::vector<blink::remote::RemoteEntry> out_old, out_new, out_nas;
+        const bool old_gone = !blink::remote::LoadCachedRemoteDir(old_peer_p, L"/DCIM", out_old);
+        const bool new_hit = blink::remote::LoadCachedRemoteDir(new_peer_p, L"/DCIM", out_new);
+        const bool nas_kept = blink::remote::LoadCachedRemoteDir(other_nas_p, L"/Movies", out_nas);
+        Check(old_gone && new_hit && out_new.size() == 1 && out_new[0].modified_ft == ft_rfc1123 &&
+              nas_kept && out_nas.size() == 1 && out_nas[0].name == L"keep.mkv",
+              "BRC2 RemoteCache persists 64-bit modified_ft and migrates DHCP peer dirs without wiping unrelated NAS cache");
+
+        blink::remote::RemoveCachedProfileDirs(new_peer_p);
+        out_new.clear();
+        out_nas.clear();
+        Check(!blink::remote::LoadCachedRemoteDir(new_peer_p, L"/DCIM", out_new) &&
+              blink::remote::LoadCachedRemoteDir(other_nas_p, L"/Movies", out_nas),
+              "RemoveCachedProfileDirs evicts target profile dirs while keeping other profiles cached");
+        blink::remote::RemoveCachedProfileDirs(other_nas_p);
+
+        // RemoteSavedRegistry (BRS1): verified saved badge, <=2s mtime tolerance, rename, DHCP invariance & tamper auto-prune
+        const std::wstring saved_local_f = blink::core::JoinPath(root, L"saved_remote_doc.txt");
+        TouchFile(saved_local_f, "blink-verified-saved-v293");
+        blink::remote::RemoteProfile saved_p1;
+        saved_p1.protocol = blink::remote::RemoteProtocol::WebDav;
+        saved_p1.endpoint = L"http://192.168.31.61:52440";
+        saved_p1.device_id = L"a1b2c3d4e5f60718";
+
+        blink::remote::RegisterSavedRemoteFile(saved_p1, L"/Docs/note.txt", 25, ft_rfc1123, saved_local_f);
+
+        // Same device_id after DHCP IP change + 1.5s timestamp rounding difference -> must resolve immediately!
+        blink::remote::RemoteProfile saved_p2 = saved_p1;
+        saved_p2.endpoint = L"http://192.168.31.142:52440";
+        std::wstring resolved_local;
+        const bool hit_dhcp = blink::remote::ResolveVerifiedSavedRemoteFile(
+            saved_p2, L"/Docs/note.txt", 25, ft_rfc1123 + 15000000ULL, resolved_local);
+        Check(hit_dhcp && resolved_local == saved_local_f,
+              "RemoteSavedRegistry resolves saved file across DHCP IP change (id:<device_id>) with <=2s mtime tolerance");
+
+        // Remote rename preserves saved badge at new remote path
+        blink::remote::RenameSavedRemoteFile(saved_p2, L"/Docs/note.txt", L"/Docs/note_renamed.txt");
+        std::wstring resolved_old, resolved_renamed;
+        Check(!blink::remote::ResolveVerifiedSavedRemoteFile(saved_p2, L"/Docs/note.txt", 25, ft_rfc1123, resolved_old) &&
+              blink::remote::ResolveVerifiedSavedRemoteFile(saved_p2, L"/Docs/note_renamed.txt", 25, ft_rfc1123, resolved_renamed) &&
+              resolved_renamed == saved_local_f,
+              "RenameSavedRemoteFile migrates verified saved badge cleanly to new remote path");
+
+        // Remote mtime jump (>2s) invalidates stale local copy
+        std::wstring resolved_stale_remote;
+        Check(!blink::remote::ResolveVerifiedSavedRemoteFile(
+                  saved_p2, L"/Docs/note_renamed.txt", 25, ft_rfc1123 + 90000000ULL, resolved_stale_remote),
+              "RemoteSavedRegistry invalidates badge when remote file modified_ft advances beyond 2s tolerance");
+
+        // Re-register, then externally modify local file on disk -> tamper check invalidates & prunes
+        blink::remote::RegisterSavedRemoteFile(saved_p2, L"/Docs/note_renamed.txt", 25, ft_rfc1123, saved_local_f);
+        TouchFile(saved_local_f, "blink-verified-saved-v293-LOCAL-EDITED!");
+        std::wstring resolved_tampered;
+        Check(!blink::remote::ResolveVerifiedSavedRemoteFile(
+                  saved_p2, L"/Docs/note_renamed.txt", 25, ft_rfc1123, resolved_tampered),
+              "RemoteSavedRegistry detects local file edit on disk and auto-prunes stale badge");
+        blink::remote::RemoveSavedRemoteFile(saved_p2, L"/Docs");
+    }
+
     // 8. Live Directory Watcher (ReadDirectoryChangesW + debounce + clean Stop)
     {
         std::atomic<int> notify_count{0};
@@ -527,9 +645,9 @@ int wmain(int argc, wchar_t** argv) {
                     "0\r\n\r\n";
                 if (SendAllRaw(cs, chunk_req.data(), chunk_req.size())) {
                     char resp[512]{};
-                    const int rn = recv(cs, resp, sizeof(resp) - 1, 0);
-                    if (rn > 0) {
-                        resp[rn] = '\0';
+                    const int recv_n = recv(cs, resp, sizeof(resp) - 1, 0);
+                    if (recv_n > 0) {
+                        resp[recv_n] = '\0';
                         chunk_put_ok = (std::strstr(resp, "201") != nullptr);
                     }
                 }
@@ -560,6 +678,75 @@ int wmain(int argc, wchar_t** argv) {
         }
         Check(mv_utf8.ok && saw_moved && !saw_old,
               "ShareServer WebDAV MOVE decodes UTF-8 Destination header and renames file cleanly");
+
+        // v2.9.3: Root-mounted WebDAV (`http://127.0.0.1` + standalone prof.port=52491, zero `/dav` suffix,
+        // matching Android BlinkLocalWebDavServer root mount), modified_ft > 0, in-memory I/O & RFC 4918 Class 2
+        {
+            blink::remote::RemoteProfile root_cli;
+            root_cli.protocol = blink::remote::RemoteProtocol::WebDav;
+            root_cli.endpoint = L"http://127.0.0.1";
+            root_cli.port = 52491;
+            root_cli.allow_http = true;
+            root_cli.username = L"blink_user";
+            root_cli.password = L"blink_pass_123";
+
+            const auto r_root = blink::remote::WebDavList(root_cli, L"/");
+            const auto r_sub = blink::remote::WebDavList(root_cli, L"/TestNAS");
+            Check(r_root.ok && r_root.entries.size() == 2 &&
+                  r_sub.ok && !r_sub.entries.empty() && r_sub.entries[0].modified_ft > 0,
+                  "Root-mounted WebDAV (http://host + prof.port) parses dynamic '/' hrefs and populates modified_ft");
+
+            std::string mem_got;
+            const auto r_mem_dl = blink::remote::RemoteDownloadToMemory(root_cli, L"/TestNAS/hello_share.txt", mem_got);
+            Check(r_mem_dl.ok && mem_got == "blink-share-payload-2026",
+                  "Root-mounted WebDAV GET /<ShareAlias>/<file> and RemoteDownloadToMemory succeed byte-for-byte");
+
+            const std::string mem_note = "created-in-memory-without-temp-file-v293";
+            const auto r_mem_up = blink::remote::RemoteUploadBytes(
+                root_cli, mem_note.data(), mem_note.size(), L"/WriteNAS/mem_note.txt", true);
+            const auto r_root_cp = blink::remote::WebDavCopy(
+                root_cli, L"/WriteNAS/mem_note.txt", L"/WriteNAS/mem_note_copy.txt", true);
+            const auto r_root_mv = blink::remote::WebDavMove(
+                root_cli, L"/WriteNAS/mem_note_copy.txt", L"/WriteNAS/mem_note_moved.txt", true);
+            std::string mem_moved_got;
+            const auto r_mem_verify = blink::remote::RemoteDownloadToMemory(
+                root_cli, L"/WriteNAS/mem_note_moved.txt", mem_moved_got);
+            Check(r_mem_up.ok && r_root_cp.ok && r_root_mv.ok && r_mem_verify.ok && mem_moved_got == mem_note,
+                  "RemoteUploadBytes and root-mounted WebDAV COPY/MOVE with standalone prof.port round-trip cleanly");
+
+            // RFC 4918 Class 2 verbs: PROPPATCH (207), LOCK (200 + Lock-Token), UNLOCK (204)
+            auto send_raw_dav = [&](const std::string& verb, const std::string& extra_hdr, const std::string& body) -> std::string {
+                SOCKET ds = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                sockaddr_in daddr{};
+                daddr.sin_family = AF_INET;
+                daddr.sin_port = htons(52491);
+                InetPtonA(AF_INET, "127.0.0.1", &daddr.sin_addr);
+                std::string out_resp;
+                if (ds != INVALID_SOCKET && connect(ds, reinterpret_cast<const sockaddr*>(&daddr), sizeof(daddr)) == 0) {
+                    const std::string auth_b64 = Base64EncodeAscii("blink_user:blink_pass_123");
+                    const std::string req_s =
+                        verb + " /WriteNAS/mem_note.txt HTTP/1.1\r\n"
+                        "Host: 127.0.0.1:52491\r\n"
+                        "Authorization: Basic " + auth_b64 + "\r\n" +
+                        extra_hdr +
+                        "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+                    if (SendAllRaw(ds, req_s.data(), req_s.size())) {
+                        char rbuf[2048]{};
+                        const int got_n = recv(ds, rbuf, sizeof(rbuf) - 1, 0);
+                        if (got_n > 0) out_resp.assign(rbuf, static_cast<size_t>(got_n));
+                    }
+                }
+                if (ds != INVALID_SOCKET) closesocket(ds);
+                return out_resp;
+            };
+            const std::string pp_resp = send_raw_dav("PROPPATCH", "", "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\"/>");
+            const std::string lk_resp = send_raw_dav("LOCK", "", "<?xml version=\"1.0\"?><D:lockinfo xmlns:D=\"DAV:\"/>");
+            const std::string ul_resp = send_raw_dav("UNLOCK", "Lock-Token: <opaquelocktoken:blink-test>\r\n", "");
+            Check(pp_resp.find("207") != std::string::npos &&
+                  lk_resp.find("200") != std::string::npos && lk_resp.find("Lock-Token: <opaquelocktoken:blink-") != std::string::npos &&
+                  ul_resp.find("204") != std::string::npos,
+                  "ShareServer implements RFC 4918 Class 2 PROPPATCH (207), LOCK (200 + Lock-Token), and UNLOCK (204)");
+        }
 
         // Verify LAN discovery candidate port pool & 9th field device_id
         const auto cand_ports = blink::remote::LanDiscoveryCandidatePorts();
@@ -655,8 +842,9 @@ int wmain(int argc, wchar_t** argv) {
             Check(root_ls.ok && root_ls.entries.size() == 2, "Built-in SFTP lists root shared folders");
 
             auto rw_ls = blink::remote::SftpList(sp, L"/RWShare", true);
-            Check(rw_ls.ok && rw_ls.entries.size() == 1 && rw_ls.entries[0].name == L"hello.txt",
-                  "Built-in SFTP lists files inside shared folder");
+            Check(rw_ls.ok && rw_ls.entries.size() == 1 && rw_ls.entries[0].name == L"hello.txt" &&
+                  rw_ls.entries[0].modified_ft > 0,
+                  "Built-in SFTP lists files inside shared folder with valid 64-bit modified_ft");
 
             const std::wstring dl_local = blink::core::JoinPath(root, L"sftp_downloaded.txt");
             auto dl_res = blink::remote::SftpDownload(sp, L"/RWShare/hello.txt", dl_local);
@@ -724,6 +912,44 @@ int wmain(int argc, wchar_t** argv) {
                       "Built-in SFTP server replies to SSH_MSG_GLOBAL_REQUEST (80) keepalive without dropping session");
             }
 
+            // v2.9.3: Zero-%TEMP% 64 KB RAM pipeline RemoteCopy (SFTP->SFTP) and RemoteBridgeStreamCopy (WebDAV <-> SFTP)
+            {
+                sftp_cfg.enable_webdav = true;
+                sftp_cfg.port = 52491;
+                Check(blink::remote::StartOrUpdateShareServer(sftp_cfg, &serr),
+                      "StartOrUpdateShareServer runs dual WebDAV (52491) + SFTP (22229) listeners simultaneously");
+
+                blink::remote::RemoteProfile dav_bridge_p;
+                dav_bridge_p.protocol = blink::remote::RemoteProtocol::WebDav;
+                dav_bridge_p.endpoint = L"http://127.0.0.1:52491";
+                dav_bridge_p.port = 52491;
+                dav_bridge_p.allow_http = true;
+
+                std::string bridge_blob(165000, '\0');
+                for (size_t bi = 0; bi < bridge_blob.size(); ++bi) {
+                    bridge_blob[bi] = static_cast<char>((bi * 131u + 17u) & 0xFFu);
+                }
+                Check(blink::remote::RemoteUploadBytes(
+                          dav_bridge_p, bridge_blob.data(), bridge_blob.size(), L"/RWShare/bridge_src.bin", true).ok,
+                      "RemoteUploadBytes streams 165 KB binary blob into WebDAV share");
+
+                // Heterogeneous WebDAV -> SFTP streaming bridge (zero %TEMP% disk staging!)
+                const auto br_d2s = blink::remote::RemoteBridgeStreamCopy(
+                    dav_bridge_p, L"/RWShare/bridge_src.bin", sp_none, L"/RWShare/bridge_sftp.bin", true);
+                // SFTP -> SFTP zero-%TEMP% RemoteCopy
+                const auto sftp_cp = blink::remote::RemoteCopy(
+                    sp_none, L"/RWShare/bridge_sftp.bin", L"/RWShare/bridge_sftp_copy.bin", false, true);
+                // Heterogeneous SFTP -> WebDAV streaming bridge
+                const auto br_s2d = blink::remote::RemoteBridgeStreamCopy(
+                    sp_none, L"/RWShare/bridge_sftp_copy.bin", dav_bridge_p, L"/RWShare/bridge_roundtrip.bin", true);
+
+                std::string roundtrip_blob;
+                const auto rt_dl = blink::remote::RemoteDownloadToMemory(
+                    dav_bridge_p, L"/RWShare/bridge_roundtrip.bin", roundtrip_blob);
+                Check(br_d2s.ok && sftp_cp.ok && br_s2d.ok && rt_dl.ok && roundtrip_blob == bridge_blob,
+                      "Zero-%TEMP% 64 KB RAM streaming pipeline bridges WebDAV -> SFTP -> SFTP Copy -> WebDAV byte-for-byte");
+            }
+
             blink::remote::ShutdownRemoteSessions();
             blink::remote::StopShareServer();
         }
@@ -764,11 +990,92 @@ int wmain(int argc, wchar_t** argv) {
         Check(!guard.ShouldBroadcastLocal(payload_300k, 7000, seq, out_h),
               "ClipboardStormGuard rejects 300 KB oversize clipboard payload (> 256 KB cap)");
 
-        // Live socket test for dual UDP + TCP clipboard channel on port 52492
+        // v2.9.3: WIC PNG/JPEG wire codec, CF_DIB 32-bit round-trip & 16x16 white-composited anti-reencode digest
+        constexpr uint32_t kTestImgW = 384;
+        constexpr uint32_t kTestImgH = 384;
+        std::vector<uint8_t> synth_bgra(static_cast<size_t>(kTestImgW) * kTestImgH * 4);
+        uint32_t rng_state = 0xC0FFEE93u;
+        for (uint32_t y = 0; y < kTestImgH; ++y) {
+            for (uint32_t x = 0; x < kTestImgW; ++x) {
+                rng_state ^= rng_state << 13;
+                rng_state ^= rng_state >> 17;
+                rng_state ^= rng_state << 5;
+                const size_t off = (static_cast<size_t>(y) * kTestImgW + x) * 4;
+                // Smooth macro-quadrants + high-frequency detail so PNG exceeds 300 KB while 16x16 mean stays stable across JPEG
+                const uint8_t base_b = (x < kTestImgW / 2) ? 40 : 210;
+                const uint8_t base_g = (y < kTestImgH / 2) ? 180 : 60;
+                const uint8_t base_r = ((x + y) & 64) ? 220 : 55;
+                synth_bgra[off + 0] = static_cast<uint8_t>(base_b ^ (rng_state & 0x1Fu));
+                synth_bgra[off + 1] = static_cast<uint8_t>(base_g ^ ((rng_state >> 8) & 0x1Fu));
+                synth_bgra[off + 2] = static_cast<uint8_t>(base_r ^ ((rng_state >> 16) & 0x1Fu));
+                synth_bgra[off + 3] = (x < 32 && y < 32) ? 128 : 255; // includes semi-transparent corner
+            }
+        }
+
+        blink::remote::ClipboardImagePayload wire_png, wire_jpg;
+        const bool enc_png_ok = blink::remote::EncodeBgraToWireImage(
+            synth_bgra.data(), kTestImgW, kTestImgH, wire_png, false);
+        const bool enc_jpg_ok = blink::remote::EncodeBgraToWireImage(
+            synth_bgra.data(), kTestImgW, kTestImgH, wire_jpg, true);
+        Check(enc_png_ok && wire_png.mime == "image/png" && wire_png.encoded_bytes.size() > 300 * 1024 &&
+              enc_jpg_ok && wire_jpg.mime == "image/jpeg" && !wire_jpg.encoded_bytes.empty(),
+              "EncodeBgraToWireImage encodes >300 KB high-entropy PNG and white-composited JPEG via WIC");
+
+        uint32_t dec_png_w = 0, dec_png_h = 0, dec_jpg_w = 0, dec_jpg_h = 0;
+        std::vector<uint8_t> dec_png_bgra, dec_jpg_bgra;
+        const bool dec_png_ok = blink::remote::DecodeWireImageToBgra(
+            wire_png.encoded_bytes.data(), wire_png.encoded_bytes.size(), dec_png_w, dec_png_h, dec_png_bgra);
+        const bool dec_jpg_ok = blink::remote::DecodeWireImageToBgra(
+            wire_jpg.encoded_bytes.data(), wire_jpg.encoded_bytes.size(), dec_jpg_w, dec_jpg_h, dec_jpg_bgra);
+        const auto dig_png = blink::remote::ComputeWhiteComposited16x16RgbDigest(dec_png_bgra.data(), dec_png_w, dec_png_h);
+        const auto dig_jpg = blink::remote::ComputeWhiteComposited16x16RgbDigest(dec_jpg_bgra.data(), dec_jpg_w, dec_jpg_h);
+        std::vector<uint8_t> inverted_bgra = dec_png_bgra;
+        for (size_t i = 0; i + 3 < inverted_bgra.size(); i += 4) {
+            inverted_bgra[i + 0] = static_cast<uint8_t>(255 - inverted_bgra[i + 0]);
+            inverted_bgra[i + 1] = static_cast<uint8_t>(255 - inverted_bgra[i + 1]);
+            inverted_bgra[i + 2] = static_cast<uint8_t>(255 - inverted_bgra[i + 2]);
+        }
+        const auto dig_inv = blink::remote::ComputeWhiteComposited16x16RgbDigest(inverted_bgra.data(), dec_png_w, dec_png_h);
+        Check(dec_png_ok && dec_jpg_ok && dec_png_w == kTestImgW && dec_png_h == kTestImgH &&
+              blink::remote::IsSameImageDigest(dig_png, dig_jpg) &&
+              !blink::remote::IsSameImageDigest(dig_png, dig_inv),
+              "16x16 white-composited RGB digest matches across PNG->JPEG re-encoding (mean<=4) and rejects distinct images");
+
+        const auto dib_bytes = blink::remote::BuildCfDibBytesFromBgra(synth_bgra.data(), kTestImgW, kTestImgH);
+        uint32_t dib_w = 0, dib_h = 0;
+        std::vector<uint8_t> dib_roundtrip;
+        const bool dib_ok = blink::remote::DecodeCfDibBytesToBgra(dib_bytes.data(), dib_bytes.size(), dib_w, dib_h, dib_roundtrip);
+        const auto dig_dib = blink::remote::ComputeWhiteComposited16x16RgbDigest(dib_roundtrip.data(), dib_w, dib_h);
+        Check(dib_ok && dib_w == kTestImgW && dib_h == kTestImgH && blink::remote::IsSameImageDigest(dig_png, dig_dib),
+              "BuildCfDibBytesFromBgra & DecodeCfDibBytesToBgra round-trip 32-bit bottom-up CF_DIB without pixel shift");
+
+        // Verify ClipboardStormGuard blocks OS PNG->JPEG re-encoded echo after remote image apply
+        {
+            blink::remote::ClipboardStormGuard img_guard("win_dev");
+            const std::string remote_png_sha = blink::remote::ComputeSha256Hex(wire_png.encoded_bytes);
+            Check(img_guard.ShouldAcceptRemote("android_dev", 10, remote_png_sha, 10000),
+                  "ClipboardStormGuard accepts novel incoming remote image frame");
+            img_guard.RecordRemoteImageDigest(dig_png, 10000);
+            uint64_t img_seq = 0;
+            std::string img_out_sha;
+            Check(!img_guard.ShouldBroadcastLocalImage(wire_jpg.encoded_bytes, dig_jpg, 10400, img_seq, img_out_sha),
+                  "ClipboardStormGuard suppresses re-encoded JPEG echo of just-applied remote PNG (zero ping-pong!)");
+            Check(img_guard.ShouldBroadcastLocalImage(wire_png.encoded_bytes, dig_inv, 12000, img_seq, img_out_sha) && img_seq == 1,
+                  "ClipboardStormGuard broadcasts genuinely distinct local screenshot after suppression window");
+        }
+
+        // Live socket test for dual UDP + TCP clipboard channel (BLINK_CLIP_V1 <=256KB + BLINK_CLIP_IMG_V1 <=16MB) on port 52492
         std::mutex rx_mu;
         std::wstring rx_sender;
         std::wstring rx_text;
         std::atomic<int> rx_count{0};
+
+        std::wstring rx_img_sender;
+        std::string rx_img_mime;
+        uint32_t rx_img_w = 0;
+        uint32_t rx_img_h = 0;
+        std::string rx_img_bytes;
+        std::atomic<int> rx_img_count{0};
 
         blink::remote::ShareConfig ccfg;
         ccfg.clipboard_sync_enabled = true;
@@ -784,12 +1091,22 @@ int wmain(int argc, wchar_t** argv) {
                 rx_text = text;
                 rx_count.fetch_add(1, std::memory_order_relaxed);
             },
-            &clip_err);
+            &clip_err,
+            [&](const std::wstring& sender, const std::string& mime,
+                uint32_t width, uint32_t height, std::string&& raw_bytes) {
+                std::lock_guard<std::mutex> lk(rx_mu);
+                rx_img_sender = sender;
+                rx_img_mime = mime;
+                rx_img_w = width;
+                rx_img_h = height;
+                rx_img_bytes = std::move(raw_bytes);
+                rx_img_count.fetch_add(1, std::memory_order_relaxed);
+            });
         Check(clip_started && blink::remote::IsClipboardSyncRunning(),
               "StartOrUpdateClipboardSync binds both UDP and TCP listeners on clipboard_port");
 
-        // (a) Outbound 300 KB blocked & 100 KB delivered over TCP to registered online peer
-        //     (Run outbound test first before inbound remote-apply sets the 1.5s echo-suppression window!)
+        // (a) Outbound 300 KB text blocked, 100 KB text delivered, AND >300 KB screenshot PNG delivered over TCP!
+        //     (Run outbound tests first before inbound remote-apply sets the 1.5s echo-suppression window!)
         {
             SOCKET mock_ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
             BOOL reuse = TRUE;
@@ -816,7 +1133,7 @@ int wmain(int argc, wchar_t** argv) {
                     Sleep(20);
                 }
 
-                // 300 KB local copy must NOT be sent
+                // 300 KB local text copy must NOT be sent
                 const std::wstring w_300k(300 * 1024, L'X');
                 blink::remote::NotifyLocalClipboardText(w_300k);
                 fd_set rfds_over{};
@@ -826,7 +1143,7 @@ int wmain(int argc, wchar_t** argv) {
                 const int over_sel = select(0, &rfds_over, nullptr, nullptr, &tv_over);
                 Check(over_sel == 0, "NotifyLocalClipboardText blocks 300 KB local clipboard text");
 
-                // 100 KB local copy MUST connect via TCP and deliver exact 4-byte BE length + BLINK_CLIP_V1 payload
+                // 100 KB local text copy MUST connect via TCP and deliver exact 4-byte BE length + BLINK_CLIP_V1 payload
                 const std::wstring w_100k(100 * 1024, L'Z');
                 blink::remote::NotifyLocalClipboardText(w_100k);
                 fd_set rfds_ok{};
@@ -856,11 +1173,42 @@ int wmain(int argc, wchar_t** argv) {
                     }
                 }
                 Check(out_100k_ok, "NotifyLocalClipboardText delivers 100 KB payload over TCP to online peer");
+
+                // Wait 280ms past the 250ms outbound broadcast cooldown, then send >300 KB BLINK_CLIP_IMG_V1 screenshot!
+                Sleep(280);
+                blink::remote::NotifyLocalClipboardImage(wire_png);
+                fd_set rfds_img{};
+                FD_ZERO(&rfds_img);
+                FD_SET(mock_ls, &rfds_img);
+                timeval tv_img{3, 0};
+                bool out_img_ok = false;
+                if (select(0, &rfds_img, nullptr, nullptr, &tv_img) > 0) {
+                    SOCKET accepted = accept(mock_ls, nullptr, nullptr);
+                    if (accepted != INVALID_SOCKET) {
+                        uint8_t out_hdr[4]{};
+                        if (RecvExactRaw(accepted, reinterpret_cast<char*>(out_hdr), 4)) {
+                            const uint32_t out_len = (static_cast<uint32_t>(out_hdr[0]) << 24) |
+                                                     (static_cast<uint32_t>(out_hdr[1]) << 16) |
+                                                     (static_cast<uint32_t>(out_hdr[2]) << 8) |
+                                                     static_cast<uint32_t>(out_hdr[3]);
+                            if (out_len > wire_png.encoded_bytes.size() && out_len <= 16 * 1024 * 1024) {
+                                std::string out_body(out_len, '\0');
+                                if (RecvExactRaw(accepted, out_body.data(), out_len)) {
+                                    out_img_ok = out_body.starts_with("BLINK_CLIP_IMG_V1|") &&
+                                                 out_body.find("|image/png|384x384|") != std::string::npos &&
+                                                 out_body.ends_with(wire_png.encoded_bytes);
+                                }
+                            }
+                        }
+                        closesocket(accepted);
+                    }
+                }
+                Check(out_img_ok, "NotifyLocalClipboardImage delivers >300 KB raw binary BLINK_CLIP_IMG_V1 PNG over TCP");
             }
             if (mock_ls != INVALID_SOCKET) closesocket(mock_ls);
         }
 
-        // (b) Inbound 100 KB TCP frame delivery -> Windows callback
+        // (b) Inbound 100 KB TCP text frame delivery -> Windows text callback
         {
             const std::string in_100k(100 * 1024, 'A');
             const std::string in_sha = blink::remote::ComputeSha256Hex(in_100k);
@@ -890,8 +1238,9 @@ int wmain(int argc, wchar_t** argv) {
                   "Clipboard TCP listener receives and verifies 100 KB BLINK_CLIP_V1 frame from peer");
         }
 
-        // (c) Inbound 300 KB oversize TCP frame must be rejected cleanly
+        // (c) Inbound 300 KB oversize BLINK_CLIP_V1 text frame MUST still be rejected by 18-byte magic split!
         {
+            const std::string fake_text_prefix = "BLINK_CLIP_V1|android_peer_088|2|";
             const uint32_t over_len = 300 * 1024;
             const uint8_t be_hdr[4] = {
                 static_cast<uint8_t>((over_len >> 24) & 0xFFu),
@@ -906,11 +1255,53 @@ int wmain(int argc, wchar_t** argv) {
             InetPtonA(AF_INET, "127.0.0.1", &taddr.sin_addr);
             if (ts != INVALID_SOCKET && connect(ts, reinterpret_cast<const sockaddr*>(&taddr), sizeof(taddr)) == 0) {
                 SendAllRaw(ts, reinterpret_cast<const char*>(be_hdr), 4);
+                SendAllRaw(ts, fake_text_prefix.data(), fake_text_prefix.size());
             }
             if (ts != INVALID_SOCKET) closesocket(ts);
             Sleep(120);
             Check(rx_count.load() == 1,
-                  "Clipboard TCP listener rejects 300 KB oversize frame without invoking callback");
+                  "Clipboard TCP 18-byte magic split rejects 300 KB oversize BLINK_CLIP_V1 text frame");
+        }
+
+        // (d) Inbound >300 KB BLINK_CLIP_IMG_V1 binary PNG frame MUST pass 18-byte magic split, verify SHA-256 & WIC decode!
+        {
+            blink::remote::ClipboardImagePayload distinct_png;
+            Check(blink::remote::EncodeBgraToWireImage(inverted_bgra.data(), kTestImgW, kTestImgH, distinct_png, false) &&
+                  distinct_png.encoded_bytes.size() > 300 * 1024,
+                  "Prepared >300 KB distinct inbound PNG payload for BLINK_CLIP_IMG_V1 test");
+
+            const std::string img_sha = blink::remote::ComputeSha256Hex(distinct_png.encoded_bytes);
+            std::string img_pkt = "BLINK_CLIP_IMG_V1|android_peer_090|2|" + img_sha +
+                                  "|public|Pixel9Pro|image/png|384x384|";
+            img_pkt.append(distinct_png.encoded_bytes);
+
+            const uint32_t flen = static_cast<uint32_t>(img_pkt.size());
+            const uint8_t be_hdr[4] = {
+                static_cast<uint8_t>((flen >> 24) & 0xFFu),
+                static_cast<uint8_t>((flen >> 16) & 0xFFu),
+                static_cast<uint8_t>((flen >> 8) & 0xFFu),
+                static_cast<uint8_t>(flen & 0xFFu)
+            };
+            SOCKET ts = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            sockaddr_in taddr{};
+            taddr.sin_family = AF_INET;
+            taddr.sin_port = htons(52492);
+            InetPtonA(AF_INET, "127.0.0.1", &taddr.sin_addr);
+            bool sent_img_ok = false;
+            if (ts != INVALID_SOCKET && connect(ts, reinterpret_cast<const sockaddr*>(&taddr), sizeof(taddr)) == 0) {
+                sent_img_ok = SendAllRaw(ts, reinterpret_cast<const char*>(be_hdr), 4) &&
+                              SendAllRaw(ts, img_pkt.data(), img_pkt.size());
+                shutdown(ts, SD_SEND);
+            }
+            if (ts != INVALID_SOCKET) closesocket(ts);
+
+            for (int w = 0; w < 60 && rx_img_count.load() == 0; ++w) Sleep(25);
+            std::lock_guard<std::mutex> lk(rx_mu);
+            Check(sent_img_ok && rx_img_count.load() == 1 &&
+                  rx_img_sender == L"Pixel9Pro" && rx_img_mime == "image/png" &&
+                  rx_img_w == kTestImgW && rx_img_h == kTestImgH &&
+                  rx_img_bytes == distinct_png.encoded_bytes,
+                  "Clipboard TCP listener accepts, SHA-256 validates, WIC decodes, and delivers >300 KB BLINK_CLIP_IMG_V1 frame");
         }
 
         blink::remote::StopClipboardSync();

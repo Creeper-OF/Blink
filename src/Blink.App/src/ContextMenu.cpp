@@ -328,6 +328,7 @@ void CtxMenuState::OpenForRemoteItem(int pane_idx, float x, float y, float win_w
     items.push_back({L"", L"", L"", CtxAction::None, true});
     items.push_back({L"📋", L"粘贴", L"Ctrl+V", CtxAction::Paste});
     items.push_back({L"＋", L"新建文件夹", L"Ctrl+Shift+N", CtxAction::NewFolder});
+    items.push_back({L"📄", L"新建文本文档", L"", CtxAction::NewTextFile});
     items.push_back({L"⬆", L"上传本地文件到此处...", L"", CtxAction::RemoteUploadFiles});
     items.push_back({L"", L"", L"", CtxAction::None, true});
     items.push_back({L"↻", L"刷新", L"F5", CtxAction::Refresh});
@@ -353,6 +354,7 @@ void CtxMenuState::OpenForRemoteEmpty(int pane_idx, float x, float y, float win_
 
     items = {
         {L"＋", L"新建文件夹", L"Ctrl+Shift+N", CtxAction::NewFolder},
+        {L"📄", L"新建文本文档", L"", CtxAction::NewTextFile},
         {L"📋", L"粘贴", L"Ctrl+V", CtxAction::Paste},
         {L"⬆", L"上传本地文件到此处...", L"", CtxAction::RemoteUploadFiles},
         {L"", L"", L"", CtxAction::None, true},

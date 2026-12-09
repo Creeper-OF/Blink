@@ -502,6 +502,16 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
     auto br_diff_only  = host_.CreateBrush({0.18f, 0.78f, 0.48f, palette_.is_dark ? 0.22f : 0.18f});
     auto br_diff_newer = host_.CreateBrush({0.25f, 0.62f, 1.00f, palette_.is_dark ? 0.22f : 0.18f});
     auto br_diff_older = host_.CreateBrush({0.98f, 0.68f, 0.18f, palette_.is_dark ? 0.22f : 0.18f});
+    auto br_saved_bg   = host_.CreateBrush({0.12f, 0.74f, 0.44f, 0.96f});
+    auto br_saved_fg   = host_.CreateBrush({1.0f, 1.0f, 1.0f, 0.98f});
+    auto draw_saved_badge = [&](float cx_b, float cy_b, float radius) {
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx_b, cy_b), radius, radius), br_saved_bg.Get());
+        const float sw = std::max(1.15f, radius * 0.26f);
+        dc->DrawLine(D2D1::Point2F(cx_b - radius * 0.44f, cy_b + radius * 0.02f),
+                     D2D1::Point2F(cx_b - radius * 0.10f, cy_b + radius * 0.36f), br_saved_fg.Get(), sw);
+        dc->DrawLine(D2D1::Point2F(cx_b - radius * 0.12f, cy_b + radius * 0.36f),
+                     D2D1::Point2F(cx_b + radius * 0.48f, cy_b - radius * 0.34f), br_saved_fg.Get(), sw);
+    };
 
     if (pane.view_mode == core::ViewMode::PhotoWall) {
         const float gap = 8.0f;
@@ -515,7 +525,11 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
         for (int vi = 0; vi < total_i; ++vi) {
             const auto& e = pane.entries[pane.visible_indices[static_cast<size_t>(vi)]];
             if (!e.is_directory && (e.category == core::FileCategory::Image || e.category == core::FileCategory::Video)) {
-                ratios[static_cast<size_t>(vi)] = ui::GetCachedMediaAspectRatio(pane.FullPathAtVisible(vi));
+                const std::wstring fp = pane.FullPathAtVisible(vi);
+                const std::wstring ar_key = IsPaneRemote(pane)
+                    ? (L"rem:" + BuildEntryThumbCacheKey(pane.remote_idx, fp, e.size_bytes, e.modified_ft))
+                    : fp;
+                ratios[static_cast<size_t>(vi)] = ui::GetCachedMediaAspectRatio(ar_key);
             } else {
                 ratios[static_cast<size_t>(vi)] = 1.05f;
             }
@@ -571,7 +585,7 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
 
                 const std::wstring full_path = pane.FullPathAtVisible(vi);
                 if (!TryDrawEntryThumbnail(dc, cr, full_path, e.name, e.category,
-                                           e.size_bytes, e.is_cloud_offline, 8.0f, pane.remote_idx)) {
+                                           e.size_bytes, e.is_cloud_offline, 8.0f, pane.remote_idx, e.modified_ft)) {
                     dc->FillRoundedRectangle(ToRounded(cr, 8.0f), sel ? br_sel.Get() : br_hover.Get());
                     const float ic_s = std::clamp(row.h * 0.42f, 32.0f, 68.0f);
                     const float ic_l = (cr.left + cr.right - ic_s) * 0.5f;
@@ -590,6 +604,9 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                     dc->FillRoundedRectangle(ToRounded(cap_r, 5.0f), br_cap_bg.Get());
                     draw_text(e.name, {cap_r.left + 6.0f, cap_r.top, cap_r.right - 6.0f, cap_r.bottom},
                               fmt_small_.Get(), br_white.Get());
+                }
+                if (IsPaneRemote(pane) && e.is_saved_locally && !e.is_directory) {
+                    draw_saved_badge(cr.right - 12.0f, cr.top + 12.0f, 7.2f);
                 }
                 if (sel || vi == pane.focused_row) {
                     dc->DrawRoundedRectangle(ToRounded(cr, 8.0f), br_accent.Get(), sel ? 2.2f : 1.2f);
@@ -625,7 +642,7 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                 const float thumb_b = cr.top + (cell_h - 42.0f);
                 const ui::RectF thumb_rc{cr.left + 8.0f, cr.top + 6.0f, cr.right - 8.0f, thumb_b};
                 if (!TryDrawEntryThumbnail(dc, thumb_rc, full_path, e.name, e.category,
-                                           e.size_bytes, e.is_cloud_offline, 6.0f, pane.remote_idx)) {
+                                           e.size_bytes, e.is_cloud_offline, 6.0f, pane.remote_idx, e.modified_ft)) {
                     const float ic_s = std::clamp(46.0f * zoom, 32.0f, 76.0f);
                     const float ic_l = (cr.left + cr.right - ic_s) * 0.5f;
                     const float ic_t = cr.top + std::max(4.0f, (thumb_b - cr.top - ic_s) * 0.5f);
@@ -636,6 +653,9 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                                            icon_path, e.extension, e.category,
                                            e.is_directory, e.is_reparse, e.is_cloud_offline,
                                            IsPaneRemote(pane), palette_.is_dark, folder_preset_for(e));
+                }
+                if (IsPaneRemote(pane) && e.is_saved_locally && !e.is_directory) {
+                    draw_saved_badge(thumb_rc.right - 6.0f, thumb_rc.bottom - 6.0f, 6.2f);
                 }
                 draw_text(e.name, {cr.left + 4.0f, thumb_b + 2.0f, cr.right - 4.0f, cr.bottom - 4.0f},
                           fmt_center_.Get(), br_text.Get());
@@ -670,13 +690,23 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                 if (oit == other_map.end()) {
                     diff_badge = L"独有";
                     diff_br = br_diff_only.Get();
-                } else if (!e.is_directory && (e.modified_ft != oit->second.first || e.size_bytes != oit->second.second)) {
-                    if (e.modified_ft > oit->second.first) {
-                        diff_badge = L"较新";
-                        diff_br = br_diff_newer.Get();
-                    } else {
-                        diff_badge = L"较旧";
-                        diff_br = br_diff_older.Get();
+                } else if (!e.is_directory) {
+                    // 2.0s tolerance bridges NTFS 100-ns FILETIME vs RFC 1123 / SFTP 1s / FAT 2s rounding
+                    constexpr uint64_t kCompareTol100ns = 20000000ULL;
+                    const uint64_t lhs_ft = e.modified_ft;
+                    const uint64_t rhs_ft = oit->second.first;
+                    const bool both_have_ft = (lhs_ft != 0 && rhs_ft != 0);
+                    const uint64_t ft_diff = (lhs_ft > rhs_ft) ? (lhs_ft - rhs_ft) : (rhs_ft - lhs_ft);
+                    const bool time_differs = both_have_ft && (ft_diff > kCompareTol100ns);
+                    const bool size_differs = (e.size_bytes != oit->second.second);
+                    if (time_differs || size_differs) {
+                        const bool is_newer_or_larger = time_differs
+                            ? (lhs_ft > rhs_ft)
+                            : (e.size_bytes > oit->second.second);
+                        diff_badge = time_differs
+                            ? (is_newer_or_larger ? L"较新" : L"较旧")
+                            : (is_newer_or_larger ? L"较大" : L"较小");
+                        diff_br = is_newer_or_larger ? br_diff_newer.Get() : br_diff_older.Get();
                     }
                 }
             }
@@ -694,7 +724,7 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
             const ui::RectF icon_rc{rr.left + 8.0f, iy, rr.left + 8.0f + icon_s, iy + icon_s};
             const std::wstring full_path = pane.FullPathAtVisible(vi);
             if (!TryDrawEntryThumbnail(dc, icon_rc, full_path, e.name, e.category,
-                                       e.size_bytes, e.is_cloud_offline, 4.0f, pane.remote_idx)) {
+                                       e.size_bytes, e.is_cloud_offline, 4.0f, pane.remote_idx, e.modified_ft)) {
                 const std::wstring icon_path = IsPaneRemote(pane)
                     ? (L"remote://" + std::to_wstring(pane.remote_idx) + L"|" + full_path)
                     : full_path;
@@ -702,6 +732,9 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                                        icon_path, e.extension, e.category,
                                        e.is_directory, e.is_reparse, e.is_cloud_offline,
                                        IsPaneRemote(pane), palette_.is_dark, folder_preset_for(e));
+            }
+            if (IsPaneRemote(pane) && e.is_saved_locally && !e.is_directory) {
+                draw_saved_badge(icon_rc.right - 2.5f, icon_rc.bottom - 2.5f, 4.6f);
             }
 
             const float name_r = show_cols ? std::min(col0_r - 6.0f, row_r) : (rr.right - 90.0f);

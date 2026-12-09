@@ -251,6 +251,10 @@ void BlinkWindow::CreateNewFolderInActivePane() {
 
 void BlinkWindow::CreateNewTextFileInActivePane() {
     auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (IsPaneRemote(pane)) {
+        BeginEditOverlay(EditOverlayMode::RemoteNewTextFileBox);
+        return;
+    }
     if (pane.current_path.empty() || pane.is_search_view) return;
     const auto res = ops::CreateNewTextFile(pane.current_path);
     status_toast_ = res.ok ? L"已新建文本文档" : res.message;
@@ -865,6 +869,7 @@ void BlinkWindow::CommitRenameText(const std::wstring& new_name) {
             const auto r = remote::RemoteMove(prof, src_path, dst_path, false);
             if (r.ok) {
                 remote::RemoveCachedRemoteDir(prof, src_path);
+                remote::RenameSavedRemoteFile(prof, src_path, dst_path);
                 RemotePaneMutation mut;
                 mut.kind = RemoteMutationKind::RenamePath;
                 mut.remote_idx = ridx;
@@ -1038,17 +1043,44 @@ void BlinkWindow::OpenShareManager(const std::wstring& add_path) {
 void BlinkWindow::SyncClipboardService() {
     HWND target = hwnd_;
     std::wstring clip_err;
-    if (!remote::StartOrUpdateClipboardSync(share_cfg_, [this, target](const std::wstring& sender, const std::wstring& text) {
-        {
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            pending_remote_clip_sender_ = sender;
-            pending_remote_clip_text_ = text;
-        }
-        if (target) PostMessageW(target, kMsgRemoteClipboard, 0, 0);
-    }, &clip_err)) {
+    if (!remote::StartOrUpdateClipboardSync(
+            share_cfg_,
+            [this, target](const std::wstring& sender, const std::wstring& text) {
+                {
+                    std::lock_guard<std::mutex> lock(data_mutex_);
+                    pending_remote_clip_sender_ = sender;
+                    pending_remote_clip_text_ = text;
+                }
+                if (target) PostMessageW(target, kMsgRemoteClipboard, 0, 0);
+            },
+            &clip_err,
+            [this, target](const std::wstring& sender, const std::string& mime,
+                           uint32_t width, uint32_t height, std::string&& raw_bytes) {
+                {
+                    std::lock_guard<std::mutex> lock(data_mutex_);
+                    pending_remote_clip_img_sender_ = sender;
+                    pending_remote_clip_img_mime_ = mime;
+                    pending_remote_clip_img_w_ = width;
+                    pending_remote_clip_img_h_ = height;
+                    pending_remote_clip_img_bytes_ = std::move(raw_bytes);
+                }
+                if (target) PostMessageW(target, kMsgRemoteClipboardImage, 0, 0);
+            })) {
         if (!clip_err.empty()) {
             status_toast_ = L"剪贴板同步启动失败：" + clip_err;
         }
+    }
+}
+
+void BlinkWindow::HandleDebouncedLocalClipboard() {
+    if (!share_cfg_.clipboard_sync_enabled || shutting_down_.load(std::memory_order_relaxed)) return;
+    std::wstring txt;
+    remote::ClipboardImagePayload img;
+    const auto kind = remote::ReadWindowsClipboardForSync(hwnd_, txt, img);
+    if (kind == remote::LocalClipboardKind::Text && !txt.empty()) {
+        remote::NotifyLocalClipboardText(txt);
+    } else if (kind == remote::LocalClipboardKind::Image && !img.encoded_bytes.empty()) {
+        remote::NotifyLocalClipboardImage(std::move(img));
     }
 }
 
@@ -1076,6 +1108,7 @@ void BlinkWindow::OpenBlinkPropertiesForPath(const std::wstring& path) {
 
 bool BlinkWindow::MigrateRemoteProfileToPeer(remote::RemoteProfile& prof, const remote::LanPeerInfo& peer) {
     if (peer.ip.empty()) return false;
+    const remote::RemoteProfile old_prof = prof;
     bool changed = false;
 
     if (!peer.device_id.empty() && prof.device_id != peer.device_id) {
@@ -1098,20 +1131,13 @@ bool BlinkWindow::MigrateRemoteProfileToPeer(remote::RemoteProfile& prof, const 
     std::wstring old_host;
     std::wstring dav_suffix;
     if (prof.protocol == remote::RemoteProtocol::WebDav) {
-        std::wstring raw = prof.endpoint;
-        bool was_https = false;
-        if (_wcsnicmp(raw.c_str(), L"https://", 8) == 0) {
-            raw = raw.substr(8);
-            was_https = true;
-        } else if (_wcsnicmp(raw.c_str(), L"http://", 7) == 0) {
-            raw = raw.substr(7);
+        const auto ep = remote::ResolveWebDavEndpoint(prof);
+        if (ep.ok) {
+            old_host = ep.host;
+            if (ep.base_path != L"/") dav_suffix = ep.base_path;
+        } else {
+            old_host = prof.endpoint;
         }
-        const size_t sl = raw.find(L'/');
-        const std::wstring auth = (sl == std::wstring::npos) ? raw : raw.substr(0, sl);
-        dav_suffix = (sl == std::wstring::npos) ? L"" : raw.substr(sl);
-        const size_t col = auth.rfind(L':');
-        old_host = (col != std::wstring::npos) ? auth.substr(0, col) : auth;
-        (void)was_https;
     } else {
         old_host = prof.endpoint;
     }
@@ -1123,7 +1149,7 @@ bool BlinkWindow::MigrateRemoteProfileToPeer(remote::RemoteProfile& prof, const 
 
     if (prof.protocol != new_proto || prof.endpoint != new_endpoint ||
         prof.port != new_port || prof.allow_http != new_allow_http) {
-        const std::wstring old_cred_key = remote::CredentialKeyForProfile(prof);
+        const std::wstring old_cred_key = remote::CredentialKeyForProfile(old_prof);
         if (prof.password.empty()) {
             prof.password = remote::LoadRemoteCredential(old_cred_key);
         }
@@ -1144,6 +1170,30 @@ bool BlinkWindow::MigrateRemoteProfileToPeer(remote::RemoteProfile& prof, const 
             remote::DeleteRemoteCredential(old_cred_key);
         }
         changed = true;
+    }
+
+    if (changed) {
+        remote::MigrateCachedProfileDirs(old_prof, prof);
+        remote::MigrateSavedRemotePeer(old_prof, prof);
+        if (old_prof.name != prof.name && !old_prof.name.empty() && !prof.name.empty()) {
+            for (auto& pin : settings_.pinned_folders) {
+                std::wstring pname, rdir;
+                if (DecodeRemotePin(pin, pname, rdir) && _wcsicmp(pname.c_str(), old_prof.name.c_str()) == 0) {
+                    pin = EncodeRemotePin(prof.name, rdir);
+                }
+            }
+            for (auto& ord : settings_.remote_order) {
+                if (_wcsicmp(ord.c_str(), old_prof.name.c_str()) == 0) {
+                    ord = prof.name;
+                }
+            }
+            auto mit = settings_.auto_mount_remotes.find(old_prof.name);
+            if (mit != settings_.auto_mount_remotes.end()) {
+                const std::wstring drv = mit->second;
+                settings_.auto_mount_remotes.erase(mit);
+                settings_.auto_mount_remotes[prof.name] = drv;
+            }
+        }
     }
     return changed;
 }
@@ -1218,15 +1268,16 @@ void BlinkWindow::ConnectToLanPeer(int peer_idx) {
             if (old_prof.endpoint != edited.endpoint || old_prof.username != edited.username) {
                 remote::DeleteRemoteCredential(remote::CredentialKeyForProfile(old_prof));
             }
+            remote::RemoveCachedProfileDirs(old_prof);
             existing = edited;
             remote::SaveRemoteProfiles(remotes_);
-            remote::ClearRemoteListCache();
+            core::SaveSettings(settings_);
             BrowseRemoteProfile(matched_idx, existing.remote_root.empty() ? L"/" : existing.remote_root);
             return;
         }
         if (migrated) {
             remote::SaveRemoteProfiles(remotes_);
-            remote::ClearRemoteListCache();
+            core::SaveSettings(settings_);
         }
         BrowseRemoteProfile(matched_idx, L"/");
         return;
@@ -1266,7 +1317,17 @@ void BlinkWindow::RefreshPreviewForSelection() {
     }
     const std::wstring full = pane.FullPathAtVisible(pane.focused_row);
     if (full == preview_data_.full_path && preview_data_.kind != PreviewKind::Empty) return;
-    if (IsPaneRemote(pane) || core::IsPotentiallySlowOrVirtualPath(full) || remote::IsPathOnMountedRemoteDrive(full)) {
+    if (IsPaneRemote(pane)) {
+        const auto prof = remotes_[static_cast<size_t>(pane.remote_idx)];
+        std::wstring saved_local;
+        if (!e->is_directory &&
+            remote::ResolveVerifiedSavedRemoteFile(prof, full, e->size_bytes, e->modified_ft, saved_local)) {
+            preview_data_ = BuildPreviewData(host_.Context(), saved_local, *e);
+            preview_data_.full_path = full;
+            preview_data_.modified_ft = e->modified_ft;
+            return;
+        }
+
         PreviewData meta;
         meta.full_path = full;
         meta.name = e->name;
@@ -1274,8 +1335,104 @@ void BlinkWindow::RefreshPreviewForSelection() {
         meta.category = e->category;
         meta.is_directory = e->is_directory;
         meta.size_bytes = e->size_bytes;
+        meta.modified_ft = e->modified_ft;
+        meta.type_label = e->is_directory
+            ? L"文件夹"
+            : (e->extension.empty() ? L"无后缀文件" : (e->extension + L" 文件"));
+        meta.kind = e->is_directory ? PreviewKind::Folder : PreviewKind::Generic;
+
+        const bool want_async_img = (!e->is_directory && e->category == core::FileCategory::Image &&
+                                     e->size_bytes <= 50ULL * 1024ULL * 1024ULL);
+        const bool want_async_txt = (!e->is_directory &&
+                                     (e->category == core::FileCategory::TextCode ||
+                                      e->name_lower == L"readme" || e->name_lower == L"license" ||
+                                      e->name_lower == L"makefile" || e->name_lower == L".env" ||
+                                      e->name_lower == L".gitignore") &&
+                                     e->size_bytes <= 256ULL * 1024ULL);
+        const uint64_t req_gen = ++preview_req_gen_;
+        if (want_async_img || want_async_txt) {
+            meta.text_snippet = L"正在后台加载远端快速预览…";
+            preview_data_ = std::move(meta);
+            const std::wstring fname = e->name;
+            const uint64_t fsz = e->size_bytes;
+            const uint64_t fmod = e->modified_ft;
+            HWND target = hwnd_;
+            pool_.Post(core::TaskLane::BackgroundUi, [this, target, req_gen, prof, full, fname, fsz, fmod, want_async_img]() {
+                if (want_async_img) {
+                    const std::wstring cpath = remote::BuildRemotePreviewCachePath(prof, full, fname, fsz, fmod);
+                    WIN32_FILE_ATTRIBUTE_DATA fad{};
+                    bool ready = (GetFileAttributesExW(cpath.c_str(), GetFileExInfoStandard, &fad) &&
+                                  (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+                                  (fsz == 0 || (((static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow) == fsz)));
+                    if (!ready) {
+                        ready = remote::RemoteDownload(prof, full, cpath).ok;
+                        if (ready) remote::PruneRemotePreviewCache(256ULL * 1024ULL * 1024ULL);
+                    }
+                    if (ready) {
+                        {
+                            std::lock_guard<std::mutex> lock(data_mutex_);
+                            ready_remote_preview_gen_ = req_gen;
+                            ready_remote_preview_kind_ = PreviewKind::Image;
+                            ready_remote_preview_full_path_ = full;
+                            ready_remote_preview_img_file_ = cpath;
+                            ready_remote_preview_text_.clear();
+                        }
+                        if (target) PostMessageW(target, kMsgRemotePreviewReady, 0, 0);
+                    }
+                    return;
+                }
+
+                std::string raw;
+                if (remote::RemoteDownloadToMemory(prof, full, raw, 256ULL * 1024ULL).ok) {
+                    if (raw.size() > 16384) raw.resize(16384);
+                    std::wstring snippet;
+                    if (raw.size() >= 2 && static_cast<uint8_t>(raw[0]) == 0xFF && static_cast<uint8_t>(raw[1]) == 0xFE) {
+                        snippet.assign(reinterpret_cast<const wchar_t*>(raw.data() + 2), (raw.size() - 2) / 2);
+                    } else {
+                        size_t nul_cnt = 0;
+                        for (char c : raw) if (c == '\0') ++nul_cnt;
+                        if (nul_cnt > 2) {
+                            snippet = L"[二进制文件，不支持文本预览]";
+                        } else {
+                            size_t off = (raw.size() >= 3 && static_cast<uint8_t>(raw[0]) == 0xEF &&
+                                          static_cast<uint8_t>(raw[1]) == 0xBB && static_cast<uint8_t>(raw[2]) == 0xBF) ? 3 : 0;
+                            const int n = MultiByteToWideChar(CP_UTF8, 0, raw.data() + off,
+                                                              static_cast<int>(raw.size() - off), nullptr, 0);
+                            if (n > 0) {
+                                snippet.resize(static_cast<size_t>(n));
+                                MultiByteToWideChar(CP_UTF8, 0, raw.data() + off,
+                                                    static_cast<int>(raw.size() - off), snippet.data(), n);
+                            }
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(data_mutex_);
+                        ready_remote_preview_gen_ = req_gen;
+                        ready_remote_preview_kind_ = PreviewKind::Text;
+                        ready_remote_preview_full_path_ = full;
+                        ready_remote_preview_text_ = std::move(snippet);
+                        ready_remote_preview_img_file_.clear();
+                    }
+                    if (target) PostMessageW(target, kMsgRemotePreviewReady, 0, 0);
+                }
+            });
+            return;
+        }
+
+        preview_data_ = std::move(meta);
+        return;
+    }
+    if (core::IsPotentiallySlowOrVirtualPath(full) || remote::IsPathOnMountedRemoteDrive(full)) {
+        PreviewData meta;
+        meta.full_path = full;
+        meta.name = e->name;
+        meta.extension = e->extension;
+        meta.category = e->category;
+        meta.is_directory = e->is_directory;
+        meta.size_bytes = e->size_bytes;
+        meta.modified_ft = e->modified_ft;
         meta.kind = PreviewKind::Generic;
-        meta.text_snippet = L"远端/挂载盘文件已跳过同步预读（避免弱网阻塞界面）";
+        meta.text_snippet = L"挂载盘文件已跳过同步预读（避免弱网阻塞界面）";
         preview_data_ = std::move(meta);
         return;
     }
@@ -1367,7 +1524,8 @@ void BlinkWindow::RenderPreviewPane(ID2D1DeviceContext* dc, const ui::RectF& b) 
         const ui::RectF thumb_rc{pbox.left + 8.0f, pbox.top + 8.0f, pbox.right - 8.0f, pbox.bottom - 8.0f};
         if (!TryDrawEntryThumbnail(dc, thumb_rc, preview_data_.full_path, preview_data_.name,
                                    preview_data_.category, preview_data_.size_bytes,
-                                   preview_data_.is_cloud_offline, 6.0f, active_ridx)) {
+                                   preview_data_.is_cloud_offline, 6.0f, active_ridx,
+                                   preview_data_.modified_ft)) {
             ui::DrawSystemFileIcon(
                 dc,
                 {pbox.left + cw * 0.5f - 36.0f, pbox.top + box_h * 0.5f - 36.0f,
@@ -1419,48 +1577,54 @@ void BlinkWindow::RenderPreviewPane(ID2D1DeviceContext* dc, const ui::RectF& b) 
     }
 }
 
+std::wstring BlinkWindow::BuildEntryThumbCacheKey(int pane_remote_idx, const std::wstring& full_path,
+                                                  uint64_t size_bytes, uint64_t modified_ft) const {
+    if (pane_remote_idx < 0 || pane_remote_idx >= static_cast<int>(remotes_.size())) {
+        return full_path;
+    }
+    const auto& prof = remotes_[static_cast<size_t>(pane_remote_idx)];
+    return remote::RemotePeerKey(prof) + L"|" + remote::NormalizeRemotePath(full_path) + L"|" +
+           std::to_wstring(size_bytes) + L"|" + std::to_wstring(modified_ft);
+}
+
 bool BlinkWindow::TryDrawEntryThumbnail(ID2D1DeviceContext* dc, const ui::RectF& bounds,
                                         const std::wstring& full_path, const std::wstring& file_name,
                                         core::FileCategory category, uint64_t size_bytes,
                                         bool is_cloud_offline, float corner_radius,
-                                        int pane_remote_idx) {
+                                        int pane_remote_idx, uint64_t modified_ft) {
     if (category != core::FileCategory::Video && category != core::FileCategory::Image) return false;
     if (pane_remote_idx < 0 || pane_remote_idx >= static_cast<int>(remotes_.size())) {
         return ui::TryDrawMediaThumbnail(dc, bounds, full_path, category, is_cloud_offline, false, corner_radius);
     }
 
     const remote::RemoteProfile prof = remotes_[static_cast<size_t>(pane_remote_idx)];
-    const std::wstring cache_key = remote::RemoteCacheKey(prof, full_path) + L"|" + std::to_wstring(size_bytes);
+    const std::wstring cache_key = BuildEntryThumbCacheKey(pane_remote_idx, full_path, size_bytes, modified_ft);
     return ui::TryDrawRemoteThumbnail(
         dc, bounds, cache_key, category, corner_radius,
-        [prof, full_path, file_name, category, size_bytes](
+        [prof, full_path, file_name, category, size_bytes, modified_ft](
             uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_bgra) -> bool {
+            // 0-network fast path if already saved locally!
+            std::wstring saved_local;
+            if (remote::ResolveVerifiedSavedRemoteFile(prof, full_path, size_bytes, modified_ft, saved_local)) {
+                if (category == core::FileCategory::Image &&
+                    ui::ExtractImageThumbnailFromFile(saved_local, out_w, out_h, out_bgra)) {
+                    return true;
+                }
+            }
             if (category == core::FileCategory::Video) {
                 const std::wstring url = remote::RegisterRemoteStreamUrl(prof, full_path, file_name, size_bytes);
                 if (url.empty()) return false;
                 return ui::ExtractVideoThumbnailFromUrl(url, 320, out_w, out_h, out_bgra);
             }
             if (category == core::FileCategory::Image) {
-                constexpr uint64_t kMaxRemoteImgBytes = 20ULL * 1024 * 1024;
+                constexpr uint64_t kMaxRemoteImgBytes = 20ULL * 1024ULL * 1024ULL;
                 if (size_bytes > kMaxRemoteImgBytes) return false;
-                wchar_t tmp_dir[MAX_PATH]{};
-                if (!GetTempPathW(MAX_PATH, tmp_dir)) return false;
-                static std::atomic<uint64_t> seq{0};
-                std::wstring ext = L".img";
-                const size_t dot = file_name.find_last_of(L'.');
-                if (dot != std::wstring::npos && dot + 1 < file_name.size() && file_name.size() - dot <= 8) {
-                    ext = file_name.substr(dot);
+                std::string img_bytes;
+                if (!remote::RemoteDownloadToMemory(prof, full_path, img_bytes, kMaxRemoteImgBytes).ok ||
+                    img_bytes.empty()) {
+                    return false;
                 }
-                const std::wstring tmp_file = std::wstring(tmp_dir) + L"blink_rthumb_" +
-                    std::to_wstring(GetCurrentProcessId()) + L"_" +
-                    std::to_wstring(++seq) + ext;
-                const auto res = remote::RemoteDownload(prof, full_path, tmp_file);
-                bool ok = false;
-                if (res.ok) {
-                    ok = ui::ExtractImageThumbnailFromFile(tmp_file, out_w, out_h, out_bgra);
-                }
-                DeleteFileW(tmp_file.c_str());
-                return ok;
+                return ui::ExtractImageThumbnailFromMemory(img_bytes.data(), img_bytes.size(), out_w, out_h, out_bgra);
             }
             return false;
         });

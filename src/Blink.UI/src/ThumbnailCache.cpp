@@ -513,6 +513,12 @@ bool TryDrawMediaThumbnail(
     };
 
     const float rad = std::min(corner_radius, std::min(draw_w, draw_h) * 0.25f);
+    if (avail_w >= 32.0f && avail_h >= 32.0f) {
+        ComPtr<ID2D1SolidColorBrush> br_backdrop;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0.50f, 0.54f, 0.62f, 0.12f), &br_backdrop)) && br_backdrop) {
+            dc->FillRoundedRectangle(D2D1::RoundedRect(dst, rad, rad), br_backdrop.Get());
+        }
+    }
     D2D1_BITMAP_BRUSH_PROPERTIES1 bprops = D2D1::BitmapBrushProperties1(
         D2D1_EXTEND_MODE_CLAMP,
         D2D1_EXTEND_MODE_CLAMP,
@@ -629,6 +635,12 @@ bool TryDrawRemoteThumbnail(
     };
 
     const float rad = std::min(corner_radius, std::min(draw_w, draw_h) * 0.25f);
+    if (avail_w >= 32.0f && avail_h >= 32.0f) {
+        ComPtr<ID2D1SolidColorBrush> br_backdrop;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0.50f, 0.54f, 0.62f, 0.12f), &br_backdrop)) && br_backdrop) {
+            dc->FillRoundedRectangle(D2D1::RoundedRect(dst, rad, rad), br_backdrop.Get());
+        }
+    }
     D2D1_BITMAP_BRUSH_PROPERTIES1 bprops = D2D1::BitmapBrushProperties1(
         D2D1_EXTEND_MODE_CLAMP,
         D2D1_EXTEND_MODE_CLAMP,

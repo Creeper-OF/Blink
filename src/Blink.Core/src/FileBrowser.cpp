@@ -89,7 +89,7 @@ FileCategory ClassifyExtension(const std::wstring& ext, bool is_dir) {
     if (ext == L"pdf" || ext == L"doc" || ext == L"docx" || ext == L"xls" || ext == L"xlsx" ||
         ext == L"ppt" || ext == L"pptx" || ext == L"epub") return FileCategory::Document;
     if (ext == L"exe" || ext == L"msi" || ext == L"bat" || ext == L"cmd" || ext == L"ps1" ||
-        ext == L"dll" || ext == L"lnk") return FileCategory::Executable;
+        ext == L"dll" || ext == L"lnk" || ext == L"apk") return FileCategory::Executable;
     if (ext == L"txt" || ext == L"md" || ext == L"json" || ext == L"yaml" || ext == L"yml" ||
         ext == L"xml" || ext == L"ini" || ext == L"toml" || ext == L"csv" || ext == L"log" ||
         ext == L"c" || ext == L"h" || ext == L"cpp" || ext == L"hpp" || ext == L"cc" ||

@@ -140,34 +140,25 @@ bool OpenVfsSftpFile(const RemoteProfile& prof, const std::wstring& remote_path,
 
 bool FetchWebDavChunk(const RemoteProfile& prof, const std::wstring& remote_path,
                       uint64_t offset, uint64_t len, std::vector<uint8_t>& out_buf) {
-    URL_COMPONENTS uc{};
-    uc.dwStructSize = sizeof(uc);
-    wchar_t host[256]{};
-    wchar_t base_path[1024]{};
-    uc.lpszHostName = host;
-    uc.dwHostNameLength = static_cast<DWORD>(std::size(host));
-    uc.lpszUrlPath = base_path;
-    uc.dwUrlPathLength = static_cast<DWORD>(std::size(base_path));
-    if (!WinHttpCrackUrl(prof.endpoint.c_str(), 0, 0, &uc)) return false;
-    const bool is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
-    if (!is_https && !prof.allow_http) return false;
+    if (len == 0) return false;
+    const auto ep = ResolveWebDavEndpoint(prof);
+    if (!ep.ok) return false;
+    if (!ep.is_https && !prof.allow_http) return false;
 
-    std::wstring full_path = base_path;
+    std::wstring full_path = ep.base_path;
     while (full_path.size() > 1 && full_path.back() == L'/') full_path.pop_back();
     const std::wstring rel = NormalizeRemotePath(remote_path);
     full_path = (full_path == L"/") ? rel : (full_path + rel);
 
-    HINTERNET hSession = WinHttpOpen(L"BlinkV2/2.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) return false;
-    HINTERNET hConn = WinHttpConnect(hSession, host, uc.nPort, 0);
-    if (!hConn) { WinHttpCloseHandle(hSession); return false; }
+    HINTERNET hConn = detail::AcquirePooledWinHttpConnect(ep.host, ep.port, ep.is_https);
+    if (!hConn) return false;
 
     HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", UrlEncodePath(full_path).c_str(), nullptr,
                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                        is_https ? WINHTTP_FLAG_SECURE : 0);
-    if (!hReq) { WinHttpCloseHandle(hConn); WinHttpCloseHandle(hSession); return false; }
-    if (is_https && prof.allow_self_signed) {
+                                        ep.is_https ? WINHTTP_FLAG_SECURE : 0);
+    if (!hReq) return false;
+    WinHttpSetTimeouts(hReq, 6000, 8000, 30000, 30000);
+    if (ep.is_https && prof.allow_self_signed) {
         DWORD sec = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
                     SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
         WinHttpSetOption(hReq, WINHTTP_OPTION_SECURITY_FLAGS, &sec, sizeof(sec));
@@ -184,21 +175,25 @@ bool FetchWebDavChunk(const RemoteProfile& prof, const std::wstring& remote_path
     bool ok = false;
     if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) &&
         WinHttpReceiveResponse(hReq, nullptr)) {
-        out_buf.clear();
-        out_buf.reserve(static_cast<size_t>(len));
-        char tmp[32768];
-        DWORD avail = 0;
-        while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
-            DWORD got = 0;
-            const DWORD want = std::min<DWORD>(avail, sizeof(tmp));
-            if (!WinHttpReadData(hReq, tmp, want, &got) || got == 0) break;
-            out_buf.insert(out_buf.end(), tmp, tmp + got);
+        DWORD status = 0, st_sz = sizeof(status);
+        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &st_sz, WINHTTP_NO_HEADER_INDEX);
+        if (status == 206 || (status == 200 && offset == 0)) {
+            out_buf.clear();
+            out_buf.reserve(static_cast<size_t>(len));
+            char tmp[32768];
+            DWORD avail = 0;
+            while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0 && out_buf.size() < len) {
+                DWORD got = 0;
+                const size_t rem = static_cast<size_t>(len) - out_buf.size();
+                const DWORD want = static_cast<DWORD>(std::min<size_t>({static_cast<size_t>(avail), sizeof(tmp), rem}));
+                if (!WinHttpReadData(hReq, tmp, want, &got) || got == 0) break;
+                out_buf.insert(out_buf.end(), tmp, tmp + got);
+            }
+            ok = !out_buf.empty();
         }
-        ok = !out_buf.empty();
     }
     WinHttpCloseHandle(hReq);
-    WinHttpCloseHandle(hConn);
-    WinHttpCloseHandle(hSession);
     return ok;
 }
 
@@ -1062,9 +1057,13 @@ NTSTATUS NTAPI MntOpen(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_optio
     ctx->is_dir = is_dir;
     ctx->remote_path = rpath;
     ctx->file_size = is_dir ? 0 : entry.size_bytes;
-    FILETIME ft{};
-    GetSystemTimeAsFileTime(&ft);
-    ctx->timestamp = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    if (entry.modified_ft != 0) {
+        ctx->timestamp = entry.modified_ft;
+    } else {
+        FILETIME ft{};
+        GetSystemTimeAsFileTime(&ft);
+        ctx->timestamp = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    }
     if (!is_dir) {
         ctx->read_node = mfs->GetOrCreateReadNode(rpath, entry.name, entry.size_bytes, ctx->timestamp);
     }
@@ -1301,10 +1300,11 @@ NTSTATUS NTAPI MntReadDirectory(FSP_FILE_SYSTEM* fs, PVOID file_ctx, PWSTR, PWST
         di->FileInfo.FileAttributes = e.is_directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE;
         di->FileInfo.FileSize = e.is_directory ? 0 : e.size_bytes;
         di->FileInfo.AllocationSize = e.is_directory ? 0 : ((e.size_bytes + 4095ULL) & ~4095ULL);
-        di->FileInfo.CreationTime = kDefaultWinFileTime;
-        di->FileInfo.LastAccessTime = kDefaultWinFileTime;
-        di->FileInfo.LastWriteTime = kDefaultWinFileTime;
-        di->FileInfo.ChangeTime = kDefaultWinFileTime;
+        const uint64_t entry_ts = (e.modified_ft != 0) ? e.modified_ft : kDefaultWinFileTime;
+        di->FileInfo.CreationTime = entry_ts;
+        di->FileInfo.LastAccessTime = entry_ts;
+        di->FileInfo.LastWriteTime = entry_ts;
+        di->FileInfo.ChangeTime = entry_ts;
         std::memcpy(di->FileNameBuf, e.name.data(), nbytes);
         if (!api.AddDirInfo(di, buffer, length, bytes_transferred)) break;
     }

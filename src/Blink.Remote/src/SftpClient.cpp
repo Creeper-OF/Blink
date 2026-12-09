@@ -161,7 +161,6 @@ bool EnsureSftpSessionLocked(std::unique_lock<std::mutex>& sftp_lock,
         return false;
     }
 
-    // Release g_sftp_mu BEFORE host-key verification so UI-thread confirmation can NEVER deadlock!
     sftp_lock.unlock();
     const bool hk_ok = detail::VerifySshHostKey(sess, prof, err_out);
     sftp_lock.lock();
@@ -174,7 +173,6 @@ bool EnsureSftpSessionLocked(std::unique_lock<std::mutex>& sftp_lock,
         return false;
     }
 
-    // If another worker established the exact same session while g_sftp_mu was unlocked, reuse it
     if (g_sftp.key == skey && g_sftp.Connected()) {
         libssh2_session_disconnect(sess, "Duplicate session");
         libssh2_session_free(sess);
@@ -213,6 +211,71 @@ bool EnsureSftpSessionLocked(std::unique_lock<std::mutex>& sftp_lock,
     return true;
 }
 
+// Dedicated transient SFTP connection used for cross-server bridge streaming without holding g_sftp_mu
+struct TransientSftpConn {
+    SOCKET sock = INVALID_SOCKET;
+    LIBSSH2_SESSION* session = nullptr;
+    LIBSSH2_SFTP* sftp = nullptr;
+
+    ~TransientSftpConn() {
+        if (sftp) libssh2_sftp_shutdown(sftp);
+        if (session) {
+            libssh2_session_disconnect(session, "Blink bridge done");
+            libssh2_session_free(session);
+        }
+        if (sock != INVALID_SOCKET) closesocket(sock);
+    }
+
+    bool Open(const RemoteProfile& prof, std::wstring& err_out, bool& out_disc, bool& out_auth) {
+        out_disc = false;
+        out_auth = false;
+        if (!IsSafeSshToken(prof.endpoint) || (!prof.username.empty() && !IsSafeSshToken(prof.username))) {
+            err_out = L"SFTP 主机名或用户名包含不安全字符";
+            return false;
+        }
+        if (!EnsureNetStackInit()) {
+            err_out = L"Winsock / libssh2 初始化失败";
+            out_disc = true;
+            return false;
+        }
+        const uint16_t port = prof.port == 0 ? 22 : prof.port;
+        sock = ConnectTcpWithTimeout(WideToUtf8(prof.endpoint), port, 5000);
+        if (sock == INVALID_SOCKET) {
+            err_out = L"无法连接到 SFTP 服务器";
+            out_disc = true;
+            return false;
+        }
+        session = libssh2_session_init();
+        if (!session) {
+            err_out = L"创建 SSH 会话失败";
+            out_disc = true;
+            return false;
+        }
+        libssh2_session_set_blocking(session, 1);
+        libssh2_session_set_timeout(session, 15000);
+        if (libssh2_session_handshake(session, static_cast<libssh2_socket_t>(sock)) != 0) {
+            err_out = L"SSH 握手失败";
+            out_disc = true;
+            return false;
+        }
+        if (!detail::VerifySshHostKey(session, prof, err_out)) {
+            return false;
+        }
+        if (!AuthenticateSshSession(session, prof)) {
+            err_out = L"SFTP 身份认证失败";
+            out_auth = true;
+            return false;
+        }
+        sftp = libssh2_sftp_init(session);
+        if (!sftp) {
+            err_out = L"初始化 SFTP 子系统失败";
+            out_disc = true;
+            return false;
+        }
+        return true;
+    }
+};
+
 std::wstring RemotesFilePath() {
     PWSTR local = nullptr;
     std::wstring dir = L".";
@@ -240,6 +303,7 @@ bool IsSafeSshToken(const std::wstring& token) {
 void ShutdownRemoteSessions() {
     ShutdownWinFspMount();
     ShutdownRemoteStreamProxy();
+    detail::ShutdownWinHttpPool();
     std::lock_guard<std::mutex> lock(g_sftp_mu);
     g_sftp.Close();
 }
@@ -282,7 +346,6 @@ RemoteOpResult SftpList(const RemoteProfile& prof, const std::wstring& remote_di
                 out.message = L"无权限访问远端目录：" + target;
                 return out;
             }
-            // Connection dropped or socket timeout — reconnect once
             g_sftp.Close();
             if (attempt == 0) continue;
             out.disconnected = true;
@@ -301,6 +364,13 @@ RemoteOpResult SftpList(const RemoteProfile& prof, const std::wstring& remote_di
             RemoteEntry e;
             e.name = Utf8ToWide(name_utf8);
             e.remote_path = (target == L"/") ? (L"/" + e.name) : (target + L"/" + e.name);
+            if (attrs.flags & LIBSSH2_SFTP_ATTR_SIZE) {
+                e.size_bytes = attrs.filesize;
+            }
+            if (attrs.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) {
+                e.modified_text = FormatUnixMtime(attrs.mtime);
+                e.modified_ft = UnixSecondsToFileTime(attrs.mtime);
+            }
             if (attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) {
                 e.is_directory = LIBSSH2_SFTP_S_ISDIR(attrs.permissions) != 0;
                 if (LIBSSH2_SFTP_S_ISLNK(attrs.permissions)) {
@@ -310,14 +380,12 @@ RemoteOpResult SftpList(const RemoteProfile& prof, const std::wstring& remote_di
                         (st.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS)) {
                         e.is_directory = LIBSSH2_SFTP_S_ISDIR(st.permissions) != 0;
                         if (st.flags & LIBSSH2_SFTP_ATTR_SIZE) e.size_bytes = st.filesize;
+                        if (st.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) {
+                            e.modified_text = FormatUnixMtime(st.mtime);
+                            e.modified_ft = UnixSecondsToFileTime(st.mtime);
+                        }
                     }
                 }
-            }
-            if (attrs.flags & LIBSSH2_SFTP_ATTR_SIZE) {
-                e.size_bytes = attrs.filesize;
-            }
-            if (attrs.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) {
-                e.modified_text = FormatUnixMtime(attrs.mtime);
             }
             out.entries.push_back(std::move(e));
         }
@@ -548,6 +616,430 @@ RemoteOpResult SftpRename(const RemoteProfile& prof, const std::wstring& src_rem
     return out;
 }
 
+RemoteOpResult RemoteDownloadToMemory(const RemoteProfile& prof, const std::wstring& remote_path,
+                                      std::string& out_bytes, uint64_t max_bytes,
+                                      RemoteProgressCallback progress) {
+    out_bytes.clear();
+    if (prof.protocol == RemoteProtocol::WebDav) {
+        return detail::WebDavDownloadStream(
+            prof, remote_path,
+            [&](const void* data, size_t len, uint64_t total_hint) -> bool {
+                if (total_hint > max_bytes || out_bytes.size() + len > max_bytes) return false;
+                if (out_bytes.empty() && total_hint > 0) {
+                    out_bytes.reserve(static_cast<size_t>(std::min<uint64_t>(total_hint, max_bytes)));
+                }
+                out_bytes.append(static_cast<const char*>(data), len);
+                if (progress && !progress(out_bytes.size(), total_hint)) return false;
+                return true;
+            });
+    }
+
+    RemoteOpResult out;
+    const std::string rpath_utf8 = WideToUtf8(NormalizeRemotePath(remote_path));
+    std::unique_lock<std::mutex> lock(g_sftp_mu);
+    std::wstring err;
+    bool disc = false, auth_fail = false;
+    if (!EnsureSftpSessionLocked(lock, prof, err, disc, auth_fail)) {
+        out.message = err;
+        out.disconnected = disc;
+        out.auth_failed = auth_fail;
+        return out;
+    }
+
+    LIBSSH2_SFTP_ATTRIBUTES st{};
+    uint64_t total_bytes = 0;
+    if (libssh2_sftp_stat(g_sftp.sftp, rpath_utf8.c_str(), &st) == 0 &&
+        (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
+        total_bytes = st.filesize;
+        if (total_bytes > max_bytes) {
+            out.message = L"文件体积超出内存快读上限";
+            return out;
+        }
+        out_bytes.reserve(static_cast<size_t>(total_bytes));
+    }
+
+    LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(g_sftp.sftp, rpath_utf8.c_str(), LIBSSH2_FXF_READ, 0);
+    if (!fh) {
+        const unsigned long sftp_err = libssh2_sftp_last_error(g_sftp.sftp);
+        out.not_found = (sftp_err == LIBSSH2_FX_NO_SUCH_FILE);
+        out.status_code = static_cast<uint32_t>(sftp_err);
+        out.message = out.not_found ? L"远端文件不存在" : L"无法打开远端文件";
+        return out;
+    }
+
+    char buf[65536];
+    for (;;) {
+        const ssize_t n = libssh2_sftp_read(fh, buf, sizeof(buf));
+        if (n > 0) {
+            if (out_bytes.size() + static_cast<size_t>(n) > max_bytes) {
+                out.message = L"文件体积超出内存快读上限";
+                break;
+            }
+            out_bytes.append(buf, static_cast<size_t>(n));
+            if (progress && !progress(out_bytes.size(), total_bytes)) {
+                out.message = L"读取已取消";
+                break;
+            }
+        } else if (n == 0) {
+            out.ok = true;
+            out.message = L"读取完成";
+            break;
+        } else {
+            out.disconnected = true;
+            out.message = L"SFTP 读取中断";
+            g_sftp.Close();
+            break;
+        }
+    }
+    libssh2_sftp_close(fh);
+    if (!out.ok) out_bytes.clear();
+    return out;
+}
+
+RemoteOpResult RemoteUploadBytes(const RemoteProfile& prof, const void* data, size_t len,
+                                 const std::wstring& remote_path, bool allow_overwrite) {
+    if (prof.protocol == RemoteProtocol::WebDav) {
+        size_t offset = 0;
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        return detail::WebDavUploadStream(
+            prof, remote_path, len, true, allow_overwrite,
+            [&](void* buf, size_t max_len, size_t& out_read) -> bool {
+                if (offset >= len) {
+                    out_read = 0;
+                    return true;
+                }
+                const size_t take = std::min<size_t>(max_len, len - offset);
+                if (take > 0 && bytes) std::memcpy(buf, bytes + offset, take);
+                offset += take;
+                out_read = take;
+                return true;
+            });
+    }
+
+    RemoteOpResult out;
+    const std::string rpath_utf8 = WideToUtf8(NormalizeRemotePath(remote_path));
+    std::unique_lock<std::mutex> lock(g_sftp_mu);
+    std::wstring err;
+    bool disc = false, auth_fail = false;
+    if (!EnsureSftpSessionLocked(lock, prof, err, disc, auth_fail)) {
+        out.message = err;
+        out.disconnected = disc;
+        out.auth_failed = auth_fail;
+        return out;
+    }
+
+    unsigned long open_flags = LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT |
+                               (allow_overwrite ? LIBSSH2_FXF_TRUNC : LIBSSH2_FXF_EXCL);
+    LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(
+        g_sftp.sftp, rpath_utf8.c_str(), open_flags,
+        LIBSSH2_SFTP_S_IRUSR | LIBSSH2_SFTP_S_IWUSR | LIBSSH2_SFTP_S_IRGRP | LIBSSH2_SFTP_S_IROTH);
+    if (!fh) {
+        const unsigned long sftp_err = libssh2_sftp_last_error(g_sftp.sftp);
+        out.status_code = static_cast<uint32_t>(sftp_err);
+        out.message = (sftp_err == LIBSSH2_FX_FILE_ALREADY_EXISTS)
+            ? L"远端已存在同名文件"
+            : L"无法在远端创建文件";
+        return out;
+    }
+
+    const char* p = static_cast<const char*>(data);
+    size_t rem = len;
+    bool write_ok = true;
+    while (rem > 0 && p) {
+        const ssize_t w = libssh2_sftp_write(fh, p, std::min<size_t>(rem, 65536));
+        if (w <= 0) {
+            write_ok = false;
+            out.disconnected = true;
+            out.message = L"SFTP 写入中断";
+            g_sftp.Close();
+            break;
+        }
+        p += w;
+        rem -= static_cast<size_t>(w);
+    }
+    libssh2_sftp_close(fh);
+    out.ok = write_ok;
+    if (out.ok) out.message = L"远端文件已创建";
+    return out;
+}
+
+RemoteOpResult RemoteBridgeStreamCopy(const RemoteProfile& src_prof, const std::wstring& src_remote_path,
+                                      const RemoteProfile& dst_prof, const std::wstring& dst_remote_path,
+                                      bool allow_overwrite, RemoteProgressCallback progress) {
+    const std::wstring src_norm = NormalizeRemotePath(src_remote_path);
+    const std::wstring dst_norm = NormalizeRemotePath(dst_remote_path);
+
+    // Case 1: SFTP -> SFTP (64 KB RAM pipeline; zero %TEMP% files!)
+    if (src_prof.protocol == RemoteProtocol::Sftp && dst_prof.protocol == RemoteProtocol::Sftp) {
+        RemoteOpResult out;
+        const bool same_sftp = (SessionKey(src_prof) == SessionKey(dst_prof));
+        const std::string src_u = WideToUtf8(src_norm);
+        const std::string dst_u = WideToUtf8(dst_norm);
+
+        if (same_sftp) {
+            std::unique_lock<std::mutex> lock(g_sftp_mu);
+            std::wstring err;
+            bool disc = false, auth_fail = false;
+            if (!EnsureSftpSessionLocked(lock, src_prof, err, disc, auth_fail)) {
+                out.message = err;
+                out.disconnected = disc;
+                out.auth_failed = auth_fail;
+                return out;
+            }
+            LIBSSH2_SFTP_ATTRIBUTES st{};
+            uint64_t total_bytes = 0;
+            if (libssh2_sftp_stat(g_sftp.sftp, src_u.c_str(), &st) == 0 &&
+                (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
+                total_bytes = st.filesize;
+            }
+            LIBSSH2_SFTP_HANDLE* fh_in = libssh2_sftp_open(g_sftp.sftp, src_u.c_str(), LIBSSH2_FXF_READ, 0);
+            if (!fh_in) {
+                out.status_code = static_cast<uint32_t>(libssh2_sftp_last_error(g_sftp.sftp));
+                out.not_found = (out.status_code == LIBSSH2_FX_NO_SUCH_FILE);
+                out.message = L"无法打开源远端文件";
+                return out;
+            }
+            const unsigned long wflags = LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT |
+                                         (allow_overwrite ? LIBSSH2_FXF_TRUNC : LIBSSH2_FXF_EXCL);
+            LIBSSH2_SFTP_HANDLE* fh_out = libssh2_sftp_open(
+                g_sftp.sftp, dst_u.c_str(), wflags,
+                LIBSSH2_SFTP_S_IRUSR | LIBSSH2_SFTP_S_IWUSR | LIBSSH2_SFTP_S_IRGRP | LIBSSH2_SFTP_S_IROTH);
+            if (!fh_out) {
+                out.status_code = static_cast<uint32_t>(libssh2_sftp_last_error(g_sftp.sftp));
+                libssh2_sftp_close(fh_in);
+                out.message = L"无法在远端创建目标文件";
+                return out;
+            }
+            std::vector<char> buf(65536);
+            uint64_t done = 0;
+            bool ok = true;
+            for (;;) {
+                const ssize_t rn = libssh2_sftp_read(fh_in, buf.data(), buf.size());
+                if (rn > 0) {
+                    const char* p = buf.data();
+                    ssize_t rem = rn;
+                    while (rem > 0) {
+                        const ssize_t wn = libssh2_sftp_write(fh_out, p, static_cast<size_t>(rem));
+                        if (wn <= 0) {
+                            ok = false;
+                            out.disconnected = true;
+                            out.message = L"SFTP 流式复制写入中断";
+                            break;
+                        }
+                        p += wn;
+                        rem -= wn;
+                        done += static_cast<uint64_t>(wn);
+                    }
+                    if (!ok) break;
+                    if (progress && !progress(done, total_bytes)) {
+                        ok = false;
+                        out.message = L"复制已取消";
+                        break;
+                    }
+                } else if (rn == 0) {
+                    break;
+                } else {
+                    ok = false;
+                    out.disconnected = true;
+                    out.message = L"SFTP 流式复制读取中断";
+                    break;
+                }
+            }
+            libssh2_sftp_close(fh_out);
+            libssh2_sftp_close(fh_in);
+            if (!ok && out.disconnected) g_sftp.Close();
+            out.ok = ok;
+            if (out.ok) out.message = L"SFTP 流式复制完成";
+            return out;
+        }
+
+        // Cross-server SFTP -> SFTP via two transient SFTP sessions
+        TransientSftpConn src_c, dst_c;
+        if (!src_c.Open(src_prof, out.message, out.disconnected, out.auth_failed)) return out;
+        if (!dst_c.Open(dst_prof, out.message, out.disconnected, out.auth_failed)) return out;
+
+        LIBSSH2_SFTP_ATTRIBUTES st{};
+        uint64_t total_bytes = 0;
+        if (libssh2_sftp_stat(src_c.sftp, src_u.c_str(), &st) == 0 && (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
+            total_bytes = st.filesize;
+        }
+        LIBSSH2_SFTP_HANDLE* fh_in = libssh2_sftp_open(src_c.sftp, src_u.c_str(), LIBSSH2_FXF_READ, 0);
+        if (!fh_in) { out.message = L"无法打开源 SFTP 文件"; return out; }
+        const unsigned long wflags = LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT |
+                                     (allow_overwrite ? LIBSSH2_FXF_TRUNC : LIBSSH2_FXF_EXCL);
+        LIBSSH2_SFTP_HANDLE* fh_out = libssh2_sftp_open(
+            dst_c.sftp, dst_u.c_str(), wflags,
+            LIBSSH2_SFTP_S_IRUSR | LIBSSH2_SFTP_S_IWUSR | LIBSSH2_SFTP_S_IRGRP | LIBSSH2_SFTP_S_IROTH);
+        if (!fh_out) {
+            libssh2_sftp_close(fh_in);
+            out.message = L"无法创建目标 SFTP 文件";
+            return out;
+        }
+        std::vector<char> buf(65536);
+        uint64_t done = 0;
+        bool ok = true;
+        for (;;) {
+            const ssize_t rn = libssh2_sftp_read(fh_in, buf.data(), buf.size());
+            if (rn > 0) {
+                const char* p = buf.data();
+                ssize_t rem = rn;
+                while (rem > 0) {
+                    const ssize_t wn = libssh2_sftp_write(fh_out, p, static_cast<size_t>(rem));
+                    if (wn <= 0) { ok = false; out.message = L"写入目标 SFTP 中断"; break; }
+                    p += wn;
+                    rem -= wn;
+                    done += static_cast<uint64_t>(wn);
+                }
+                if (!ok) break;
+                if (progress && !progress(done, total_bytes)) { ok = false; out.message = L"传输已取消"; break; }
+            } else if (rn == 0) {
+                break;
+            } else {
+                ok = false;
+                out.message = L"读取源 SFTP 中断";
+                break;
+            }
+        }
+        libssh2_sftp_close(fh_out);
+        libssh2_sftp_close(fh_in);
+        out.ok = ok;
+        if (out.ok) out.message = L"跨服务器 SFTP 流式复制完成";
+        return out;
+    }
+
+    // Case 2: SFTP -> WebDAV (pull 64 KB chunks from transient SFTP directly into WebDavUploadStream)
+    if (src_prof.protocol == RemoteProtocol::Sftp && dst_prof.protocol == RemoteProtocol::WebDav) {
+        RemoteOpResult out;
+        TransientSftpConn src_c;
+        if (!src_c.Open(src_prof, out.message, out.disconnected, out.auth_failed)) return out;
+        const std::string src_u = WideToUtf8(src_norm);
+        LIBSSH2_SFTP_ATTRIBUTES st{};
+        uint64_t total_bytes = 0;
+        bool has_total = false;
+        if (libssh2_sftp_stat(src_c.sftp, src_u.c_str(), &st) == 0 && (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
+            total_bytes = st.filesize;
+            has_total = true;
+        }
+        LIBSSH2_SFTP_HANDLE* fh_in = libssh2_sftp_open(src_c.sftp, src_u.c_str(), LIBSSH2_FXF_READ, 0);
+        if (!fh_in) { out.message = L"无法打开源 SFTP 文件"; return out; }
+
+        uint64_t done = 0;
+        auto up_res = detail::WebDavUploadStream(
+            dst_prof, dst_norm, total_bytes, has_total, allow_overwrite,
+            [&](void* buf, size_t max_len, size_t& out_read) -> bool {
+                const ssize_t rn = libssh2_sftp_read(fh_in, static_cast<char*>(buf), max_len);
+                if (rn < 0) return false;
+                out_read = static_cast<size_t>(rn);
+                done += out_read;
+                if (rn > 0 && progress && !progress(done, total_bytes)) return false;
+                return true;
+            });
+        libssh2_sftp_close(fh_in);
+        return up_res;
+    }
+
+    // Case 3: WebDAV -> SFTP (push 64 KB chunks from WebDavDownloadStream directly into transient SFTP)
+    if (src_prof.protocol == RemoteProtocol::WebDav && dst_prof.protocol == RemoteProtocol::Sftp) {
+        RemoteOpResult out;
+        TransientSftpConn dst_c;
+        if (!dst_c.Open(dst_prof, out.message, out.disconnected, out.auth_failed)) return out;
+        const std::string dst_u = WideToUtf8(dst_norm);
+        const unsigned long wflags = LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT |
+                                     (allow_overwrite ? LIBSSH2_FXF_TRUNC : LIBSSH2_FXF_EXCL);
+        LIBSSH2_SFTP_HANDLE* fh_out = libssh2_sftp_open(
+            dst_c.sftp, dst_u.c_str(), wflags,
+            LIBSSH2_SFTP_S_IRUSR | LIBSSH2_SFTP_S_IWUSR | LIBSSH2_SFTP_S_IRGRP | LIBSSH2_SFTP_S_IROTH);
+        if (!fh_out) { out.message = L"无法创建目标 SFTP 文件"; return out; }
+
+        uint64_t done = 0;
+        auto dl_res = detail::WebDavDownloadStream(
+            src_prof, src_norm,
+            [&](const void* data, size_t len, uint64_t total_hint) -> bool {
+                const char* p = static_cast<const char*>(data);
+                size_t rem = len;
+                while (rem > 0) {
+                    const ssize_t wn = libssh2_sftp_write(fh_out, p, rem);
+                    if (wn <= 0) return false;
+                    p += wn;
+                    rem -= static_cast<size_t>(wn);
+                    done += static_cast<uint64_t>(wn);
+                }
+                if (progress && !progress(done, total_hint)) return false;
+                return true;
+            });
+        libssh2_sftp_close(fh_out);
+        return dl_res;
+    }
+
+    // Case 4: Cross-server WebDAV -> WebDAV (pull 64 KB chunks from pooled source GET into destination PUT)
+    RemoteOpResult out;
+    const auto src_base = ResolveWebDavEndpoint(src_prof);
+    if (!src_base.ok) { out.message = L"源 WebDAV 地址无效"; return out; }
+    if (!src_base.is_https && !src_prof.allow_http) { out.message = L"源 WebDAV 未开启允许 HTTP"; return out; }
+
+    HINTERNET hConn = detail::AcquirePooledWinHttpConnect(src_base.host, src_base.port, src_base.is_https);
+    if (!hConn) { out.disconnected = true; out.message = L"无法连接源 WebDAV 服务器"; return out; }
+
+    std::wstring src_path = src_base.base_path;
+    while (src_path.size() > 1 && src_path.back() == L'/') src_path.pop_back();
+    src_path = (src_path == L"/") ? src_norm : (src_path + src_norm);
+
+    HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", detail::UrlEncodePath(src_path).c_str(), nullptr,
+                                        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                        src_base.is_https ? WINHTTP_FLAG_SECURE : 0);
+    if (!hReq) { out.message = L"创建源 WebDAV 请求失败"; return out; }
+    WinHttpSetTimeouts(hReq, 8000, 10000, 120000, 120000);
+    if (src_base.is_https && src_prof.allow_self_signed) {
+        DWORD sec = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                    SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+        WinHttpSetOption(hReq, WINHTTP_OPTION_SECURITY_FLAGS, &sec, sizeof(sec));
+    }
+    if (!src_prof.username.empty()) {
+        const std::string creds = WideToUtf8(src_prof.username) + ":" + WideToUtf8(src_prof.password);
+        const std::wstring auth = L"Authorization: Basic " + Utf8ToWide(detail::Base64Encode(creds)) + L"\r\n";
+        WinHttpAddRequestHeaders(hReq, auth.c_str(), static_cast<DWORD>(-1),
+                                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    }
+    if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) ||
+        !WinHttpReceiveResponse(hReq, nullptr)) {
+        WinHttpCloseHandle(hReq);
+        out.disconnected = true;
+        out.message = L"读取源 WebDAV 响应失败";
+        return out;
+    }
+    DWORD status = 0, st_sz = sizeof(status);
+    WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &st_sz, WINHTTP_NO_HEADER_INDEX);
+    if (status < 200 || status >= 300) {
+        WinHttpCloseHandle(hReq);
+        out.status_code = status;
+        out.auth_failed = (status == 401);
+        out.not_found = (status == 404);
+        out.message = L"源 WebDAV 返回 HTTP " + std::to_wstring(status);
+        return out;
+    }
+    wchar_t cl_buf[64]{};
+    DWORD cl_sz = sizeof(cl_buf);
+    uint64_t total_bytes = 0;
+    const bool has_cl = WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                                            cl_buf, &cl_sz, WINHTTP_NO_HEADER_INDEX) != FALSE;
+    if (has_cl) total_bytes = _wcstoui64(cl_buf, nullptr, 10);
+
+    uint64_t done = 0;
+    auto up_res = detail::WebDavUploadStream(
+        dst_prof, dst_norm, total_bytes, has_cl, allow_overwrite,
+        [&](void* buf, size_t max_len, size_t& out_read) -> bool {
+            DWORD got = 0;
+            if (!WinHttpReadData(hReq, buf, static_cast<DWORD>(max_len), &got)) return false;
+            out_read = got;
+            done += got;
+            if (got > 0 && progress && !progress(done, total_bytes)) return false;
+            return true;
+        });
+    WinHttpCloseHandle(hReq);
+    return up_res;
+}
+
 bool SmbConnectShare(const RemoteProfile& prof, std::wstring& out_unc, std::wstring* out_err) {
     std::wstring host = prof.endpoint;
     while (!host.empty() && (host.front() == L'\\' || host.front() == L'/')) host.erase(host.begin());
@@ -660,20 +1152,8 @@ RemoteOpResult RemoteCopy(const RemoteProfile& prof, const std::wstring& src_rem
         return ok_res;
     }
 
-    wchar_t temp_dir[MAX_PATH * 2]{};
-    GetTempPathW(static_cast<DWORD>(std::size(temp_dir)), temp_dir);
-    const std::wstring scratch_dir = std::wstring(temp_dir) + L"BlinkRemoteCopy";
-    CreateDirectoryW(scratch_dir.c_str(), nullptr);
-    const std::wstring tmp_file = scratch_dir + L"\\tmp_" + std::to_wstring(GetTickCount64()) + L".bin";
-
-    auto dl = SftpDownload(prof, src_norm, tmp_file, progress);
-    if (!dl.ok) {
-        DeleteFileW(tmp_file.c_str());
-        return dl;
-    }
-    auto ul = SftpUpload(prof, tmp_file, dst_norm, progress);
-    DeleteFileW(tmp_file.c_str());
-    return ul;
+    // Pure 64 KB RAM streaming pipeline on the active SFTP session (zero %TEMP% staging!)
+    return RemoteBridgeStreamCopy(prof, src_norm, prof, dst_norm, allow_overwrite, std::move(progress));
 }
 
 std::wstring CredentialKeyForProfile(const RemoteProfile& p) {

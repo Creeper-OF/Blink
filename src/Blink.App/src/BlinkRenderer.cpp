@@ -345,7 +345,8 @@ void BlinkWindow::Render() {
     addr_bar_rect_ = {bx, tb_y + 5.0f, addr_right, tb_y + 35.0f};
     const bool addr_editing = (edit_mode_ == EditOverlayMode::AddressBar ||
                                edit_mode_ == EditOverlayMode::RenameBox ||
-                               edit_mode_ == EditOverlayMode::RemoteNewFolderBox);
+                               edit_mode_ == EditOverlayMode::RemoteNewFolderBox ||
+                               edit_mode_ == EditOverlayMode::RemoteNewTextFileBox);
     dc->FillRoundedRectangle(ToRounded(addr_bar_rect_, 8.0f), br_card.Get());
     dc->DrawRoundedRectangle(ToRounded(addr_bar_rect_, 8.0f),
                              addr_editing ? br_accent.Get() : br_border.Get(),

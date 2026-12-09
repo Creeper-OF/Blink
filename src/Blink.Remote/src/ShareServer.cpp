@@ -415,7 +415,8 @@ std::string DavResponseEntry(const std::wstring& href_path, const std::wstring& 
     return oss.str();
 }
 
-void HandleWebDavPropfind(SOCKET s, const ShareConfig& cfg, const std::wstring& sub_uri, int depth) {
+void HandleWebDavPropfind(SOCKET s, const ShareConfig& cfg, const std::wstring& sub_uri,
+                          int depth, const std::wstring& dav_prefix) {
     std::ostringstream xml;
     xml << "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
         << "<D:multistatus xmlns:D=\"DAV:\">";
@@ -427,15 +428,18 @@ void HandleWebDavPropfind(SOCKET s, const ShareConfig& cfg, const std::wstring& 
     while (!clean.empty() && clean.front() == L'/') clean.erase(clean.begin());
     while (!clean.empty() && clean.back() == L'/') clean.pop_back();
 
+    const std::wstring root_href = dav_prefix.empty() ? L"/" : (dav_prefix + L"/");
+    const std::wstring root_label = dav_prefix.empty() ? L"/" : L"dav";
+
     if (clean.empty()) {
-        xml << DavResponseEntry(L"/dav/", L"dav", true, 0, now_ft);
+        xml << DavResponseEntry(root_href, root_label, true, 0, now_ft);
         if (depth > 0) {
             for (const auto& sh : cfg.shares) {
                 if (!sh.enabled) continue;
                 WIN32_FILE_ATTRIBUTE_DATA s_fad{};
                 const FILETIME sh_ft = GetFileAttributesExW(sh.local_path.c_str(), GetFileExInfoStandard, &s_fad)
                     ? s_fad.ftLastWriteTime : now_ft;
-                xml << DavResponseEntry(L"/dav/" + sh.alias + L"/", sh.alias, true, 0, sh_ft);
+                xml << DavResponseEntry(dav_prefix + L"/" + sh.alias + L"/", sh.alias, true, 0, sh_ft);
             }
         }
     } else {
@@ -453,7 +457,7 @@ void HandleWebDavPropfind(SOCKET s, const ShareConfig& cfg, const std::wstring& 
         const size_t sl = clean.find_last_of(L'/');
         const std::wstring leaf = (sl == std::wstring::npos) ? clean : clean.substr(sl + 1);
         const uint64_t fsz = is_dir ? 0ULL : ((static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow);
-        xml << DavResponseEntry(L"/dav/" + clean, leaf, is_dir, fsz, fad.ftLastWriteTime);
+        xml << DavResponseEntry(dav_prefix + L"/" + clean, leaf, is_dir, fsz, fad.ftLastWriteTime);
         if (is_dir && depth > 0) {
             std::wstring pat = local;
             if (!pat.ends_with(L"\\")) pat.push_back(L'\\');
@@ -465,7 +469,7 @@ void HandleWebDavPropfind(SOCKET s, const ShareConfig& cfg, const std::wstring& 
                     if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
                     const bool cdir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                     const uint64_t csz = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
-                    xml << DavResponseEntry(L"/dav/" + clean + L"/" + fd.cFileName, fd.cFileName, cdir, csz, fd.ftLastWriteTime);
+                    xml << DavResponseEntry(dav_prefix + L"/" + clean + L"/" + fd.cFileName, fd.cFileName, cdir, csz, fd.ftLastWriteTime);
                 } while (FindNextFileW(hfind, &fd));
                 FindClose(hfind);
             }
@@ -740,21 +744,51 @@ void HandleClientConnection(SOCKET s) {
         return;
     }
 
-    // 3. WebDAV endpoint (/dav/... OR root WebDAV verbs so http://ip:port/ works directly!)
-    const bool is_dav_method = (method == "PROPFIND" || method == "OPTIONS" || method == "MKCOL" ||
-                                method == "PUT" || method == "DELETE" || method == "MOVE" || method == "COPY");
-    if (uri_path == L"/dav" || uri_path.starts_with(L"/dav/") || (cfg.enable_webdav && is_dav_method)) {
+    // 3. WebDAV endpoint (/dav/... OR root WebDAV mount http://ip:port/ with full RFC 4918 Class 2 verbs!)
+    const bool explicit_dav_uri = (uri_path == L"/dav" || uri_path.starts_with(L"/dav/"));
+    const bool is_dav_method = (method == "PROPFIND" || method == "PROPPATCH" || method == "OPTIONS" ||
+                                method == "MKCOL" || method == "PUT" || method == "DELETE" ||
+                                method == "MOVE" || method == "COPY" || method == "LOCK" || method == "UNLOCK");
+    const bool is_root_dav_get = cfg.enable_webdav &&
+                                 (method == "GET" || method == "HEAD") &&
+                                 !explicit_dav_uri &&
+                                 uri_path != L"/" &&
+                                 !uri_path.starts_with(L"/browse");
+    if (explicit_dav_uri || (cfg.enable_webdav && is_dav_method) || is_root_dav_get) {
         if (!cfg.enable_webdav) {
             SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "WebDAV 文件共享未启用（当前为仅浏览器下载模式）");
             closesocket(s);
             return;
         }
+        const std::wstring dav_prefix = explicit_dav_uri ? L"/dav" : L"";
         const std::wstring sub = ExtractDavSubpathFromUri(uri_path);
         if (method == "OPTIONS") {
             SendHttpText(s, 200, "OK", "text/plain", "",
-                         "DAV: 1, 2\r\nAllow: OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, DELETE, MOVE, COPY\r\nMS-Author-Via: DAV\r\n");
+                         "DAV: 1, 2\r\nAllow: OPTIONS, PROPFIND, PROPPATCH, GET, HEAD, PUT, MKCOL, DELETE, MOVE, COPY, LOCK, UNLOCK\r\nMS-Author-Via: DAV\r\n");
         } else if (method == "PROPFIND") {
-            HandleWebDavPropfind(s, cfg, sub, depth);
+            HandleWebDavPropfind(s, cfg, sub, depth, dav_prefix);
+        } else if (method == "PROPPATCH") {
+            const std::string href_u8 = detail::WideToUtf8(detail::UrlEncodePath(uri_path.empty() ? L"/" : uri_path));
+            const std::string body_xml =
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>" + XmlEscape(href_u8) +
+                "</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>";
+            SendHttpText(s, 207, "Multi-Status", "application/xml; charset=utf-8", body_xml, "DAV: 1, 2\r\n");
+        } else if (method == "LOCK") {
+            const std::string tok = "opaquelocktoken:blink-" + detail::WideToUtf8(GenerateShareToken().substr(0, 16));
+            const std::string href_u8 = detail::WideToUtf8(detail::UrlEncodePath(uri_path.empty() ? L"/" : uri_path));
+            const std::string lock_xml =
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                "<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>"
+                "<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope>"
+                "<D:depth>infinity</D:depth><D:timeout>Second-3600</D:timeout>"
+                "<D:locktoken><D:href>" + tok + "</D:href></D:locktoken>"
+                "<D:lockroot><D:href>" + XmlEscape(href_u8) + "</D:href></D:lockroot>"
+                "</D:activelock></D:lockdiscovery></D:prop>";
+            SendHttpText(s, 200, "OK", "application/xml; charset=utf-8", lock_xml,
+                         "DAV: 1, 2\r\nLock-Token: <" + tok + ">\r\n");
+        } else if (method == "UNLOCK") {
+            SendHttpText(s, 204, "No Content", "text/plain", "", "DAV: 1, 2\r\n");
         } else if (method == "GET" || method == "HEAD") {
             std::wstring local;
             if (!ResolveShareSubpath(cfg, sub, local, nullptr)) {

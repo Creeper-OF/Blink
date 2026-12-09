@@ -87,6 +87,9 @@ std::wstring SanitizeShareAlias(const std::wstring& raw_name);
 // Network & URL helpers
 bool IsVirtualAdapterName(const std::wstring& friendly, const std::wstring& desc);
 std::wstring ComputeDirectedBroadcastIp(const std::wstring& ipv4, uint8_t prefix_len);
+std::wstring SelectReachablePeerIp(const std::wstring& source_ip,
+                                   const std::wstring& advertised_ip,
+                                   const std::vector<LanAdapterInfo>& adapters);
 std::vector<LanAdapterInfo> EnumerateLanAdapters();
 std::vector<std::wstring> GetLocalLanIpv4Addresses();
 std::wstring PickPrimaryLanIp(const std::wstring& preferred_ip = L"");

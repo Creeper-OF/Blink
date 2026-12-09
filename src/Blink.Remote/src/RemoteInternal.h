@@ -5,6 +5,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winhttp.h>
 #include <shlobj.h>
 
 #include <libssh2.h>
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -20,6 +22,25 @@
 namespace blink::remote::detail {
 
 SshHostKeyPromptCallback GetSshHostKeyPromptCallback();
+
+// Shared WinHTTP Keep-Alive session & connection pool (private LAN hosts automatically bypass system proxy).
+bool IsPrivateLanOrLoopbackHost(const std::wstring& host);
+HINTERNET AcquirePooledWinHttpConnect(const std::wstring& host, INTERNET_PORT port, bool is_https);
+void ShutdownWinHttpPool();
+
+// Internal streaming WebDAV hooks (64 KB RAM pipeline, zero %TEMP% files)
+RemoteOpResult WebDavDownloadStream(
+    const RemoteProfile& prof,
+    const std::wstring& remote_path,
+    const std::function<bool(const void* data, size_t len, uint64_t total_hint)>& sink);
+
+RemoteOpResult WebDavUploadStream(
+    const RemoteProfile& prof,
+    const std::wstring& remote_path,
+    uint64_t total_bytes,
+    bool known_total,
+    bool allow_overwrite,
+    const std::function<bool(void* buf, size_t max_len, size_t& out_read)>& source);
 
 inline bool EnsureNetStackInit() {
     static std::once_flag once;
@@ -244,7 +265,6 @@ inline bool VerifySshHostKey(LIBSSH2_SESSION* sess, const RemoteProfile& prof, s
         }
     };
 
-    // Fast path check under kh_mu without blocking concurrent trusted sessions
     const std::wstring kh_path = KnownHostsFilePath();
     {
         std::lock_guard<std::mutex> lock(kh_mu);
@@ -262,7 +282,6 @@ inline bool VerifySshHostKey(LIBSSH2_SESSION* sess, const RemoteProfile& prof, s
         }
     }
 
-    // Serialize interactive prompts while keeping BOTH g_sftp_mu and kh_mu unlocked!
     std::lock_guard<std::mutex> prompt_lock(prompt_serial_mu);
     bool changed = false;
     std::string old_fp;

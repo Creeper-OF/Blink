@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlinkV2 VERSION 2.9.2 LANGUAGES C CXX)
+project(BlinkV2 VERSION 2.9.3 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -127,6 +127,7 @@ add_library(Blink.Remote STATIC
     src/Blink.Remote/src/WebDavClient.cpp
     src/Blink.Remote/src/SftpClient.cpp
     src/Blink.Remote/src/RemoteCache.cpp
+    src/Blink.Remote/src/RemoteSavedStore.cpp
     src/Blink.Remote/src/RemoteStreamProxy.cpp
     src/Blink.Remote/src/WinFspMount.cpp
     src/Blink.Remote/src/ShareConfig.cpp
@@ -150,8 +151,11 @@ target_link_libraries(Blink.Remote PUBLIC
     iphlpapi
     bcrypt
     crypt32
+    windowscodecs
     shell32
     ole32
+    user32
+    gdi32
     advapi32
     mpr
 )

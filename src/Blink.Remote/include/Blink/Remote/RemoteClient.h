@@ -43,6 +43,15 @@ struct RemoteEntry {
     bool is_directory = false;
     uint64_t size_bytes = 0;
     std::wstring modified_text;
+    uint64_t modified_ft = 0;        // Windows FILETIME 64-bit (100-ns ticks since 1601-01-01 UTC)
+};
+
+struct ResolvedWebDavEndpoint {
+    bool ok = false;
+    bool is_https = false;
+    std::wstring host;
+    uint16_t port = 80;
+    std::wstring base_path;          // Normalized mount prefix, e.g. "/" or "/dav"
 };
 
 struct RemoteOpResult {
@@ -67,7 +76,12 @@ using SshHostKeyPromptCallback = std::function<bool(const std::wstring& endpoint
                                                     bool changed)>;
 void SetSshHostKeyPromptCallback(SshHostKeyPromptCallback cb);
 
-// WebDAV (WinHTTP)
+// Unified WebDAV endpoint & HTTP/Unix timestamp helpers
+ResolvedWebDavEndpoint ResolveWebDavEndpoint(const RemoteProfile& prof);
+uint64_t ParseHttpTimeToFileTime(const std::wstring& http_time);
+uint64_t UnixSecondsToFileTime(uint64_t unix_sec);
+
+// WebDAV (WinHTTP with persistent Keep-Alive session/connection pool)
 RemoteOpResult WebDavList(const RemoteProfile& prof, const std::wstring& remote_dir);
 RemoteOpResult WebDavDownload(const RemoteProfile& prof, const std::wstring& remote_path,
                               const std::wstring& local_file, bool allow_overwrite = true);
@@ -94,6 +108,16 @@ RemoteOpResult SftpRename(const RemoteProfile& prof, const std::wstring& src_rem
                           const std::wstring& dst_remote_path);
 void ShutdownRemoteSessions();
 
+// In-memory & zero-%TEMP% 64 KB streaming pipeline transfers
+RemoteOpResult RemoteDownloadToMemory(const RemoteProfile& prof, const std::wstring& remote_path,
+                                      std::string& out_bytes, uint64_t max_bytes = 32ULL * 1024 * 1024,
+                                      RemoteProgressCallback progress = nullptr);
+RemoteOpResult RemoteUploadBytes(const RemoteProfile& prof, const void* data, size_t len,
+                                 const std::wstring& remote_path, bool allow_overwrite = true);
+RemoteOpResult RemoteBridgeStreamCopy(const RemoteProfile& src_prof, const std::wstring& src_remote_path,
+                                      const RemoteProfile& dst_prof, const std::wstring& dst_remote_path,
+                                      bool allow_overwrite = true, RemoteProgressCallback progress = nullptr);
+
 // Optional WinFsp on-demand chunk-streaming virtual mount (zero 127.0.0.1 port, 100% UWP + Win32 compatible!)
 // Dynamically loads winfsp-x64.dll at runtime so Blink remains zero-dependency when WinFsp is absent.
 bool IsWinFspAvailable();
@@ -102,8 +126,6 @@ std::wstring RegisterWinFspVirtualFile(const RemoteProfile& prof, const std::wst
 void ShutdownWinFspMount();
 
 // Optional full-tree WinFsp local drive mount (RaiDrive-style) for WebDAV / SFTP profiles.
-// Mounts the remote directory tree onto an available Windows drive letter (e.g. "Z:") with
-// streaming chunked reads and copy-on-write staging uploads on file save/create/rename/delete.
 struct MountedDriveInfo {
     std::wstring profile_name;
     std::wstring drive_letter; // e.g. L"Z:"
@@ -131,15 +153,38 @@ void ShutdownRemoteStreamProxy();
 // SMB (Windows UNC Share via WNetAddConnection2W)
 bool SmbConnectShare(const RemoteProfile& prof, std::wstring& out_unc, std::wstring* out_err = nullptr);
 
-// Persistent Disk-Backed Directory Cache (%LOCALAPPDATA%\BlinkV2\remote_cache.dat)
-// Survives app restarts so remote folders open in 0 ms and remain browsable offline!
+// Persistent Disk-Backed Directory Cache (%LOCALAPPDATA%\BlinkV2\remote_cache.dat, magic BRC2)
 std::wstring RemoteCacheKey(const RemoteProfile& prof, const std::wstring& remote_dir);
 bool LoadCachedRemoteDir(const RemoteProfile& prof, const std::wstring& remote_dir,
                          std::vector<RemoteEntry>& out_entries);
 void SaveCachedRemoteDir(const RemoteProfile& prof, const std::wstring& remote_dir,
                          const std::vector<RemoteEntry>& entries);
 void RemoveCachedRemoteDir(const RemoteProfile& prof, const std::wstring& remote_dir);
+void RemoveCachedProfileDirs(const RemoteProfile& prof);
+void MigrateCachedProfileDirs(const RemoteProfile& old_prof, const RemoteProfile& new_prof);
 void ClearRemoteListCache();
+
+// Persistent Verified Remote-to-Local Saved File Registry (%LOCALAPPDATA%\BlinkV2\remote_saved.dat)
+// Tracks (peer_key + remote_path + size_bytes + modified_ft) -> verified local copy for 0-network open & UI badge,
+// plus 256 MB LRU preview/large-file temporary disk cache (%LOCALAPPDATA%\BlinkV2\remote_preview_cache).
+std::wstring RemotePeerKey(const RemoteProfile& prof);
+void RegisterSavedRemoteFile(const RemoteProfile& prof, const std::wstring& remote_path,
+                             uint64_t remote_size, uint64_t remote_modified_ft,
+                             const std::wstring& local_path);
+bool ResolveVerifiedSavedRemoteFile(const RemoteProfile& prof, const std::wstring& remote_path,
+                                    uint64_t remote_size, uint64_t remote_modified_ft,
+                                    std::wstring& out_local_path);
+void RemoveSavedRemoteFile(const RemoteProfile& prof, const std::wstring& remote_path);
+void RenameSavedRemoteFile(const RemoteProfile& prof, const std::wstring& old_remote_path,
+                           const std::wstring& new_remote_path);
+void MigrateSavedRemotePeer(const RemoteProfile& old_prof, const RemoteProfile& new_prof);
+void PruneInvalidSavedRemoteFiles();
+
+std::wstring GetRemotePreviewCacheDir();
+std::wstring BuildRemotePreviewCachePath(const RemoteProfile& prof, const std::wstring& remote_path,
+                                         const std::wstring& file_name, uint64_t size_bytes, uint64_t modified_ft);
+void PruneRemotePreviewCache(uint64_t max_bytes = 256ULL * 1024ULL * 1024ULL);
+void ClearRemotePreviewCache();
 
 // Unified dispatchers
 RemoteOpResult RemoteList(const RemoteProfile& prof, const std::wstring& remote_dir, bool force_refresh = false);

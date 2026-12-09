@@ -4,6 +4,7 @@
 #include <mutex>
 #include <shlobj.h>
 #include <unordered_map>
+#include <vector>
 #include <windows.h>
 
 namespace blink::remote {
@@ -60,7 +61,8 @@ bool ReadStr(std::ifstream& in, std::wstring& w) {
     return true;
 }
 
-constexpr uint32_t kCacheMagic = 0x31435242u; // "BRC1" (Blink Remote Cache v1)
+constexpr uint32_t kCacheMagicV1 = 0x31435242u; // "BRC1"
+constexpr uint32_t kCacheMagicV2 = 0x32435242u; // "BRC2" (includes uint64 modified_ft)
 
 std::mutex g_cache_mu;
 bool g_cache_loaded = false;
@@ -74,9 +76,12 @@ void EnsureLoadedLocked() {
     if (!in) return;
 
     uint32_t magic = 0, dir_count = 0;
-    if (!ReadU32(in, magic) || magic != kCacheMagic || !ReadU32(in, dir_count)) return;
+    if (!ReadU32(in, magic) || (magic != kCacheMagicV1 && magic != kCacheMagicV2) || !ReadU32(in, dir_count)) {
+        return;
+    }
     if (dir_count > 50000) return;
 
+    const bool has_ft = (magic == kCacheMagicV2);
     for (uint32_t d = 0; d < dir_count; ++d) {
         std::wstring key;
         uint32_t cnt = 0;
@@ -90,6 +95,10 @@ void EnsureLoadedLocked() {
             if (!ReadStr(in, e.name) || !ReadStr(in, e.remote_path) ||
                 !ReadU32(in, is_dir) || !ReadU64(in, e.size_bytes) ||
                 !ReadStr(in, e.modified_text)) {
+                ok = false;
+                break;
+            }
+            if (has_ft && !ReadU64(in, e.modified_ft)) {
                 ok = false;
                 break;
             }
@@ -107,7 +116,7 @@ void FlushLocked() {
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) return;
-        WriteU32(out, kCacheMagic);
+        WriteU32(out, kCacheMagicV2);
         WriteU32(out, static_cast<uint32_t>(g_disk_cache.size()));
         for (const auto& [key, entries] : g_disk_cache) {
             WriteStr(out, key);
@@ -118,11 +127,32 @@ void FlushLocked() {
                 WriteU32(out, e.is_directory ? 1u : 0u);
                 WriteU64(out, e.size_bytes);
                 WriteStr(out, e.modified_text);
+                WriteU64(out, e.modified_ft);
             }
         }
         if (!out.good()) return;
     }
     MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+}
+
+std::wstring ProfileCachePrefix(const RemoteProfile& prof) {
+    const wchar_t* proto_s = (prof.protocol == RemoteProtocol::Sftp) ? L"sftp"
+                           : (prof.protocol == RemoteProtocol::Smb)  ? L"smb" : L"dav";
+    if (prof.protocol == RemoteProtocol::WebDav) {
+        const auto ep = ResolveWebDavEndpoint(prof);
+        if (ep.ok) {
+            return std::wstring(proto_s) + L"|" + (ep.is_https ? L"https://" : L"http://") +
+                   ep.host + ep.base_path + L":" + std::to_wstring(ep.port) + L"|" + prof.username + L"|";
+        }
+    }
+    uint16_t effective_port = prof.port;
+    if (effective_port == 0) {
+        if (prof.protocol == RemoteProtocol::Sftp) effective_port = 22;
+        else if (prof.protocol == RemoteProtocol::Smb) effective_port = 445;
+        else effective_port = (prof.endpoint.rfind(L"http://", 0) == 0) ? 80 : 443;
+    }
+    return std::wstring(proto_s) + L"|" + prof.endpoint + L":" + std::to_wstring(effective_port) +
+           L"|" + prof.username + L"|";
 }
 
 } // namespace
@@ -144,16 +174,7 @@ std::wstring NormalizeRemotePath(const std::wstring& raw) {
 }
 
 std::wstring RemoteCacheKey(const RemoteProfile& prof, const std::wstring& remote_dir) {
-    const wchar_t* proto_s = (prof.protocol == RemoteProtocol::Sftp) ? L"sftp"
-                           : (prof.protocol == RemoteProtocol::Smb)  ? L"smb" : L"dav";
-    uint16_t effective_port = prof.port;
-    if (effective_port == 0) {
-        if (prof.protocol == RemoteProtocol::Sftp) effective_port = 22;
-        else if (prof.protocol == RemoteProtocol::Smb) effective_port = 445;
-        else effective_port = (prof.endpoint.rfind(L"http://", 0) == 0) ? 80 : 443;
-    }
-    return std::wstring(proto_s) + L"|" + prof.endpoint + L":" + std::to_wstring(effective_port) +
-           L"|" + prof.username + L"|" + NormalizeRemotePath(remote_dir);
+    return ProfileCachePrefix(prof) + NormalizeRemotePath(remote_dir);
 }
 
 bool LoadCachedRemoteDir(const RemoteProfile& prof, const std::wstring& remote_dir,
@@ -178,6 +199,46 @@ void RemoveCachedRemoteDir(const RemoteProfile& prof, const std::wstring& remote
     std::lock_guard<std::mutex> lock(g_cache_mu);
     EnsureLoadedLocked();
     if (g_disk_cache.erase(RemoteCacheKey(prof, remote_dir)) > 0) {
+        FlushLocked();
+    }
+}
+
+void RemoveCachedProfileDirs(const RemoteProfile& prof) {
+    const std::wstring prefix = ProfileCachePrefix(prof);
+    std::lock_guard<std::mutex> lock(g_cache_mu);
+    EnsureLoadedLocked();
+    bool erased = false;
+    for (auto it = g_disk_cache.begin(); it != g_disk_cache.end(); ) {
+        if (it->first.starts_with(prefix)) {
+            it = g_disk_cache.erase(it);
+            erased = true;
+        } else {
+            ++it;
+        }
+    }
+    if (erased) FlushLocked();
+}
+
+void MigrateCachedProfileDirs(const RemoteProfile& old_prof, const RemoteProfile& new_prof) {
+    const std::wstring old_prefix = ProfileCachePrefix(old_prof);
+    const std::wstring new_prefix = ProfileCachePrefix(new_prof);
+    if (old_prefix == new_prefix) return;
+
+    std::lock_guard<std::mutex> lock(g_cache_mu);
+    EnsureLoadedLocked();
+    std::vector<std::pair<std::wstring, std::vector<RemoteEntry>>> moved;
+    for (auto it = g_disk_cache.begin(); it != g_disk_cache.end(); ) {
+        if (it->first.starts_with(old_prefix)) {
+            moved.emplace_back(new_prefix + it->first.substr(old_prefix.size()), std::move(it->second));
+            it = g_disk_cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (!moved.empty()) {
+        for (auto& kv : moved) {
+            g_disk_cache[std::move(kv.first)] = std::move(kv.second);
+        }
         FlushLocked();
     }
 }

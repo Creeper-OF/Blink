@@ -791,6 +791,11 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 PrewarmSpareWindow();
                 return 0;
             }
+            if (wp == kClipDebounceTimerId) {
+                KillTimer(hwnd_, kClipDebounceTimerId);
+                HandleDebouncedLocalClipboard();
+                return 0;
+            }
             OnTimer(wp);
             return 0;
         case kMsgDrivesReady:
@@ -908,7 +913,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (migrated_cnt > 0) {
                 remote::SaveRemoteProfiles(remotes_);
-                remote::ClearRemoteListCache();
+                core::SaveSettings(settings_);
                 RefreshRemoteManagerDialogIfOpen(L"已自动同步局域网设备变更后的 IP / 端口");
             }
             const size_t cnt = peers_snap.size();
@@ -968,9 +973,10 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 if (old_prof.endpoint != edited.endpoint || old_prof.username != edited.username) {
                     remote::DeleteRemoteCredential(remote::CredentialKeyForProfile(old_prof));
                 }
+                remote::RemoveCachedProfileDirs(old_prof);
+                remote::RemoveCachedProfileDirs(edited);
                 remotes_[static_cast<size_t>(ridx)] = edited;
                 remote::SaveRemoteProfiles(remotes_);
-                remote::ClearRemoteListCache();
                 status_toast_ = L"已更新凭据，正在重新连接：" + edited.name;
                 RefreshRemoteManagerDialogIfOpen(status_toast_);
                 if (t_idx >= 0 && t_idx < static_cast<int>(tabs_.size()) && (p_idx == 0 || p_idx == 1) &&
@@ -988,23 +994,61 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_CLIPBOARDUPDATE: {
-            if (share_cfg_.clipboard_sync_enabled && IsClipboardFormatAvailable(CF_UNICODETEXT)) {
-                bool opened = false;
-                for (int retry = 0; retry < 5; ++retry) {
-                    if (OpenClipboard(hwnd_)) { opened = true; break; }
-                    Sleep(12);
+            if (share_cfg_.clipboard_sync_enabled && !shutting_down_.load(std::memory_order_relaxed)) {
+                // 100ms debounce coalesces multi-stage clipboard commits (e.g. Win+Shift+S Snipping Tool)
+                SetTimer(hwnd_, kClipDebounceTimerId, 100, nullptr);
+            }
+            return 0;
+        }
+        case kMsgRemoteClipboardImage: {
+            std::wstring sender;
+            std::string mime;
+            uint32_t img_w = 0, img_h = 0;
+            std::string img_bytes;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                sender = std::move(pending_remote_clip_img_sender_);
+                mime = std::move(pending_remote_clip_img_mime_);
+                img_w = pending_remote_clip_img_w_;
+                img_h = pending_remote_clip_img_h_;
+                img_bytes = std::move(pending_remote_clip_img_bytes_);
+            }
+            if (!img_bytes.empty()) {
+                if (remote::WriteRemoteImageToWindowsClipboard(hwnd_, img_bytes.data(), img_bytes.size(), mime)) {
+                    status_toast_ = L"已同步来自 " + (sender.empty() ? L"局域网设备" : sender) +
+                                    L" 的截图 (" + std::to_wstring(img_w) + L"×" + std::to_wstring(img_h) + L")";
+                    Render();
                 }
-                if (opened) {
-                    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
-                        if (const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(h))) {
-                            std::wstring txt(p);
-                            GlobalUnlock(h);
-                            if (!txt.empty() && txt.size() <= 128000) {
-                                remote::NotifyLocalClipboardText(txt);
-                            }
-                        }
+            }
+            return 0;
+        }
+        case kMsgRemotePreviewReady: {
+            uint64_t rgen = 0;
+            PreviewKind rkind = PreviewKind::Generic;
+            std::wstring rpath, rtext, rimg;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                rgen = ready_remote_preview_gen_;
+                rkind = ready_remote_preview_kind_;
+                rpath = ready_remote_preview_full_path_;
+                rtext = ready_remote_preview_text_;
+                rimg = ready_remote_preview_img_file_;
+            }
+            if (show_preview_pane_ && rgen == preview_req_gen_ && preview_data_.full_path == rpath) {
+                if (rkind == PreviewKind::Image && !rimg.empty() && host_.Context()) {
+                    if (auto bmp = ui::LoadBitmapFromFile(host_.Context(), rimg)) {
+                        const auto px = bmp->GetPixelSize();
+                        preview_data_.kind = PreviewKind::Image;
+                        preview_data_.image_w = px.width;
+                        preview_data_.image_h = px.height;
+                        preview_data_.image_bmp = std::move(bmp);
+                        preview_data_.text_snippet.clear();
+                        Render();
                     }
-                    CloseClipboard();
+                } else if (rkind == PreviewKind::Text) {
+                    preview_data_.kind = PreviewKind::Text;
+                    preview_data_.text_snippet = std::move(rtext);
+                    Render();
                 }
             }
             return 0;
@@ -1404,10 +1448,12 @@ void BlinkWindow::OnMouseMove(float x, float y) {
                                 std::wstring last_err;
                                 for (const auto& it : moved) {
                                     const auto dr = remote::RemoteDeleteRecursive(prof, it.remote_path, it.is_directory);
-                                    if (dr.ok) ++ok_cnt;
-                                    else { last_err = dr.message; break; }
+                                    if (dr.ok) {
+                                        ++ok_cnt;
+                                        remote::RemoveSavedRemoteFile(prof, it.remote_path);
+                                    } else { last_err = dr.message; break; }
                                 }
-                                remote::ClearRemoteListCache();
+                                remote::RemoveCachedProfileDirs(prof);
                                 std::wstring toast = (ok_cnt == moved.size())
                                     ? (L"已将远端项移动到外部 (" + std::to_wstring(ok_cnt) + L" 项)")
                                     : (last_err.empty() ? L"外部移动后清理远端源文件失败" : last_err);
@@ -2800,6 +2846,8 @@ void BlinkWindow::BeginEditOverlay(EditOverlayMode mode) {
         if (const auto* e = pane.EntryAtVisible(pane.focused_row)) init_text = e->name;
     } else if (mode == EditOverlayMode::RemoteNewFolderBox) {
         init_text = L"新建文件夹";
+    } else if (mode == EditOverlayMode::RemoteNewTextFileBox) {
+        init_text = L"新建文本文档.txt";
     }
     SetWindowTextW(edit_hwnd_, init_text.c_str());
 
@@ -2811,7 +2859,13 @@ void BlinkWindow::BeginEditOverlay(EditOverlayMode mode) {
                TRUE);
     ShowWindow(edit_hwnd_, SW_SHOW);
     SetFocus(edit_hwnd_);
-    SendMessageW(edit_hwnd_, EM_SETSEL, 0, -1);
+    if (mode == EditOverlayMode::RemoteNewTextFileBox) {
+        const size_t dot = init_text.find_last_of(L'.');
+        SendMessageW(edit_hwnd_, EM_SETSEL, 0,
+                     static_cast<LPARAM>(dot != std::wstring::npos ? dot : init_text.size()));
+    } else {
+        SendMessageW(edit_hwnd_, EM_SETSEL, 0, -1);
+    }
     Render();
 }
 
@@ -2888,6 +2942,8 @@ void BlinkWindow::CommitEditOverlay(bool apply) {
             CommitRenameText(buf);
         } else if (mode == EditOverlayMode::RemoteNewFolderBox) {
             CommitRemoteNewFolder(buf);
+        } else if (mode == EditOverlayMode::RemoteNewTextFileBox) {
+            CommitRemoteNewTextFile(buf);
         }
     } else {
         rename_target_path_.clear();

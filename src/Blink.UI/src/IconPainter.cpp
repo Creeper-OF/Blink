@@ -10,6 +10,7 @@
 #include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -962,6 +963,57 @@ void DrawSystemFileIcon(
 
     std::wstring ext_clean = extension_lower;
     if (!ext_clean.empty() && ext_clean.front() == L'.') ext_clean.erase(ext_clean.begin());
+
+    // Native vector Android .apk package icon fallback when Windows has no registered .apk shell icon
+    if (ext_clean == L"apk" && g_global_icon_style.global_file_icon.empty()) {
+        static std::once_flag s_apk_assoc_once;
+        static bool s_has_custom_apk_assoc = false;
+        std::call_once(s_apk_assoc_once, []() {
+            wchar_t icon_spec[MAX_PATH]{};
+            DWORD cch = static_cast<DWORD>(std::size(icon_spec));
+            if (SUCCEEDED(AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_DEFAULTICON, L".apk", nullptr, icon_spec, &cch)) &&
+                icon_spec[0] != L'\0') {
+                const std::wstring low = core::ToLowerFast(icon_spec);
+                if (low.find(L"shell32.dll,0") == std::wstring::npos &&
+                    low.find(L"imageres.dll,2") == std::wstring::npos) {
+                    s_has_custom_apk_assoc = true;
+                }
+            }
+        });
+        if (!s_has_custom_apk_assoc) {
+            const float s = std::min(bounds.Width(), bounds.Height());
+            const float ox = bounds.left + (bounds.Width() - s) * 0.5f;
+            const float oy = bounds.top + (bounds.Height() - s) * 0.5f;
+            ComPtr<ID2D1SolidColorBrush> br_card, br_bot, br_fg, br_eye;
+            dc->CreateSolidColorBrush(D2D1::ColorF(0.18f, 0.78f, 0.47f, 0.98f), &br_card);
+            dc->CreateSolidColorBrush(D2D1::ColorF(0.11f, 0.58f, 0.34f, 0.98f), &br_bot);
+            dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f), &br_fg);
+            dc->CreateSolidColorBrush(D2D1::ColorF(0.13f, 0.66f, 0.39f, 1.0f), &br_eye);
+            if (br_card && br_bot && br_fg && br_eye) {
+                const D2D1_ROUNDED_RECT box = D2D1::RoundedRect(
+                    D2D1::RectF(ox + s * 0.12f, oy + s * 0.10f, ox + s * 0.88f, oy + s * 0.90f),
+                    s * 0.18f, s * 0.18f);
+                dc->FillRoundedRectangle(box, br_card.Get());
+                dc->DrawRoundedRectangle(box, br_bot.Get(), std::max(1.0f, s * 0.035f));
+                const float st_w = std::max(1.2f, s * 0.055f);
+                dc->DrawLine(D2D1::Point2F(ox + s * 0.36f, oy + s * 0.42f),
+                             D2D1::Point2F(ox + s * 0.28f, oy + s * 0.28f), br_fg.Get(), st_w);
+                dc->DrawLine(D2D1::Point2F(ox + s * 0.64f, oy + s * 0.42f),
+                             D2D1::Point2F(ox + s * 0.72f, oy + s * 0.28f), br_fg.Get(), st_w);
+                const D2D1_RECT_F clip_dome = D2D1::RectF(ox + s * 0.22f, oy + s * 0.30f, ox + s * 0.78f, oy + s * 0.68f);
+                dc->PushAxisAlignedClip(clip_dome, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ox + s * 0.50f, oy + s * 0.66f), s * 0.25f, s * 0.24f), br_fg.Get());
+                dc->PopAxisAlignedClip();
+                const float er = std::max(0.9f, s * 0.032f);
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ox + s * 0.40f, oy + s * 0.54f), er, er), br_eye.Get());
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ox + s * 0.60f, oy + s * 0.54f), er, er), br_eye.Get());
+                dc->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(ox + s * 0.32f, oy + s * 0.73f, ox + s * 0.68f, oy + s * 0.79f),
+                                      s * 0.03f, s * 0.03f), br_fg.Get());
+                return;
+            }
+        }
+    }
 
     const bool large = (bounds.Width() >= 30.0f);
     const bool remote_per_file_icon = is_remote && !full_path.empty() &&

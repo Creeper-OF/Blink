@@ -1,6 +1,7 @@
 #include "Blink/UI/IconPainter.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -11,6 +12,7 @@
 #include <mfreadwrite.h>
 #include <propvarutil.h>
 #include <shlobj.h>
+#include <vector>
 #include <wincodec.h>
 
 namespace blink::ui {
@@ -46,6 +48,48 @@ std::wstring DiskCachePathForKey(const std::wstring& key) {
     return dir + L"\\" + hex;
 }
 
+void PruneDiskThumbCacheIfNeeded() {
+    static std::atomic<uint32_t> s_writes{0};
+    if ((++s_writes % 32u) != 1u) return;
+
+    const std::wstring dir = ThumbCacheDir();
+    if (dir.empty()) return;
+
+    constexpr uint64_t kMaxThumbDiskBytes = 128ULL * 1024ULL * 1024ULL; // 128 MB cap
+    struct BthItem {
+        std::wstring path;
+        uint64_t size = 0;
+        uint64_t ft = 0;
+    };
+    std::vector<BthItem> items;
+    uint64_t total = 0;
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*.bth").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        const uint64_t sz = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+        const uint64_t wft = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                             fd.ftLastWriteTime.dwLowDateTime;
+        items.push_back({dir + L"\\" + fd.cFileName, sz, wft});
+        total += sz;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+
+    if (total <= kMaxThumbDiskBytes) return;
+    std::sort(items.begin(), items.end(), [](const BthItem& a, const BthItem& b) {
+        return a.ft < b.ft;
+    });
+    const uint64_t target = (kMaxThumbDiskBytes * 3ULL) / 4ULL;
+    for (const auto& it : items) {
+        if (total <= target) break;
+        if (DeleteFileW(it.path.c_str())) {
+            total = (total > it.size) ? (total - it.size) : 0;
+        }
+    }
+}
+
 void DownscaleRgb32ToBgra(const uint8_t* src, int src_stride, uint32_t sw, uint32_t sh,
                           uint32_t max_dim, uint32_t& out_w, uint32_t& out_h,
                           std::vector<uint8_t>& out_bgra) {
@@ -74,6 +118,49 @@ void DownscaleRgb32ToBgra(const uint8_t* src, int src_stride, uint32_t sw, uint3
             dp[3] = 255;
         }
     }
+}
+
+bool DecodeWicDecoderToThumb(IWICImagingFactory* fac,
+                             IWICBitmapDecoder* dec,
+                             uint32_t& out_w,
+                             uint32_t& out_h,
+                             std::vector<uint8_t>& out_bgra) {
+    if (!fac || !dec) return false;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(dec->GetFrame(0, &frame)) || !frame) return false;
+
+    UINT sw = 0, sh = 0;
+    if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0) return false;
+
+    constexpr uint32_t kMaxDim = 320;
+    const float sc = std::min(1.0f, static_cast<float>(kMaxDim) / static_cast<float>(std::max(sw, sh)));
+    const UINT dw = std::max<UINT>(1, static_cast<UINT>(std::round(sw * sc)));
+    const UINT dh = std::max<UINT>(1, static_cast<UINT>(std::round(sh * sc)));
+
+    ComPtr<IWICBitmapSource> src = frame;
+    if (dw != sw || dh != sh) {
+        ComPtr<IWICBitmapScaler> scaler;
+        if (SUCCEEDED(fac->CreateBitmapScaler(&scaler)) && scaler &&
+            SUCCEEDED(scaler->Initialize(frame.Get(), dw, dh, WICBitmapInterpolationModeFant))) {
+            src = scaler;
+        }
+    }
+
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(fac->CreateFormatConverter(&conv)) || !conv) return false;
+    if (FAILED(conv->Initialize(src.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+
+    out_w = dw;
+    out_h = dh;
+    out_bgra.resize(static_cast<size_t>(dw) * dh * 4);
+    if (FAILED(conv->CopyPixels(nullptr, dw * 4, static_cast<UINT>(out_bgra.size()), out_bgra.data()))) {
+        out_bgra.clear();
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -107,12 +194,15 @@ void SaveDiskThumb(const std::wstring& key, uint32_t w, uint32_t h, const std::v
     if (w == 0 || h == 0 || bgra.size() != static_cast<size_t>(w) * h * 4) return;
     const std::wstring p = DiskCachePathForKey(key);
     if (p.empty()) return;
-    std::ofstream out(p, std::ios::binary | std::ios::trunc);
-    if (!out) return;
-    out.write("BTH1", 4);
-    out.write(reinterpret_cast<const char*>(&w), 4);
-    out.write(reinterpret_cast<const char*>(&h), 4);
-    out.write(reinterpret_cast<const char*>(bgra.data()), static_cast<std::streamsize>(bgra.size()));
+    {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        out.write("BTH1", 4);
+        out.write(reinterpret_cast<const char*>(&w), 4);
+        out.write(reinterpret_cast<const char*>(&h), 4);
+        out.write(reinterpret_cast<const char*>(bgra.data()), static_cast<std::streamsize>(bgra.size()));
+    }
+    PruneDiskThumbCacheIfNeeded();
 }
 
 } // namespace detail
@@ -149,11 +239,10 @@ bool ExtractVideoThumbnailFromUrl(
         return false;
     }
 
-    // Try seeking ~1.2s in to avoid black fade-in frames (ignore errors on short clips)
     PROPVARIANT pos;
     PropVariantInit(&pos);
     pos.vt = VT_I8;
-    pos.hVal.QuadPart = 12000000LL; // 1.2s in 100ns units
+    pos.hVal.QuadPart = 12000000LL;
     reader->SetCurrentPosition(GUID_NULL, pos);
     PropVariantClear(&pos);
 
@@ -168,7 +257,6 @@ bool ExtractVideoThumbnailFromUrl(
         if (FAILED(hr)) break;
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
             if (attempt == 0) {
-                // Retry from 0 if 1.2s was past EOF
                 PROPVARIANT zero;
                 PropVariantInit(&zero);
                 zero.vt = VT_I8;
@@ -229,41 +317,34 @@ bool ExtractImageThumbnailFromFile(
                                               WICDecodeMetadataCacheOnDemand, &dec)) || !dec) {
         return false;
     }
-    ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(dec->GetFrame(0, &frame)) || !frame) return false;
+    return DecodeWicDecoderToThumb(fac.Get(), dec.Get(), out_w, out_h, out_bgra);
+}
 
-    UINT sw = 0, sh = 0;
-    if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0) return false;
-
-    constexpr uint32_t kMaxDim = 320;
-    const float sc = std::min(1.0f, static_cast<float>(kMaxDim) / static_cast<float>(std::max(sw, sh)));
-    const UINT dw = std::max<UINT>(1, static_cast<UINT>(std::round(sw * sc)));
-    const UINT dh = std::max<UINT>(1, static_cast<UINT>(std::round(sh * sc)));
-
-    ComPtr<IWICBitmapSource> src = frame;
-    if (dw != sw || dh != sh) {
-        ComPtr<IWICBitmapScaler> scaler;
-        if (SUCCEEDED(fac->CreateBitmapScaler(&scaler)) && scaler &&
-            SUCCEEDED(scaler->Initialize(frame.Get(), dw, dh, WICBitmapInterpolationModeFant))) {
-            src = scaler;
-        }
-    }
-
-    ComPtr<IWICFormatConverter> conv;
-    if (FAILED(fac->CreateFormatConverter(&conv)) || !conv) return false;
-    if (FAILED(conv->Initialize(src.Get(), GUID_WICPixelFormat32bppPBGRA,
-                                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+bool ExtractImageThumbnailFromMemory(
+    const void* data,
+    size_t len,
+    uint32_t& out_w,
+    uint32_t& out_h,
+    std::vector<uint8_t>& out_bgra) {
+    if (!data || len == 0 || len > 64ULL * 1024ULL * 1024ULL) return false;
+    ComPtr<IWICImagingFactory> fac;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&fac))) || !fac) {
         return false;
     }
-
-    out_w = dw;
-    out_h = dh;
-    out_bgra.resize(static_cast<size_t>(dw) * dh * 4);
-    if (FAILED(conv->CopyPixels(nullptr, dw * 4, static_cast<UINT>(out_bgra.size()), out_bgra.data()))) {
-        out_bgra.clear();
+    ComPtr<IWICStream> stream;
+    if (FAILED(fac->CreateStream(&stream)) || !stream) return false;
+    if (FAILED(stream->InitializeFromMemory(
+            reinterpret_cast<WICInProcPointer>(const_cast<void*>(data)),
+            static_cast<DWORD>(len)))) {
         return false;
     }
-    return true;
+    ComPtr<IWICBitmapDecoder> dec;
+    if (FAILED(fac->CreateDecoderFromStream(stream.Get(), nullptr,
+                                            WICDecodeMetadataCacheOnDemand, &dec)) || !dec) {
+        return false;
+    }
+    return DecodeWicDecoderToThumb(fac.Get(), dec.Get(), out_w, out_h, out_bgra);
 }
 
 } // namespace blink::ui
