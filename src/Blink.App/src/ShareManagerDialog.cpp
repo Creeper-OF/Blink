@@ -7,6 +7,7 @@
 #include "Blink/UI/DCompHost.h"
 
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -55,6 +56,7 @@ enum class ShareHitKind : uint8_t {
     ToggleDavHttps,
     FieldDavHttpsPort,
     FieldDavCert,
+    BtnAllowFirewall,
     BtnSave,
     BtnCancel
 };
@@ -281,6 +283,65 @@ void PickAndAddFolder(HWND hwnd, ShareDlgState* st) {
     }
 }
 
+void AllowBlinkFirewallRulesUac(HWND owner, ShareDlgState* st) {
+    if (!st) return;
+    wchar_t exe_buf[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    const std::wstring self_exe(exe_buf);
+
+    const uint16_t dav_port = st->work.port ? st->work.port : 52440;
+    const uint16_t sftp_port = st->work.sftp_port ? st->work.sftp_port : 2222;
+    const uint16_t clip_port = st->work.clipboard_port ? st->work.clipboard_port : 52442;
+    const uint16_t https_port = st->work.webdav_https_port ? st->work.webdav_https_port : 52443;
+
+    const std::wstring udp_ports = L"52441,52451,52461," + std::to_wstring(clip_port);
+    std::wstring tcp_ports = std::to_wstring(dav_port) + L"," +
+                             std::to_wstring(sftp_port) + L"," +
+                             std::to_wstring(clip_port);
+    if (st->work.webdav_https_enabled && https_port != dav_port) {
+        tcp_ports += L"," + std::to_wstring(https_port);
+    }
+
+    std::wstring cmd = L"/c "
+        L"netsh advfirewall firewall delete rule name="Blink File Manager (Program)" >nul 2>&1 & "
+        L"netsh advfirewall firewall delete rule name="Blink LAN Discovery & Clipboard (UDP)" >nul 2>&1 & "
+        L"netsh advfirewall firewall delete rule name="Blink File Share & Clipboard (TCP)" >nul 2>&1 & ";
+    if (!self_exe.empty()) {
+        cmd += L"netsh advfirewall firewall add rule name="Blink File Manager (Program)" "
+               L"dir=in action=allow program="" + self_exe + L"" enable=yes profile=any >nul & ";
+    }
+    cmd += L"netsh advfirewall firewall add rule name="Blink LAN Discovery & Clipboard (UDP)" "
+           L"dir=in action=allow protocol=UDP localport=" + udp_ports + L" profile=any >nul & "
+           L"netsh advfirewall firewall add rule name="Blink File Share & Clipboard (TCP)" "
+           L"dir=in action=allow protocol=TCP localport=" + tcp_ports + L" profile=any >nul";
+
+    SHELLEXECUTEINFOW sei{sizeof(sei)};
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.hwnd = owner;
+    sei.lpVerb = L"runas";
+    sei.lpFile = L"cmd.exe";
+    sei.lpParameters = cmd.c_str();
+    sei.nShow = SW_HIDE;
+
+    if (!ShellExecuteExW(&sei) || !sei.hProcess) {
+        const DWORD err = GetLastError();
+        st->toast = (err == ERROR_CANCELLED)
+            ? L"已取消管理员授权，未修改防火墙规则"
+            : L"无法启动防火墙授权命令";
+        return;
+    }
+
+    WaitForSingleObject(sei.hProcess, 10000);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(sei.hProcess, &exit_code);
+    CloseHandle(sei.hProcess);
+    if (exit_code == 0) {
+        st->toast = L"✓ 已放行防火墙规则（UDP " + udp_ports + L" / TCP " + tcp_ports + L" 及 Blink.exe）";
+    } else {
+        st->toast = L"防火墙规则配置返回码 " + std::to_wstring(exit_code);
+    }
+}
+
 void RenderShareDlg(ShareDlgState* st) {
     if (!st) return;
     ID2D1DeviceContext* dc = st->host.BeginDraw();
@@ -427,11 +488,11 @@ void RenderShareDlg(ShareDlgState* st) {
 
         dc->DrawLine(D2D1::Point2F(c1.left + 16, c1.top + 74), D2D1::Point2F(c1.right - 16, c1.top + 74), b_bdr.Get(), 0.8f);
         if (st->proto_tab == 1) {
-            // WebDAV dual HTTP + HTTPS checkboxes (both ON by default, either can be toggled off) + cert URL/path
+            // Built-in WebDAV listens on HTTP; HTTPS requires an external reverse proxy (Caddy/Nginx/frp)
             draw_pill({c1.left + 16, c1.top + 82, c1.left + 126, c1.top + 108},
-                      st->work.webdav_http_enabled ? L"✓ 启用 HTTP" : L"启用 HTTP", ShareHitKind::ToggleDavHttp, 0, st->work.webdav_http_enabled);
-            draw_pill({c1.left + 134, c1.top + 82, c1.left + 250, c1.top + 108},
-                      st->work.webdav_https_enabled ? L"✓ 启用 HTTPS" : L"启用 HTTPS", ShareHitKind::ToggleDavHttps, 0, st->work.webdav_https_enabled);
+                      st->work.webdav_http_enabled ? L"✓ 内置 HTTP" : L"内置 HTTP", ShareHitKind::ToggleDavHttp, 0, st->work.webdav_http_enabled);
+            draw_pill({c1.left + 134, c1.top + 82, c1.left + 296, c1.top + 108},
+                      st->work.webdav_https_enabled ? L"✓ HTTPS（需反代）" : L"HTTPS（需反代）", ShareHitKind::ToggleDavHttps, 0, st->work.webdav_https_enabled);
             draw_pill({c1.right - 166, c1.top + 82, c1.right - 16, c1.top + 108}, L"设置可见文件夹范围 ↗", ShareHitKind::ProtoJumpFolders, 0, false);
 
             auto b_warn = st->host.CreateBrush({0.95f, 0.34f, 0.34f, 1.0f});
@@ -439,15 +500,15 @@ void RenderShareDlg(ShareDlgState* st) {
                 D2D1::RectF(c1.left + 16, c1.top + 114, c1.left + 104, c1.top + 132),
                 st->f_small.Get(), st->port_in_use ? b_warn.Get() : b_mut.Get());
             draw_input({c1.left + 16, c1.top + 134, c1.left + 100, c1.top + 162}, 1, ShareHitKind::FieldPort, st->port_str, L"52440");
-            txt(st->dav_https_in_use ? L"HTTPS ⚠占用" : L"HTTPS 端口",
-                D2D1::RectF(c1.left + 110, c1.top + 114, c1.left + 202, c1.top + 132),
+            txt(st->dav_https_in_use ? L"反代HTTPS ⚠" : L"HTTPS端口(需反代)",
+                D2D1::RectF(c1.left + 110, c1.top + 114, c1.left + 206, c1.top + 132),
                 st->f_small.Get(), st->dav_https_in_use ? b_warn.Get() : b_mut.Get());
             draw_input({c1.left + 110, c1.top + 134, c1.left + 198, c1.top + 162}, 10, ShareHitKind::FieldDavHttpsPort, st->dav_https_port_str, L"52443");
-            txt(L"公网 / 穿透域名（可选）", D2D1::RectF(c1.left + 208, c1.top + 114, c1.right - 16, c1.top + 132), st->f_small.Get(), b_mut.Get());
+            txt(L"公网 / 反代域名（可选）", D2D1::RectF(c1.left + 208, c1.top + 114, c1.right - 16, c1.top + 132), st->f_small.Get(), b_mut.Get());
             draw_input({c1.left + 208, c1.top + 134, c1.right - 16, c1.top + 162}, 2, ShareHitKind::FieldDomain, st->work.public_domain, L"如 https://nas.me:8443");
 
-            txt(L"TLS 证书位置（本地路径或 http(s):// 网络地址）", D2D1::RectF(c1.left + 16, c1.top + 166, c1.right - 16, c1.top + 184), st->f_small.Get(), b_mut.Get());
-            draw_input({c1.left + 16, c1.top + 184, c1.right - 16, c1.top + 204}, 11, ShareHitKind::FieldDavCert, st->work.webdav_cert_source, L"D:\\cert.pem 或 https://your-host/cert.pem");
+            txt(L"反代证书备注（内置服务仅监听 HTTP，HTTPS 需由 Caddy / Nginx / frp 终结 TLS）", D2D1::RectF(c1.left + 16, c1.top + 166, c1.right - 16, c1.top + 184), st->f_small.Get(), b_mut.Get());
+            draw_input({c1.left + 16, c1.top + 184, c1.right - 16, c1.top + 204}, 11, ShareHitKind::FieldDavCert, st->work.webdav_cert_source, L"反代证书路径备注（可选）");
         } else {
             txt(L"服务端口", D2D1::RectF(c1.left + 16, c1.top + 80, c1.left + 124, c1.top + 100), st->f_small.Get(), b_mut.Get());
             draw_input({c1.left + 16, c1.top + 102, c1.left + 126, c1.top + 134}, 1, ShareHitKind::FieldPort, st->port_str, L"端口");
@@ -598,14 +659,14 @@ void RenderShareDlg(ShareDlgState* st) {
         txt(L"跨设备剪贴板共享", D2D1::RectF(cx, 16, cx + cw - 48, 42), st->f_title.Get(), b_txt.Get());
         const D2D1_RECT_F cc{cx, 54, cx + cw, 134};
         glass_card(cc);
-        txt(L"开启局域网剪贴板同步（UDP 实时互通）", D2D1::RectF(cc.left + 16, cc.top + 12, cc.right - 72, cc.top + 34), st->f_h2.Get(), b_txt.Get());
-        txt(L"内置 4 层防广播风暴保护：SHA-256 内容哈希去重 + 源设备 ID + 单调序列号 + 1.5s 回环抑制窗口，杜绝多机无限回传",
+        txt(L"开启局域网剪贴板同步（UDP + 256 KB TCP 可靠互通）", D2D1::RectF(cc.left + 16, cc.top + 12, cc.right - 72, cc.top + 34), st->f_h2.Get(), b_txt.Get());
+        txt(L"短文本走 UDP 秒级广播，长文本（最高 256 KB）自动走 TCP 可靠传输；内置 4 层防广播风暴与回环抑制",
             D2D1::RectF(cc.left + 16, cc.top + 36, cc.right - 72, cc.bottom - 8), st->f_small_wrap.Get(), b_mut.Get());
         draw_toggle(cc.right - 58, cc.top + 22, st->work.clipboard_sync_enabled, ShareHitKind::ToggleClipSync);
 
         const D2D1_RECT_F cp{cx, 146, cx + cw, 316};
         glass_card(cp);
-        txt(L"局域网 UDP 端口", D2D1::RectF(cp.left + 16, cp.top + 14, cp.left + 146, cp.top + 34), st->f_small.Get(), b_mut.Get());
+        txt(L"UDP / TCP 端口", D2D1::RectF(cp.left + 16, cp.top + 14, cp.left + 146, cp.top + 34), st->f_small.Get(), b_mut.Get());
         txt(L"设备配对口令（留空=局域网公开；填写相同口令的 Blink 才互通）", D2D1::RectF(cp.left + 158, cp.top + 14, cp.right - 16, cp.top + 34), st->f_small.Get(), b_mut.Get());
         draw_input({cp.left + 16, cp.top + 38, cp.left + 140, cp.top + 72}, 7, ShareHitKind::FieldClipPort, st->clip_port_str, L"52442");
         draw_input({cp.left + 158, cp.top + 38, cp.right - 16, cp.top + 72}, 8, ShareHitKind::FieldClipRoom, st->work.clipboard_room_key, L"可选配对口令…");
@@ -627,7 +688,7 @@ void RenderShareDlg(ShareDlgState* st) {
             status_line = L"监听异常：" + last_err;
             dot_col = p.danger;
         } else if (running) {
-            status_line = L"已监听 UDP " + std::to_wstring(st->work.clipboard_port) +
+            status_line = L"已监听 UDP/TCP " + std::to_wstring(st->work.clipboard_port) +
                           L"（本机 " + lan_ip + L"）· 在线同口令设备：" + std::to_wstring(peers.size()) + L" 台";
             dot_col = {0.22f, 0.78f, 0.45f, 1.0f};
         } else {
@@ -659,8 +720,9 @@ void RenderShareDlg(ShareDlgState* st) {
         }
     }
 
-    // 3. Pinned Glass Footer Bar
-    dc->DrawLine(D2D1::Point2F(rail_w, foot_y), D2D1::Point2F(W, foot_y), b_bdr.Get(), 1.0f);
+    // 3. Pinned Glass Footer Bar + One-Click UAC Firewall Port Rule Button in Left Rail
+    dc->DrawLine(D2D1::Point2F(0, foot_y), D2D1::Point2F(W, foot_y), b_bdr.Get(), 1.0f);
+    draw_pill({12, foot_y + 13, rail_w - 12, foot_y + 45}, L"🛡 放行防火墙端口", ShareHitKind::BtnAllowFirewall, 0, false);
     if (!st->toast.empty()) {
         txt(st->toast, D2D1::RectF(cx, foot_y + 14, W - 230, foot_y + 44), st->f_small.Get(), b_acc.Get());
     }
@@ -799,14 +861,19 @@ void HandleShareClick(HWND hwnd, ShareDlgState* st, float x, float y) {
                 }
                 break;
             case ShareHitKind::ToggleDavHttp:
-                st->work.webdav_http_enabled = !st->work.webdav_http_enabled;
+                st->work.webdav_http_enabled = true;
                 UpdatePortOccupancy(st);
-                st->toast = st->work.webdav_http_enabled ? L"WebDAV HTTP 已开启" : L"WebDAV HTTP 已关闭";
+                st->toast = L"内置 WebDAV 服务固定通过 HTTP 监听（开启 WebDAV 开关即保持监听）";
                 break;
             case ShareHitKind::ToggleDavHttps:
                 st->work.webdav_https_enabled = !st->work.webdav_https_enabled;
                 UpdatePortOccupancy(st);
-                st->toast = st->work.webdav_https_enabled ? L"WebDAV HTTPS 已开启" : L"WebDAV HTTPS 已关闭";
+                st->toast = st->work.webdav_https_enabled
+                    ? L"已标记 HTTPS 反代端口（内置 WebDAV 仅监听 HTTP，TLS 需配置 Caddy/Nginx 反代）"
+                    : L"已关闭 WebDAV HTTPS 反代端口标记";
+                break;
+            case ShareHitKind::BtnAllowFirewall:
+                AllowBlinkFirewallRulesUac(hwnd, st);
                 break;
             case ShareHitKind::BtnSave:
                 if (st->work.enabled && st->work.require_auth && st->work.password.empty()) {

@@ -880,6 +880,9 @@ void BlinkWindow::CommitRenameText(const std::wstring& new_name) {
                 PostMessageW(target, kMsgRemoteMutated, 0, 0);
                 return;
             }
+            if (r.auth_failed) {
+                RequestRemoteAuthPrompt(ridx, active_tab_, -1, parent, r.message);
+            }
             std::wstring toast = r.message.empty() ? L"远端重命名失败" : r.message;
             {
                 std::lock_guard<std::mutex> lock(data_mutex_);
@@ -1071,6 +1074,80 @@ void BlinkWindow::OpenBlinkPropertiesForPath(const std::wstring& path) {
     }
 }
 
+bool BlinkWindow::MigrateRemoteProfileToPeer(remote::RemoteProfile& prof, const remote::LanPeerInfo& peer) {
+    if (peer.ip.empty()) return false;
+    bool changed = false;
+
+    if (!peer.device_id.empty() && prof.device_id != peer.device_id) {
+        prof.device_id = peer.device_id;
+        changed = true;
+    }
+
+    bool target_sftp = (prof.protocol == remote::RemoteProtocol::Sftp);
+    if (target_sftp && !peer.sftp_enabled && peer.webdav_enabled) {
+        target_sftp = false;
+    } else if (!target_sftp && !peer.webdav_enabled && peer.sftp_enabled) {
+        target_sftp = true;
+    }
+
+    const remote::RemoteProtocol new_proto = target_sftp
+        ? remote::RemoteProtocol::Sftp
+        : remote::RemoteProtocol::WebDav;
+    const uint16_t new_port = target_sftp ? (peer.sftp_port ? peer.sftp_port : 2222) : peer.port;
+
+    std::wstring old_host;
+    std::wstring dav_suffix;
+    if (prof.protocol == remote::RemoteProtocol::WebDav) {
+        std::wstring raw = prof.endpoint;
+        bool was_https = false;
+        if (_wcsnicmp(raw.c_str(), L"https://", 8) == 0) {
+            raw = raw.substr(8);
+            was_https = true;
+        } else if (_wcsnicmp(raw.c_str(), L"http://", 7) == 0) {
+            raw = raw.substr(7);
+        }
+        const size_t sl = raw.find(L'/');
+        const std::wstring auth = (sl == std::wstring::npos) ? raw : raw.substr(0, sl);
+        dav_suffix = (sl == std::wstring::npos) ? L"" : raw.substr(sl);
+        const size_t col = auth.rfind(L':');
+        old_host = (col != std::wstring::npos) ? auth.substr(0, col) : auth;
+        (void)was_https;
+    } else {
+        old_host = prof.endpoint;
+    }
+
+    const std::wstring new_endpoint = target_sftp
+        ? peer.ip
+        : (L"http://" + peer.ip + L":" + std::to_wstring(new_port) + dav_suffix);
+    const bool new_allow_http = !target_sftp;
+
+    if (prof.protocol != new_proto || prof.endpoint != new_endpoint ||
+        prof.port != new_port || prof.allow_http != new_allow_http) {
+        const std::wstring old_cred_key = remote::CredentialKeyForProfile(prof);
+        if (prof.password.empty()) {
+            prof.password = remote::LoadRemoteCredential(old_cred_key);
+        }
+        prof.protocol = new_proto;
+        prof.endpoint = new_endpoint;
+        prof.port = new_port;
+        prof.allow_http = new_allow_http;
+
+        if (!old_host.empty() && prof.name == old_host) {
+            prof.name = peer.device_name.empty() ? peer.ip : peer.device_name;
+        }
+
+        const std::wstring new_cred_key = remote::CredentialKeyForProfile(prof);
+        if (new_cred_key != old_cred_key) {
+            if (!prof.password.empty()) {
+                remote::SaveRemoteCredential(new_cred_key, prof.username, prof.password);
+            }
+            remote::DeleteRemoteCredential(old_cred_key);
+        }
+        changed = true;
+    }
+    return changed;
+}
+
 void BlinkWindow::ScanLanPeersAsync() {
     if (lan_scanning_) return;
     lan_scanning_ = true;
@@ -1078,7 +1155,7 @@ void BlinkWindow::ScanLanPeersAsync() {
     Render();
     HWND target = hwnd_;
     pool_.Post(core::TaskLane::BackgroundUi, [this, target]() {
-        auto found = remote::DiscoverLanPeers(850);
+        auto found = remote::DiscoverLanPeers(1500);
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             lan_peers_ = std::move(found);
@@ -1099,19 +1176,62 @@ void BlinkWindow::ConnectToLanPeer(int peer_idx) {
         ? peer.ip
         : (L"http://" + peer.ip + L":" + std::to_wstring(peer.port));
     const std::wstring legacy_dav = L"http://" + peer.ip + L":" + std::to_wstring(peer.port) + L"/dav";
-    for (int i = 0; i < static_cast<int>(remotes_.size()); ++i) {
-        const auto& existing = remotes_[static_cast<size_t>(i)];
-        if (use_sftp && existing.protocol == remote::RemoteProtocol::Sftp &&
-            existing.endpoint == peer.ip && existing.port == peer.sftp_port) {
-            BrowseRemoteProfile(i, L"/");
-            return;
-        }
-        if (!use_sftp && existing.protocol == remote::RemoteProtocol::WebDav &&
-            (existing.endpoint == endpoint || existing.endpoint == legacy_dav)) {
-            BrowseRemoteProfile(i, L"/");
-            return;
+
+    int matched_idx = -1;
+    if (!peer.device_id.empty()) {
+        for (int i = 0; i < static_cast<int>(remotes_.size()); ++i) {
+            if (remotes_[static_cast<size_t>(i)].device_id == peer.device_id) {
+                matched_idx = i;
+                break;
+            }
         }
     }
+    if (matched_idx < 0) {
+        for (int i = 0; i < static_cast<int>(remotes_.size()); ++i) {
+            const auto& existing = remotes_[static_cast<size_t>(i)];
+            if (existing.protocol == remote::RemoteProtocol::Sftp && peer.sftp_enabled &&
+                existing.endpoint == peer.ip && existing.port == peer.sftp_port) {
+                matched_idx = i;
+                break;
+            }
+            if (existing.protocol == remote::RemoteProtocol::WebDav && peer.webdav_enabled &&
+                (existing.endpoint == endpoint || existing.endpoint == legacy_dav)) {
+                matched_idx = i;
+                break;
+            }
+        }
+    }
+
+    if (matched_idx >= 0) {
+        auto& existing = remotes_[static_cast<size_t>(matched_idx)];
+        const bool migrated = MigrateRemoteProfileToPeer(existing, peer);
+        const bool missing_creds = peer.require_auth && existing.password.empty() &&
+                                   (existing.protocol != remote::RemoteProtocol::Sftp || existing.key_path.empty());
+        if (missing_creds) {
+            const auto old_prof = existing;
+            auto edited = existing;
+            if (!ShowAddRemoteConnectionDialog(hwnd_, edited, true, settings_.theme, palette_, &peer)) {
+                if (migrated) remote::SaveRemoteProfiles(remotes_);
+                return;
+            }
+            if (!peer.device_id.empty()) edited.device_id = peer.device_id;
+            if (old_prof.endpoint != edited.endpoint || old_prof.username != edited.username) {
+                remote::DeleteRemoteCredential(remote::CredentialKeyForProfile(old_prof));
+            }
+            existing = edited;
+            remote::SaveRemoteProfiles(remotes_);
+            remote::ClearRemoteListCache();
+            BrowseRemoteProfile(matched_idx, existing.remote_root.empty() ? L"/" : existing.remote_root);
+            return;
+        }
+        if (migrated) {
+            remote::SaveRemoteProfiles(remotes_);
+            remote::ClearRemoteListCache();
+        }
+        BrowseRemoteProfile(matched_idx, L"/");
+        return;
+    }
+
     remote::RemoteProfile prof;
     prof.name = peer.device_name.empty() ? peer.ip : peer.device_name;
     prof.protocol = use_sftp ? remote::RemoteProtocol::Sftp : remote::RemoteProtocol::WebDav;
@@ -1120,10 +1240,12 @@ void BlinkWindow::ConnectToLanPeer(int peer_idx) {
     prof.remote_root = L"/";
     prof.allow_http = !use_sftp;
     prof.username = L"blink";
+    prof.device_id = peer.device_id;
     if (peer.require_auth) {
         if (!ShowAddRemoteConnectionDialog(hwnd_, prof, false, settings_.theme, palette_, &peer)) {
             return;
         }
+        if (!peer.device_id.empty()) prof.device_id = peer.device_id;
     }
     remotes_.push_back(prof);
     remote::SaveRemoteProfiles(remotes_);

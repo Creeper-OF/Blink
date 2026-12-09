@@ -34,6 +34,7 @@ struct RemoteProfile {
     std::wstring remote_root = L"/"; // Initial remote directory or SMB share name
     bool allow_http = true;          // Opt-in LAN HTTP for home NAS / Alist
     bool allow_self_signed = false;  // Opt-in self-signed / private CA certificate trust
+    std::wstring device_id;          // Optional Blink LAN peer device_id for DHCP IP/port auto-migration
 };
 
 struct RemoteEntry {
@@ -48,6 +49,7 @@ struct RemoteOpResult {
     bool ok = false;
     bool not_found = false;          // True if remote dir/file no longer exists on server
     bool disconnected = false;       // True if network/socket error (keep showing offline cache!)
+    bool auth_failed = false;        // True on WebDAV HTTP 401 or SFTP authentication failure
     uint32_t status_code = 0;
     double elapsed_ms = 0.0;
     std::wstring message;
@@ -56,6 +58,14 @@ struct RemoteOpResult {
 
 // Optional streaming transfer progress callback (bytes_done, bytes_total). Return false to cancel.
 using RemoteProgressCallback = std::function<bool(uint64_t bytes_done, uint64_t bytes_total)>;
+
+// Optional UI-thread SSH host-key verification callback (prevents background mutex deadlocks).
+using SshHostKeyPromptCallback = std::function<bool(const std::wstring& endpoint,
+                                                    uint16_t port,
+                                                    const std::wstring& fingerprint,
+                                                    const std::wstring& old_fingerprint,
+                                                    bool changed)>;
+void SetSshHostKeyPromptCallback(SshHostKeyPromptCallback cb);
 
 // WebDAV (WinHTTP)
 RemoteOpResult WebDavList(const RemoteProfile& prof, const std::wstring& remote_dir);

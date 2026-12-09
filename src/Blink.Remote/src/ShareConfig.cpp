@@ -50,6 +50,16 @@ std::wstring StripTrailingSlash(std::wstring s) {
     return s;
 }
 
+std::wstring SanitizeDeviceIdValue(const std::wstring& raw) {
+    std::wstring out;
+    out.reserve(raw.size());
+    for (wchar_t ch : raw) {
+        if (ch == L'|' || ch == L'\r' || ch == L'\n' || ch == L' ' || ch == L'\t') continue;
+        out.push_back(static_cast<wchar_t>(towlower(ch)));
+    }
+    return out;
+}
+
 } // namespace
 
 std::wstring GenerateShareToken() {
@@ -94,87 +104,94 @@ ShareConfig LoadShareConfig() {
     cfg.password = LoadRemoteCredential(ShareAccountCredKey());
 
     std::ifstream in(ShareConfigPath(), std::ios::binary);
-    if (!in) return cfg;
+    if (in) {
+        std::string line_utf8;
+        while (std::getline(in, line_utf8)) {
+            const std::wstring line = TrimWs(detail::Utf8ToWide(line_utf8));
+            if (line.empty() || line[0] == L'#' || line[0] == L';') continue;
+            const size_t eq = line.find(L'=');
+            if (eq == std::wstring::npos) continue;
+            const std::wstring k = TrimWs(line.substr(0, eq));
+            const std::wstring v = TrimWs(line.substr(eq + 1));
 
-    std::string line_utf8;
-    while (std::getline(in, line_utf8)) {
-        const std::wstring line = TrimWs(detail::Utf8ToWide(line_utf8));
-        if (line.empty() || line[0] == L'#' || line[0] == L';') continue;
-        const size_t eq = line.find(L'=');
-        if (eq == std::wstring::npos) continue;
-        const std::wstring k = TrimWs(line.substr(0, eq));
-        const std::wstring v = TrimWs(line.substr(eq + 1));
-
-        if (k == L"enabled") cfg.enabled = (v == L"1" || v == L"true");
-        else if (k == L"port") {
-            const int p = _wtoi(v.c_str());
-            if (p >= 1 && p <= 65535) cfg.port = static_cast<uint16_t>(p);
-        } else if (k == L"enable_webdav") cfg.enable_webdav = (v != L"0" && v != L"false");
-        else if (k == L"webdav_http_enabled") cfg.webdav_http_enabled = (v != L"0" && v != L"false");
-        else if (k == L"webdav_https_enabled") cfg.webdav_https_enabled = (v != L"0" && v != L"false");
-        else if (k == L"webdav_https_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.webdav_https_port = static_cast<uint16_t>(p); }
-        else if (k == L"webdav_cert_source") cfg.webdav_cert_source = v;
-        else if (k == L"enable_smb") cfg.enable_smb = (v == L"1" || v == L"true");
-        else if (k == L"smb_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.smb_port = static_cast<uint16_t>(p); }
-        else if (k == L"enable_ftp") cfg.enable_ftp = (v == L"1" || v == L"true");
-        else if (k == L"ftp_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.ftp_port = static_cast<uint16_t>(p); }
-        else if (k == L"ftp_pasv_min") { const int p = _wtoi(v.c_str()); if (p >= 1024 && p <= 65535) cfg.ftp_pasv_min = static_cast<uint16_t>(p); }
-        else if (k == L"ftp_pasv_max") { const int p = _wtoi(v.c_str()); if (p >= 1024 && p <= 65535) cfg.ftp_pasv_max = static_cast<uint16_t>(p); }
-        else if (k == L"ftp_idle_sec") { const int s = _wtoi(v.c_str()); if (s >= 30 && s <= 86400) cfg.ftp_idle_sec = static_cast<uint32_t>(s); }
-        else if (k == L"enable_sftp") cfg.enable_sftp = (v == L"1" || v == L"true");
-        else if (k == L"sftp_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.sftp_port = static_cast<uint16_t>(p); }
-        else if (k == L"enable_nfs") cfg.enable_nfs = (v == L"1" || v == L"true");
-        else if (k == L"nfs_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.nfs_port = static_cast<uint16_t>(p); }
-        else if (k == L"enable_dlna") cfg.enable_dlna = (v == L"1" || v == L"true");
-        else if (k == L"dlna_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.dlna_port = static_cast<uint16_t>(p); }
-        else if (k == L"require_auth") cfg.require_auth = (v != L"0" && v != L"false");
-        else if (k == L"username" && !v.empty()) cfg.username = v;
-        else if (k == L"public_domain") cfg.public_domain = v;
-        else if (k == L"device_name" && !v.empty()) cfg.device_name = v;
-        else if (k == L"bind_ip") cfg.bind_ip = v;
-        else if (k == L"clipboard_sync_enabled") cfg.clipboard_sync_enabled = (v == L"1" || v == L"true");
-        else if (k == L"clipboard_port") { const int p = _wtoi(v.c_str()); if (p >= 1024 && p <= 65535) cfg.clipboard_port = static_cast<uint16_t>(p); }
-        else if (k == L"clipboard_room_key") cfg.clipboard_room_key = v;
-        else if (k == L"clipboard_relay_url") cfg.clipboard_relay_url = v;
-        else if (k == L"share") {
-            // format: alias|ro|enabled|local_path
-            std::vector<std::wstring> parts;
-            size_t start = 0;
-            for (int i = 0; i < 3; ++i) {
-                const size_t p = v.find(L'|', start);
-                if (p == std::wstring::npos) break;
-                parts.push_back(v.substr(start, p - start));
-                start = p + 1;
-            }
-            parts.push_back(v.substr(start));
-            if (parts.size() == 4 && !parts[0].empty() && !parts[3].empty()) {
-                ShareItem it;
-                it.alias = parts[0];
-                it.read_only = (parts[1] != L"0");
-                it.enabled = (parts[2] != L"0");
-                it.local_path = parts[3];
-                cfg.shares.push_back(std::move(it));
-            }
-        } else if (k == L"temp_link") {
-            // format: token|epoch|file_name|local_path
-            std::vector<std::wstring> parts;
-            size_t start = 0;
-            for (int i = 0; i < 3; ++i) {
-                const size_t p = v.find(L'|', start);
-                if (p == std::wstring::npos) break;
-                parts.push_back(v.substr(start, p - start));
-                start = p + 1;
-            }
-            parts.push_back(v.substr(start));
-            if (parts.size() == 4 && !parts[0].empty() && !parts[3].empty()) {
-                TempFileLink tl;
-                tl.token = parts[0];
-                tl.created_epoch = _wtoi64(parts[1].c_str());
-                tl.file_name = parts[2];
-                tl.local_path = parts[3];
-                cfg.temp_links.push_back(std::move(tl));
+            if (k == L"enabled") cfg.enabled = (v == L"1" || v == L"true");
+            else if (k == L"port") {
+                const int p = _wtoi(v.c_str());
+                if (p >= 1 && p <= 65535) cfg.port = static_cast<uint16_t>(p);
+            } else if (k == L"enable_webdav") cfg.enable_webdav = (v != L"0" && v != L"false");
+            else if (k == L"webdav_http_enabled") cfg.webdav_http_enabled = (v != L"0" && v != L"false");
+            else if (k == L"webdav_https_enabled") cfg.webdav_https_enabled = (v != L"0" && v != L"false");
+            else if (k == L"webdav_https_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.webdav_https_port = static_cast<uint16_t>(p); }
+            else if (k == L"webdav_cert_source") cfg.webdav_cert_source = v;
+            else if (k == L"enable_smb") cfg.enable_smb = (v == L"1" || v == L"true");
+            else if (k == L"smb_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.smb_port = static_cast<uint16_t>(p); }
+            else if (k == L"enable_ftp") cfg.enable_ftp = (v == L"1" || v == L"true");
+            else if (k == L"ftp_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.ftp_port = static_cast<uint16_t>(p); }
+            else if (k == L"ftp_pasv_min") { const int p = _wtoi(v.c_str()); if (p >= 1024 && p <= 65535) cfg.ftp_pasv_min = static_cast<uint16_t>(p); }
+            else if (k == L"ftp_pasv_max") { const int p = _wtoi(v.c_str()); if (p >= 1024 && p <= 65535) cfg.ftp_pasv_max = static_cast<uint16_t>(p); }
+            else if (k == L"ftp_idle_sec") { const int s = _wtoi(v.c_str()); if (s >= 30 && s <= 86400) cfg.ftp_idle_sec = static_cast<uint32_t>(s); }
+            else if (k == L"enable_sftp") cfg.enable_sftp = (v == L"1" || v == L"true");
+            else if (k == L"sftp_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.sftp_port = static_cast<uint16_t>(p); }
+            else if (k == L"enable_nfs") cfg.enable_nfs = (v == L"1" || v == L"true");
+            else if (k == L"nfs_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.nfs_port = static_cast<uint16_t>(p); }
+            else if (k == L"enable_dlna") cfg.enable_dlna = (v == L"1" || v == L"true");
+            else if (k == L"dlna_port") { const int p = _wtoi(v.c_str()); if (p >= 1 && p <= 65535) cfg.dlna_port = static_cast<uint16_t>(p); }
+            else if (k == L"require_auth") cfg.require_auth = (v != L"0" && v != L"false");
+            else if (k == L"username" && !v.empty()) cfg.username = v;
+            else if (k == L"public_domain") cfg.public_domain = v;
+            else if (k == L"device_name" && !v.empty()) cfg.device_name = v;
+            else if (k == L"device_id" && !v.empty()) cfg.device_id = SanitizeDeviceIdValue(v);
+            else if (k == L"bind_ip") cfg.bind_ip = v;
+            else if (k == L"clipboard_sync_enabled") cfg.clipboard_sync_enabled = (v == L"1" || v == L"true");
+            else if (k == L"clipboard_port") { const int p = _wtoi(v.c_str()); if (p >= 1024 && p <= 65535) cfg.clipboard_port = static_cast<uint16_t>(p); }
+            else if (k == L"clipboard_room_key") cfg.clipboard_room_key = v;
+            else if (k == L"clipboard_relay_url") cfg.clipboard_relay_url = v;
+            else if (k == L"share") {
+                // format: alias|ro|enabled|local_path
+                std::vector<std::wstring> parts;
+                size_t start = 0;
+                for (int i = 0; i < 3; ++i) {
+                    const size_t p = v.find(L'|', start);
+                    if (p == std::wstring::npos) break;
+                    parts.push_back(v.substr(start, p - start));
+                    start = p + 1;
+                }
+                parts.push_back(v.substr(start));
+                if (parts.size() == 4 && !parts[0].empty() && !parts[3].empty()) {
+                    ShareItem it;
+                    it.alias = parts[0];
+                    it.read_only = (parts[1] != L"0");
+                    it.enabled = (parts[2] != L"0");
+                    it.local_path = parts[3];
+                    cfg.shares.push_back(std::move(it));
+                }
+            } else if (k == L"temp_link") {
+                // format: token|epoch|file_name|local_path
+                std::vector<std::wstring> parts;
+                size_t start = 0;
+                for (int i = 0; i < 3; ++i) {
+                    const size_t p = v.find(L'|', start);
+                    if (p == std::wstring::npos) break;
+                    parts.push_back(v.substr(start, p - start));
+                    start = p + 1;
+                }
+                parts.push_back(v.substr(start));
+                if (parts.size() == 4 && !parts[0].empty() && !parts[3].empty()) {
+                    TempFileLink tl;
+                    tl.token = parts[0];
+                    tl.created_epoch = _wtoi64(parts[1].c_str());
+                    tl.file_name = parts[2];
+                    tl.local_path = parts[3];
+                    cfg.temp_links.push_back(std::move(tl));
+                }
             }
         }
+        in.close();
+    }
+
+    if (cfg.device_id.empty()) {
+        cfg.device_id = GenerateShareToken().substr(0, 16);
+        SaveShareConfig(cfg);
     }
     return cfg;
 }
@@ -184,6 +201,11 @@ bool SaveShareConfig(const ShareConfig& cfg) {
         SaveRemoteCredential(ShareAccountCredKey(), cfg.username, cfg.password);
     } else {
         DeleteRemoteCredential(ShareAccountCredKey());
+    }
+
+    std::wstring dev_id = SanitizeDeviceIdValue(cfg.device_id);
+    if (dev_id.empty()) {
+        dev_id = GenerateShareToken().substr(0, 16);
     }
 
     std::ofstream out(ShareConfigPath(), std::ios::binary | std::ios::trunc);
@@ -220,6 +242,7 @@ bool SaveShareConfig(const ShareConfig& cfg) {
     wl(L"username=" + (cfg.username.empty() ? L"blink" : cfg.username));
     wl(L"public_domain=" + cfg.public_domain);
     wl(L"device_name=" + (cfg.device_name.empty() ? DefaultDeviceName() : cfg.device_name));
+    wl(L"device_id=" + dev_id);
     wl(L"bind_ip=" + cfg.bind_ip);
     wl(L"clipboard_sync_enabled=" + std::wstring(cfg.clipboard_sync_enabled ? L"1" : L"0"));
     wl(L"clipboard_port=" + std::to_wstring(cfg.clipboard_port));
@@ -237,9 +260,18 @@ bool SaveShareConfig(const ShareConfig& cfg) {
     return out.good();
 }
 
-static bool IsVirtualAdapterName(const std::wstring& friendly, const std::wstring& desc) {
+bool IsVirtualAdapterName(const std::wstring& friendly, const std::wstring& desc) {
     std::wstring low = friendly + L" " + desc;
     for (auto& ch : low) ch = static_cast<wchar_t>(towlower(ch));
+
+    // Allow Windows Mobile Hotspot / Wi-Fi Direct / Hosted Network adapters (e.g. 192.168.137.x)
+    // whose driver description contains "Microsoft Wi-Fi Direct Virtual Adapter".
+    if (low.find(L"wi-fi direct") != std::wstring::npos ||
+        low.find(L"wifi direct") != std::wstring::npos ||
+        low.find(L"hosted network") != std::wstring::npos) {
+        return false;
+    }
+
     static constexpr const wchar_t* kVirtTokens[] = {
         L"vmware", L"vmnet", L"virtualbox", L"vbox", L"hyper-v", L"vethernet",
         L"wsl", L"loopback", L"virtual", L"tap-", L"wintun", L"tun", L"wireguard",
@@ -250,6 +282,21 @@ static bool IsVirtualAdapterName(const std::wstring& friendly, const std::wstrin
         if (low.find(tok) != std::wstring::npos) return true;
     }
     return false;
+}
+
+std::wstring ComputeDirectedBroadcastIp(const std::wstring& ipv4, uint8_t prefix_len) {
+    detail::EnsureNetStackInit();
+    in_addr addr{};
+    if (InetPtonW(AF_INET, ipv4.c_str(), &addr) != 1) return {};
+    const uint8_t plen = (prefix_len >= 1 && prefix_len <= 32) ? prefix_len : 24;
+    const uint32_t ip_h = ntohl(addr.s_addr);
+    const uint32_t mask_h = (plen >= 32) ? 0xFFFFFFFFu : (0xFFFFFFFFu << (32 - plen));
+    const uint32_t bcast_h = (ip_h & mask_h) | (~mask_h);
+    in_addr baddr{};
+    baddr.s_addr = htonl(bcast_h);
+    wchar_t buf[64]{};
+    if (!InetNtopW(AF_INET, &baddr, buf, 64)) return {};
+    return std::wstring(buf);
 }
 
 std::vector<LanAdapterInfo> EnumerateLanAdapters() {
@@ -280,12 +327,24 @@ std::vector<LanAdapterInfo> EnumerateLanAdapters() {
             if (InetNtopW(AF_INET, &sin->sin_addr, ipbuf, 64)) {
                 std::wstring ip(ipbuf);
                 if (!ip.starts_with(L"127.") && !ip.starts_with(L"169.254.")) {
-                    result.push_back({fname.empty() ? desc : fname, desc, std::move(ip), has_gw, is_virt});
+                    const uint8_t plen = (u->OnLinkPrefixLength >= 1 && u->OnLinkPrefixLength <= 32)
+                        ? static_cast<uint8_t>(u->OnLinkPrefixLength)
+                        : 24;
+                    std::wstring bcast = ComputeDirectedBroadcastIp(ip, plen);
+                    result.push_back({
+                        fname.empty() ? desc : fname,
+                        desc,
+                        std::move(ip),
+                        has_gw,
+                        is_virt,
+                        plen,
+                        std::move(bcast)
+                    });
                 }
             }
         }
     }
-    // Sort: physical + gateway first -> physical -> virtual + gateway -> virtual
+    // Sort: physical + gateway first -> physical (incl. Wi-Fi Direct hotspot) -> virtual + gateway -> virtual
     std::stable_sort(result.begin(), result.end(), [](const LanAdapterInfo& a, const LanAdapterInfo& b) {
         auto score = [](const LanAdapterInfo& x) {
             int s = 0;

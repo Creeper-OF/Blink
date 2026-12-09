@@ -12,11 +12,33 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
 
 namespace blink::remote {
+
+namespace {
+
+std::mutex g_hostkey_cb_mu;
+SshHostKeyPromptCallback g_hostkey_prompt_cb;
+
+} // namespace
+
+void SetSshHostKeyPromptCallback(SshHostKeyPromptCallback cb) {
+    std::lock_guard<std::mutex> lock(g_hostkey_cb_mu);
+    g_hostkey_prompt_cb = std::move(cb);
+}
+
+namespace detail {
+
+SshHostKeyPromptCallback GetSshHostKeyPromptCallback() {
+    std::lock_guard<std::mutex> lock(g_hostkey_cb_mu);
+    return g_hostkey_prompt_cb;
+}
+
+} // namespace detail
 
 namespace {
 
@@ -72,11 +94,18 @@ NativeSftpSession g_sftp;
 
 std::wstring SessionKey(const RemoteProfile& prof) {
     const uint16_t port = prof.port == 0 ? 22 : prof.port;
-    return prof.endpoint + L":" + std::to_wstring(port) + L"|" + prof.username + L"|" + prof.key_path;
+    const size_t pw_tag = std::hash<std::wstring>{}(prof.password);
+    return prof.endpoint + L":" + std::to_wstring(port) + L"|" + prof.username + L"|" +
+           prof.key_path + L"|" + std::to_wstring(pw_tag);
 }
 
-bool EnsureSftpSessionLocked(const RemoteProfile& prof, std::wstring& err_out, bool& out_disconnected) {
+bool EnsureSftpSessionLocked(std::unique_lock<std::mutex>& sftp_lock,
+                             const RemoteProfile& prof,
+                             std::wstring& err_out,
+                             bool& out_disconnected,
+                             bool& out_auth_failed) {
     out_disconnected = false;
+    out_auth_failed = false;
     if (!IsSafeSshToken(prof.endpoint) || (!prof.username.empty() && !IsSafeSshToken(prof.username))) {
         err_out = L"SFTP 主机名或用户名包含不安全字符";
         return false;
@@ -132,7 +161,12 @@ bool EnsureSftpSessionLocked(const RemoteProfile& prof, std::wstring& err_out, b
         return false;
     }
 
-    if (!detail::VerifySshHostKey(sess, prof, err_out)) {
+    // Release g_sftp_mu BEFORE host-key verification so UI-thread confirmation can NEVER deadlock!
+    sftp_lock.unlock();
+    const bool hk_ok = detail::VerifySshHostKey(sess, prof, err_out);
+    sftp_lock.lock();
+
+    if (!hk_ok) {
         libssh2_session_disconnect(sess, "Host key rejected");
         libssh2_session_free(sess);
         closesocket(sock);
@@ -140,8 +174,18 @@ bool EnsureSftpSessionLocked(const RemoteProfile& prof, std::wstring& err_out, b
         return false;
     }
 
+    // If another worker established the exact same session while g_sftp_mu was unlocked, reuse it
+    if (g_sftp.key == skey && g_sftp.Connected()) {
+        libssh2_session_disconnect(sess, "Duplicate session");
+        libssh2_session_free(sess);
+        closesocket(sock);
+        return true;
+    }
+    g_sftp.Close();
+
     if (!AuthenticateSshSession(sess, prof)) {
         err_out = L"SFTP 身份认证失败（请检查用户名、密码或 SSH 私钥）";
+        out_auth_failed = true;
         libssh2_session_disconnect(sess, "Auth failed");
         libssh2_session_free(sess);
         closesocket(sock);
@@ -209,13 +253,15 @@ RemoteOpResult SftpList(const RemoteProfile& prof, const std::wstring& remote_di
     core::LogLine(L"SFTP", L"-> SftpList(" + prof.name + L", " + target + L")");
     const std::string target_utf8 = WideToUtf8(target);
 
-    std::lock_guard<std::mutex> lock(g_sftp_mu);
+    std::unique_lock<std::mutex> lock(g_sftp_mu);
     for (int attempt = 0; attempt < 2; ++attempt) {
         std::wstring err;
         bool disc = false;
-        if (!EnsureSftpSessionLocked(prof, err, disc)) {
+        bool auth_fail = false;
+        if (!EnsureSftpSessionLocked(lock, prof, err, disc, auth_fail)) {
             out.message = err;
             out.disconnected = disc;
+            out.auth_failed = auth_fail;
             return out;
         }
 
@@ -294,12 +340,14 @@ RemoteOpResult SftpDownload(const RemoteProfile& prof, const std::wstring& remot
     const auto t0 = std::chrono::steady_clock::now();
     const std::string rpath_utf8 = WideToUtf8(NormalizeRemotePath(remote_path));
 
-    std::lock_guard<std::mutex> lock(g_sftp_mu);
+    std::unique_lock<std::mutex> lock(g_sftp_mu);
     std::wstring err;
     bool disc = false;
-    if (!EnsureSftpSessionLocked(prof, err, disc)) {
+    bool auth_fail = false;
+    if (!EnsureSftpSessionLocked(lock, prof, err, disc, auth_fail)) {
         out.message = err;
         out.disconnected = disc;
+        out.auth_failed = auth_fail;
         return out;
     }
 
@@ -377,12 +425,14 @@ RemoteOpResult SftpUpload(const RemoteProfile& prof, const std::wstring& local_f
     fin.seekg(0, std::ios::beg);
 
     const std::string rpath_utf8 = WideToUtf8(NormalizeRemotePath(remote_path));
-    std::lock_guard<std::mutex> lock(g_sftp_mu);
+    std::unique_lock<std::mutex> lock(g_sftp_mu);
     std::wstring err;
     bool disc = false;
-    if (!EnsureSftpSessionLocked(prof, err, disc)) {
+    bool auth_fail = false;
+    if (!EnsureSftpSessionLocked(lock, prof, err, disc, auth_fail)) {
         out.message = err;
         out.disconnected = disc;
+        out.auth_failed = auth_fail;
         return out;
     }
 
@@ -436,12 +486,14 @@ RemoteOpResult SftpUpload(const RemoteProfile& prof, const std::wstring& local_f
 RemoteOpResult SftpMakeDir(const RemoteProfile& prof, const std::wstring& remote_dir) {
     RemoteOpResult out;
     const std::string rpath_utf8 = WideToUtf8(NormalizeRemotePath(remote_dir));
-    std::lock_guard<std::mutex> lock(g_sftp_mu);
+    std::unique_lock<std::mutex> lock(g_sftp_mu);
     std::wstring err;
     bool disc = false;
-    if (!EnsureSftpSessionLocked(prof, err, disc)) {
+    bool auth_fail = false;
+    if (!EnsureSftpSessionLocked(lock, prof, err, disc, auth_fail)) {
         out.message = err;
         out.disconnected = disc;
+        out.auth_failed = auth_fail;
         return out;
     }
     const int rc = libssh2_sftp_mkdir(g_sftp.sftp, rpath_utf8.c_str(),
@@ -456,12 +508,14 @@ RemoteOpResult SftpMakeDir(const RemoteProfile& prof, const std::wstring& remote
 RemoteOpResult SftpDelete(const RemoteProfile& prof, const std::wstring& remote_path, bool is_dir) {
     RemoteOpResult out;
     const std::string rpath_utf8 = WideToUtf8(NormalizeRemotePath(remote_path));
-    std::lock_guard<std::mutex> lock(g_sftp_mu);
+    std::unique_lock<std::mutex> lock(g_sftp_mu);
     std::wstring err;
     bool disc = false;
-    if (!EnsureSftpSessionLocked(prof, err, disc)) {
+    bool auth_fail = false;
+    if (!EnsureSftpSessionLocked(lock, prof, err, disc, auth_fail)) {
         out.message = err;
         out.disconnected = disc;
+        out.auth_failed = auth_fail;
         return out;
     }
     const int rc = is_dir ? libssh2_sftp_rmdir(g_sftp.sftp, rpath_utf8.c_str())
@@ -477,12 +531,14 @@ RemoteOpResult SftpRename(const RemoteProfile& prof, const std::wstring& src_rem
     RemoteOpResult out;
     const std::string src_utf8 = WideToUtf8(NormalizeRemotePath(src_remote_path));
     const std::string dst_utf8 = WideToUtf8(NormalizeRemotePath(dst_remote_path));
-    std::lock_guard<std::mutex> lock(g_sftp_mu);
+    std::unique_lock<std::mutex> lock(g_sftp_mu);
     std::wstring err;
     bool disc = false;
-    if (!EnsureSftpSessionLocked(prof, err, disc)) {
+    bool auth_fail = false;
+    if (!EnsureSftpSessionLocked(lock, prof, err, disc, auth_fail)) {
         out.message = err;
         out.disconnected = disc;
+        out.auth_failed = auth_fail;
         return out;
     }
     const int rc = libssh2_sftp_rename(g_sftp.sftp, src_utf8.c_str(), dst_utf8.c_str());
@@ -697,6 +753,7 @@ std::vector<RemoteProfile> LoadRemoteProfiles() {
         else if (k == "remote_root") cur.remote_root = Utf8ToWide(v);
         else if (k == "allow_http") cur.allow_http = (v != "0");
         else if (k == "allow_self_signed") cur.allow_self_signed = (v == "1");
+        else if (k == "device_id") cur.device_id = Utf8ToWide(v);
     }
     if (in_sec && !cur.endpoint.empty()) {
         cur.password = LoadRemoteCredential(CredentialKeyForProfile(cur));
@@ -719,7 +776,11 @@ bool SaveRemoteProfiles(const std::vector<RemoteProfile>& profiles) {
         out << "key_path=" << WideToUtf8(p.key_path) << "\n";
         out << "remote_root=" << WideToUtf8(p.remote_root) << "\n";
         out << "allow_http=" << (p.allow_http ? 1 : 0) << "\n";
-        out << "allow_self_signed=" << (p.allow_self_signed ? 1 : 0) << "\n\n";
+        out << "allow_self_signed=" << (p.allow_self_signed ? 1 : 0) << "\n";
+        if (!p.device_id.empty()) {
+            out << "device_id=" << WideToUtf8(p.device_id) << "\n";
+        }
+        out << "\n";
         SaveRemoteCredential(CredentialKeyForProfile(p), p.username, p.password);
     }
     return out.good();

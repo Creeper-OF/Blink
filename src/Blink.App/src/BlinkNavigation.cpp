@@ -875,6 +875,20 @@ void BlinkWindow::AddRemoteConnection() {
     BrowseRemoteProfile(idx, prof.remote_root);
 }
 
+void BlinkWindow::RequestRemoteAuthPrompt(int remote_idx, int tab_idx, int pane_idx,
+                                          const std::wstring& remote_dir, const std::wstring& reason) {
+    if (shutting_down_.load(std::memory_order_relaxed) || !hwnd_ || !IsWindow(hwnd_)) return;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        pending_auth_remote_idx_ = remote_idx;
+        pending_auth_tab_idx_ = tab_idx;
+        pending_auth_pane_idx_ = pane_idx;
+        pending_auth_remote_dir_ = remote_dir;
+        pending_auth_reason_ = reason;
+    }
+    PostMessageW(hwnd_, kMsgRemoteAuthPrompt, 0, 0);
+}
+
 void BlinkWindow::BrowseRemoteProfile(int remote_idx, const std::wstring& remote_dir) {
     if (active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return;
     const auto& ws = tabs_[static_cast<size_t>(active_tab_)];
@@ -989,7 +1003,7 @@ void BlinkWindow::BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remot
                 L" disconn=" + (res.disconnected ? L"1" : L"0") +
                 L" dt=" + std::to_wstring(GetTickCount64() - list_t0) + L"ms msg=" + res.message);
         }
-        if (!res.ok && res.disconnected && had_cache) {
+        if (!res.ok && res.disconnected && !res.auth_failed && had_cache) {
             {
                 std::lock_guard<std::mutex> lock(data_mutex_);
                 remote_states_[remote_idx] = remote::RemoteConnState::OfflineCached;
@@ -1003,6 +1017,9 @@ void BlinkWindow::BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remot
             remote_states_[remote_idx] = res.ok
                 ? remote::RemoteConnState::Connected
                 : (res.not_found ? remote::RemoteConnState::NotFound : remote::RemoteConnState::Error);
+        }
+        if (!res.ok && res.auth_failed) {
+            RequestRemoteAuthPrompt(remote_idx, t, p, dir_copy, res.message);
         }
         core::DirectoryListing listing;
         listing.path = dir_copy;
@@ -1149,7 +1166,7 @@ void BlinkWindow::DownloadRemoteItem(int remote_idx, const std::wstring& remote_
     Render();
 
     HWND target = hwnd_;
-    pool_.Post(core::TaskLane::HeavyIo, [this, target, prof, remote_path, local_path, file_name]() {
+    pool_.Post(core::TaskLane::HeavyIo, [this, target, remote_idx, prof, remote_path, local_path, file_name]() {
         const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         auto prog = [this](uint64_t done, uint64_t total) -> bool {
             transfer_done_bytes_.store(done, std::memory_order_relaxed);
@@ -1162,6 +1179,7 @@ void BlinkWindow::DownloadRemoteItem(int remote_idx, const std::wstring& remote_
             ShellExecuteW(nullptr, nullptr, local_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             toast = L"已打开远端文件：" + file_name;
         } else {
+            if (r.auth_failed) RequestRemoteAuthPrompt(remote_idx, active_tab_, -1, L"", r.message);
             toast = r.message.empty() ? L"远端文件下载失败" : r.message;
         }
         if (SUCCEEDED(hr_com)) CoUninitialize();
@@ -1343,7 +1361,7 @@ void BlinkWindow::UploadLocalFilesToRemote(std::vector<std::wstring> local_files
     Render();
 
     HWND target = hwnd_;
-    pool_.Post(core::TaskLane::HeavyIo, [this, target, prof,
+    pool_.Post(core::TaskLane::HeavyIo, [this, target, ridx, base_dir, prof,
                                         dirs_to_create = std::move(dirs_to_create),
                                         file_tasks = std::move(file_tasks),
                                         orig_sources = std::move(local_files),
@@ -1380,6 +1398,7 @@ void BlinkWindow::UploadLocalFilesToRemote(std::vector<std::wstring> local_files
                     done_prev += task.size_bytes;
                     transfer_done_bytes_.store(done_prev, std::memory_order_relaxed);
                 } else {
+                    if (r.auth_failed) RequestRemoteAuthPrompt(ridx, active_tab_, -1, base_dir, r.message);
                     last_err = r.message;
                     all_ok = false;
                     break;
@@ -1687,6 +1706,7 @@ void BlinkWindow::CommitRemoteNewFolder(const std::wstring& folder_name) {
             PostMessageW(target, kMsgRemoteMutated, 0, 0);
             return;
         }
+        if (r.auth_failed) RequestRemoteAuthPrompt(ridx, active_tab_, -1, base, r.message);
         std::wstring toast = r.message.empty() ? L"新建远端文件夹失败" : r.message;
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
@@ -1722,6 +1742,7 @@ void BlinkWindow::DeleteSelectedRemoteItem() {
                 removed.push_back(it.remote_path);
                 if (it.is_directory) remote::RemoveCachedRemoteDir(prof, it.remote_path);
             } else {
+                if (r.auth_failed) RequestRemoteAuthPrompt(ridx, active_tab_, -1, cur_rdir, r.message);
                 last_err = r.message;
                 break;
             }

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <vector>
 #include <windows.h>
 #include <winhttp.h>
 
@@ -155,22 +156,53 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
                             const std::wstring& target_url,
                             const std::wstring& extra_headers,
                             const void* upload_data, DWORD upload_len,
-                            const std::wstring* download_file_path = nullptr) {
+                            const std::wstring* download_file_path = nullptr,
+                            const std::wstring* upload_file_path = nullptr) {
     HttpResponse res;
     const ULONGLONG req_t0 = GetTickCount64();
     std::wstring cur_url = target_url;
     const ParsedUrl orig = ParseEndpointUrl(target_url);
+
+    HANDLE hUpFile = INVALID_HANDLE_VALUE;
+    uint64_t stream_up_total = 0;
+    if (upload_file_path) {
+        hUpFile = CreateFileW(upload_file_path->c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (hUpFile == INVALID_HANDLE_VALUE) {
+            res.error = L"无法读取待上传本地文件";
+            return res;
+        }
+        LARGE_INTEGER fsz{};
+        if (!GetFileSizeEx(hUpFile, &fsz) || fsz.QuadPart < 0) {
+            CloseHandle(hUpFile);
+            res.error = L"无法获取待上传本地文件大小";
+            return res;
+        }
+        stream_up_total = static_cast<uint64_t>(fsz.QuadPart);
+    }
+
+    auto close_up_file = [&]() {
+        if (hUpFile != INVALID_HANDLE_VALUE) {
+            CloseHandle(hUpFile);
+            hUpFile = INVALID_HANDLE_VALUE;
+        }
+    };
+
     if (blink::core::IsFullLogEnabled()) {
+        const uint64_t log_up_bytes = upload_file_path ? stream_up_total : static_cast<uint64_t>(upload_len);
         blink::core::SetLastRemoteOp(std::wstring(L"WebDAV ") + verb + L" " + orig.host + orig.path);
         blink::core::LogLine(L"WEBDAV", std::wstring(L"REQ ") + verb + L" host=" + orig.host +
             L":" + std::to_wstring(orig.port) + L" path=" + orig.path +
-            L" https=" + (orig.is_https ? L"1" : L"0") + L" upload_bytes=" + std::to_wstring(upload_len));
+            L" https=" + (orig.is_https ? L"1" : L"0") + L" upload_bytes=" + std::to_wstring(log_up_bytes));
     }
     if (!orig.ok) {
+        close_up_file();
         res.error = L"WebDAV URL 格式无效";
         return res;
     }
     if (!orig.is_https && !prof.allow_http) {
+        close_up_file();
         res.error = L"当前连接未开启「允许 HTTP」选项（请使用 HTTPS 或在连接设置中勾选允许局域网 HTTP）";
         return res;
     }
@@ -179,13 +211,24 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
     const DWORD access_type = IsPrivateLanOrLoopbackHost(orig.host)
         ? WINHTTP_ACCESS_TYPE_NO_PROXY
         : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-    HINTERNET hSession = WinHttpOpen(L"BlinkV2/2.0", access_type,
+    HINTERNET hSession = WinHttpOpen(L"BlinkV2/2.9.2", access_type,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) {
+        close_up_file();
         res.error = L"WinHTTP 初始化失败";
         return res;
     }
-    WinHttpSetTimeouts(hSession, 4000, 5000, 8000, 10000);
+    const bool is_transfer = (upload_file_path != nullptr || download_file_path != nullptr);
+    WinHttpSetTimeouts(hSession,
+                       is_transfer ? 8000 : 4000,
+                       is_transfer ? 10000 : 5000,
+                       is_transfer ? 120000 : 15000,
+                       is_transfer ? 120000 : 20000);
+
+    std::vector<char> stream_buf;
+    if (upload_file_path) {
+        stream_buf.resize(65536); // 64 KB streaming chunks (supports >4 GB without RAM spike)
+    }
 
     for (int hop = 0; hop < 5; ++hop) {
         ParsedUrl u = ParseEndpointUrl(cur_url);
@@ -236,15 +279,72 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
             const std::string creds = WideToUtf8(prof.username) + ":" + WideToUtf8(prof.password);
             hdrs += L"Authorization: Basic " + Utf8ToWide(Base64Encode(creds)) + L"\r\n";
         }
+        const bool use_chunked_up = (upload_file_path != nullptr && stream_up_total > 0xFFFFFFFFULL);
+        if (use_chunked_up) {
+            hdrs += L"Transfer-Encoding: chunked\r\n";
+        }
         if (!hdrs.empty()) {
             WinHttpAddRequestHeaders(hReq, hdrs.c_str(), static_cast<DWORD>(-1),
                                      WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
         }
 
-        const BOOL sent = WinHttpSendRequest(
-            hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-            const_cast<void*>(upload_data), upload_len, upload_len, 0);
-        if (!sent || !WinHttpReceiveResponse(hReq, nullptr)) {
+        BOOL sent = FALSE;
+        bool stream_write_ok = true;
+        if (upload_file_path) {
+            LARGE_INTEGER zero{};
+            SetFilePointerEx(hUpFile, zero, nullptr, FILE_BEGIN);
+            const DWORD total_dw = use_chunked_up
+                ? WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH
+                : static_cast<DWORD>(stream_up_total);
+            sent = WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                      WINHTTP_NO_REQUEST_DATA, 0, total_dw, 0);
+            auto write_all_winhttp = [&](const char* ptr, DWORD len) -> bool {
+                DWORD off = 0;
+                while (off < len) {
+                    DWORD written = 0;
+                    if (!WinHttpWriteData(hReq, ptr + off, len - off, &written)) return false;
+                    off += written;
+                }
+                return true;
+            };
+            if (sent) {
+                uint64_t rem = stream_up_total;
+                while (rem > 0) {
+                    const DWORD want = static_cast<DWORD>(std::min<uint64_t>(rem, stream_buf.size()));
+                    DWORD got = 0;
+                    if (!ReadFile(hUpFile, stream_buf.data(), want, &got, nullptr) || got == 0) {
+                        stream_write_ok = false;
+                        break;
+                    }
+                    if (use_chunked_up) {
+                        char chdr[32]{};
+                        const int chdr_len = std::snprintf(chdr, sizeof(chdr), "%lx\r\n", static_cast<unsigned long>(got));
+                        if (chdr_len <= 0 ||
+                            !write_all_winhttp(chdr, static_cast<DWORD>(chdr_len)) ||
+                            !write_all_winhttp(stream_buf.data(), got) ||
+                            !write_all_winhttp("\r\n", 2)) {
+                            stream_write_ok = false;
+                            break;
+                        }
+                    } else if (!write_all_winhttp(stream_buf.data(), got)) {
+                        stream_write_ok = false;
+                        break;
+                    }
+                    rem -= got;
+                }
+                if (stream_write_ok && use_chunked_up) {
+                    if (!write_all_winhttp("0\r\n\r\n", 5)) {
+                        stream_write_ok = false;
+                    }
+                }
+            }
+        } else {
+            sent = WinHttpSendRequest(
+                hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                const_cast<void*>(upload_data), upload_len, upload_len, 0);
+        }
+
+        if (!sent || !stream_write_ok || !WinHttpReceiveResponse(hReq, nullptr)) {
             const DWORD err = GetLastError();
             WinHttpCloseHandle(hReq);
             WinHttpCloseHandle(hConn);
@@ -293,7 +393,7 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
             }
         }
 
-        char buf[16384];
+        char buf[65536];
         DWORD avail = 0;
         while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
             DWORD got = 0;
@@ -307,9 +407,13 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
         WinHttpCloseHandle(hConn);
         res.ok = (status >= 200 && status < 300) && (!download_file_path || dl_out.good());
         if (!res.ok && res.error.empty()) {
-            res.error = (download_file_path && !dl_out.good())
-                ? L"写入本地文件失败"
-                : (L"服务器返回 HTTP " + std::to_wstring(status));
+            if (download_file_path && !dl_out.good()) {
+                res.error = L"写入本地文件失败";
+            } else if (status == 401) {
+                res.error = L"WebDAV 身份认证失败 (HTTP 401)，请检查用户名和密码";
+            } else {
+                res.error = L"服务器返回 HTTP " + std::to_wstring(status);
+            }
         }
         if (blink::core::IsFullLogEnabled()) {
             blink::core::LogLine(L"WEBDAV", std::wstring(L"RESP ") + verb + L" status=" + std::to_wstring(status) +
@@ -319,6 +423,7 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
         break;
     }
 
+    close_up_file();
     WinHttpCloseHandle(hSession);
     return res;
 }
@@ -370,6 +475,7 @@ RemoteOpResult WebDavList(const RemoteProfile& prof, const std::wstring& remote_
         prop_body.data(), static_cast<DWORD>(prop_body.size()));
 
     out.status_code = http.status;
+    out.auth_failed = (http.status == 401);
     if (!http.ok && http.status != 207) {
         out.not_found = (http.status == 404);
         out.disconnected = (http.status == 0);
@@ -453,6 +559,9 @@ RemoteOpResult WebDavDownload(const RemoteProfile& prof, const std::wstring& rem
     const auto http = ExecuteWinHttp(prof, L"GET", url, L"", nullptr, 0, &local_file);
     out.ok = http.ok;
     out.status_code = http.status;
+    out.auth_failed = (http.status == 401);
+    out.not_found = (http.status == 404);
+    out.disconnected = (http.status == 0);
     out.message = http.ok ? L"下载完成" : http.error;
     return out;
 }
@@ -460,19 +569,17 @@ RemoteOpResult WebDavDownload(const RemoteProfile& prof, const std::wstring& rem
 RemoteOpResult WebDavUpload(const RemoteProfile& prof, const std::wstring& local_file,
                             const std::wstring& remote_path, bool allow_overwrite) {
     RemoteOpResult out;
-    std::ifstream in(local_file, std::ios::binary);
-    if (!in) { out.message = L"无法读取待上传本地文件"; return out; }
-    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-
     const ParsedUrl base = ParseEndpointUrl(prof.endpoint);
     if (!base.ok) { out.message = L"WebDAV 地址无效"; return out; }
     const std::wstring url = (base.is_https ? L"https://" : L"http://") + base.host + L":" +
                              std::to_wstring(base.port) + UrlEncodePath(CombineUrlPath(base.path, remote_path));
     // Never force If-None-Match: * unless caller explicitly forbids overwrite!
     const std::wstring hdrs = allow_overwrite ? L"" : L"If-None-Match: *\r\n";
-    const auto http = ExecuteWinHttp(prof, L"PUT", url, hdrs, data.data(), static_cast<DWORD>(data.size()));
+    const auto http = ExecuteWinHttp(prof, L"PUT", url, hdrs, nullptr, 0, nullptr, &local_file);
     out.ok = http.ok;
     out.status_code = http.status;
+    out.auth_failed = (http.status == 401);
+    out.disconnected = (http.status == 0);
     out.message = http.ok ? L"上传完成" : http.error;
     return out;
 }
@@ -486,6 +593,8 @@ RemoteOpResult WebDavMakeDir(const RemoteProfile& prof, const std::wstring& remo
     const auto http = ExecuteWinHttp(prof, L"MKCOL", url, L"", nullptr, 0);
     out.ok = http.ok;
     out.status_code = http.status;
+    out.auth_failed = (http.status == 401);
+    out.disconnected = (http.status == 0);
     out.message = http.ok ? L"远端目录已创建" : http.error;
     return out;
 }
@@ -499,6 +608,9 @@ RemoteOpResult WebDavDelete(const RemoteProfile& prof, const std::wstring& remot
     const auto http = ExecuteWinHttp(prof, L"DELETE", url, L"", nullptr, 0);
     out.ok = http.ok;
     out.status_code = http.status;
+    out.auth_failed = (http.status == 401);
+    out.not_found = (http.status == 404);
+    out.disconnected = (http.status == 0);
     out.message = http.ok ? L"远端项已删除" : http.error;
     return out;
 }
@@ -518,6 +630,9 @@ RemoteOpResult WebDavMove(const RemoteProfile& prof, const std::wstring& src_rem
     const auto http = ExecuteWinHttp(prof, L"MOVE", src_url, hdrs, nullptr, 0);
     out.ok = http.ok;
     out.status_code = http.status;
+    out.auth_failed = (http.status == 401);
+    out.not_found = (http.status == 404);
+    out.disconnected = (http.status == 0);
     out.message = http.ok ? L"远端移动/重命名完成" : http.error;
     return out;
 }
@@ -537,6 +652,9 @@ RemoteOpResult WebDavCopy(const RemoteProfile& prof, const std::wstring& src_rem
     const auto http = ExecuteWinHttp(prof, L"COPY", src_url, hdrs, nullptr, 0);
     out.ok = http.ok;
     out.status_code = http.status;
+    out.auth_failed = (http.status == 401);
+    out.not_found = (http.status == 404);
+    out.disconnected = (http.status == 0);
     out.message = http.ok ? L"远端复制完成" : http.error;
     return out;
 }

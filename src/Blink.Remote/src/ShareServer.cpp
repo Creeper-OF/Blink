@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -70,6 +71,38 @@ std::string XmlEscape(const std::string& s) {
     return out;
 }
 
+std::string FormatRfc1123FileTime(const FILETIME& ft) {
+    SYSTEMTIME st{};
+    if (!FileTimeToSystemTime(&ft, &st) || st.wMonth < 1 || st.wMonth > 12 || st.wDayOfWeek > 6) {
+        GetSystemTime(&st);
+    }
+    static constexpr const char* kWeekdays[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static constexpr const char* kMonths[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    char buf[64]{};
+    std::snprintf(buf, sizeof(buf), "%s, %02u %s %04u %02u:%02u:%02u GMT",
+                  kWeekdays[st.wDayOfWeek % 7],
+                  static_cast<unsigned>(st.wDay),
+                  kMonths[(st.wMonth - 1) % 12],
+                  static_cast<unsigned>(st.wYear),
+                  static_cast<unsigned>(st.wHour),
+                  static_cast<unsigned>(st.wMinute),
+                  static_cast<unsigned>(st.wSecond));
+    return buf;
+}
+
+bool StrContainsCaseInsensitive(const std::string& haystack, const char* needle) {
+    if (!needle || !*needle) return true;
+    const size_t nlen = std::strlen(needle);
+    if (haystack.size() < nlen) return false;
+    for (size_t i = 0; i + nlen <= haystack.size(); ++i) {
+        if (_strnicmp(haystack.c_str() + i, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
 bool SendAll(SOCKET s, const char* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -112,9 +145,33 @@ bool CheckBasicAuth(const ShareConfig& cfg, const std::string& auth_header) {
     return got == expected_b64;
 }
 
+std::wstring ExtractDavSubpathFromUri(const std::wstring& uri_path) {
+    if (uri_path == L"/dav") return L"/";
+    if (uri_path.starts_with(L"/dav/")) return uri_path.substr(4);
+    return uri_path;
+}
+
+std::wstring ParseDestinationDavSubpath(const std::string& raw_dest_hdr) {
+    std::string d = raw_dest_hdr;
+    while (!d.empty() && (d.front() == ' ' || d.front() == '\t')) d.erase(d.begin());
+    while (!d.empty() && (d.back() == ' ' || d.back() == '\t' || d.back() == '\r' || d.back() == '\n')) d.pop_back();
+    if (d.empty()) return {};
+
+    // Strip optional scheme://authority
+    if (_strnicmp(d.c_str(), "http://", 7) == 0 || _strnicmp(d.c_str(), "https://", 8) == 0) {
+        const size_t auth_start = d.find("://") + 3;
+        const size_t sl = d.find('/', auth_start);
+        d = (sl != std::string::npos) ? d.substr(sl) : "/";
+    }
+    const size_t q = d.find('?');
+    if (q != std::string::npos) d = d.substr(0, q);
+    const std::wstring decoded = detail::Utf8ToWide(UrlDecodeUtf8(d));
+    return ExtractDavSubpathFromUri(decoded);
+}
+
 // Safely resolve "/<alias>/<rel...>" to an on-disk path inside the share root (blocks .. traversal!)
 bool ResolveShareSubpath(const ShareConfig& cfg, const std::wstring& sub_uri,
-                         std::wstring& out_local, ShareItem* out_item) {
+                         std::wstring& out_local, ShareItem* out_item, bool* out_is_share_root = nullptr) {
     std::wstring p = sub_uri;
     while (!p.empty() && p.front() == L'/') p.erase(p.begin());
     while (!p.empty() && p.back() == L'/') p.pop_back();
@@ -156,11 +213,109 @@ bool ResolveShareSubpath(const ShareConfig& cfg, const std::wstring& sub_uri,
         out_local = (base.back() == L'\\') ? (base + clean_rel) : (base + L"\\" + clean_rel);
     }
     if (out_item) *out_item = *found;
+    if (out_is_share_root) *out_is_share_root = clean_rel.empty();
     return true;
+}
+
+bool IsLocalSubPathOf(const std::wstring& child_path, const std::wstring& parent_path) {
+    std::wstring c = child_path;
+    std::wstring p = parent_path;
+    for (auto& ch : c) if (ch == L'/') ch = L'\\';
+    for (auto& ch : p) if (ch == L'/') ch = L'\\';
+    while (c.size() > 3 && c.back() == L'\\') c.pop_back();
+    while (p.size() > 3 && p.back() == L'\\') p.pop_back();
+    if (_wcsicmp(c.c_str(), p.c_str()) == 0) return true;
+    if (!p.empty() && p.back() != L'\\') p.push_back(L'\\');
+    return c.size() >= p.size() && _wcsnicmp(c.c_str(), p.c_str(), p.size()) == 0;
+}
+
+bool ReceiveChunkedBodyToFile(SOCKET s, std::string leftover, HANDLE hf) {
+    auto recv_more = [&]() -> bool {
+        char tmp[65536];
+        const int n = recv(s, tmp, sizeof(tmp), 0);
+        if (n <= 0) return false;
+        leftover.append(tmp, static_cast<size_t>(n));
+        return true;
+    };
+
+    auto read_crlf_line = [&](std::string& out_line) -> bool {
+        for (;;) {
+            const size_t eol = leftover.find("\r\n");
+            if (eol != std::string::npos) {
+                out_line = leftover.substr(0, eol);
+                leftover.erase(0, eol + 2);
+                return true;
+            }
+            if (leftover.size() > 16384) return false;
+            if (!recv_more()) return false;
+        }
+    };
+
+    std::vector<char> io_buf(65536);
+    for (;;) {
+        std::string sz_line;
+        if (!read_crlf_line(sz_line)) return false;
+        const size_t semi = sz_line.find(';');
+        if (semi != std::string::npos) sz_line.resize(semi);
+        while (!sz_line.empty() && (sz_line.front() == ' ' || sz_line.front() == '\t')) sz_line.erase(sz_line.begin());
+        while (!sz_line.empty() && (sz_line.back() == ' ' || sz_line.back() == '\t')) sz_line.pop_back();
+        if (sz_line.empty()) return false;
+
+        uint64_t chunk_sz = 0;
+        for (char c : sz_line) {
+            int v = -1;
+            if (c >= '0' && c <= '9') v = c - '0';
+            else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+            if (v < 0) return false;
+            chunk_sz = (chunk_sz << 4) | static_cast<uint64_t>(v);
+        }
+
+        if (chunk_sz == 0) {
+            // Drain optional chunked trailers terminated by empty CRLF line
+            std::string trailer;
+            while (read_crlf_line(trailer)) {
+                if (trailer.empty()) return true;
+            }
+            return false;
+        }
+
+        uint64_t rem = chunk_sz;
+        if (!leftover.empty()) {
+            const size_t take = static_cast<size_t>(std::min<uint64_t>(rem, leftover.size()));
+            DWORD written = 0;
+            if (!WriteFile(hf, leftover.data(), static_cast<DWORD>(take), &written, nullptr) || written != take) {
+                return false;
+            }
+            leftover.erase(0, take);
+            rem -= take;
+        }
+        while (rem > 0) {
+            const int want = static_cast<int>(std::min<uint64_t>(rem, io_buf.size()));
+            const int n = recv(s, io_buf.data(), want, 0);
+            if (n <= 0) return false;
+            DWORD written = 0;
+            if (!WriteFile(hf, io_buf.data(), static_cast<DWORD>(n), &written, nullptr) ||
+                written != static_cast<DWORD>(n)) {
+                return false;
+            }
+            rem -= static_cast<uint64_t>(n);
+        }
+
+        // Consume trailing CRLF after chunk payload
+        while (leftover.size() < 2) {
+            if (!recv_more()) return false;
+        }
+        if (leftover[0] != '\r' || leftover[1] != '\n') return false;
+        leftover.erase(0, 2);
+    }
 }
 
 void SendFileWithRange(SOCKET s, const std::wstring& file_path, const std::wstring& download_name,
                        const std::string& range_hdr, bool head_only, bool as_attachment) {
+    DWORD sto = 120000;
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sto), sizeof(sto));
+
     HANDLE hf = CreateFileW(file_path.c_str(), GENERIC_READ,
                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
@@ -171,6 +326,10 @@ void SendFileWithRange(SOCKET s, const std::wstring& file_path, const std::wstri
     LARGE_INTEGER fsz{};
     GetFileSizeEx(hf, &fsz);
     const uint64_t total = static_cast<uint64_t>(std::max<LONGLONG>(0, fsz.QuadPart));
+
+    FILETIME mtime_ft{};
+    GetFileTime(hf, nullptr, nullptr, &mtime_ft);
+    const std::string last_mod = FormatRfc1123FileTime(mtime_ft);
 
     uint64_t start = 0;
     uint64_t end = (total > 0) ? (total - 1) : 0;
@@ -199,6 +358,7 @@ void SendFileWithRange(SOCKET s, const std::wstring& file_path, const std::wstri
     hdr << "HTTP/1.1 " << (partial ? "206 Partial Content" : "200 OK") << "\r\n"
         << "Content-Type: application/octet-stream\r\n"
         << "Accept-Ranges: bytes\r\n"
+        << "Last-Modified: " << last_mod << "\r\n"
         << "Content-Length: " << send_len << "\r\n";
     if (partial) {
         hdr << "Content-Range: bytes " << start << "-" << end << "/" << total << "\r\n";
@@ -239,11 +399,13 @@ std::string FormatHttpSize(uint64_t bytes) {
 }
 
 std::string DavResponseEntry(const std::wstring& href_path, const std::wstring& display_name,
-                             bool is_dir, uint64_t size_bytes) {
+                             bool is_dir, uint64_t size_bytes, const FILETIME& mtime_ft) {
     const std::string href = detail::WideToUtf8(detail::UrlEncodePath(href_path)) + (is_dir && !href_path.ends_with(L"/") ? "/" : "");
+    const std::string rfc1123 = FormatRfc1123FileTime(mtime_ft);
     std::ostringstream oss;
     oss << "<D:response><D:href>" << XmlEscape(href) << "</D:href><D:propstat><D:prop>"
-        << "<D:displayname>" << XmlEscape(detail::WideToUtf8(display_name)) << "</D:displayname>";
+        << "<D:displayname>" << XmlEscape(detail::WideToUtf8(display_name)) << "</D:displayname>"
+        << "<D:getlastmodified>" << XmlEscape(rfc1123) << "</D:getlastmodified>";
     if (is_dir) {
         oss << "<D:resourcetype><D:collection/></D:resourcetype>";
     } else {
@@ -258,16 +420,22 @@ void HandleWebDavPropfind(SOCKET s, const ShareConfig& cfg, const std::wstring& 
     xml << "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
         << "<D:multistatus xmlns:D=\"DAV:\">";
 
+    FILETIME now_ft{};
+    GetSystemTimeAsFileTime(&now_ft);
+
     std::wstring clean = sub_uri;
     while (!clean.empty() && clean.front() == L'/') clean.erase(clean.begin());
     while (!clean.empty() && clean.back() == L'/') clean.pop_back();
 
     if (clean.empty()) {
-        xml << DavResponseEntry(L"/dav/", L"dav", true, 0);
+        xml << DavResponseEntry(L"/dav/", L"dav", true, 0, now_ft);
         if (depth > 0) {
             for (const auto& sh : cfg.shares) {
                 if (!sh.enabled) continue;
-                xml << DavResponseEntry(L"/dav/" + sh.alias + L"/", sh.alias, true, 0);
+                WIN32_FILE_ATTRIBUTE_DATA s_fad{};
+                const FILETIME sh_ft = GetFileAttributesExW(sh.local_path.c_str(), GetFileExInfoStandard, &s_fad)
+                    ? s_fad.ftLastWriteTime : now_ft;
+                xml << DavResponseEntry(L"/dav/" + sh.alias + L"/", sh.alias, true, 0, sh_ft);
             }
         }
     } else {
@@ -276,22 +444,16 @@ void HandleWebDavPropfind(SOCKET s, const ShareConfig& cfg, const std::wstring& 
             SendHttpText(s, 404, "Not Found", "text/plain", "Not Found");
             return;
         }
-        const DWORD attr = GetFileAttributesW(local.c_str());
-        if (attr == INVALID_FILE_ATTRIBUTES) {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!GetFileAttributesExW(local.c_str(), GetFileExInfoStandard, &fad)) {
             SendHttpText(s, 404, "Not Found", "text/plain", "Not Found");
             return;
         }
-        const bool is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const bool is_dir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         const size_t sl = clean.find_last_of(L'/');
         const std::wstring leaf = (sl == std::wstring::npos) ? clean : clean.substr(sl + 1);
-        uint64_t fsz = 0;
-        if (!is_dir) {
-            WIN32_FILE_ATTRIBUTE_DATA fad{};
-            if (GetFileAttributesExW(local.c_str(), GetFileExInfoStandard, &fad)) {
-                fsz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-            }
-        }
-        xml << DavResponseEntry(L"/dav/" + clean, leaf, is_dir, fsz);
+        const uint64_t fsz = is_dir ? 0ULL : ((static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow);
+        xml << DavResponseEntry(L"/dav/" + clean, leaf, is_dir, fsz, fad.ftLastWriteTime);
         if (is_dir && depth > 0) {
             std::wstring pat = local;
             if (!pat.ends_with(L"\\")) pat.push_back(L'\\');
@@ -303,7 +465,7 @@ void HandleWebDavPropfind(SOCKET s, const ShareConfig& cfg, const std::wstring& 
                     if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
                     const bool cdir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                     const uint64_t csz = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
-                    xml << DavResponseEntry(L"/dav/" + clean + L"/" + fd.cFileName, fd.cFileName, cdir, csz);
+                    xml << DavResponseEntry(L"/dav/" + clean + L"/" + fd.cFileName, fd.cFileName, cdir, csz, fd.ftLastWriteTime);
                 } while (FindNextFileW(hfind, &fd));
                 FindClose(hfind);
             }
@@ -393,9 +555,107 @@ void HandleBrowserDir(SOCKET s, const ShareConfig& cfg, const std::wstring& sub_
     SendHttpText(s, 200, "OK", "text/html; charset=utf-8", html.str());
 }
 
+void HandleWebDavMoveOrCopy(SOCKET s, const ShareConfig& cfg, const std::wstring& src_sub,
+                            const std::string& dest_hdr, bool allow_overwrite,
+                            bool is_move, int depth) {
+    std::wstring src_local;
+    ShareItem src_item;
+    bool src_is_root = false;
+    if (!ResolveShareSubpath(cfg, src_sub, src_local, &src_item, &src_is_root)) {
+        SendHttpText(s, 404, "Not Found", "text/plain", "Not Found");
+        return;
+    }
+    const DWORD src_attr = GetFileAttributesW(src_local.c_str());
+    if (src_attr == INVALID_FILE_ATTRIBUTES) {
+        SendHttpText(s, 404, "Not Found", "text/plain", "Not Found");
+        return;
+    }
+    if (is_move && (src_is_root || src_item.read_only)) {
+        SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "只读共享或共享根目录禁止移动");
+        return;
+    }
+
+    const std::wstring dst_sub = ParseDestinationDavSubpath(dest_hdr);
+    std::wstring dst_local;
+    ShareItem dst_item;
+    bool dst_is_root = false;
+    if (dst_sub.empty() || !ResolveShareSubpath(cfg, dst_sub, dst_local, &dst_item, &dst_is_root) || dst_is_root) {
+        SendHttpText(s, 400, "Bad Request", "text/plain; charset=utf-8", "无效的 Destination 目标路径");
+        return;
+    }
+    if (dst_item.read_only) {
+        SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "目标共享为只读，禁止写入");
+        return;
+    }
+
+    const bool src_is_dir = (src_attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (_wcsicmp(src_local.c_str(), dst_local.c_str()) == 0 ||
+        (src_is_dir && IsLocalSubPathOf(dst_local, src_local))) {
+        SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "无法移动或复制到自身或子目录中");
+        return;
+    }
+
+    const std::filesystem::path dst_fs_path(dst_local);
+    std::error_code ec;
+    if (dst_fs_path.has_parent_path() && !std::filesystem::exists(dst_fs_path.parent_path(), ec)) {
+        SendHttpText(s, 409, "Conflict", "text/plain; charset=utf-8", "目标父目录不存在");
+        return;
+    }
+
+    const DWORD dst_attr = GetFileAttributesW(dst_local.c_str());
+    const bool dst_existed = (dst_attr != INVALID_FILE_ATTRIBUTES);
+    if (dst_existed && !allow_overwrite) {
+        SendHttpText(s, 412, "Precondition Failed", "text/plain; charset=utf-8",
+                     "目标文件或目录已存在 (Overwrite: F)");
+        return;
+    }
+
+    if (dst_existed) {
+        std::filesystem::remove_all(dst_fs_path, ec);
+        if (ec) {
+            SendHttpText(s, 500, "Internal Server Error", "text/plain; charset=utf-8", "无法覆盖已存在的目标项");
+            return;
+        }
+    }
+
+    bool ok = false;
+    if (is_move) {
+        if (MoveFileExW(src_local.c_str(), dst_local.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+            ok = true;
+        } else if (src_is_dir && GetLastError() == ERROR_NOT_SAME_DEVICE) {
+            std::filesystem::copy(std::filesystem::path(src_local), dst_fs_path,
+                                  std::filesystem::copy_options::recursive |
+                                  std::filesystem::copy_options::overwrite_existing, ec);
+            if (!ec) {
+                std::filesystem::remove_all(std::filesystem::path(src_local), ec);
+                ok = !ec;
+            }
+        }
+    } else {
+        if (src_is_dir && depth == 0) {
+            ok = (CreateDirectoryW(dst_local.c_str(), nullptr) != FALSE) ||
+                 (GetLastError() == ERROR_ALREADY_EXISTS);
+        } else {
+            const auto opts = src_is_dir
+                ? (std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing)
+                : std::filesystem::copy_options::overwrite_existing;
+            std::filesystem::copy(std::filesystem::path(src_local), dst_fs_path, opts, ec);
+            ok = !ec;
+        }
+    }
+
+    if (!ok) {
+        SendHttpText(s, 500, "Internal Server Error", "text/plain; charset=utf-8",
+                     is_move ? "移动或重命名失败" : "复制失败");
+        return;
+    }
+    SendHttpText(s, dst_existed ? 204 : 201, dst_existed ? "No Content" : "Created", "text/plain", "");
+}
+
 void HandleClientConnection(SOCKET s) {
-    DWORD rto = 10000;
-    DWORD sto = 20000;
+    DWORD rto = 15000;
+    DWORD sto = 30000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sto), sizeof(sto));
 
@@ -421,9 +681,10 @@ void HandleClientConnection(SOCKET s) {
     const std::string uri_path_enc = (qpos == std::string::npos) ? raw_uri : raw_uri.substr(0, qpos);
     const std::wstring uri_path = detail::Utf8ToWide(UrlDecodeUtf8(uri_path_enc));
 
-    std::string auth_hdr, range_hdr;
+    std::string auth_hdr, range_hdr, dest_hdr, overwrite_hdr, transfer_enc_hdr, if_none_match_hdr, expect_hdr;
     int depth = 1;
     uint64_t content_len = 0;
+    bool has_content_len = false;
     std::string line;
     std::getline(iss, line);
     while (std::getline(iss, line)) {
@@ -432,11 +693,20 @@ void HandleClientConnection(SOCKET s) {
         if (col == std::string::npos) continue;
         std::string k = line.substr(0, col);
         std::string v = line.substr(col + 1);
-        while (!v.empty() && v.front() == ' ') v.erase(v.begin());
+        while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+        while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
         if (_stricmp(k.c_str(), "Authorization") == 0) auth_hdr = v;
         else if (_stricmp(k.c_str(), "Range") == 0) range_hdr = v;
         else if (_stricmp(k.c_str(), "Depth") == 0) depth = (v == "0") ? 0 : 1;
-        else if (_stricmp(k.c_str(), "Content-Length") == 0) content_len = _strtoui64(v.c_str(), nullptr, 10);
+        else if (_stricmp(k.c_str(), "Content-Length") == 0) {
+            content_len = _strtoui64(v.c_str(), nullptr, 10);
+            has_content_len = true;
+        }
+        else if (_stricmp(k.c_str(), "Transfer-Encoding") == 0) transfer_enc_hdr = v;
+        else if (_stricmp(k.c_str(), "Destination") == 0) dest_hdr = v;
+        else if (_stricmp(k.c_str(), "Overwrite") == 0) overwrite_hdr = v;
+        else if (_stricmp(k.c_str(), "If-None-Match") == 0) if_none_match_hdr = v;
+        else if (_stricmp(k.c_str(), "Expect") == 0) expect_hdr = v;
     }
 
     ShareConfig cfg;
@@ -470,19 +740,19 @@ void HandleClientConnection(SOCKET s) {
         return;
     }
 
-    // 3. WebDAV endpoint (/dav/... OR root PROPFIND/OPTIONS so http://ip:port/ works directly!)
-    const bool is_dav_method = (method == "PROPFIND" || method == "OPTIONS" || method == "MKCOL" || method == "PUT" || method == "DELETE");
+    // 3. WebDAV endpoint (/dav/... OR root WebDAV verbs so http://ip:port/ works directly!)
+    const bool is_dav_method = (method == "PROPFIND" || method == "OPTIONS" || method == "MKCOL" ||
+                                method == "PUT" || method == "DELETE" || method == "MOVE" || method == "COPY");
     if (uri_path == L"/dav" || uri_path.starts_with(L"/dav/") || (cfg.enable_webdav && is_dav_method)) {
         if (!cfg.enable_webdav) {
             SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "WebDAV 文件共享未启用（当前为仅浏览器下载模式）");
             closesocket(s);
             return;
         }
-        const std::wstring sub = (uri_path == L"/dav") ? L"/"
-                               : (uri_path.starts_with(L"/dav/") ? uri_path.substr(4) : uri_path);
+        const std::wstring sub = ExtractDavSubpathFromUri(uri_path);
         if (method == "OPTIONS") {
             SendHttpText(s, 200, "OK", "text/plain", "",
-                         "DAV: 1, 2\r\nAllow: OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, DELETE\r\nMS-Author-Via: DAV\r\n");
+                         "DAV: 1, 2\r\nAllow: OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, DELETE, MOVE, COPY\r\nMS-Author-Via: DAV\r\n");
         } else if (method == "PROPFIND") {
             HandleWebDavPropfind(s, cfg, sub, depth);
         } else if (method == "GET" || method == "HEAD") {
@@ -499,12 +769,16 @@ void HandleClientConnection(SOCKET s) {
                     SendFileWithRange(s, local, L"", range_hdr, method == "HEAD", false);
                 }
             }
+        } else if (method == "MOVE" || method == "COPY") {
+            const bool allow_overwrite = (_stricmp(overwrite_hdr.c_str(), "F") != 0);
+            HandleWebDavMoveOrCopy(s, cfg, sub, dest_hdr, allow_overwrite, method == "MOVE", depth);
         } else if (method == "MKCOL" || method == "DELETE" || method == "PUT") {
             std::wstring local;
             ShareItem item;
-            if (!ResolveShareSubpath(cfg, sub, local, &item)) {
+            bool is_share_root = false;
+            if (!ResolveShareSubpath(cfg, sub, local, &item, &is_share_root)) {
                 SendHttpText(s, 404, "Not Found", "text/plain", "Not Found");
-            } else if (item.read_only) {
+            } else if (item.read_only || (method == "DELETE" && is_share_root)) {
                 SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "只读共享禁止写入");
             } else if (method == "MKCOL") {
                 const bool ok = CreateDirectoryW(local.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
@@ -514,29 +788,81 @@ void HandleClientConnection(SOCKET s) {
                 const bool ok = std::filesystem::remove_all(local, ec) > 0 && !ec;
                 SendHttpText(s, ok ? 204 : 404, ok ? "No Content" : "Not Found", "text/plain", "");
             } else if (method == "PUT") {
-                HANDLE hf = CreateFileW(local.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                if (hf == INVALID_HANDLE_VALUE) {
-                    SendHttpText(s, 500, "Internal Server Error", "text/plain", "Cannot create file");
+                const bool existed = (GetFileAttributesW(local.c_str()) != INVALID_FILE_ATTRIBUTES);
+                if (existed && if_none_match_hdr == "*") {
+                    SendHttpText(s, 412, "Precondition Failed", "text/plain; charset=utf-8", "412 Precondition Failed");
                 } else {
-                    const size_t body_off = hdr_end + 4;
-                    uint64_t written_total = 0;
-                    if (body_off < req.size()) {
-                        DWORD w = 0;
-                        const size_t take = static_cast<size_t>(std::min<uint64_t>(req.size() - body_off, content_len));
-                        WriteFile(hf, req.data() + body_off, static_cast<DWORD>(take), &w, nullptr);
-                        written_total += w;
+                    if (StrContainsCaseInsensitive(expect_hdr, "100-continue")) {
+                        const char kCont[] = "HTTP/1.1 100 Continue\r\n\r\n";
+                        SendAll(s, kCont, sizeof(kCont) - 1);
                     }
-                    std::vector<char> buf(65536);
-                    while (written_total < content_len) {
-                        const int want = static_cast<int>(std::min<uint64_t>(content_len - written_total, buf.size()));
-                        const int n = recv(s, buf.data(), want, 0);
-                        if (n <= 0) break;
-                        DWORD w = 0;
-                        WriteFile(hf, buf.data(), static_cast<DWORD>(n), &w, nullptr);
-                        written_total += w;
+                    DWORD put_rto = 120000;
+                    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&put_rto), sizeof(put_rto));
+
+                    HANDLE hf = CreateFileW(local.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (hf == INVALID_HANDLE_VALUE) {
+                        const DWORD err = GetLastError();
+                        SendHttpText(s, (err == ERROR_PATH_NOT_FOUND) ? 409 : 500,
+                                     (err == ERROR_PATH_NOT_FOUND) ? "Conflict" : "Internal Server Error",
+                                     "text/plain", "Cannot create file");
+                    } else {
+                        const size_t body_off = hdr_end + 4;
+                        const bool is_chunked = StrContainsCaseInsensitive(transfer_enc_hdr, "chunked");
+                        bool stream_ok = true;
+                        if (is_chunked) {
+                            const std::string leftover = (body_off < req.size()) ? req.substr(body_off) : std::string{};
+                            stream_ok = ReceiveChunkedBodyToFile(s, leftover, hf);
+                        } else if (has_content_len) {
+                            uint64_t written_total = 0;
+                            if (body_off < req.size() && content_len > 0) {
+                                DWORD w = 0;
+                                const size_t take = static_cast<size_t>(std::min<uint64_t>(req.size() - body_off, content_len));
+                                if (!WriteFile(hf, req.data() + body_off, static_cast<DWORD>(take), &w, nullptr) || w != take) {
+                                    stream_ok = false;
+                                }
+                                written_total += w;
+                            }
+                            std::vector<char> buf(65536);
+                            while (stream_ok && written_total < content_len) {
+                                const int want = static_cast<int>(std::min<uint64_t>(content_len - written_total, buf.size()));
+                                const int n = recv(s, buf.data(), want, 0);
+                                if (n <= 0) { stream_ok = false; break; }
+                                DWORD w = 0;
+                                if (!WriteFile(hf, buf.data(), static_cast<DWORD>(n), &w, nullptr) || w != static_cast<DWORD>(n)) {
+                                    stream_ok = false;
+                                    break;
+                                }
+                                written_total += w;
+                            }
+                        } else {
+                            // Read until EOF when neither Transfer-Encoding: chunked nor Content-Length was supplied
+                            if (body_off < req.size()) {
+                                DWORD w = 0;
+                                const DWORD take = static_cast<DWORD>(req.size() - body_off);
+                                if (!WriteFile(hf, req.data() + body_off, take, &w, nullptr) || w != take) {
+                                    stream_ok = false;
+                                }
+                            }
+                            std::vector<char> buf(65536);
+                            while (stream_ok) {
+                                const int n = recv(s, buf.data(), static_cast<int>(buf.size()), 0);
+                                if (n == 0) break;
+                                if (n < 0) { stream_ok = false; break; }
+                                DWORD w = 0;
+                                if (!WriteFile(hf, buf.data(), static_cast<DWORD>(n), &w, nullptr) || w != static_cast<DWORD>(n)) {
+                                    stream_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        CloseHandle(hf);
+                        if (!stream_ok) {
+                            if (!existed) DeleteFileW(local.c_str());
+                            SendHttpText(s, 400, "Bad Request", "text/plain", "Incomplete upload stream");
+                        } else {
+                            SendHttpText(s, 201, "Created", "text/plain", "");
+                        }
                     }
-                    CloseHandle(hf);
-                    SendHttpText(s, 201, "Created", "text/plain", "");
                 }
             }
         } else {
@@ -597,8 +923,9 @@ bool StartOrUpdateShareServer(const ShareConfig& cfg, std::wstring* out_err) {
     const bool sftp_ok = detail::StartOrUpdateSftpServer(cfg, &sftp_err);
     detail::StartOrUpdateFtpServer(cfg);
 
-    // 2. Built-in HTTP / WebDAV server
-    if (!cfg.enable_webdav || !cfg.webdav_http_enabled) {
+    // 2. Built-in HTTP / WebDAV server: keep HTTP listening whenever enable_webdav == true
+    //    (built-in server provides plain HTTP; HTTPS requires an external reverse proxy).
+    if (!cfg.enable_webdav) {
         g_srv_running.store(false);
         {
             std::lock_guard<std::mutex> lock(g_srv_mu);

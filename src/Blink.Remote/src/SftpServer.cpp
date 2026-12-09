@@ -37,6 +37,8 @@ constexpr uint8_t kSshMsgKexEcdhReply = 31;
 constexpr uint8_t kSshMsgUserauthRequest = 50;
 constexpr uint8_t kSshMsgUserauthFailure = 51;
 constexpr uint8_t kSshMsgUserauthSuccess = 52;
+constexpr uint8_t kSshMsgGlobalRequest = 80;
+constexpr uint8_t kSshMsgRequestFailure = 82;
 constexpr uint8_t kSshMsgChannelOpen = 90;
 constexpr uint8_t kSshMsgChannelOpenConfirm = 91;
 constexpr uint8_t kSshMsgChannelOpenFailure = 92;
@@ -1066,8 +1068,8 @@ private:
         }
     }
 
-    bool RunKeyExchange() {
-        // Send server KEXINIT
+    bool RunKeyExchange(const std::vector<uint8_t>* pre_received_client_kex = nullptr) {
+        // Send server KEXINIT (encrypted with active session cipher during in-session rekey)
         WireWriter s_kex;
         s_kex.PutU8(kSshMsgKexInit);
         uint8_t cookie[16]{};
@@ -1087,15 +1089,25 @@ private:
         s_kex.PutU32(0); // reserved
         if (!SendPacket(s_kex.buf)) return false;
 
-        // Receive client KEXINIT
+        // Receive client KEXINIT (or consume pre-received KEXINIT during in-session rekey)
         std::vector<uint8_t> c_kex;
-        if (!RecvPacket(c_kex) || c_kex.empty() || c_kex[0] != kSshMsgKexInit) return false;
+        if (pre_received_client_kex) {
+            c_kex = *pre_received_client_kex;
+        } else {
+            if (!RecvPacket(c_kex)) return false;
+        }
+        if (c_kex.empty() || c_kex[0] != kSshMsgKexInit) return false;
         WireReader kr(c_kex.data() + 1, c_kex.size() - 1);
         if (!kr.Skip(16)) return false;
         std::string c_kex_algs, c_hk_algs, c_enc_c2s, c_enc_s2c, c_mac_c2s, c_mac_s2c;
+        std::string c_comp_c2s, c_comp_s2c, c_lang_c2s, c_lang_s2c;
+        uint8_t first_kex_follows = 0;
         if (!kr.GetStr(c_kex_algs) || !kr.GetStr(c_hk_algs) ||
             !kr.GetStr(c_enc_c2s) || !kr.GetStr(c_enc_s2c) ||
-            !kr.GetStr(c_mac_c2s) || !kr.GetStr(c_mac_s2c)) {
+            !kr.GetStr(c_mac_c2s) || !kr.GetStr(c_mac_s2c) ||
+            !kr.GetStr(c_comp_c2s) || !kr.GetStr(c_comp_s2c) ||
+            !kr.GetStr(c_lang_c2s) || !kr.GetStr(c_lang_s2c) ||
+            !kr.GetU8(first_kex_follows)) {
             return false;
         }
         const std::string chosen_kex = NegotiateAlg(c_kex_algs, {"ecdh-sha2-nistp256", "diffie-hellman-group14-sha256"});
@@ -1107,6 +1119,18 @@ private:
         if (chosen_kex.empty() || chosen_hk.empty() || chosen_c2s.empty() ||
             chosen_s2c.empty() || chosen_mc2s.empty() || chosen_ms2c.empty()) {
             return false;
+        }
+
+        // RFC 4253 §7.1: discard guessed KEX packet if client set first_kex_packet_follows with non-matching primary alg
+        if (first_kex_follows != 0) {
+            auto first_tok = [](const std::string& lst) {
+                const size_t c = lst.find(',');
+                return (c == std::string::npos) ? lst : lst.substr(0, c);
+            };
+            if (first_tok(c_kex_algs) != chosen_kex || first_tok(c_hk_algs) != chosen_hk) {
+                std::vector<uint8_t> discarded;
+                if (!RecvPacket(discarded)) return false;
+            }
         }
 
         const std::vector<uint8_t>& active_pub =
@@ -1360,8 +1384,18 @@ private:
                 SendPacket(cw.buf);
                 return true;
             } else if (msg == kSshMsgKexInit) {
-                // Rekey not needed for short-lived LAN transfers
-                return false;
+                // RFC 4253 §9: In-session key re-exchange (preserves original session_id_ and packet seq counters)
+                if (!RunKeyExchange(&pay)) return false;
+            } else if (msg == kSshMsgGlobalRequest) {
+                // RFC 4254 §4: Reply SSH_MSG_REQUEST_FAILURE (82) to keepalive@... and global requests wanting a reply
+                std::string req_name;
+                uint8_t want_reply = 0;
+                if (!r.GetStr(req_name) || !r.GetU8(want_reply)) return false;
+                if (want_reply != 0) {
+                    WireWriter gw;
+                    gw.PutU8(kSshMsgRequestFailure);
+                    if (!SendPacket(gw.buf)) return false;
+                }
             } else {
                 WireWriter uw;
                 uw.PutU8(kSshMsgUnimplemented);

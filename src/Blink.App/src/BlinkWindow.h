@@ -264,6 +264,8 @@ private:
     std::vector<std::pair<std::wstring, bool>> BuildSidebarPlaceToggles() const;
     void BrowseRemoteProfile(int remote_idx, const std::wstring& remote_dir);
     void BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remote_idx, const std::wstring& remote_dir, bool push_history = true);
+    void RequestRemoteAuthPrompt(int remote_idx, int tab_idx, int pane_idx,
+                                 const std::wstring& remote_dir, const std::wstring& reason);
     std::vector<RemoteTransferItem> SelectedRemoteItemsOfPane(const FilePane& pane) const;
     void DownloadRemoteItem(int remote_idx, const std::wstring& remote_path, const std::wstring& file_name, uint64_t known_size = 0);
     void DownloadSelectedRemoteItemTo();
@@ -329,6 +331,7 @@ private:
     void OpenBlinkPropertiesForPath(const std::wstring& path);
     void ScanLanPeersAsync();
     void ConnectToLanPeer(int peer_idx);
+    bool MigrateRemoteProfileToPeer(remote::RemoteProfile& prof, const remote::LanPeerInfo& peer);
     void SyncClipboardService();
     void RefreshPreviewForSelection();
     void ExtractSelectedArchive();
@@ -372,6 +375,8 @@ private:
     static constexpr UINT kMsgExternalOpen = WM_APP + 15;
     static constexpr UINT kMsgPostInit = WM_APP + 16;
     static constexpr UINT kMsgWallpaperFrame = WM_APP + 17;
+    static constexpr UINT kMsgRemoteAuthPrompt = WM_APP + 18;
+    static constexpr UINT kMsgSshHostKeyPrompt = WM_APP + 19;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr UINT_PTR kSpareWarmTimerId = 2;
     static constexpr int kGlobalSummonHotkeyId = 0x424C;
@@ -430,6 +435,13 @@ private:
     remote::ShareConfig share_cfg_;
     std::vector<remote::LanPeerInfo> lan_peers_;
     bool lan_scanning_ = false;
+    std::atomic<bool> shutting_down_{false};
+    bool auth_prompt_open_ = false;
+    int pending_auth_remote_idx_ = -1;
+    int pending_auth_tab_idx_ = -1;
+    int pending_auth_pane_idx_ = -1;
+    std::wstring pending_auth_remote_dir_;
+    std::wstring pending_auth_reason_;
     std::wstring pending_remote_clip_sender_;
     std::wstring pending_remote_clip_text_;
     RemoteClipboardState remote_clipboard_;

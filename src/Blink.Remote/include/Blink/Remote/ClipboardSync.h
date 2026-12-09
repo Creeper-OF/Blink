@@ -23,7 +23,7 @@ class ClipboardStormGuard {
 public:
     explicit ClipboardStormGuard(std::string local_device_id);
 
-    // Returns true if a local clipboard change should be broadcast, and outputs (seq, sha256).
+    // Returns true if a local clipboard change (<= 256 KB UTF-8) should be broadcast, and outputs (seq, sha256).
     bool ShouldBroadcastLocal(const std::string& utf8_text, uint64_t now_ms,
                               uint64_t& out_seq, std::string& out_hash);
 
@@ -53,7 +53,7 @@ struct ClipboardPeerInfo {
 
 using RemoteClipboardCallback = std::function<void(const std::wstring& sender_name, const std::wstring& text)>;
 
-// Starts/updates the LAN UDP clipboard sync service (broadcast + unicast peer mesh).
+// Starts/updates the LAN UDP + TCP (256 KB reliable channel) clipboard sync service on clipboard_port.
 bool StartOrUpdateClipboardSync(const ShareConfig& cfg, RemoteClipboardCallback on_remote_text,
                                 std::wstring* out_err = nullptr);
 void StopClipboardSync();

@@ -12,8 +12,11 @@
 #include "Blink/UI/IconPainter.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <dwmapi.h>
+#include <memory>
 #include <shellapi.h>
 #include <windowsx.h>
 
@@ -35,6 +38,15 @@ const wchar_t* kFolderColorKeys[] = {
 
 BlinkWindow* g_primary_window = nullptr;
 BlinkWindow* g_spare_window = nullptr;
+
+struct SshHostKeyUiReq {
+    std::wstring msg;
+    UINT flags = 0;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool approved = false;
+};
 
 void ForceWindowToForeground(HWND hw) {
     if (!hw) return;
@@ -95,6 +107,10 @@ BlinkWindow::BlinkWindow(StartupOptions opts)
 }
 
 BlinkWindow::~BlinkWindow() {
+    shutting_down_.store(true, std::memory_order_relaxed);
+    if (!opts_.is_inprocess_child || g_primary_window == this) {
+        remote::SetSshHostKeyPromptCallback(nullptr);
+    }
     if (global_hotkey_registered_ && hwnd_) {
         UnregisterHotKey(hwnd_, kGlobalSummonHotkeyId);
         global_hotkey_registered_ = false;
@@ -335,6 +351,54 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     }
     if (opts_.is_primary_instance) {
         AddClipboardFormatListener(hwnd_);
+        HWND target_hwnd = hwnd_;
+        remote::SetSshHostKeyPromptCallback(
+            [this, target_hwnd](const std::wstring& endpoint,
+                                uint16_t port,
+                                const std::wstring& fingerprint,
+                                const std::wstring& old_fingerprint,
+                                bool changed) -> bool {
+                if (shutting_down_.load(std::memory_order_relaxed) || !target_hwnd || !IsWindow(target_hwnd)) {
+                    return false;
+                }
+                std::wstring msg;
+                if (changed) {
+                    msg = L"警告：SFTP 服务器主机密钥已变更！这可能表示中间人攻击或服务器已重装系统。\n\n"
+                          L"服务器：" + endpoint + L":" + std::to_wstring(port) + L"\n"
+                          L"原指纹：" + old_fingerprint + L"\n"
+                          L"新指纹：" + fingerprint + L"\n\n"
+                          L"是否信任新指纹并继续连接？";
+                } else {
+                    msg = L"首次连接到此 SFTP 服务器，请确认主机密钥指纹：\n\n"
+                          L"服务器：" + endpoint + L":" + std::to_wstring(port) + L"\n"
+                          L"指纹：" + fingerprint + L"\n\n"
+                          L"确认信任并保存到 known_hosts 吗？";
+                }
+                const UINT flags = MB_YESNO | MB_TOPMOST |
+                                   (changed ? (MB_ICONWARNING | MB_DEFBUTTON2) : MB_ICONQUESTION);
+
+                const DWORD ui_tid = GetWindowThreadProcessId(target_hwnd, nullptr);
+                if (GetCurrentThreadId() == ui_tid) {
+                    return MessageBoxW(target_hwnd, msg.c_str(), L"Blink — SSH 主机密钥验证", flags) == IDYES;
+                }
+
+                auto req = std::make_shared<SshHostKeyUiReq>();
+                req->msg = std::move(msg);
+                req->flags = flags;
+                auto* heap_ref = new std::shared_ptr<SshHostKeyUiReq>(req);
+                if (!PostMessageW(target_hwnd, kMsgSshHostKeyPrompt, 0, reinterpret_cast<LPARAM>(heap_ref))) {
+                    delete heap_ref;
+                    return false;
+                }
+                std::unique_lock<std::mutex> lk(req->mu);
+                while (!req->done) {
+                    if (shutting_down_.load(std::memory_order_relaxed) || !IsWindow(target_hwnd)) {
+                        return false;
+                    }
+                    req->cv.wait_for(lk, std::chrono::milliseconds(100));
+                }
+                return req->approved;
+            });
     }
     InitTextFormats();
     if (opts_.has_shared_state && opts_.shared_logo_bmp) {
@@ -826,15 +890,101 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         }
         case kMsgLanPeersReady: {
             lan_scanning_ = false;
-            size_t cnt = 0;
+            std::vector<remote::LanPeerInfo> peers_snap;
             {
                 std::lock_guard<std::mutex> lock(data_mutex_);
-                cnt = lan_peers_.size();
+                peers_snap = lan_peers_;
             }
-            status_toast_ = (cnt > 0)
-                ? (L"局域网发现 " + std::to_wstring(cnt) + L" 台已开启共享的 Blink 设备")
-                : L"未在局域网内发现开启共享的 Blink 设备";
+            size_t migrated_cnt = 0;
+            for (const auto& peer : peers_snap) {
+                if (peer.device_id.empty()) continue;
+                for (auto& prof : remotes_) {
+                    if (!prof.device_id.empty() && prof.device_id == peer.device_id) {
+                        if (MigrateRemoteProfileToPeer(prof, peer)) {
+                            ++migrated_cnt;
+                        }
+                    }
+                }
+            }
+            if (migrated_cnt > 0) {
+                remote::SaveRemoteProfiles(remotes_);
+                remote::ClearRemoteListCache();
+                RefreshRemoteManagerDialogIfOpen(L"已自动同步局域网设备变更后的 IP / 端口");
+            }
+            const size_t cnt = peers_snap.size();
+            if (cnt > 0) {
+                status_toast_ = L"局域网发现 " + std::to_wstring(cnt) + L" 台已开启共享的 Blink 设备" +
+                    (migrated_cnt > 0 ? (L"（已自动迁移 " + std::to_wstring(migrated_cnt) + L" 项连接地址）") : L"");
+            } else {
+                status_toast_ = L"未在局域网内发现开启共享的 Blink 设备";
+            }
             Render();
+            return 0;
+        }
+        case kMsgSshHostKeyPrompt: {
+            auto* holder = reinterpret_cast<std::shared_ptr<SshHostKeyUiReq>*>(lp);
+            if (holder) {
+                std::shared_ptr<SshHostKeyUiReq> req = std::move(*holder);
+                delete holder;
+                if (req) {
+                    bool ok = false;
+                    if (!shutting_down_.load(std::memory_order_relaxed) && hwnd_ && IsWindow(hwnd_)) {
+                        ok = (MessageBoxW(hwnd_, req->msg.c_str(), L"Blink — SSH 主机密钥验证", req->flags) == IDYES);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(req->mu);
+                        req->approved = ok;
+                        req->done = true;
+                    }
+                    req->cv.notify_all();
+                }
+            }
+            return 0;
+        }
+        case kMsgRemoteAuthPrompt: {
+            if (auth_prompt_open_ || shutting_down_.load(std::memory_order_relaxed)) return 0;
+            int ridx = -1, t_idx = -1, p_idx = -1;
+            std::wstring rdir, reason;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                ridx = pending_auth_remote_idx_;
+                t_idx = pending_auth_tab_idx_;
+                p_idx = pending_auth_pane_idx_;
+                rdir = pending_auth_remote_dir_;
+                reason = pending_auth_reason_;
+                pending_auth_remote_idx_ = -1;
+            }
+            if (ridx < 0 || ridx >= static_cast<int>(remotes_.size())) return 0;
+            auth_prompt_open_ = true;
+            status_toast_ = reason.empty() ? L"远端身份认证失败，请输入用户名和密码" : reason;
+            Render();
+
+            const auto old_prof = remotes_[static_cast<size_t>(ridx)];
+            auto edited = old_prof;
+            const bool accepted = ShowAddRemoteConnectionDialog(hwnd_, edited, true, settings_.theme, palette_);
+            auth_prompt_open_ = false;
+            if (accepted) {
+                if (edited.device_id.empty()) edited.device_id = old_prof.device_id;
+                if (old_prof.endpoint != edited.endpoint || old_prof.username != edited.username) {
+                    remote::DeleteRemoteCredential(remote::CredentialKeyForProfile(old_prof));
+                }
+                remotes_[static_cast<size_t>(ridx)] = edited;
+                remote::SaveRemoteProfiles(remotes_);
+                remote::ClearRemoteListCache();
+                status_toast_ = L"已更新凭据，正在重新连接：" + edited.name;
+                RefreshRemoteManagerDialogIfOpen(status_toast_);
+                if (t_idx >= 0 && t_idx < static_cast<int>(tabs_.size()) && (p_idx == 0 || p_idx == 1) &&
+                    tabs_[static_cast<size_t>(t_idx)].panes[p_idx].remote_idx == ridx) {
+                    const std::wstring target_dir = rdir.empty()
+                        ? tabs_[static_cast<size_t>(t_idx)].panes[p_idx].remote_dir
+                        : rdir;
+                    BrowseRemoteProfileInPane(t_idx, p_idx, ridx, target_dir.empty() ? L"/" : target_dir, false);
+                } else {
+                    BrowseRemoteProfile(ridx, edited.remote_root.empty() ? L"/" : edited.remote_root);
+                }
+            } else {
+                Render();
+            }
             return 0;
         }
         case WM_CLIPBOARDUPDATE: {
@@ -849,7 +999,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                         if (const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(h))) {
                             std::wstring txt(p);
                             GlobalUnlock(h);
-                            if (!txt.empty() && txt.size() <= 28000) {
+                            if (!txt.empty() && txt.size() <= 128000) {
                                 remote::NotifyLocalClipboardText(txt);
                             }
                         }
@@ -1009,6 +1159,10 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             HandleCloseRequest();
             return 0;
         case WM_DESTROY:
+            shutting_down_.store(true, std::memory_order_relaxed);
+            if (!opts_.is_inprocess_child || g_primary_window == this) {
+                remote::SetSshHostKeyPromptCallback(nullptr);
+            }
             if (global_hotkey_registered_ && hwnd_) {
                 UnregisterHotKey(hwnd_, kGlobalSummonHotkeyId);
                 global_hotkey_registered_ = false;

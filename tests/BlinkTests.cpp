@@ -1,4 +1,5 @@
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include "Blink/Core/BlkIndex.h"
 #include "Blink/Core/DirWatcher.h"
 #include "Blink/Core/FileBrowser.h"
@@ -8,12 +9,20 @@
 #include "Blink/Remote/ShareServer.h"
 #include "Blink/Remote/ClipboardSync.h"
 
+#include <libssh2.h>
+#include <libssh2_sftp.h>
+
+#include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <objbase.h>
 #include <shellapi.h>
+#include <sstream>
 #include <string>
+#include <vector>
 #include <windows.h>
 
 namespace {
@@ -31,7 +40,52 @@ void Check(bool cond, const char* name) {
 
 void TouchFile(const std::wstring& path, const std::string& content) {
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    f << content;
+    f.write(content.data(), static_cast<std::streamsize>(content.size()));
+}
+
+std::string ReadAllBytes(const std::wstring& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return {};
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+std::string Base64EncodeAscii(const std::string& in) {
+    static constexpr char kTbl[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((in.size() + 2) / 3) * 4);
+    int val = 0, valb = -6;
+    for (unsigned char c : in) {
+        val = (val << 8) + c;
+        valb += 8;
+        while (valb >= 0) {
+            out.push_back(kTbl[(val >> valb) & 0x3F]);
+            valb -= 6;
+        }
+    }
+    if (valb > -6) out.push_back(kTbl[((val << 8) >> (valb + 8)) & 0x3F]);
+    while (out.size() % 4) out.push_back('=');
+    return out;
+}
+
+bool SendAllRaw(SOCKET s, const char* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        const int n = send(s, data + sent, static_cast<int>(std::min<size_t>(len - sent, 65536)), 0);
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool RecvExactRaw(SOCKET s, char* dst, size_t len) {
+    size_t got = 0;
+    while (got < len) {
+        const int n = recv(s, dst + got, static_cast<int>(std::min<size_t>(len - got, 65536)), 0);
+        if (n <= 0) return false;
+        got += static_cast<size_t>(n);
+    }
+    return true;
 }
 
 } // namespace
@@ -270,10 +324,31 @@ int wmain(int argc, wchar_t** argv) {
     Check(ext_res.hits.size() >= 2, "BLK6 ext:txt filter matches batch-renamed files");
     idx.Close();
 
-    // 7. Remote storage guards & Windows Credential Manager secure storage
+    // 7. Remote storage guards, CIDR masks, Wi-Fi Direct hotspot filter & persistent device_id
     Check(!blink::remote::IsSafeSshToken(L"-oProxyCommand=calc"), "SFTP rejects leading-dash arg injection");
     Check(!blink::remote::IsSafeSshToken(L"host;rm -rf /"), "SFTP rejects shell metacharacters");
     Check(blink::remote::IsSafeSshToken(L"nas.home.local"), "SFTP accepts valid hostname");
+    Check(!blink::remote::IsVirtualAdapterName(L"本地连接* 10", L"Microsoft Wi-Fi Direct Virtual Adapter"),
+          "IsVirtualAdapterName allows Windows Mobile Hotspot Wi-Fi Direct adapter (192.168.137.x)");
+    Check(!blink::remote::IsVirtualAdapterName(L"WLAN", L"Microsoft Hosted Network Virtual Adapter"),
+          "IsVirtualAdapterName allows Windows Hosted Network adapter");
+    Check(blink::remote::IsVirtualAdapterName(L"VMnet8", L"VMware Virtual Ethernet Adapter") &&
+          blink::remote::IsVirtualAdapterName(L"vEthernet (WSL)", L"Hyper-V Virtual Ethernet Adapter"),
+          "IsVirtualAdapterName filters VMware and WSL virtual adapters");
+    Check(blink::remote::ComputeDirectedBroadcastIp(L"192.168.137.1", 24) == L"192.168.137.255" &&
+          blink::remote::ComputeDirectedBroadcastIp(L"172.20.5.42", 20) == L"172.20.15.255" &&
+          blink::remote::ComputeDirectedBroadcastIp(L"10.12.34.56", 16) == L"10.12.255.255",
+          "ComputeDirectedBroadcastIp calculates exact CIDR directed broadcast addresses (/24, /20, /16)");
+    {
+        const auto cfg_first = blink::remote::LoadShareConfig();
+        const auto cfg_second = blink::remote::LoadShareConfig();
+        bool valid_hex = (cfg_first.device_id.size() == 16);
+        for (wchar_t ch : cfg_first.device_id) {
+            if (!((ch >= L'0' && ch <= L'9') || (ch >= L'a' && ch <= L'f'))) valid_hex = false;
+        }
+        Check(valid_hex && cfg_first.device_id == cfg_second.device_id,
+              "LoadShareConfig generates and persists 16-char lowercase hex device_id in shares.ini");
+    }
     {
         const std::wstring cred_key = L"BlinkV2:UnitTest:CredProbe";
         const bool saved = blink::remote::SaveRemoteCredential(cred_key, L"tester", L"s3cr3t!pass");
@@ -281,6 +356,29 @@ int wmain(int argc, wchar_t** argv) {
         const bool deleted = blink::remote::DeleteRemoteCredential(cred_key);
         Check(saved && loaded == L"s3cr3t!pass" && deleted,
               "Windows Credential Manager encrypts, reads, and deletes remote password");
+    }
+    {
+        const auto orig_profiles = blink::remote::LoadRemoteProfiles();
+        auto test_profiles = orig_profiles;
+        blink::remote::RemoteProfile dp;
+        dp.name = L"BlinkUnitTestPeerProfile";
+        dp.protocol = blink::remote::RemoteProtocol::WebDav;
+        dp.endpoint = L"http://192.168.137.88:52440";
+        dp.port = 52440;
+        dp.username = L"blink";
+        dp.device_id = L"fedcba9876543210";
+        test_profiles.push_back(dp);
+        blink::remote::SaveRemoteProfiles(test_profiles);
+        const auto reloaded = blink::remote::LoadRemoteProfiles();
+        bool found_dev_id = false;
+        for (const auto& p : reloaded) {
+            if (p.name == L"BlinkUnitTestPeerProfile" && p.device_id == L"fedcba9876543210") {
+                found_dev_id = true;
+                break;
+            }
+        }
+        blink::remote::SaveRemoteProfiles(orig_profiles);
+        Check(found_dev_id, "RemoteProfile persists and reloads device_id in remotes.ini");
     }
     {
         Check(blink::remote::NormalizeRemotePath(L"//vol2\\sub//") == L"/vol2/sub",
@@ -344,10 +442,12 @@ int wmain(int argc, wchar_t** argv) {
     dav_no_http.allow_http = false;
     Check(!blink::remote::WebDavList(dav_no_http, L"/").ok, "WebDAV blocks HTTP when allow_http=false");
 
-    // 9. Stage C: Built-in Blink File Share Server (WebDAV + Independent Auth + Temp Link + LAN Discovery)
+    // 9. Stage C + v2.9.2 LAN Compatibility: WebDAV (getlastmodified, streaming/chunked PUT, MOVE/COPY/412, 401 auth_failed) & device_id Discovery
     {
         const std::wstring share_dir = blink::core::JoinPath(root, L"shared_nas");
+        const std::wstring write_dir = blink::core::JoinPath(root, L"writable_nas");
         CreateDirectoryW(share_dir.c_str(), nullptr);
+        CreateDirectoryW(write_dir.c_str(), nullptr);
         const std::wstring share_file = blink::core::JoinPath(share_dir, L"hello_share.txt");
         TouchFile(share_file, "blink-share-payload-2026");
 
@@ -355,38 +455,113 @@ int wmain(int argc, wchar_t** argv) {
         scfg.enabled = true;
         scfg.port = 52491;
         scfg.enable_webdav = true;
+        scfg.webdav_http_enabled = false; // Must keep HTTP listener alive as long as enable_webdav == true!
         scfg.require_auth = true;
         scfg.username = L"blink_user";
         scfg.password = L"blink_pass_123";
         scfg.device_name = L"BlinkUnitTestNAS";
+        scfg.device_id = L"0123456789abcdef";
         scfg.shares.push_back({L"TestNAS", share_dir, true, true});
+        scfg.shares.push_back({L"WriteNAS", write_dir, false, true});
         const std::wstring tok = blink::remote::GenerateShareToken();
         scfg.temp_links.push_back({tok, L"hello_share.txt", share_file, 1700000000});
 
         std::wstring srv_err;
         const bool started = blink::remote::StartOrUpdateShareServer(scfg, &srv_err);
-        Check(started && blink::remote::IsShareServerRunning(), "ShareServer starts on custom port");
+        Check(started && blink::remote::IsShareServerRunning(),
+              "ShareServer keeps HTTP/WebDAV listener active whenever enable_webdav=true");
 
-        // Verify independent auth: wrong password must fail with 401
+        // Verify independent auth: wrong password must fail with HTTP 401 and set auth_failed=true
         blink::remote::RemoteProfile bad_cli;
         bad_cli.protocol = blink::remote::RemoteProtocol::WebDav;
         bad_cli.endpoint = L"http://127.0.0.1:52491/dav";
         bad_cli.allow_http = true;
         bad_cli.username = L"blink_user";
         bad_cli.password = L"wrong_pass";
-        Check(!blink::remote::WebDavList(bad_cli, L"/").ok, "ShareServer rejects wrong independent credentials");
+        const auto bad_list = blink::remote::WebDavList(bad_cli, L"/");
+        Check(!bad_list.ok && bad_list.status_code == 401 && bad_list.auth_failed,
+              "WebDavList marks auth_failed=true on HTTP 401 Unauthorized");
 
-        // Verify correct independent Blink credentials succeed via WebDAV
+        // Verify correct independent Blink credentials & RFC 1123 <D:getlastmodified>
         blink::remote::RemoteProfile good_cli = bad_cli;
         good_cli.password = L"blink_pass_123";
         const auto root_list = blink::remote::WebDavList(good_cli, L"/");
-        Check(root_list.ok && !root_list.entries.empty() && root_list.entries[0].name == L"TestNAS",
-              "ShareServer WebDAV lists shared folder with independent Blink auth");
+        Check(root_list.ok && root_list.entries.size() == 2,
+              "ShareServer WebDAV lists shared folders with independent Blink auth");
         const auto sub_list = blink::remote::WebDavList(good_cli, L"/TestNAS");
-        Check(sub_list.ok && !sub_list.entries.empty() && sub_list.entries[0].name == L"hello_share.txt",
-              "ShareServer WebDAV lists files inside shared folder");
+        Check(sub_list.ok && !sub_list.entries.empty() && sub_list.entries[0].name == L"hello_share.txt" &&
+              sub_list.entries[0].modified_text.find(L"GMT") != std::wstring::npos,
+              "ShareServer WebDAV PROPFIND emits RFC 1123 <D:getlastmodified> timestamp");
 
-        // Verify LAN discovery candidate port pool matches Blink Android v0.3.2 (52441, 52451, 52461)
+        // Verify 64 KB multi-chunk streaming WebDavUpload (> 200 KB)
+        std::string stream_payload(210000, '\0');
+        for (size_t i = 0; i < stream_payload.size(); ++i) {
+            stream_payload[i] = static_cast<char>('A' + (i % 26));
+        }
+        const std::wstring stream_up_src = blink::core::JoinPath(root, L"stream_210k_src.bin");
+        const std::wstring stream_dl_dst = blink::core::JoinPath(root, L"stream_210k_dst.bin");
+        TouchFile(stream_up_src, stream_payload);
+        const auto st_up = blink::remote::WebDavUpload(good_cli, stream_up_src, L"/WriteNAS/stream_210k.bin", true);
+        const auto st_dl = blink::remote::WebDavDownload(good_cli, L"/WriteNAS/stream_210k.bin", stream_dl_dst, true);
+        Check(st_up.ok && st_dl.ok && ReadAllBytes(stream_dl_dst) == stream_payload,
+              "WebDavUpload streams multi-chunk (>64 KB) binary payload via WinHttpWriteData accurately");
+
+        // Verify Transfer-Encoding: chunked streaming PUT (used by Android OkHttp / Sardine WebDAV clients)
+        {
+            SOCKET cs = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            sockaddr_in saddr{};
+            saddr.sin_family = AF_INET;
+            saddr.sin_port = htons(52491);
+            InetPtonA(AF_INET, "127.0.0.1", &saddr.sin_addr);
+            bool chunk_put_ok = false;
+            if (cs != INVALID_SOCKET && connect(cs, reinterpret_cast<const sockaddr*>(&saddr), sizeof(saddr)) == 0) {
+                const std::string auth_b64 = Base64EncodeAscii("blink_user:blink_pass_123");
+                const std::string chunk_req =
+                    "PUT /dav/WriteNAS/chunked_android.txt HTTP/1.1\r\n"
+                    "Host: 127.0.0.1:52491\r\n"
+                    "Authorization: Basic " + auth_b64 + "\r\n"
+                    "Transfer-Encoding: chunked\r\n\r\n"
+                    "6\r\nhello-\r\n"
+                    "8\r\nchunked-\r\n"
+                    "a\r\nwebdav-292\r\n"
+                    "0\r\n\r\n";
+                if (SendAllRaw(cs, chunk_req.data(), chunk_req.size())) {
+                    char resp[512]{};
+                    const int rn = recv(cs, resp, sizeof(resp) - 1, 0);
+                    if (rn > 0) {
+                        resp[rn] = '\0';
+                        chunk_put_ok = (std::strstr(resp, "201") != nullptr);
+                    }
+                }
+            }
+            if (cs != INVALID_SOCKET) closesocket(cs);
+            const std::wstring chunk_dl = blink::core::JoinPath(root, L"chunked_dl.txt");
+            const auto cdl = blink::remote::WebDavDownload(good_cli, L"/WriteNAS/chunked_android.txt", chunk_dl, true);
+            Check(chunk_put_ok && cdl.ok && ReadAllBytes(chunk_dl) == "hello-chunked-webdav-292",
+                  "ShareServer WebDAV decodes Transfer-Encoding: chunked PUT stream byte-for-byte");
+        }
+
+        // Verify WebDAV COPY (including RO -> RW allowed, RW -> RO forbidden with 403)
+        const auto cp_ok = blink::remote::WebDavCopy(good_cli, L"/TestNAS/hello_share.txt", L"/WriteNAS/copied.txt", true);
+        const auto cp_ro_deny = blink::remote::WebDavCopy(good_cli, L"/WriteNAS/copied.txt", L"/TestNAS/deny_copy.txt", true);
+        Check(cp_ok.ok && !cp_ro_deny.ok && cp_ro_deny.status_code == 403,
+              "ShareServer WebDAV COPY succeeds into writable share and blocks read-only target with 403");
+
+        // Verify WebDAV MOVE with Overwrite: F returns 412 when target exists, and UTF-8 rename succeeds
+        const auto mv_412 = blink::remote::WebDavMove(good_cli, L"/WriteNAS/chunked_android.txt", L"/WriteNAS/copied.txt", false);
+        Check(!mv_412.ok && mv_412.status_code == 412,
+              "ShareServer WebDAV MOVE returns HTTP 412 Precondition Failed when Overwrite: F and target exists");
+        const auto mv_utf8 = blink::remote::WebDavMove(good_cli, L"/WriteNAS/chunked_android.txt", L"/WriteNAS/重命名文件.txt", false);
+        const auto wlist = blink::remote::WebDavList(good_cli, L"/WriteNAS");
+        bool saw_moved = false, saw_old = false;
+        for (const auto& e : wlist.entries) {
+            if (e.name == L"重命名文件.txt") saw_moved = true;
+            if (e.name == L"chunked_android.txt") saw_old = true;
+        }
+        Check(mv_utf8.ok && saw_moved && !saw_old,
+              "ShareServer WebDAV MOVE decodes UTF-8 Destination header and renames file cleanly");
+
+        // Verify LAN discovery candidate port pool & 9th field device_id
         const auto cand_ports = blink::remote::LanDiscoveryCandidatePorts();
         Check(cand_ports.size() == 3 && cand_ports[0] == 52441 && cand_ports[1] == 52451 && cand_ports[2] == 52461,
               "LanDiscoveryCandidatePorts exposes exact 3-port pool {52441, 52451, 52461}");
@@ -394,13 +569,15 @@ int wmain(int argc, wchar_t** argv) {
         Check(active_bp == 52441 || active_bp == 52451 || active_bp == 52461,
               "ActiveLanBeaconPort binds one of the 3 candidate ports");
 
-        // Verify LAN discovery sees our active share server
-        const auto peers = blink::remote::DiscoverLanPeers(400, true);
-        bool saw_self = false;
+        const auto peers = blink::remote::DiscoverLanPeers(450, true);
+        bool saw_self_with_id = false;
         for (const auto& p : peers) {
-            if (p.device_name == L"BlinkUnitTestNAS" && p.port == 52491 && p.require_auth) saw_self = true;
+            if (p.device_name == L"BlinkUnitTestNAS" && p.port == 52491 &&
+                p.require_auth && p.device_id == L"0123456789abcdef") {
+                saw_self_with_id = true;
+            }
         }
-        Check(saw_self, "DiscoverLanPeers detects active Blink share server on LAN");
+        Check(saw_self_with_id, "DiscoverLanPeers parses 9th BLINK_PEER_V1 field device_id accurately");
 
         // Verify stopping share server makes device invisible on LAN
         blink::remote::StopShareServer();
@@ -424,18 +601,20 @@ int wmain(int argc, wchar_t** argv) {
                       "ShareServer starts cleanly when primary UDP 52441 is occupied");
                 Check(blink::remote::ActiveLanBeaconPort() == 52451,
                       "LanBeacon falls back to backup port 52451 when 52441 is occupied");
-                const auto fb_peers = blink::remote::DiscoverLanPeers(400, true);
+                const auto fb_peers = blink::remote::DiscoverLanPeers(450, true);
                 bool saw_fb = false;
                 for (const auto& p : fb_peers) {
-                    if (p.device_name == L"BlinkUnitTestNAS" && p.port == 52491) saw_fb = true;
+                    if (p.device_name == L"BlinkUnitTestNAS" && p.port == 52491 && p.device_id == L"0123456789abcdef") {
+                        saw_fb = true;
+                    }
                 }
-                Check(saw_fb, "DiscoverLanPeers discovers peer listening on backup port 52451");
+                Check(saw_fb, "DiscoverLanPeers discovers peer with device_id on backup port 52451");
                 blink::remote::StopShareServer();
             }
             if (blocker != INVALID_SOCKET) closesocket(blocker);
         }
 
-        // 9b. Built-in WinCNG SFTP Server end-to-end test with Blink's native libssh2 SFTP client!
+        // 9b. Built-in WinCNG SFTP Server: auth_failed, passwordless ("none"), GLOBAL_REQUEST (80) keepalive & CRUD
         {
             SetEnvironmentVariableW(L"BLINK_SKIP_HOSTKEY_PROMPT", L"1");
             const std::wstring sftp_rw_dir = blink::core::JoinPath(root, L"sftp_rw");
@@ -459,11 +638,17 @@ int wmain(int argc, wchar_t** argv) {
             std::wstring serr;
             Check(blink::remote::StartOrUpdateShareServer(sftp_cfg, &serr), "StartOrUpdateShareServer starts built-in SFTP server");
 
-            blink::remote::RemoteProfile sp;
-            sp.protocol = blink::remote::RemoteProtocol::Sftp;
-            sp.endpoint = L"127.0.0.1";
-            sp.port = 22229;
-            sp.username = L"blink_sftp";
+            blink::remote::RemoteProfile bad_sp;
+            bad_sp.protocol = blink::remote::RemoteProtocol::Sftp;
+            bad_sp.endpoint = L"127.0.0.1";
+            bad_sp.port = 22229;
+            bad_sp.username = L"blink_sftp";
+            bad_sp.password = L"WrongPassword";
+            const auto bad_sftp_ls = blink::remote::SftpList(bad_sp, L"/", true);
+            Check(!bad_sftp_ls.ok && bad_sftp_ls.auth_failed,
+                  "SftpList sets auth_failed=true when SFTP password authentication fails");
+
+            blink::remote::RemoteProfile sp = bad_sp;
             sp.password = L"SftpPass!2026";
 
             auto root_ls = blink::remote::SftpList(sp, L"/", true);
@@ -475,12 +660,8 @@ int wmain(int argc, wchar_t** argv) {
 
             const std::wstring dl_local = blink::core::JoinPath(root, L"sftp_downloaded.txt");
             auto dl_res = blink::remote::SftpDownload(sp, L"/RWShare/hello.txt", dl_local);
-            Check(dl_res.ok, "Built-in SFTP downloads file via libssh2");
-            {
-                std::ifstream fin(dl_local, std::ios::binary);
-                std::string body((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
-                Check(body == "blink-sftp-ok-12345", "Built-in SFTP downloaded content matches byte-for-byte");
-            }
+            Check(dl_res.ok && ReadAllBytes(dl_local) == "blink-sftp-ok-12345",
+                  "Built-in SFTP downloads file byte-for-byte via libssh2");
 
             const std::wstring up_local = blink::core::JoinPath(root, L"sftp_upload_src.txt");
             TouchFile(up_local, "uploaded-over-blink-sftp-v3");
@@ -490,12 +671,65 @@ int wmain(int argc, wchar_t** argv) {
             Check(blink::remote::SftpRename(sp, L"/RWShare/up.txt", L"/RWShare/newdir/moved.txt").ok, "Built-in SFTP renames/moves file");
             Check(blink::remote::RemoteDeleteRecursive(sp, L"/RWShare/newdir", true).ok, "Built-in SFTP recursively deletes non-empty dir");
 
+            // Switch server to passwordless mode (require_auth = false) and verify RFC 4252 "none" auth + GLOBAL_REQUEST (80) keepalive!
+            blink::remote::ShutdownRemoteSessions();
+            sftp_cfg.require_auth = false;
+            Check(blink::remote::StartOrUpdateShareServer(sftp_cfg, &serr),
+                  "StartOrUpdateShareServer updates built-in SFTP server to passwordless mode");
+
+            blink::remote::RemoteProfile sp_none;
+            sp_none.protocol = blink::remote::RemoteProtocol::Sftp;
+            sp_none.endpoint = L"127.0.0.1";
+            sp_none.port = 22229;
+            sp_none.username = L"blink";
+            sp_none.password.clear(); // Empty password!
+            const auto none_ls = blink::remote::SftpList(sp_none, L"/", true);
+            const std::wstring dl_none = blink::core::JoinPath(root, L"sftp_none_dl.txt");
+            const auto none_dl = blink::remote::SftpDownload(sp_none, L"/RWShare/hello.txt", dl_none);
+            Check(none_ls.ok && none_ls.entries.size() == 2 && none_dl.ok && ReadAllBytes(dl_none) == "blink-sftp-ok-12345",
+                  "Passwordless SFTP (require_auth=false) authenticates cleanly via libssh2_userauth_list 'none' probe");
+
+            // Verify SSH_MSG_GLOBAL_REQUEST (80) keepalive reply (want_reply=1 -> SSH_MSG_REQUEST_FAILURE 82)
+            {
+                SOCKET ks = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                sockaddr_in kaddr{};
+                kaddr.sin_family = AF_INET;
+                kaddr.sin_port = htons(22229);
+                InetPtonA(AF_INET, "127.0.0.1", &kaddr.sin_addr);
+                bool keepalive_ok = false;
+                if (ks != INVALID_SOCKET && connect(ks, reinterpret_cast<const sockaddr*>(&kaddr), sizeof(kaddr)) == 0) {
+                    LIBSSH2_SESSION* ksess = libssh2_session_init();
+                    if (ksess) {
+                        libssh2_session_set_blocking(ksess, 1);
+                        if (libssh2_session_handshake(ksess, static_cast<libssh2_socket_t>(ks)) == 0) {
+                            libssh2_userauth_list(ksess, "blink", 5);
+                            if (libssh2_userauth_authenticated(ksess) != 0) {
+                                libssh2_keepalive_config(ksess, 1, 1); // want_reply = 1 -> sends SSH_MSG_GLOBAL_REQUEST (80)
+                                Sleep(1100);
+                                int next_sec = 0;
+                                const int ka_rc = libssh2_keepalive_send(ksess, &next_sec);
+                                LIBSSH2_SFTP* ksftp = (ka_rc == 0) ? libssh2_sftp_init(ksess) : nullptr;
+                                if (ksftp) {
+                                    keepalive_ok = true;
+                                    libssh2_sftp_shutdown(ksftp);
+                                }
+                            }
+                        }
+                        libssh2_session_disconnect(ksess, "done");
+                        libssh2_session_free(ksess);
+                    }
+                }
+                if (ks != INVALID_SOCKET) closesocket(ks);
+                Check(keepalive_ok,
+                      "Built-in SFTP server replies to SSH_MSG_GLOBAL_REQUEST (80) keepalive without dropping session");
+            }
+
             blink::remote::ShutdownRemoteSessions();
             blink::remote::StopShareServer();
         }
     }
 
-    // 10. Stage D: Clipboard Sync Anti-Broadcast-Storm 4-Layer Guard
+    // 10. Stage D + v2.9.2: Clipboard Sync Anti-Storm Guard & 256 KB Reliable TCP Channel (100 KB / 300 KB Boundaries)
     {
         const std::string h1 = blink::remote::ComputeSha256Hex("hello blink clipboard");
         const std::string h2 = blink::remote::ComputeSha256Hex("hello blink clipboard");
@@ -522,6 +756,164 @@ int wmain(int argc, wchar_t** argv) {
               "ClipboardStormGuard suppresses echo re-broadcast of remote-applied clipboard (zero storm!)");
         Check(guard.ShouldBroadcastLocal("fresh_local_after_window", 5000, seq, out_h) && seq == 2,
               "ClipboardStormGuard resumes normal broadcast after suppression window expires");
+
+        const std::string payload_100k(100 * 1024, 'K');
+        const std::string payload_300k(300 * 1024, 'M');
+        Check(guard.ShouldBroadcastLocal(payload_100k, 6000, seq, out_h) && seq == 3,
+              "ClipboardStormGuard accepts 100 KB large clipboard payload (<= 256 KB cap)");
+        Check(!guard.ShouldBroadcastLocal(payload_300k, 7000, seq, out_h),
+              "ClipboardStormGuard rejects 300 KB oversize clipboard payload (> 256 KB cap)");
+
+        // Live socket test for dual UDP + TCP clipboard channel on port 52492
+        std::mutex rx_mu;
+        std::wstring rx_sender;
+        std::wstring rx_text;
+        std::atomic<int> rx_count{0};
+
+        blink::remote::ShareConfig ccfg;
+        ccfg.clipboard_sync_enabled = true;
+        ccfg.clipboard_port = 52492;
+        ccfg.device_name = L"WinClipHost";
+
+        std::wstring clip_err;
+        const bool clip_started = blink::remote::StartOrUpdateClipboardSync(
+            ccfg,
+            [&](const std::wstring& sender, const std::wstring& text) {
+                std::lock_guard<std::mutex> lk(rx_mu);
+                rx_sender = sender;
+                rx_text = text;
+                rx_count.fetch_add(1, std::memory_order_relaxed);
+            },
+            &clip_err);
+        Check(clip_started && blink::remote::IsClipboardSyncRunning(),
+              "StartOrUpdateClipboardSync binds both UDP and TCP listeners on clipboard_port");
+
+        // (a) Outbound 300 KB blocked & 100 KB delivered over TCP to registered online peer
+        //     (Run outbound test first before inbound remote-apply sets the 1.5s echo-suppression window!)
+        {
+            SOCKET mock_ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            BOOL reuse = TRUE;
+            setsockopt(mock_ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+            sockaddr_in maddr{};
+            maddr.sin_family = AF_INET;
+            maddr.sin_port = htons(52493);
+            InetPtonA(AF_INET, "127.0.0.1", &maddr.sin_addr);
+            const bool mock_bound = (mock_ls != INVALID_SOCKET) &&
+                                    (bind(mock_ls, reinterpret_cast<const sockaddr*>(&maddr), sizeof(maddr)) == 0) &&
+                                    (listen(mock_ls, SOMAXCONN) == 0);
+            if (mock_bound) {
+                SOCKET us = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+                sockaddr_in udest{};
+                udest.sin_family = AF_INET;
+                udest.sin_port = htons(52492);
+                InetPtonA(AF_INET, "127.0.0.1", &udest.sin_addr);
+                const std::string hello = "BLINK_CLIP_HELLO|mock_peer_out|public|MockAndroid|127.0.0.1|52493";
+                sendto(us, hello.data(), static_cast<int>(hello.size()), 0,
+                       reinterpret_cast<const sockaddr*>(&udest), sizeof(udest));
+                closesocket(us);
+
+                for (int w = 0; w < 40 && blink::remote::GetOnlineClipboardPeers().empty(); ++w) {
+                    Sleep(20);
+                }
+
+                // 300 KB local copy must NOT be sent
+                const std::wstring w_300k(300 * 1024, L'X');
+                blink::remote::NotifyLocalClipboardText(w_300k);
+                fd_set rfds_over{};
+                FD_ZERO(&rfds_over);
+                FD_SET(mock_ls, &rfds_over);
+                timeval tv_over{0, 150000};
+                const int over_sel = select(0, &rfds_over, nullptr, nullptr, &tv_over);
+                Check(over_sel == 0, "NotifyLocalClipboardText blocks 300 KB local clipboard text");
+
+                // 100 KB local copy MUST connect via TCP and deliver exact 4-byte BE length + BLINK_CLIP_V1 payload
+                const std::wstring w_100k(100 * 1024, L'Z');
+                blink::remote::NotifyLocalClipboardText(w_100k);
+                fd_set rfds_ok{};
+                FD_ZERO(&rfds_ok);
+                FD_SET(mock_ls, &rfds_ok);
+                timeval tv_ok{2, 0};
+                bool out_100k_ok = false;
+                if (select(0, &rfds_ok, nullptr, nullptr, &tv_ok) > 0) {
+                    SOCKET accepted = accept(mock_ls, nullptr, nullptr);
+                    if (accepted != INVALID_SOCKET) {
+                        uint8_t out_hdr[4]{};
+                        if (RecvExactRaw(accepted, reinterpret_cast<char*>(out_hdr), 4)) {
+                            const uint32_t out_len = (static_cast<uint32_t>(out_hdr[0]) << 24) |
+                                                     (static_cast<uint32_t>(out_hdr[1]) << 16) |
+                                                     (static_cast<uint32_t>(out_hdr[2]) << 8) |
+                                                     static_cast<uint32_t>(out_hdr[3]);
+                            if (out_len > 100 * 1024 && out_len <= 256 * 1024) {
+                                std::string out_body(out_len, '\0');
+                                if (RecvExactRaw(accepted, out_body.data(), out_len)) {
+                                    const std::string expect_tail(100 * 1024, 'Z');
+                                    out_100k_ok = out_body.starts_with("BLINK_CLIP_V1|") &&
+                                                  out_body.ends_with(expect_tail);
+                                }
+                            }
+                        }
+                        closesocket(accepted);
+                    }
+                }
+                Check(out_100k_ok, "NotifyLocalClipboardText delivers 100 KB payload over TCP to online peer");
+            }
+            if (mock_ls != INVALID_SOCKET) closesocket(mock_ls);
+        }
+
+        // (b) Inbound 100 KB TCP frame delivery -> Windows callback
+        {
+            const std::string in_100k(100 * 1024, 'A');
+            const std::string in_sha = blink::remote::ComputeSha256Hex(in_100k);
+            const std::string tcp_pkt = "BLINK_CLIP_V1|android_peer_088|1|" + in_sha + "|public|Pixel9Pro|" + in_100k;
+            const uint32_t flen = static_cast<uint32_t>(tcp_pkt.size());
+            const uint8_t be_hdr[4] = {
+                static_cast<uint8_t>((flen >> 24) & 0xFFu),
+                static_cast<uint8_t>((flen >> 16) & 0xFFu),
+                static_cast<uint8_t>((flen >> 8) & 0xFFu),
+                static_cast<uint8_t>(flen & 0xFFu)
+            };
+            SOCKET ts = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            sockaddr_in taddr{};
+            taddr.sin_family = AF_INET;
+            taddr.sin_port = htons(52492);
+            InetPtonA(AF_INET, "127.0.0.1", &taddr.sin_addr);
+            bool sent_ok = false;
+            if (ts != INVALID_SOCKET && connect(ts, reinterpret_cast<const sockaddr*>(&taddr), sizeof(taddr)) == 0) {
+                sent_ok = SendAllRaw(ts, reinterpret_cast<const char*>(be_hdr), 4) &&
+                          SendAllRaw(ts, tcp_pkt.data(), tcp_pkt.size());
+            }
+            if (ts != INVALID_SOCKET) closesocket(ts);
+
+            for (int w = 0; w < 40 && rx_count.load() == 0; ++w) Sleep(25);
+            std::lock_guard<std::mutex> lk(rx_mu);
+            Check(sent_ok && rx_count.load() == 1 && rx_sender == L"Pixel9Pro" && rx_text.size() == 100 * 1024,
+                  "Clipboard TCP listener receives and verifies 100 KB BLINK_CLIP_V1 frame from peer");
+        }
+
+        // (c) Inbound 300 KB oversize TCP frame must be rejected cleanly
+        {
+            const uint32_t over_len = 300 * 1024;
+            const uint8_t be_hdr[4] = {
+                static_cast<uint8_t>((over_len >> 24) & 0xFFu),
+                static_cast<uint8_t>((over_len >> 16) & 0xFFu),
+                static_cast<uint8_t>((over_len >> 8) & 0xFFu),
+                static_cast<uint8_t>(over_len & 0xFFu)
+            };
+            SOCKET ts = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            sockaddr_in taddr{};
+            taddr.sin_family = AF_INET;
+            taddr.sin_port = htons(52492);
+            InetPtonA(AF_INET, "127.0.0.1", &taddr.sin_addr);
+            if (ts != INVALID_SOCKET && connect(ts, reinterpret_cast<const sockaddr*>(&taddr), sizeof(taddr)) == 0) {
+                SendAllRaw(ts, reinterpret_cast<const char*>(be_hdr), 4);
+            }
+            if (ts != INVALID_SOCKET) closesocket(ts);
+            Sleep(120);
+            Check(rx_count.load() == 1,
+                  "Clipboard TCP listener rejects 300 KB oversize frame without invoking callback");
+        }
+
+        blink::remote::StopClipboardSync();
     }
 
     // Clean up temp folder

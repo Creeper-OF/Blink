@@ -19,6 +19,8 @@
 
 namespace blink::remote::detail {
 
+SshHostKeyPromptCallback GetSshHostKeyPromptCallback();
+
 inline bool EnsureNetStackInit() {
     static std::once_flag once;
     static bool ok = false;
@@ -157,8 +159,18 @@ inline void SharedKbdInteractiveCb(const char*, int, const char*, int, int num_p
 }
 
 inline bool AuthenticateSshSession(LIBSSH2_SESSION* sess, const RemoteProfile& prof) {
-    const std::string user = WideToUtf8(prof.username);
+    const std::string user = WideToUtf8(prof.username.empty() ? L"blink" : prof.username);
     const std::string pass = WideToUtf8(prof.password);
+
+    // 1. Trigger RFC 4252 "none" probe first: authenticates passwordless SFTP servers (require_auth=false)
+    //    immediately and returns advertised auth methods otherwise.
+    const char* raw_methods = libssh2_userauth_list(sess, user.c_str(), static_cast<unsigned int>(user.size()));
+    if (libssh2_userauth_authenticated(sess) != 0) {
+        return true;
+    }
+    const std::string methods = raw_methods ? raw_methods : "";
+
+    // 2. Public-key authentication when configured
     if (!prof.key_path.empty()) {
         const std::string kp = WideToUtf8(prof.key_path);
         if (libssh2_userauth_publickey_fromfile(
@@ -167,8 +179,16 @@ inline bool AuthenticateSshSession(LIBSSH2_SESSION* sess, const RemoteProfile& p
             return true;
         }
     }
-    if (!pass.empty()) {
-        if (libssh2_userauth_password(sess, user.c_str(), pass.c_str()) == 0) return true;
+
+    // 3. Password / keyboard-interactive authentication (supports non-empty and server-allowed empty passwords)
+    const bool allow_pw = methods.empty() || (methods.find("password") != std::string::npos);
+    const bool allow_kbd = methods.empty() || (methods.find("keyboard-interactive") != std::string::npos);
+    if (!pass.empty() || allow_pw) {
+        if (libssh2_userauth_password(sess, user.c_str(), pass.c_str()) == 0) {
+            return true;
+        }
+    }
+    if (!pass.empty() || allow_kbd) {
         g_kbd_auth_pw = pass;
         const bool kbd_ok = (libssh2_userauth_keyboard_interactive(sess, user.c_str(), &SharedKbdInteractiveCb) == 0);
         g_kbd_auth_pw.clear();
@@ -201,38 +221,74 @@ inline bool VerifySshHostKey(LIBSSH2_SESSION* sess, const RemoteProfile& prof, s
     const std::string host_key = WideToUtf8(prof.endpoint) + ":" + std::to_string(port);
 
     static std::mutex kh_mu;
-    std::lock_guard<std::mutex> lock(kh_mu);
+    static std::mutex prompt_serial_mu;
 
-    const std::wstring kh_path = KnownHostsFilePath();
-    std::map<std::string, std::string> entries;
-    if (!kh_path.empty()) {
-        std::ifstream in(kh_path);
+    auto load_known_hosts = [](const std::wstring& path, std::map<std::string, std::string>& out) {
+        out.clear();
+        if (path.empty()) return;
+        std::ifstream in(path);
         std::string line;
         while (std::getline(in, line)) {
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
             const size_t sp = line.find(' ');
             if (sp != std::string::npos && sp > 0) {
-                entries[line.substr(0, sp)] = line.substr(sp + 1);
+                out[line.substr(0, sp)] = line.substr(sp + 1);
             }
+        }
+    };
+    auto save_known_hosts = [](const std::wstring& path, const std::map<std::string, std::string>& entries) {
+        if (path.empty()) return;
+        std::ofstream out(path, std::ios::trunc);
+        for (const auto& kv : entries) {
+            out << kv.first << ' ' << kv.second << '\n';
+        }
+    };
+
+    // Fast path check under kh_mu without blocking concurrent trusted sessions
+    const std::wstring kh_path = KnownHostsFilePath();
+    {
+        std::lock_guard<std::mutex> lock(kh_mu);
+        std::map<std::string, std::string> entries;
+        load_known_hosts(kh_path, entries);
+        auto it = entries.find(host_key);
+        if (it != entries.end() && it->second == fp) {
+            return true;
+        }
+        wchar_t skip_env[8]{};
+        if (GetEnvironmentVariableW(L"BLINK_SKIP_HOSTKEY_PROMPT", skip_env, 8) > 0 && skip_env[0] == L'1') {
+            entries[host_key] = fp;
+            save_known_hosts(kh_path, entries);
+            return true;
         }
     }
 
-    auto it = entries.find(host_key);
-    if (it != entries.end() && it->second == fp) {
-        return true;
+    // Serialize interactive prompts while keeping BOTH g_sftp_mu and kh_mu unlocked!
+    std::lock_guard<std::mutex> prompt_lock(prompt_serial_mu);
+    bool changed = false;
+    std::string old_fp;
+    {
+        std::lock_guard<std::mutex> lock(kh_mu);
+        std::map<std::string, std::string> entries;
+        load_known_hosts(kh_path, entries);
+        auto it = entries.find(host_key);
+        if (it != entries.end() && it->second == fp) {
+            return true;
+        }
+        if (it != entries.end()) {
+            changed = true;
+            old_fp = it->second;
+        }
     }
 
-    // Allow non-interactive automated tests to bypass modal confirmation
-    wchar_t skip_env[8]{};
-    if (GetEnvironmentVariableW(L"BLINK_SKIP_HOSTKEY_PROMPT", skip_env, 8) > 0 && skip_env[0] == L'1') {
-        entries[host_key] = fp;
+    bool approved = false;
+    if (auto cb = GetSshHostKeyPromptCallback()) {
+        approved = cb(prof.endpoint, port, Utf8ToWide(fp), Utf8ToWide(old_fp), changed);
     } else {
-        const bool changed = (it != entries.end());
         std::wstring msg;
         if (changed) {
             msg = L"警告：SFTP 服务器主机密钥已变更！这可能表示中间人攻击或服务器已重装系统。\n\n"
                   L"服务器：" + prof.endpoint + L":" + std::to_wstring(port) + L"\n"
-                  L"原指纹：" + Utf8ToWide(it->second) + L"\n"
+                  L"原指纹：" + Utf8ToWide(old_fp) + L"\n"
                   L"新指纹：" + Utf8ToWide(fp) + L"\n\n"
                   L"是否信任新指纹并继续连接？";
         } else {
@@ -242,18 +298,20 @@ inline bool VerifySshHostKey(LIBSSH2_SESSION* sess, const RemoteProfile& prof, s
                   L"确认信任并保存到 known_hosts 吗？";
         }
         const UINT flags = MB_YESNO | MB_TOPMOST | (changed ? (MB_ICONWARNING | MB_DEFBUTTON2) : MB_ICONQUESTION);
-        if (MessageBoxW(nullptr, msg.c_str(), L"Blink — SSH 主机密钥验证", flags) != IDYES) {
-            err_out = changed ? L"已拒绝变更的 SSH 主机密钥" : L"用户取消了 SSH 主机密钥信任";
-            return false;
-        }
-        entries[host_key] = fp;
+        approved = (MessageBoxW(nullptr, msg.c_str(), L"Blink — SSH 主机密钥验证", flags) == IDYES);
     }
 
-    if (!kh_path.empty()) {
-        std::ofstream out(kh_path, std::ios::trunc);
-        for (const auto& kv : entries) {
-            out << kv.first << ' ' << kv.second << '\n';
-        }
+    if (!approved) {
+        err_out = changed ? L"已拒绝变更的 SSH 主机密钥" : L"用户取消了 SSH 主机密钥信任";
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(kh_mu);
+        std::map<std::string, std::string> entries;
+        load_known_hosts(kh_path, entries);
+        entries[host_key] = fp;
+        save_known_hosts(kh_path, entries);
     }
     return true;
 }

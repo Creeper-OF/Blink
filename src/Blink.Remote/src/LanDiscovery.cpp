@@ -1,6 +1,7 @@
 #include "Blink/Remote/ShareServer.h"
 #include "RemoteInternal.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -25,14 +26,75 @@ std::thread g_beacon_thread;
 SOCKET g_beacon_sock = INVALID_SOCKET;
 ShareConfig g_beacon_cfg;
 
-std::string BuildAnnouncePayload(const ShareConfig& cfg) {
+std::wstring FallbackPersistentDeviceId() {
+    static std::once_flag once;
+    static std::wstring cached;
+    std::call_once(once, []() {
+        cached = LoadShareConfig().device_id;
+        if (cached.empty()) {
+            cached = GenerateShareToken().substr(0, 16);
+        }
+    });
+    return cached;
+}
+
+std::string CleanDeviceIdUtf8(const std::wstring& raw_w) {
+    const std::wstring src = raw_w.empty() ? FallbackPersistentDeviceId() : raw_w;
+    std::string s = detail::WideToUtf8(src);
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '|' || c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
+        if (c >= 'A' && c <= 'Z') out.push_back(static_cast<char>(c - 'A' + 'a'));
+        else out.push_back(c);
+    }
+    return out;
+}
+
+uint32_t PrefixToMaskHost(uint8_t plen) {
+    const uint8_t p = (plen >= 1 && plen <= 32) ? plen : 24;
+    return (p >= 32) ? 0xFFFFFFFFu : (0xFFFFFFFFu << (32 - p));
+}
+
+bool ParseIpv4Host(const std::wstring& ip, uint32_t& out_host) {
+    in_addr a{};
+    if (InetPtonW(AF_INET, ip.c_str(), &a) != 1) return false;
+    out_host = ntohl(a.s_addr);
+    return true;
+}
+
+std::wstring PickSubnetMatchedLocalIp(const ShareConfig& cfg, const sockaddr_in* from) {
+    if (!cfg.bind_ip.empty()) {
+        return PickPrimaryLanIp(cfg.bind_ip);
+    }
+    if (from != nullptr) {
+        const uint32_t from_h = ntohl(from->sin_addr.s_addr);
+        if ((from_h >> 24) != 127) {
+            const auto adapters = EnumerateLanAdapters();
+            for (const auto& ad : adapters) {
+                uint32_t ad_h = 0;
+                if (!ParseIpv4Host(ad.ip, ad_h)) continue;
+                const uint32_t mask_h = PrefixToMaskHost(ad.prefix_len);
+                if ((ad_h & mask_h) == (from_h & mask_h)) {
+                    return ad.ip;
+                }
+            }
+        }
+    }
+    return PickPrimaryLanIp(cfg.bind_ip);
+}
+
+std::string BuildAnnouncePayload(const ShareConfig& cfg, const sockaddr_in* from) {
     int active_shares = 0;
     for (const auto& s : cfg.shares) {
         if (s.enabled) ++active_shares;
     }
     std::string dev = detail::WideToUtf8(cfg.device_name.empty() ? L"Blink-PC" : cfg.device_name);
-    for (char& c : dev) if (c == '|' || c == '\r' || c == '\n') c = '_';
-    const std::string pref_ip = detail::WideToUtf8(PickPrimaryLanIp(cfg.bind_ip));
+    for (char& c : dev) {
+        if (c == '|' || c == '\r' || c == '\n') c = '_';
+    }
+    const std::string pref_ip = detail::WideToUtf8(PickSubnetMatchedLocalIp(cfg, from));
+    const std::string dev_id = CleanDeviceIdUtf8(cfg.device_id);
     return std::string(kReplyPrefix) +
            std::to_string(cfg.port) + "|" +
            (cfg.require_auth ? "1" : "0") + "|" +
@@ -41,7 +103,8 @@ std::string BuildAnnouncePayload(const ShareConfig& cfg) {
            dev + "|" +
            pref_ip + "|" +
            (cfg.enable_sftp ? "1" : "0") + "|" +
-           std::to_string(cfg.sftp_port == 0 ? 2222 : cfg.sftp_port);
+           std::to_string(cfg.sftp_port == 0 ? 2222 : cfg.sftp_port) + "|" +
+           dev_id;
 }
 
 void BeaconThreadProc() {
@@ -71,15 +134,26 @@ void BeaconThreadProc() {
         buf[n] = '\0';
         if (std::strncmp(buf, kProbeMsg, std::strlen(kProbeMsg)) != 0) continue;
 
-        std::string reply;
+        ShareConfig cfg_snapshot;
         {
             std::lock_guard<std::mutex> lock(g_beacon_mu);
             if (!g_beacon_cfg.enabled) continue;
-            reply = BuildAnnouncePayload(g_beacon_cfg);
+            cfg_snapshot = g_beacon_cfg;
         }
+        const std::string reply = BuildAnnouncePayload(cfg_snapshot, &from);
         sendto(s, reply.data(), static_cast<int>(reply.size()), 0,
                reinterpret_cast<const sockaddr*>(&from), fromlen);
     }
+}
+
+std::string TrimAsciiToken(std::string s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+        s.erase(s.begin());
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+        s.pop_back();
+    }
+    return s;
 }
 
 } // namespace
@@ -90,6 +164,9 @@ void StartOrUpdateLanBeacon(const ShareConfig& cfg) {
     if (!EnsureNetStackInit()) return;
     std::lock_guard<std::mutex> lock(g_beacon_mu);
     g_beacon_cfg = cfg;
+    if (g_beacon_cfg.device_id.empty()) {
+        g_beacon_cfg.device_id = FallbackPersistentDeviceId();
+    }
     if (!cfg.enabled) return;
     if (g_beacon_running.load()) return;
 
@@ -150,10 +227,51 @@ std::vector<LanPeerInfo> DiscoverLanPeers(int timeout_ms, bool include_self) {
     self_ips.insert(L"127.0.0.1");
     for (const auto& a : adapters) self_ips.insert(a.ip);
 
-    // Bind one UDP probe socket per physical adapter so Windows multi-NIC routing NEVER traps
-    // broadcasts inside WSL (172.x) or VMware (192.168.65.x) virtual adapters!
-    std::vector<SOCKET> socks;
-    auto send_probe_on = [&](const std::wstring& bind_ip, bool send_loopback) {
+    std::wstring self_dev_id;
+    {
+        std::lock_guard<std::mutex> lock(g_beacon_mu);
+        if (!g_beacon_cfg.device_id.empty()) {
+            self_dev_id = detail::Utf8ToWide(CleanDeviceIdUtf8(g_beacon_cfg.device_id));
+        }
+    }
+    if (self_dev_id.empty()) {
+        self_dev_id = detail::Utf8ToWide(CleanDeviceIdUtf8(FallbackPersistentDeviceId()));
+    }
+
+    struct LocalSubnet {
+        uint32_t net = 0;
+        uint32_t mask = 0xFFFFFF00u;
+    };
+    std::vector<LocalSubnet> local_subnets;
+    for (const auto& a : adapters) {
+        uint32_t ip_h = 0;
+        if (ParseIpv4Host(a.ip, ip_h)) {
+            const uint32_t m = PrefixToMaskHost(a.prefix_len);
+            local_subnets.push_back({ip_h & m, m});
+        }
+    }
+
+    auto share_local_subnet = [&](const std::wstring& ip1, const std::wstring& ip2) -> bool {
+        uint32_t h1 = 0, h2 = 0;
+        if (!ParseIpv4Host(ip1, h1) || !ParseIpv4Host(ip2, h2)) return false;
+        for (const auto& sn : local_subnets) {
+            if ((h1 & sn.mask) == sn.net && (h2 & sn.mask) == sn.net) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Bind one UDP probe socket per physical / Wi-Fi Direct adapter so Windows multi-NIC routing
+    // never traps broadcasts inside WSL/VMware virtual adapters, using each NIC's real CIDR broadcast IP.
+    struct ProbeSocket {
+        SOCKET sock = INVALID_SOCKET;
+        std::wstring broadcast_ip;
+        bool send_loopback = false;
+    };
+    std::vector<ProbeSocket> probes;
+
+    auto create_probe_sock = [&](const std::wstring& bind_ip, const std::wstring& bcast_ip, bool send_loopback) {
         SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (s == INVALID_SOCKET) return;
         BOOL bcast = TRUE;
@@ -166,65 +284,99 @@ std::vector<LanPeerInfo> DiscoverLanPeers(int timeout_ms, bool include_self) {
                 bind(s, reinterpret_cast<const sockaddr*>(&local), sizeof(local));
             }
         }
+        std::wstring eff_bcast = bcast_ip;
+        if (eff_bcast.empty() && !bind_ip.empty()) {
+            eff_bcast = ComputeDirectedBroadcastIp(bind_ip, 24);
+        }
+        probes.push_back({s, std::move(eff_bcast), send_loopback});
+    };
+
+    auto fire_all_probes = [&]() {
         const int plen = static_cast<int>(std::strlen(kProbeMsg));
-        in_addr addr_bin{};
-        const bool has_sub = !bind_ip.empty() && (InetPtonW(AF_INET, bind_ip.c_str(), &addr_bin) == 1);
-        for (uint16_t port : kDiscoveryPorts) {
-            // 1. Global LAN broadcast 255.255.255.255
-            sockaddr_in dst{};
-            dst.sin_family = AF_INET;
-            dst.sin_port = htons(port);
-            dst.sin_addr.s_addr = INADDR_BROADCAST;
-            sendto(s, kProbeMsg, plen, 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
-            // 2. Subnet directed broadcast (a.b.c.255) for routers/switches that prefer directed broadcast
-            if (has_sub) {
-                sockaddr_in sub{};
-                sub.sin_family = AF_INET;
-                sub.sin_port = htons(port);
-                sub.sin_addr.s_addr = (addr_bin.s_addr & htonl(0xFFFFFF00u)) | htonl(0x000000FFu);
-                sendto(s, kProbeMsg, plen, 0, reinterpret_cast<const sockaddr*>(&sub), sizeof(sub));
-            }
-            if (send_loopback) {
-                sockaddr_in lo{};
-                lo.sin_family = AF_INET;
-                lo.sin_port = htons(port);
-                InetPtonA(AF_INET, "127.0.0.1", &lo.sin_addr);
-                sendto(s, kProbeMsg, plen, 0, reinterpret_cast<const sockaddr*>(&lo), sizeof(lo));
+        for (const auto& pr : probes) {
+            in_addr sub_addr{};
+            const bool has_sub = !pr.broadcast_ip.empty() &&
+                                 pr.broadcast_ip != L"255.255.255.255" &&
+                                 (InetPtonW(AF_INET, pr.broadcast_ip.c_str(), &sub_addr) == 1);
+            for (uint16_t port : kDiscoveryPorts) {
+                // 1. Global LAN broadcast 255.255.255.255
+                sockaddr_in dst{};
+                dst.sin_family = AF_INET;
+                dst.sin_port = htons(port);
+                dst.sin_addr.s_addr = INADDR_BROADCAST;
+                sendto(pr.sock, kProbeMsg, plen, 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+
+                // 2. Real CIDR subnet directed broadcast (from OnLinkPrefixLength)
+                if (has_sub) {
+                    sockaddr_in sub{};
+                    sub.sin_family = AF_INET;
+                    sub.sin_port = htons(port);
+                    sub.sin_addr = sub_addr;
+                    sendto(pr.sock, kProbeMsg, plen, 0, reinterpret_cast<const sockaddr*>(&sub), sizeof(sub));
+                }
+
+                // 3. Optional loopback probe (unit tests / self check)
+                if (pr.send_loopback) {
+                    sockaddr_in lo{};
+                    lo.sin_family = AF_INET;
+                    lo.sin_port = htons(port);
+                    InetPtonA(AF_INET, "127.0.0.1", &lo.sin_addr);
+                    sendto(pr.sock, kProbeMsg, plen, 0, reinterpret_cast<const sockaddr*>(&lo), sizeof(lo));
+                }
             }
         }
-        socks.push_back(s);
     };
 
     bool probed_physical = false;
     for (const auto& a : adapters) {
         if (!a.is_virtual) {
-            send_probe_on(a.ip, false);
+            create_probe_sock(a.ip, a.broadcast_ip, false);
             probed_physical = true;
         }
     }
-    if (!probed_physical) send_probe_on(L"", include_self);
-    else if (include_self) send_probe_on(L"", true);
+    if (!probed_physical) create_probe_sock(L"", L"", include_self);
+    else if (include_self) create_probe_sock(L"", L"", true);
+
+    fire_all_probes();
 
     std::set<std::wstring> seen;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(150, timeout_ms));
-    while (!socks.empty() && std::chrono::steady_clock::now() < deadline) {
-        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now()).count();
-        if (rem <= 0) break;
+    const int total_ms = std::max(150, timeout_ms);
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto deadline = t0 + std::chrono::milliseconds(total_ms);
+    const auto retry_at = t0 + std::chrono::milliseconds(350);
+    bool retried = (total_ms <= 350);
+
+    while (!probes.empty()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        if (!retried && now >= retry_at) {
+            fire_all_probes();
+            retried = true;
+        }
+
+        auto wait_until = deadline;
+        if (!retried && retry_at < wait_until) {
+            wait_until = retry_at;
+        }
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(wait_until - now).count();
+        const long wait_ms = static_cast<long>(std::max<long long>(1, rem));
+
         fd_set rfds{};
         FD_ZERO(&rfds);
-        for (SOCKET s : socks) FD_SET(s, &rfds);
+        for (const auto& pr : probes) FD_SET(pr.sock, &rfds);
         timeval tv{};
-        tv.tv_sec = static_cast<long>(rem / 1000);
-        tv.tv_usec = static_cast<long>((rem % 1000) * 1000);
-        if (select(0, &rfds, nullptr, nullptr, &tv) <= 0) break;
+        tv.tv_sec = wait_ms / 1000;
+        tv.tv_usec = (wait_ms % 1000) * 1000;
+        const int sel = select(0, &rfds, nullptr, nullptr, &tv);
+        if (sel < 0) break;
+        if (sel == 0) continue;
 
-        for (SOCKET s : socks) {
-            if (!FD_ISSET(s, &rfds)) continue;
-            char buf[512]{};
+        for (const auto& pr : probes) {
+            if (!FD_ISSET(pr.sock, &rfds)) continue;
+            char buf[768]{};
             sockaddr_in from{};
             int fromlen = sizeof(from);
-            const int n = recvfrom(s, buf, static_cast<int>(sizeof(buf) - 1), 0,
+            const int n = recvfrom(pr.sock, buf, static_cast<int>(sizeof(buf) - 1), 0,
                                    reinterpret_cast<sockaddr*>(&from), &fromlen);
             if (n <= 0) continue;
             buf[n] = '\0';
@@ -233,25 +385,60 @@ std::vector<LanPeerInfo> DiscoverLanPeers(int timeout_ms, bool include_self) {
 
             wchar_t ipbuf[64]{};
             if (!InetNtopW(AF_INET, &from.sin_addr, ipbuf, 64)) continue;
-            std::wstring ip(ipbuf);
+            const std::wstring source_ip(ipbuf);
 
             std::vector<std::string> parts;
             std::stringstream ss(msg.substr(std::strlen(kReplyPrefix)));
             std::string tok;
-            while (std::getline(ss, tok, '|')) parts.push_back(tok);
+            while (std::getline(ss, tok, '|')) {
+                parts.push_back(TrimAsciiToken(std::move(tok)));
+            }
             if (parts.size() < 5) continue;
 
-            // Prefer the peer's advertised physical LAN IP if present and non-loopback
+            std::wstring ip = source_ip;
             if (parts.size() >= 6 && !parts[5].empty() && parts[5] != "127.0.0.1") {
-                ip = detail::Utf8ToWide(parts[5]);
+                const std::wstring adv_ip = detail::Utf8ToWide(parts[5]);
+                uint32_t adv_h = 0;
+                const bool adv_valid = ParseIpv4Host(adv_ip, adv_h) && ((adv_h >> 24) != 127);
+                if (adv_valid) {
+                    if (source_ip.starts_with(L"127.")) {
+                        // Loopback self-probe: accept peer's advertised primary LAN IP
+                        ip = adv_ip;
+                    } else if (adv_ip == source_ip || share_local_subnet(source_ip, adv_ip)) {
+                        ip = adv_ip;
+                    } else {
+                        // Cross-subnet or mismatched NIC advertised IP (e.g. VPN / secondary virtual NIC):
+                        // prefer the actual routable UDP sourceIp that delivered the reply!
+                        ip = source_ip;
+                    }
+                }
             }
-            if (!include_self && (self_ips.count(ip) > 0 || ip.starts_with(L"127."))) {
-                continue;
+
+            std::wstring peer_dev_id;
+            if (parts.size() >= 9 && !parts[8].empty()) {
+                std::string raw_id = parts[8];
+                std::string clean_id;
+                clean_id.reserve(raw_id.size());
+                for (char ch : raw_id) {
+                    if (ch == '|' || ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t') continue;
+                    if (ch >= 'A' && ch <= 'Z') clean_id.push_back(static_cast<char>(ch - 'A' + 'a'));
+                    else clean_id.push_back(ch);
+                }
+                peer_dev_id = detail::Utf8ToWide(clean_id);
+            }
+
+            if (!include_self) {
+                if (self_ips.count(ip) > 0 || self_ips.count(source_ip) > 0 || ip.starts_with(L"127.")) {
+                    continue;
+                }
+                if (!peer_dev_id.empty() && !self_dev_id.empty() && peer_dev_id == self_dev_id) {
+                    continue;
+                }
             }
 
             LanPeerInfo p;
             p.ip = ip;
-            p.port = static_cast<uint16_t>(std::atoi(parts[0].c_str()));
+            p.port = static_cast<uint16_t>(std::clamp(std::atoi(parts[0].c_str()), 0, 65535));
             p.require_auth = (parts[1] != "0");
             p.webdav_enabled = (parts[2] != "0");
             p.share_count = std::atoi(parts[3].c_str());
@@ -261,14 +448,19 @@ std::vector<LanPeerInfo> DiscoverLanPeers(int timeout_ms, bool include_self) {
                 const int sp = std::atoi(parts[7].c_str());
                 if (sp >= 1 && sp <= 65535) p.sftp_port = static_cast<uint16_t>(sp);
             }
+            p.device_id = std::move(peer_dev_id);
 
-            const std::wstring dedup = p.ip + L":" + std::to_wstring(p.port);
-            if (seen.insert(dedup).second) {
-                peers.push_back(std::move(p));
+            const uint16_t effective_port = (!p.webdav_enabled && p.sftp_enabled) ? p.sftp_port : p.port;
+            const std::wstring dedup_ep = p.ip + L":" + std::to_wstring(effective_port);
+            if (!seen.insert(dedup_ep).second) continue;
+            if (!p.device_id.empty()) {
+                const std::wstring dedup_id = L"id:" + p.device_id + L":" + std::to_wstring(effective_port);
+                if (!seen.insert(dedup_id).second) continue;
             }
+            peers.push_back(std::move(p));
         }
     }
-    for (SOCKET s : socks) closesocket(s);
+    for (const auto& pr : probes) closesocket(pr.sock);
     return peers;
 }
 
