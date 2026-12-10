@@ -1322,7 +1322,7 @@ int wmain(int argc, wchar_t** argv) {
         Check(blink::core::SplitRevealTarget(L"C:\\Users\\Demo\\Downloads\\Blink.zip", p_dir, p_leaf) &&
               p_dir == L"C:\\Users\\Demo\\Downloads" && p_leaf == L"Blink.zip",
               "SplitRevealTarget extracts parent directory and target file name");
-        Check(blink::core::SplitRevealTarget(L""C:\\Users\\Demo\\Downloads\\SubFolder\\"", p_dir, p_leaf) &&
+        Check(blink::core::SplitRevealTarget(L"\"C:\\Users\\Demo\\Downloads\\SubFolder\\\"", p_dir, p_leaf) &&
               p_dir == L"C:\\Users\\Demo\\Downloads" && p_leaf == L"SubFolder",
               "SplitRevealTarget selects subfolder inside its parent directory rather than entering it");
         Check(blink::core::SplitRevealTarget(L"C:\\", p_dir, p_leaf) &&
@@ -1346,7 +1346,7 @@ int wmain(int argc, wchar_t** argv) {
               run_cli_parse({L"/select,C:\\Temp\\t2.txt"}) == L"C:\\Temp\\t2.txt" &&
               run_cli_parse({L"/select,", L"C:\\Temp\\t3 space.txt"}) == L"C:\\Temp\\t3 space.txt" &&
               run_cli_parse({L"/e,/select,C:\\Temp\\t4.txt"}) == L"C:\\Temp\\t4.txt" &&
-              run_cli_parse({L"/n,", L"/e,/select,", L""C:\\Temp\\t5.txt""}) == L"C:\\Temp\\t5.txt" &&
+              run_cli_parse({L"/n,", L"/e,/select,", L"\"C:\\Temp\\t5.txt\""}) == L"C:\\Temp\\t5.txt" &&
               run_cli_parse({L"/select=C:\\Temp\\t6.txt"}) == L"C:\\Temp\\t6.txt",
               "TryParseSelectCliArg parses --select, /select,path, /select, path, /e,/select,path, and /select=path");
 
