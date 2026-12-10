@@ -700,7 +700,7 @@ void ShellSelectBridge::Initialize(HWND hwnd, SelectItemsCallback on_select) {
 
 void ShellSelectBridge::UpdateCurrentFolder(const std::wstring& local_dir_path) {
     impl_->EnsureComObjects();
-    const std::wstring norm = core::NormalizeDirectoryPath(local_dir_path);
+    const std::wstring norm = core::ExpandLocalShortPath(local_dir_path);
 
     if (norm.empty()) {
         {

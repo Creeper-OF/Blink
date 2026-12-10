@@ -1076,7 +1076,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 paths = std::move(pending_shell_select_paths_);
             }
             if (!paths.empty() && !is_spare_) {
-                std::wstring parent_dir = core::NormalizeDirectoryPath(folder);
+                std::wstring parent_dir = core::ExpandLocalShortPath(folder);
                 std::vector<std::wstring> leaves;
                 leaves.reserve(paths.size());
                 for (const auto& p : paths) {
@@ -1095,8 +1095,8 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
                     int target_p = ws.split_mode ? ws.active_pane : 0;
                     if (ws.split_mode &&
-                        core::ToLowerFast(ws.panes[target_p].current_path) != core::ToLowerFast(parent_dir) &&
-                        core::ToLowerFast(ws.panes[1 - target_p].current_path) == core::ToLowerFast(parent_dir)) {
+                        core::ToLowerFast(core::ExpandLocalShortPath(ws.panes[target_p].current_path)) != core::ToLowerFast(parent_dir) &&
+                        core::ToLowerFast(core::ExpandLocalShortPath(ws.panes[1 - target_p].current_path)) == core::ToLowerFast(parent_dir)) {
                         target_p = 1 - target_p;
                         ws.active_pane = target_p;
                     }
@@ -3880,7 +3880,7 @@ void BlinkWindow::RevealTargetsInPane(int tab_idx, int pane_idx,
     if (tab_idx < 0 || tab_idx >= static_cast<int>(tabs_.size())) return;
     if (pane_idx < 0 || pane_idx > 1) return;
 
-    const std::wstring norm_dir = core::NormalizeDirectoryPath(parent_dir);
+    const std::wstring norm_dir = core::ExpandLocalShortPath(parent_dir);
     auto& pane = tabs_[static_cast<size_t>(tab_idx)].panes[pane_idx];
     std::unordered_set<std::wstring> low_targets;
     std::vector<std::wstring> clean_names;
@@ -3897,7 +3897,7 @@ void BlinkWindow::RevealTargetsInPane(int tab_idx, int pane_idx,
 
     const bool same_loaded_dir = (!pane.IsRemote() && !pane.is_search_view &&
                                   !pane.is_loading && !pane.entries.empty() &&
-                                  core::ToLowerFast(pane.current_path) == core::ToLowerFast(norm_dir));
+                                  core::ToLowerFast(core::ExpandLocalShortPath(pane.current_path)) == core::ToLowerFast(norm_dir));
     if (same_loaded_dir) {
         if (!pane.filter_text.empty()) {
             pane.SetFilter(L"");

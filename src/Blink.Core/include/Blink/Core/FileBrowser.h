@@ -76,6 +76,8 @@ bool IsPotentiallySlowOrVirtualPath(const std::wstring& path);
 std::vector<KnownPlace> EnumerateKnownPlaces();
 
 std::wstring NormalizeDirectoryPath(const std::wstring& raw_path);
+// Expands 8.3 DOS short components (e.g. "C:\Users\RUNNER~1\...\SCREEN~1.PNG") on fast local drives via GetLongPathNameW; zero I/O when no '~' is present.
+std::wstring ExpandLocalShortPath(const std::wstring& raw_path);
 std::wstring ParentDirectoryPath(const std::wstring& dir_path);
 std::wstring JoinPath(const std::wstring& base, const std::wstring& child);
 

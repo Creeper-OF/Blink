@@ -120,6 +120,18 @@ std::wstring NormalizeDirectoryPath(const std::wstring& raw) {
     return p;
 }
 
+std::wstring ExpandLocalShortPath(const std::wstring& raw_path) {
+    std::wstring norm = NormalizeDirectoryPath(raw_path);
+    if (!norm.empty() && norm.find(L'~') != std::wstring::npos && !IsPotentiallySlowOrVirtualPath(norm)) {
+        wchar_t buf[MAX_PATH * 4]{};
+        const DWORD len = GetLongPathNameW(norm.c_str(), buf, static_cast<DWORD>(std::size(buf)));
+        if (len > 0 && len < std::size(buf)) {
+            norm = NormalizeDirectoryPath(std::wstring(buf, len));
+        }
+    }
+    return norm;
+}
+
 std::wstring ParentDirectoryPath(const std::wstring& dir_path) {
     const std::wstring p = NormalizeDirectoryPath(dir_path);
     if (p.empty()) return {};
@@ -162,7 +174,7 @@ bool SplitRevealTarget(const std::wstring& raw_target,
                        std::wstring& out_leaf_name) {
     out_parent_dir.clear();
     out_leaf_name.clear();
-    const std::wstring norm = NormalizeDirectoryPath(raw_target);
+    const std::wstring norm = ExpandLocalShortPath(raw_target);
     if (norm.empty()) return false;
 
     const std::wstring parent = ParentDirectoryPath(norm);

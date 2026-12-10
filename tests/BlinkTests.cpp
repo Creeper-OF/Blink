@@ -1391,19 +1391,41 @@ int wmain(int argc, wchar_t** argv) {
               "ShellSelectBridge IPersistFolder2::GetCurFolder returns active folder PIDL");
         if (cur_folder_pidl) CoTaskMemFree(cur_folder_pidl);
 
+        const std::wstring canon_reveal_dir = blink::core::ExpandLocalShortPath(reveal_dir);
+        const std::wstring canon_f1 = blink::core::ExpandLocalShortPath(target_f1);
+        const std::wstring canon_f2 = blink::core::ExpandLocalShortPath(target_f2);
+        {
+            std::wstring sp_dir, sp_leaf;
+            Check(blink::core::SplitRevealTarget(target_f1, sp_dir, sp_leaf) &&
+                  blink::core::ToLowerFast(sp_dir) == blink::core::ToLowerFast(canon_reveal_dir) &&
+                  sp_leaf == L"alpha_target.png",
+                  "SplitRevealTarget expands 8.3 short directory/file paths to canonical long names");
+        }
+
         PIDLIST_ABSOLUTE p1_abs = ILCreateFromPathW(target_f1.c_str());
         PIDLIST_ABSOLUTE p2_abs = ILCreateFromPathW(target_f2.c_str());
         Check(p1_abs != nullptr && p2_abs != nullptr, "Created real Win32 ITEMIDLISTs for target files");
         if (p1_abs && p2_abs && fv && sv) {
             PCUITEMID_CHILD children[2] = { ILFindLastID(p1_abs), ILFindLastID(p2_abs) };
-            Check(SUCCEEDED(fv->SelectAndPositionItems(2, children, nullptr, SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_FOCUSED)) &&
-                  cb_folder == reveal_dir && cb_paths.size() == 2 &&
-                  cb_paths[0] == target_f1 && cb_paths[1] == target_f2,
+            const HRESULT hr_sel_pos = fv->SelectAndPositionItems(
+                2, children, nullptr, SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_FOCUSED);
+            const bool ok_sel_pos =
+                SUCCEEDED(hr_sel_pos) &&
+                blink::core::ToLowerFast(cb_folder) == blink::core::ToLowerFast(canon_reveal_dir) &&
+                cb_paths.size() == 2 &&
+                blink::core::ToLowerFast(blink::core::ExpandLocalShortPath(cb_paths[0])) == blink::core::ToLowerFast(canon_f1) &&
+                blink::core::ToLowerFast(blink::core::ExpandLocalShortPath(cb_paths[1])) == blink::core::ToLowerFast(canon_f2);
+            Check(ok_sel_pos,
                   "IFolderView::SelectAndPositionItems resolves relative child PIDLs to exact target file paths");
 
             cb_paths.clear();
-            Check(SUCCEEDED(sv->SelectItem(children[0], SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE)) &&
-                  cb_paths.size() == 1 && cb_paths[0] == target_f1,
+            const HRESULT hr_sel_item = sv->SelectItem(
+                children[0], SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE);
+            const bool ok_sel_item =
+                SUCCEEDED(hr_sel_item) &&
+                cb_paths.size() == 1 &&
+                blink::core::ToLowerFast(blink::core::ExpandLocalShortPath(cb_paths[0])) == blink::core::ToLowerFast(canon_f1);
+            Check(ok_sel_item,
                   "IShellView::SelectItem fallback resolves child PIDL to exact target file path");
         }
         if (p1_abs) CoTaskMemFree(p1_abs);
