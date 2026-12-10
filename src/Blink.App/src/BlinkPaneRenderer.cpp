@@ -513,6 +513,73 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                      D2D1::Point2F(cx_b + radius * 0.48f, cy_b - radius * 0.34f), br_saved_fg.Get(), sw);
     };
 
+    const bool has_located_set = !pane.located_names_lower.empty();
+    const uint64_t loc_elapsed_ms = (has_located_set && pane.locate_anim_start_ms > 0)
+        ? (GetTickCount64() - pane.locate_anim_start_ms)
+        : 999999ULL;
+    float loc_scale = 1.0f;
+    if (loc_elapsed_ms < 200) {
+        const float t = static_cast<float>(loc_elapsed_ms) / 200.0f;
+        loc_scale = 0.35f + 0.85f * (1.0f - (1.0f - t) * (1.0f - t));
+    } else if (loc_elapsed_ms < 340) {
+        const float t = static_cast<float>(loc_elapsed_ms - 200) / 140.0f;
+        loc_scale = 1.20f - 0.20f * t;
+    }
+    const bool loc_pulsing = (loc_elapsed_ms < 2600);
+    const float loc_pulse_phase = loc_pulsing
+        ? std::fmod(static_cast<float>(loc_elapsed_ms) / 880.0f, 1.0f)
+        : 0.0f;
+
+    auto br_loc_fill   = host_.CreateBrush({1.00f, 0.40f, 0.10f, 0.98f});
+    auto br_loc_gold   = host_.CreateBrush({1.00f, 0.65f, 0.12f, 0.96f});
+    auto br_loc_bg     = host_.CreateBrush({1.00f, 0.64f, 0.12f, palette_.is_dark ? 0.22f : 0.17f});
+    auto br_loc_shadow = host_.CreateBrush({0.0f, 0.0f, 0.0f, 0.34f});
+    auto br_loc_white  = host_.CreateBrush({1.0f, 1.0f, 1.0f, 0.98f});
+    auto br_loc_pulse  = host_.CreateBrush({1.00f, 0.56f, 0.12f, loc_pulsing ? (0.76f * (1.0f - loc_pulse_phase)) : 0.0f});
+
+    auto is_entry_located = [&](const core::FileEntry& e) -> bool {
+        return has_located_set && (pane.located_names_lower.find(e.name_lower) != pane.located_names_lower.end());
+    };
+
+    auto draw_locate_badge = [&](float cx_b, float cy_b, float base_radius) {
+        const float r = base_radius * loc_scale;
+        if (loc_pulsing) {
+            const float pr = base_radius * (1.05f + 1.25f * loc_pulse_phase);
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx_b, cy_b), pr, pr),
+                            br_loc_pulse.Get(), std::max(1.2f, base_radius * 0.24f));
+        }
+        if (locate_badge_bmp_) {
+            const auto px = locate_badge_bmp_->GetPixelSize();
+            const float max_half = r * 1.45f;
+            float hw = max_half, hh = max_half;
+            if (px.width > 0 && px.height > 0) {
+                if (px.width >= px.height) {
+                    hh = max_half * (static_cast<float>(px.height) / static_cast<float>(px.width));
+                } else {
+                    hw = max_half * (static_cast<float>(px.width) / static_cast<float>(px.height));
+                }
+            }
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx_b, cy_b + 1.0f), max_half * 0.88f, max_half * 0.88f),
+                            br_loc_shadow.Get());
+            dc->DrawBitmap(locate_badge_bmp_.Get(),
+                           D2D1::RectF(cx_b - hw, cy_b - hh, cx_b + hw, cy_b + hh),
+                           1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            return;
+        }
+        // Built-in HD high-contrast glowing target/locator pin badge
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx_b, cy_b + 1.1f), r + 0.6f, r + 0.6f), br_loc_shadow.Get());
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx_b, cy_b), r, r), br_loc_fill.Get());
+        dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx_b, cy_b), r, r), br_loc_white.Get(), std::max(1.1f, r * 0.18f));
+        const float sw = std::max(1.0f, r * 0.16f);
+        dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx_b, cy_b), r * 0.46f, r * 0.46f), br_loc_white.Get(), sw);
+        dc->DrawLine(D2D1::Point2F(cx_b, cy_b - r * 0.74f), D2D1::Point2F(cx_b, cy_b - r * 0.30f), br_loc_white.Get(), sw);
+        dc->DrawLine(D2D1::Point2F(cx_b, cy_b + r * 0.30f), D2D1::Point2F(cx_b, cy_b + r * 0.74f), br_loc_white.Get(), sw);
+        dc->DrawLine(D2D1::Point2F(cx_b - r * 0.74f, cy_b), D2D1::Point2F(cx_b - r * 0.30f, cy_b), br_loc_white.Get(), sw);
+        dc->DrawLine(D2D1::Point2F(cx_b + r * 0.30f, cy_b), D2D1::Point2F(cx_b + r * 0.74f, cy_b), br_loc_white.Get(), sw);
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx_b, cy_b), std::max(0.9f, r * 0.17f), std::max(0.9f, r * 0.17f)),
+                        br_loc_white.Get());
+    };
+
     if (pane.view_mode == core::ViewMode::PhotoWall) {
         const float gap = 8.0f;
         const float target_h = std::clamp(168.0f * zoom, 100.0f, 280.0f);
@@ -561,6 +628,16 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
 
         const float content_h = cur_y + 48.0f;
         pane.max_scroll = std::max(0.0f, content_h - vp_h);
+        if (pane.pending_center_row >= 0 && pane.pending_center_row < total_i) {
+            for (const auto& r_info : rows) {
+                if (pane.pending_center_row >= r_info.start_vi && pane.pending_center_row < r_info.end_vi) {
+                    const float ideal = std::clamp(r_info.y + r_info.h * 0.5f - vp_h * 0.5f, 0.0f, pane.max_scroll);
+                    pane.scroll_y.Snap(ideal);
+                    break;
+                }
+            }
+            pane.pending_center_row = -1;
+        }
         const float scroll = std::clamp(pane.scroll_y.value, 0.0f, pane.max_scroll);
 
         auto br_cap_bg = host_.CreateBrush({0.04f, 0.05f, 0.07f, 0.72f});
@@ -605,10 +682,14 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                     draw_text(e.name, {cap_r.left + 6.0f, cap_r.top, cap_r.right - 6.0f, cap_r.bottom},
                               fmt_small_.Get(), br_white.Get());
                 }
+                const bool located = is_entry_located(e);
                 if (IsPaneRemote(pane) && e.is_saved_locally && !e.is_directory) {
-                    draw_saved_badge(cr.right - 12.0f, cr.top + 12.0f, 7.2f);
+                    draw_saved_badge(located ? (cr.right - 34.0f) : (cr.right - 12.0f), cr.top + 13.0f, 7.2f);
                 }
-                if (sel || vi == pane.focused_row) {
+                if (located) {
+                    dc->DrawRoundedRectangle(ToRounded(cr, 8.0f), br_loc_gold.Get(), 2.6f);
+                    draw_locate_badge(cr.right - 13.5f, cr.top + 13.5f, 9.8f);
+                } else if (sel || vi == pane.focused_row) {
                     dc->DrawRoundedRectangle(ToRounded(cr, 8.0f), br_accent.Get(), sel ? 2.2f : 1.2f);
                 }
             }
@@ -620,6 +701,13 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
         const int total_rows = static_cast<int>((total + static_cast<size_t>(cols) - 1) / static_cast<size_t>(cols));
         const float content_h = static_cast<float>(total_rows) * cell_h;
         pane.max_scroll = std::max(0.0f, content_h - vp_h);
+        if (pane.pending_center_row >= 0 && pane.pending_center_row < static_cast<int>(total)) {
+            const int target_r = pane.pending_center_row / cols;
+            const float ideal = std::clamp(static_cast<float>(target_r) * cell_h + cell_h * 0.5f - vp_h * 0.5f,
+                                           0.0f, pane.max_scroll);
+            pane.scroll_y.Snap(ideal);
+            pane.pending_center_row = -1;
+        }
         const float sy = std::clamp(pane.scroll_y.value, 0.0f, pane.max_scroll);
 
         const int r0 = std::max(0, static_cast<int>(sy / cell_h));
@@ -634,28 +722,38 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                 const int hidx = static_cast<int>(hits_.size());
                 hits_.push_back({cr, HitKind::FileItem, vi, pane_idx});
                 const bool sel = pane.selected[static_cast<size_t>(vi)] != 0;
-                if (sel) dc->FillRoundedRectangle(ToRounded(cr, 8.0f), br_sel.Get());
+                const bool located = is_entry_located(e);
+                if (located) dc->FillRoundedRectangle(ToRounded(cr, 8.0f), br_loc_bg.Get());
+                else if (sel) dc->FillRoundedRectangle(ToRounded(cr, 8.0f), br_sel.Get());
                 else if (hidx == hovered_hit_) dc->FillRoundedRectangle(ToRounded(cr, 8.0f), br_hover.Get());
-                if (vi == pane.focused_row) dc->DrawRoundedRectangle(ToRounded(cr, 8.0f), br_accent.Get(), 1.0f);
+                if (located) dc->DrawRoundedRectangle(ToRounded(cr, 8.0f), br_loc_gold.Get(), 1.9f);
+                else if (vi == pane.focused_row) dc->DrawRoundedRectangle(ToRounded(cr, 8.0f), br_accent.Get(), 1.0f);
 
                 const std::wstring full_path = pane.FullPathAtVisible(vi);
                 const float thumb_b = cr.top + (cell_h - 42.0f);
                 const ui::RectF thumb_rc{cr.left + 8.0f, cr.top + 6.0f, cr.right - 8.0f, thumb_b};
+                ui::RectF visual_icon_rc = thumb_rc;
                 if (!TryDrawEntryThumbnail(dc, thumb_rc, full_path, e.name, e.category,
                                            e.size_bytes, e.is_cloud_offline, 6.0f, pane.remote_idx, e.modified_ft)) {
                     const float ic_s = std::clamp(46.0f * zoom, 32.0f, 76.0f);
                     const float ic_l = (cr.left + cr.right - ic_s) * 0.5f;
                     const float ic_t = cr.top + std::max(4.0f, (thumb_b - cr.top - ic_s) * 0.5f);
+                    visual_icon_rc = {ic_l, ic_t, ic_l + ic_s, ic_t + ic_s};
                     const std::wstring icon_path = IsPaneRemote(pane)
                         ? (L"remote://" + std::to_wstring(pane.remote_idx) + L"|" + full_path)
                         : full_path;
-                    ui::DrawSystemFileIcon(dc, {ic_l, ic_t, ic_l + ic_s, ic_t + ic_s},
+                    ui::DrawSystemFileIcon(dc, visual_icon_rc,
                                            icon_path, e.extension, e.category,
                                            e.is_directory, e.is_reparse, e.is_cloud_offline,
                                            IsPaneRemote(pane), palette_.is_dark, folder_preset_for(e));
                 }
                 if (IsPaneRemote(pane) && e.is_saved_locally && !e.is_directory) {
                     draw_saved_badge(thumb_rc.right - 6.0f, thumb_rc.bottom - 6.0f, 6.2f);
+                }
+                if (located) {
+                    draw_locate_badge(visual_icon_rc.right - 1.5f,
+                                      visual_icon_rc.top + 3.5f,
+                                      std::clamp(8.4f * zoom, 6.8f, 12.2f));
                 }
                 draw_text(e.name, {cr.left + 4.0f, thumb_b + 2.0f, cr.right - 4.0f, cr.bottom - 4.0f},
                           fmt_center_.Get(), br_text.Get());
@@ -666,6 +764,12 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
         // Add 64px tail blank space at bottom so user can always right-click empty area!
         const float content_h = static_cast<float>(total) * row_h + 64.0f;
         pane.max_scroll = std::max(0.0f, content_h - vp_h);
+        if (pane.pending_center_row >= 0 && pane.pending_center_row < static_cast<int>(total)) {
+            const float ideal = std::clamp(static_cast<float>(pane.pending_center_row) * row_h + row_h * 0.5f - vp_h * 0.5f,
+                                           0.0f, pane.max_scroll);
+            pane.scroll_y.Snap(ideal);
+            pane.pending_center_row = -1;
+        }
         const float sy = std::clamp(pane.scroll_y.value, 0.0f, pane.max_scroll);
 
         const int i0 = std::max(0, static_cast<int>(sy / row_h));
@@ -710,14 +814,23 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                     }
                 }
             }
-            if (sel) dc->FillRoundedRectangle(ToRounded(rr, 6.0f), br_sel.Get());
+            const bool located = is_entry_located(e);
+            if (located) dc->FillRoundedRectangle(ToRounded(rr, 6.0f), br_loc_bg.Get());
+            else if (sel) dc->FillRoundedRectangle(ToRounded(rr, 6.0f), br_sel.Get());
             else if (diff_br) dc->FillRoundedRectangle(ToRounded(rr, 6.0f), diff_br);
             else if (hidx == hovered_hit_) dc->FillRoundedRectangle(ToRounded(rr, 6.0f), br_hover.Get());
             if (diff_badge) {
                 draw_text(diff_badge, {rr.right - 44.0f, rr.top, rr.right - 8.0f, rr.bottom},
                           fmt_small_.Get(), br_accent.Get());
             }
-            if (vi == pane.focused_row) dc->DrawRoundedRectangle(ToRounded(rr, 6.0f), br_accent.Get(), 1.0f);
+            if (located) {
+                dc->DrawRoundedRectangle(ToRounded(rr, 6.0f), br_loc_gold.Get(), 1.6f);
+                dc->FillRoundedRectangle(
+                    ToRounded({rr.left + 1.5f, rr.top + 4.0f, rr.left + 4.8f, rr.bottom - 4.0f}, 1.6f),
+                    br_loc_gold.Get());
+            } else if (vi == pane.focused_row) {
+                dc->DrawRoundedRectangle(ToRounded(rr, 6.0f), br_accent.Get(), 1.0f);
+            }
 
             const float icon_s = std::clamp(((pane.view_mode == core::ViewMode::Compact) ? 18.0f : 24.0f) * zoom, 14.0f, 40.0f);
             const float iy = ry + (row_h - icon_s) * 0.5f;
@@ -735,6 +848,12 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
             }
             if (IsPaneRemote(pane) && e.is_saved_locally && !e.is_directory) {
                 draw_saved_badge(icon_rc.right - 2.5f, icon_rc.bottom - 2.5f, 4.6f);
+            }
+            if (located) {
+                draw_locate_badge(
+                    icon_rc.right - 0.5f,
+                    icon_rc.top + 1.5f,
+                    std::clamp(((pane.view_mode == core::ViewMode::Compact) ? 5.2f : 6.2f) * zoom, 4.8f, 9.6f));
             }
 
             const float name_r = show_cols ? std::min(col0_r - 6.0f, row_r) : (rr.right - 90.0f);

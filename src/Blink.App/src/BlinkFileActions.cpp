@@ -325,6 +325,12 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
         case CtxAction::Open:
             if (pane.focused_row >= 0) ActivateVisibleItem(active_p, pane.focused_row);
             break;
+        case CtxAction::OpenFileLocation:
+            if (pane.focused_row >= 0) {
+                const std::wstring target = pane.FullPathAtVisible(pane.focused_row);
+                if (!target.empty()) RevealTargetInBlink(target);
+            }
+            break;
         case CtxAction::OpenInNewTab:
             if (pane.focused_row >= 0 && tabs_.size() < 10) {
                 const std::wstring full = pane.FullPathAtVisible(pane.focused_row);

@@ -202,12 +202,16 @@ void BlinkWindow::NavigatePane(int tab_idx, int pane_idx, const std::wstring& ra
     pane.remote_dir.clear();
     const bool same_dir = (!norm.empty() && !pane.is_search_view &&
                            core::ToLowerFast(pane.current_path) == core::ToLowerFast(norm));
-    if (same_dir) {
+    if (!pane.pending_select_names.empty()) {
+        // Explicit "Show in folder" / "/select" navigation: never let saved_scroll_y override target centering!
+        pane.preserve_scroll_next_load = false;
+    } else if (same_dir) {
         pane.preserve_scroll_next_load = true;
         pane.saved_scroll_y = pane.scroll_y.target;
         pane.saved_focused_row = pane.focused_row;
     } else {
         pane.preserve_scroll_next_load = false;
+        pane.ClearLocatedHighlight();
         if (tab_idx == active_tab_ && !norm.empty()) {
             pane_enter_anim_[pane_idx].Snap(0.0f);
             pane_enter_anim_[pane_idx].target = 1.0f;
@@ -444,20 +448,29 @@ void BlinkWindow::DrainListingResults() {
                 target_pane.saved_focused_row = target_pane.focused_row;
             }
             target_pane.ApplyListing(std::move(item.listing), item.generation);
-            if (gen_match && !target_pane.pending_select_name.empty()) {
-                const std::wstring want = target_pane.pending_select_name;
-                target_pane.pending_select_name.clear();
+            if (gen_match && !target_pane.pending_select_names.empty()) {
+                std::unordered_set<std::wstring> want_low;
+                for (const auto& w : target_pane.pending_select_names) {
+                    if (!w.empty()) want_low.insert(core::ToLowerFast(w));
+                }
+                target_pane.pending_select_names.clear();
+                int first_vi = -1;
+                std::fill(target_pane.selected.begin(), target_pane.selected.end(), static_cast<uint8_t>(0));
                 for (size_t vi = 0; vi < target_pane.visible_indices.size(); ++vi) {
                     const auto& e = target_pane.entries[target_pane.visible_indices[vi]];
-                    if (_wcsicmp(e.name.c_str(), want.c_str()) == 0) {
-                        std::fill(target_pane.selected.begin(), target_pane.selected.end(), static_cast<uint8_t>(0));
+                    if (want_low.find(e.name_lower) != want_low.end()) {
                         target_pane.selected[vi] = 1;
-                        target_pane.focused_row = static_cast<int>(vi);
-                        target_pane.anchor_row = static_cast<int>(vi);
-                        const float est_y = std::max(0.0f, static_cast<float>(vi) * 34.0f - 120.0f);
-                        target_pane.scroll_y.Snap(est_y);
-                        break;
+                        if (first_vi < 0) first_vi = static_cast<int>(vi);
                     }
+                }
+                if (first_vi >= 0) {
+                    target_pane.located_names_lower = std::move(want_low);
+                    target_pane.locate_anim_start_ms = GetTickCount64();
+                    target_pane.focused_row = first_vi;
+                    target_pane.anchor_row = first_vi;
+                    target_pane.pending_center_row = first_vi;
+                } else {
+                    target_pane.ClearLocatedHighlight();
                 }
             }
             if (gen_match && target_pane.IsRemote()) {
@@ -474,6 +487,14 @@ void BlinkWindow::DrainListingResults() {
     }
 
     if (any_applied) {
+        if (active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
+            const auto& ap = tabs_[static_cast<size_t>(active_tab_)].Active();
+            if (!ap.located_names_lower.empty() && ap.locate_anim_start_ms > 0 &&
+                (GetTickCount64() - ap.locate_anim_start_ms) < 2600) {
+                RefreshPreviewForSelection();
+                KickAnimation();
+            }
+        }
         Render();
         if (!opts_.bench_dir.empty() && !bench_completed_) {
             const auto& pane = tabs_[0].panes[0];
@@ -1967,6 +1988,13 @@ void BlinkWindow::ReloadWallpaperBitmap() {
         }
     }
     wallpaper_bmp_ = ui::LoadBitmapFromFile(host_.Context(), path);
+}
+
+void BlinkWindow::ReloadLocateBadgeBitmap() {
+    locate_badge_bmp_.Reset();
+    const std::wstring& path = settings_.theme.locate_badge_image;
+    if (path.empty() || !host_.Context()) return;
+    locate_badge_bmp_ = ui::LoadBitmapFromFile(host_.Context(), path);
 }
 
 void BlinkWindow::ApplyCustomFolderColor(const std::wstring& color_key) {

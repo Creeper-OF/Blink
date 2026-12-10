@@ -228,6 +228,8 @@ AppSettings LoadSettings() {
                 s.theme.global_folder_front_icon = Utf8ToWide(v);
             } else if (k == "global_file_icon") {
                 s.theme.global_file_icon = Utf8ToWide(v);
+            } else if (k == "locate_badge_image") {
+                s.theme.locate_badge_image = Utf8ToWide(v);
             } else if (k == "folder_content_preview") {
                 s.theme.folder_content_preview = (v != "0");
             } else if (k == "global_icon_override_custom") {
@@ -353,6 +355,7 @@ bool SaveSettings(const AppSettings& s) {
     out << "global_folder_icon=" << WideToUtf8(s.theme.global_folder_icon) << "\n";
     out << "global_folder_front_icon=" << WideToUtf8(s.theme.global_folder_front_icon) << "\n";
     out << "global_file_icon=" << WideToUtf8(s.theme.global_file_icon) << "\n";
+    out << "locate_badge_image=" << WideToUtf8(s.theme.locate_badge_image) << "\n";
     out << "folder_content_preview=" << (s.theme.folder_content_preview ? 1 : 0) << "\n";
     out << "global_icon_override_custom=" << (s.theme.global_icon_override_custom ? 1 : 0) << "\n";
     out << "default_view=" << static_cast<int>(s.default_view) << "\n";

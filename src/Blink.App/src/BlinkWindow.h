@@ -11,6 +11,7 @@
 #include "Blink/Core/Theme.h"
 #include "Blink/Core/ThreadPool.h"
 #include "Blink/FileOps/FileOps.h"
+#include "Blink/FileOps/ShellSelectBridge.h"
 #include "Blink/Remote/RemoteClient.h"
 #include "Blink/Remote/ShareServer.h"
 #include "Blink/Remote/ClipboardSync.h"
@@ -99,6 +100,8 @@ enum class HitKind : uint8_t {
     DrawerGlobalFolderFrontClear,
     DrawerGlobalFileIconPick,
     DrawerGlobalFileIconClear,
+    DrawerLocateBadgePick,
+    DrawerLocateBadgeClear,
     DrawerDefaultFmToggle,
     TransferCancelBtn,
     SidebarShareManager,
@@ -151,6 +154,7 @@ struct StartupOptions {
     bool shared_is_default_fm = false;
     ui::ComPtr<ID2D1Bitmap1> shared_wallpaper_bmp;
     ui::ComPtr<ID2D1Bitmap1> shared_logo_bmp;
+    ui::ComPtr<ID2D1Bitmap1> shared_locate_badge_bmp;
     std::vector<core::DriveInfo> shared_drives;
     std::vector<core::KnownPlace> shared_places;
     bool start_as_spare = false;
@@ -292,6 +296,8 @@ private:
     bool PromptCreateDesktopShortcutAndRelocate();
     void PickWallpaperFile();
     void ReloadWallpaperBitmap();
+    void ReloadLocateBadgeBitmap();
+    void SyncShellSelectFolder();
     void ApplyCustomFolderColor(const std::wstring& color_key);
     void RecordMetricsAndMaybeExit();
 
@@ -320,6 +326,10 @@ private:
     void ReleaseDriveHandles(wchar_t drive_letter);
     void ExpandFromQuickSearch(const std::wstring& query);
     void RevealTargetInBlink(const std::wstring& target_path);
+    void RevealTargetsInPane(int tab_idx, int pane_idx,
+                             const std::wstring& parent_dir,
+                             const std::vector<std::wstring>& leaf_names,
+                             bool push_history = true);
     void SpawnInProcessWindow();
     BlinkWindow* SpawnInProcessWindowWithOptions(StartupOptions child_opts);
     void DetachTabToNewWindow(int tab_idx, POINT screen_pt, bool begin_drag_move);
@@ -388,6 +398,7 @@ private:
     static constexpr UINT kMsgSshHostKeyPrompt = WM_APP + 19;
     static constexpr UINT kMsgRemoteClipboardImage = WM_APP + 20;
     static constexpr UINT kMsgRemotePreviewReady = WM_APP + 21;
+    static constexpr UINT kMsgShellSelectItems = WM_APP + 22;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr UINT_PTR kSpareWarmTimerId = 2;
     static constexpr UINT_PTR kClipDebounceTimerId = 3;
@@ -419,6 +430,10 @@ private:
     ui::AnimatedWallpaper animated_wallpaper_;
     bool show_video_settings_ = false;
     ui::ComPtr<ID2D1Bitmap1> app_logo_bmp_;
+    ui::ComPtr<ID2D1Bitmap1> locate_badge_bmp_;
+    ops::ShellSelectBridge shell_select_bridge_;
+    std::wstring pending_shell_select_folder_;
+    std::vector<std::wstring> pending_shell_select_paths_;
 
     std::vector<TabWorkspace> tabs_;
     int active_tab_ = 0;

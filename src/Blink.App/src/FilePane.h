@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace blink::app {
@@ -50,8 +51,17 @@ struct FilePane {
     bool preserve_scroll_next_load = false;
     float saved_scroll_y = 0.0f;
     int saved_focused_row = -1;
-    std::wstring pending_select_name;
+    std::vector<std::wstring> pending_select_names;
+    std::unordered_set<std::wstring> located_names_lower;
+    uint64_t locate_anim_start_ms = 0;
+    int pending_center_row = -1;
     ui::RectF viewport_rect{};
+
+    void ClearLocatedHighlight() noexcept {
+        located_names_lower.clear();
+        locate_anim_start_ms = 0;
+        pending_center_row = -1;
+    }
 
     // State helpers
     std::wstring DisplayTitle() const;

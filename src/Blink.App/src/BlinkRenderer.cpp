@@ -1305,6 +1305,9 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
     draw_icon_pair(settings_.theme.global_file_icon.empty() ? L"全局文件图标（可选）" : L"✓ 已设全局文件图标",
                    L"重置", !settings_.theme.global_file_icon.empty(),
                    HitKind::DrawerGlobalFileIconPick, HitKind::DrawerGlobalFileIconClear);
+    draw_icon_pair(settings_.theme.locate_badge_image.empty() ? L"定位提示角标图（右上角）" : L"✓ 已设自定义定位角标",
+                   L"默认", !settings_.theme.locate_badge_image.empty(),
+                   HitKind::DrawerLocateBadgePick, HitKind::DrawerLocateBadgeClear);
     y += 4.0f;
 
     // 7. Zero-Admin HKCU Default File Manager Toggle

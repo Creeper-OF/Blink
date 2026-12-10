@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlinkV2 VERSION 2.9.3 LANGUAGES C CXX)
+project(BlinkV2 VERSION 2.9.4 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -114,11 +114,12 @@ target_link_libraries(Blink.UI PUBLIC
 add_library(Blink.FileOps STATIC
     src/Blink.FileOps/src/FileOps.cpp
     src/Blink.FileOps/src/BatchAndArchive.cpp
+    src/Blink.FileOps/src/ShellSelectBridge.cpp
 )
 target_include_directories(Blink.FileOps PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.FileOps/include
 )
-target_link_libraries(Blink.FileOps PUBLIC Blink.Core shell32 ole32 user32)
+target_link_libraries(Blink.FileOps PUBLIC Blink.Core shell32 ole32 oleaut32 shlwapi user32)
 
 # ---------------------------------------------------------------------------
 # Blink.Remote (WebDAV WinHTTP + Native Persistent libssh2 SFTP + SMB + Disk Cache)

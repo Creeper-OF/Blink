@@ -3,8 +3,10 @@
 #include "Blink/Core/BlkIndex.h"
 #include "Blink/Core/DirWatcher.h"
 #include "Blink/Core/FileBrowser.h"
+#include "Blink/Core/Settings.h"
 #include "Blink/Core/ThreadPool.h"
 #include "Blink/FileOps/FileOps.h"
+#include "Blink/FileOps/ShellSelectBridge.h"
 #include "Blink/Remote/RemoteClient.h"
 #include "Blink/Remote/ShareServer.h"
 #include "Blink/Remote/ClipboardSync.h"
@@ -19,7 +21,11 @@
 #include <iostream>
 #include <mutex>
 #include <objbase.h>
+#include <servprov.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -1307,6 +1313,112 @@ int wmain(int argc, wchar_t** argv) {
         }
 
         blink::remote::StopClipboardSync();
+    }
+
+    // 11. v2.9.4 Show-in-Folder: SplitRevealTarget (file & subfolder), all /select CLI variants,
+    //     ShellSelectBridge COM (IServiceProvider -> IShellBrowser -> IFolderView/IShellView), and locate_badge_image
+    {
+        std::wstring p_dir, p_leaf;
+        Check(blink::core::SplitRevealTarget(L"C:\\Users\\Demo\\Downloads\\Blink.zip", p_dir, p_leaf) &&
+              p_dir == L"C:\\Users\\Demo\\Downloads" && p_leaf == L"Blink.zip",
+              "SplitRevealTarget extracts parent directory and target file name");
+        Check(blink::core::SplitRevealTarget(L""C:\\Users\\Demo\\Downloads\\SubFolder\\"", p_dir, p_leaf) &&
+              p_dir == L"C:\\Users\\Demo\\Downloads" && p_leaf == L"SubFolder",
+              "SplitRevealTarget selects subfolder inside its parent directory rather than entering it");
+        Check(blink::core::SplitRevealTarget(L"C:\\", p_dir, p_leaf) &&
+              p_dir == L"C:\\" && p_leaf.empty(),
+              "SplitRevealTarget keeps drive root intact with empty leaf");
+        Check(blink::core::SplitRevealTarget(L"\\\\NAS\\Share\\Video\\clip.mp4", p_dir, p_leaf) &&
+              p_dir == L"\\\\NAS\\Share\\Video" && p_leaf == L"clip.mp4",
+              "SplitRevealTarget handles UNC network paths cleanly");
+
+        // Test all 6 real-world /select CLI flag variants
+        auto run_cli_parse = [](const std::vector<std::wstring>& args) -> std::wstring {
+            std::wstring sel;
+            for (size_t i = 0; i < args.size(); ++i) {
+                std::wstring got;
+                if (blink::core::TryParseSelectCliArg(args, i, got)) sel = got;
+                else if (blink::core::IsIgnoredExplorerSwitchArg(args[i])) continue;
+            }
+            return sel;
+        };
+        Check(run_cli_parse({L"--select", L"C:\\Temp\\t1.txt"}) == L"C:\\Temp\\t1.txt" &&
+              run_cli_parse({L"/select,C:\\Temp\\t2.txt"}) == L"C:\\Temp\\t2.txt" &&
+              run_cli_parse({L"/select,", L"C:\\Temp\\t3 space.txt"}) == L"C:\\Temp\\t3 space.txt" &&
+              run_cli_parse({L"/e,/select,C:\\Temp\\t4.txt"}) == L"C:\\Temp\\t4.txt" &&
+              run_cli_parse({L"/n,", L"/e,/select,", L""C:\\Temp\\t5.txt""}) == L"C:\\Temp\\t5.txt" &&
+              run_cli_parse({L"/select=C:\\Temp\\t6.txt"}) == L"C:\\Temp\\t6.txt",
+              "TryParseSelectCliArg parses --select, /select,path, /select, path, /e,/select,path, and /select=path");
+
+        // Test ShellSelectBridge COM chain (exact vtable sequence executed by shell32!SHOpenFolderAndSelectItems)
+        const std::wstring reveal_dir = blink::core::JoinPath(root, L"reveal_box");
+        CreateDirectoryW(reveal_dir.c_str(), nullptr);
+        const std::wstring target_f1 = blink::core::JoinPath(reveal_dir, L"alpha_target.png");
+        const std::wstring target_f2 = blink::core::JoinPath(reveal_dir, L"beta_target.zip");
+        TouchFile(target_f1, "png-stub");
+        TouchFile(target_f2, "zip-stub");
+
+        std::wstring cb_folder;
+        std::vector<std::wstring> cb_paths;
+        blink::ops::ShellSelectBridge select_bridge;
+        select_bridge.Initialize(nullptr, [&](const std::wstring& folder, std::vector<std::wstring> paths) {
+            cb_folder = folder;
+            cb_paths = std::move(paths);
+        });
+        select_bridge.UpdateCurrentFolder(reveal_dir);
+
+        IDispatch* disp = select_bridge.GetBrowserDispatchForTesting();
+        Microsoft::WRL::ComPtr<IServiceProvider> sp;
+        Microsoft::WRL::ComPtr<IShellBrowser> sb;
+        Microsoft::WRL::ComPtr<IShellView> sv;
+        Microsoft::WRL::ComPtr<IFolderView> fv;
+        Microsoft::WRL::ComPtr<IPersistFolder2> pf2;
+        constexpr GUID kSidTopBrowser = {
+            0x4c96be40, 0x915c, 0x11cf, {0x99, 0xd3, 0x00, 0xaa, 0x00, 0x4a, 0xe8, 0x37}
+        };
+        const bool com_chain_ok =
+            disp != nullptr &&
+            SUCCEEDED(disp->QueryInterface(__uuidof(IServiceProvider), reinterpret_cast<void**>(sp.GetAddressOf()))) &&
+            SUCCEEDED(sp->QueryService(kSidTopBrowser, __uuidof(IShellBrowser), reinterpret_cast<void**>(sb.GetAddressOf()))) &&
+            SUCCEEDED(sb->QueryActiveShellView(sv.GetAddressOf())) &&
+            SUCCEEDED(sv->QueryInterface(__uuidof(IFolderView), reinterpret_cast<void**>(fv.GetAddressOf()))) &&
+            SUCCEEDED(fv->GetFolder(__uuidof(IPersistFolder2), reinterpret_cast<void**>(pf2.GetAddressOf())));
+        Check(com_chain_ok,
+              "ShellSelectBridge exposes full IWebBrowserApp -> IServiceProvider -> IShellBrowser -> IFolderView/IShellView COM chain");
+
+        PIDLIST_ABSOLUTE cur_folder_pidl = nullptr;
+        Check(pf2 && SUCCEEDED(pf2->GetCurFolder(&cur_folder_pidl)) && cur_folder_pidl != nullptr,
+              "ShellSelectBridge IPersistFolder2::GetCurFolder returns active folder PIDL");
+        if (cur_folder_pidl) CoTaskMemFree(cur_folder_pidl);
+
+        PIDLIST_ABSOLUTE p1_abs = ILCreateFromPathW(target_f1.c_str());
+        PIDLIST_ABSOLUTE p2_abs = ILCreateFromPathW(target_f2.c_str());
+        Check(p1_abs != nullptr && p2_abs != nullptr, "Created real Win32 ITEMIDLISTs for target files");
+        if (p1_abs && p2_abs && fv && sv) {
+            PCUITEMID_CHILD children[2] = { ILFindLastID(p1_abs), ILFindLastID(p2_abs) };
+            Check(SUCCEEDED(fv->SelectAndPositionItems(2, children, nullptr, SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_FOCUSED)) &&
+                  cb_folder == reveal_dir && cb_paths.size() == 2 &&
+                  cb_paths[0] == target_f1 && cb_paths[1] == target_f2,
+                  "IFolderView::SelectAndPositionItems resolves relative child PIDLs to exact target file paths");
+
+            cb_paths.clear();
+            Check(SUCCEEDED(sv->SelectItem(children[0], SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE)) &&
+                  cb_paths.size() == 1 && cb_paths[0] == target_f1,
+                  "IShellView::SelectItem fallback resolves child PIDL to exact target file path");
+        }
+        if (p1_abs) CoTaskMemFree(p1_abs);
+        if (p2_abs) CoTaskMemFree(p2_abs);
+        select_bridge.Shutdown();
+
+        // Verify locate_badge_image round-trip in AppSettings without clobbering existing user settings
+        const auto orig_settings = blink::core::LoadSettings();
+        auto mod_settings = orig_settings;
+        mod_settings.theme.locate_badge_image = L"C:\\Icons\\custom_pin_badge.png";
+        const bool saved_ok = blink::core::SaveSettings(mod_settings);
+        const auto reloaded_settings = blink::core::LoadSettings();
+        blink::core::SaveSettings(orig_settings);
+        Check(saved_ok && reloaded_settings.theme.locate_badge_image == L"C:\\Icons\\custom_pin_badge.png",
+              "AppSettings persists and reloads custom locate_badge_image path");
     }
 
     // Clean up temp folder

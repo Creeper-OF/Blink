@@ -44,9 +44,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
     bool explicit_new_window = false;
 
     if (argv) {
-        for (int i = 1; i < argc; ++i) {
-            const std::wstring arg = argv[i];
-            if (arg == L"--debug-mount-log" || arg == L"--full-log") {
+        std::vector<std::wstring> cli_args;
+        cli_args.reserve(argc > 1 ? static_cast<size_t>(argc - 1) : 0);
+        for (int i = 1; i < argc; ++i) cli_args.emplace_back(argv[i]);
+        LocalFree(argv);
+        argv = nullptr;
+
+        for (size_t idx = 0; idx < cli_args.size(); ++idx) {
+            const std::wstring& arg = cli_args[idx];
+            std::wstring parsed_select;
+            if (blink::core::TryParseSelectCliArg(cli_args, idx, parsed_select)) {
+                opts.initial_select = std::move(parsed_select);
+            } else if (blink::core::IsIgnoredExplorerSwitchArg(arg)) {
+                continue;
+            } else if (arg == L"--debug-mount-log" || arg == L"--full-log") {
                 blink::core::SetFullLogEnabled(true);
                 blink::remote::SetMountDebugLogEnabled(true);
             } else if (arg == L"--measure-startup") {
@@ -55,32 +66,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
                 opts.start_minimized = true;
             } else if (arg == L"--new-window") {
                 explicit_new_window = true;
-            } else if (arg == L"--cleanup-old" && i + 1 < argc) {
-                const DWORD old_pid = static_cast<DWORD>(_wtoi(argv[++i]));
+            } else if (arg == L"--cleanup-old" && idx + 1 < cli_args.size()) {
+                const DWORD old_pid = static_cast<DWORD>(_wtoi(cli_args[++idx].c_str()));
                 std::wstring old_path;
-                if (i + 1 < argc && argv[i + 1][0] != L'-') {
-                    old_path = argv[++i];
+                if (idx + 1 < cli_args.size() && !cli_args[idx + 1].empty() && cli_args[idx + 1][0] != L'-') {
+                    old_path = cli_args[++idx];
                 }
                 blink::app::CleanupOldExecutableAfterUpdate(old_pid, old_path);
-            } else if (arg == L"--measure-out" && i + 1 < argc) {
-                opts.measure_out_path = argv[++i];
-            } else if (arg == L"--bench-dir" && i + 1 < argc) {
-                opts.bench_dir = argv[++i];
-            } else if (arg == L"--open" && i + 1 < argc) {
-                opts.initial_path = argv[++i];
-            } else if (arg == L"--search" && i + 1 < argc) {
-                opts.initial_search = argv[++i];
-            } else if (arg == L"--select" && i + 1 < argc) {
-                opts.initial_select = argv[++i];
-            } else if (arg.size() > 8 && _wcsnicmp(arg.c_str(), L"/select,", 8) == 0) {
-                opts.initial_select = arg.substr(8);
-            } else if (_wcsicmp(arg.c_str(), L"/select") == 0 && i + 1 < argc) {
-                opts.initial_select = argv[++i];
+            } else if (arg == L"--measure-out" && idx + 1 < cli_args.size()) {
+                opts.measure_out_path = cli_args[++idx];
+            } else if (arg == L"--bench-dir" && idx + 1 < cli_args.size()) {
+                opts.bench_dir = cli_args[++idx];
+            } else if (arg == L"--open" && idx + 1 < cli_args.size()) {
+                opts.initial_path = cli_args[++idx];
+            } else if (arg == L"--search" && idx + 1 < cli_args.size()) {
+                opts.initial_search = cli_args[++idx];
             } else if (!arg.empty() && arg[0] != L'-' && arg[0] != L'/' && opts.initial_path.empty()) {
                 opts.initial_path = arg;
             }
         }
-        LocalFree(argv);
     }
 
     // Handle Windows virtual Shell namespace paths BEFORE loading OLE/D3D11:

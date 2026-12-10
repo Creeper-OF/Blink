@@ -533,7 +533,7 @@ HINTERNET AcquirePooledWinHttpConnect(const std::wstring& host, INTERNET_PORT po
     HINTERNET& sess = no_proxy ? pool.sess_no_proxy : pool.sess_auto_proxy;
     if (!sess) {
         const DWORD access = no_proxy ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-        sess = WinHttpOpen(L"BlinkV2/2.9.3", access,
+        sess = WinHttpOpen(L"BlinkV2/2.9.4", access,
                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!sess) return nullptr;
         DWORD max_conns = 16;

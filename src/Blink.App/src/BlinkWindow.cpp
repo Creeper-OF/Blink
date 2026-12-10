@@ -50,6 +50,7 @@ struct SshHostKeyUiReq {
 
 void ForceWindowToForeground(HWND hw) {
     if (!hw) return;
+    if (!IsWindowVisible(hw)) ShowWindow(hw, SW_SHOW);
     if (IsIconic(hw)) ShowWindow(hw, SW_RESTORE);
     SetForegroundWindow(hw);
     BringWindowToTop(hw);
@@ -126,6 +127,7 @@ BlinkWindow::~BlinkWindow() {
         remote::StopShareServer();
         if (hwnd_) RemoveClipboardFormatListener(hwnd_);
     }
+    shell_select_bridge_.Shutdown();
     pane_watchers_[0].Stop();
     pane_watchers_[1].Stop();
     HideTabGhost();
@@ -408,8 +410,24 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     }
     if (opts_.has_shared_state) {
         wallpaper_bmp_ = opts_.shared_wallpaper_bmp;
+        locate_badge_bmp_ = opts_.shared_locate_badge_bmp;
     } else {
         ReloadWallpaperBitmap();
+        ReloadLocateBadgeBitmap();
+    }
+    {
+        HWND bridge_target = hwnd_;
+        shell_select_bridge_.Initialize(
+            bridge_target,
+            [this, bridge_target](const std::wstring& folder_path, std::vector<std::wstring> selected_paths) {
+                if (shutting_down_.load(std::memory_order_relaxed) || selected_paths.empty()) return;
+                {
+                    std::lock_guard<std::mutex> lk(data_mutex_);
+                    pending_shell_select_folder_ = folder_path;
+                    pending_shell_select_paths_ = std::move(selected_paths);
+                }
+                if (bridge_target) PostMessageW(bridge_target, kMsgShellSelectItems, 0, 0);
+            });
     }
     RefreshTheme(false);
 
@@ -423,15 +441,11 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
         global_search_mode_ = true;
         RunGlobalSearch(opts_.initial_search);
     } else if (!opts_.initial_select.empty()) {
-        const DWORD attrs = GetFileAttributesW(opts_.initial_select.c_str());
-        const bool is_dir = (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
-        if (is_dir) {
-            NavigatePane(0, 0, opts_.initial_select, true);
+        std::wstring parent_dir, leaf_name;
+        if (core::SplitRevealTarget(opts_.initial_select, parent_dir, leaf_name) && !leaf_name.empty()) {
+            RevealTargetsInPane(0, 0, parent_dir, {leaf_name}, true);
         } else {
-            const std::wstring parent = core::ParentDirectoryPath(opts_.initial_select);
-            const size_t sep = opts_.initial_select.find_last_of(L"\\/");
-            tabs_[0].panes[0].pending_select_name = (sep != std::wstring::npos) ? opts_.initial_select.substr(sep + 1) : opts_.initial_select;
-            NavigatePane(0, 0, parent, true);
+            NavigatePane(0, 0, parent_dir.empty() ? opts_.initial_select : parent_dir, true);
         }
     } else if (opts_.initial_remote_idx >= 0 && opts_.initial_remote_idx < static_cast<int>(remotes_.size())) {
         BrowseRemoteProfileInPane(0, 0, opts_.initial_remote_idx, opts_.initial_remote_dir, true);
@@ -1053,6 +1067,44 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case kMsgShellSelectItems: {
+            std::wstring folder;
+            std::vector<std::wstring> paths;
+            {
+                std::lock_guard<std::mutex> lk(data_mutex_);
+                folder = std::move(pending_shell_select_folder_);
+                paths = std::move(pending_shell_select_paths_);
+            }
+            if (!paths.empty() && !is_spare_) {
+                std::wstring parent_dir = core::NormalizeDirectoryPath(folder);
+                std::vector<std::wstring> leaves;
+                leaves.reserve(paths.size());
+                for (const auto& p : paths) {
+                    std::wstring p_dir, p_leaf;
+                    if (core::SplitRevealTarget(p, p_dir, p_leaf) && !p_leaf.empty()) {
+                        if (parent_dir.empty()) parent_dir = p_dir;
+                        leaves.push_back(std::move(p_leaf));
+                    }
+                }
+                if (!parent_dir.empty() && !leaves.empty()) {
+                    if (!IsWindowVisible(hwnd_)) {
+                        ui::ShowGlassWindow(hwnd_, SW_SHOW, [this]() { Render(); }, &host_);
+                    }
+                    ForceWindowToForeground(hwnd_);
+                    global_search_mode_ = false;
+                    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+                    int target_p = ws.split_mode ? ws.active_pane : 0;
+                    if (ws.split_mode &&
+                        core::ToLowerFast(ws.panes[target_p].current_path) != core::ToLowerFast(parent_dir) &&
+                        core::ToLowerFast(ws.panes[1 - target_p].current_path) == core::ToLowerFast(parent_dir)) {
+                        target_p = 1 - target_p;
+                        ws.active_pane = target_p;
+                    }
+                    RevealTargetsInPane(active_tab_, target_p, parent_dir, leaves, true);
+                }
+            }
+            return 0;
+        }
         case kMsgRemoteClipboard: {
             std::wstring sender, txt;
             {
@@ -1222,6 +1274,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             }
             animated_wallpaper_.Stop();
             host_.ClearVideoLayer();
+            shell_select_bridge_.Shutdown();
             shell_menu_bridge_.Shutdown();
             pane_watchers_[0].Stop();
             pane_watchers_[1].Stop();
@@ -1711,8 +1764,16 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
         }
         if (h.kind == HitKind::FileItem) {
             auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+            const bool switched_pane = (ws.active_pane != h.param2);
             ws.active_pane = h.param2;
+            if (switched_pane) SyncShellSelectFolder();
             auto& pane = ws.panes[h.param2];
+            if (!pane.located_names_lower.empty()) {
+                const auto* clicked_e = pane.EntryAtVisible(h.param);
+                if (!clicked_e || pane.located_names_lower.find(clicked_e->name_lower) == pane.located_names_lower.end()) {
+                    pane.ClearLocatedHighlight();
+                }
+            }
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             // Preserve existing multi-selection when pressing on an already-selected item
@@ -1737,13 +1798,16 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
         }
         if (h.kind == HitKind::PaneActivate) {
             auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+            const bool switched_pane = (ws.active_pane != h.param);
             ws.active_pane = h.param;
+            if (switched_pane) SyncShellSelectFolder();
             auto& pane = ws.panes[h.param];
             if (!pane.current_path.empty() || pane.is_search_view) {
                 const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                 if (ctrl) {
                     marquee_base_sel_ = pane.selected;
                 } else {
+                    pane.ClearLocatedHighlight();
                     pane.selected.assign(pane.visible_indices.size(), 0);
                     marquee_base_sel_.assign(pane.visible_indices.size(), 0);
                 }
@@ -2196,6 +2260,31 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                 core::SaveSettings(settings_);
                 Render();
                 return;
+            case HitKind::DrawerLocateBadgePick: {
+                wchar_t fbuf[MAX_PATH]{};
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = hwnd_;
+                ofn.lpstrFilter = L"提示贴图与图标 (*.png;*.webp;*.gif;*.ico;*.jpg;*.jpeg;*.bmp) *.png;*.webp;*.gif;*.ico;*.jpg;*.jpeg;*.bmp 所有文件 (*.*) *.* ";
+                ofn.lpstrFile = fbuf;
+                ofn.nMaxFile = MAX_PATH;
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                if (GetOpenFileNameW(&ofn) && fbuf[0] != L' ') {
+                    settings_.theme.locate_badge_image = fbuf;
+                    ReloadLocateBadgeBitmap();
+                    core::SaveSettings(settings_);
+                    status_toast_ = L"已设置定位目标右上角自定义提示图片";
+                    Render();
+                }
+                return;
+            }
+            case HitKind::DrawerLocateBadgeClear:
+                settings_.theme.locate_badge_image.clear();
+                ReloadLocateBadgeBitmap();
+                core::SaveSettings(settings_);
+                status_toast_ = L"已恢复默认发光定位提示角标";
+                Render();
+                return;
             case HitKind::DrawerFolderColor:
                 if (h.param >= 0 && h.param < static_cast<int>(std::size(kFolderColorKeys))) {
                     ApplyCustomFolderColor(kFolderColorKeys[h.param]);
@@ -2424,7 +2513,7 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
                     }
                 }
                 const bool query_com_ext = !paths.empty() && !on_mounted_remote;
-                ctx_menu_.OpenForItem(h.param2, x, y, W, H, is_dir, is_arch, std::move(static_ext), query_com_ext);
+                ctx_menu_.OpenForItem(h.param2, x, y, W, H, is_dir, is_arch, std::move(static_ext), query_com_ext, pane.is_search_view);
                 if (query_com_ext) {
                     const uint64_t gen = ++next_shell_menu_gen_;
                     ctx_menu_.menu_gen = gen;
@@ -2732,8 +2821,10 @@ void BlinkWindow::OnKeyDown(WPARAM vk) {
             if (ctx_menu_.open) { ctx_menu_.Close(); Render(); }
             else if (show_theme_drawer_) { show_theme_drawer_ = false; drawer_anim_.target = 0.0f; KickAnimation(); Render(); }
             else if (!pane.filter_text.empty()) { pane.SetFilter(L""); Render(); }
+            else if (!pane.located_names_lower.empty()) { pane.ClearLocatedHighlight(); Render(); }
             break;
         case VK_UP:
+            pane.ClearLocatedHighlight();
             pane.MoveFocus(-1, shift);
             pane.EnsureRowVisible(pane.focused_row, row_h, pane.viewport_rect.Height());
             RefreshPreviewForSelection();
@@ -2741,6 +2832,7 @@ void BlinkWindow::OnKeyDown(WPARAM vk) {
             Render();
             break;
         case VK_DOWN:
+            pane.ClearLocatedHighlight();
             pane.MoveFocus(1, shift);
             pane.EnsureRowVisible(pane.focused_row, row_h, pane.viewport_rect.Height());
             RefreshPreviewForSelection();
@@ -2748,18 +2840,21 @@ void BlinkWindow::OnKeyDown(WPARAM vk) {
             Render();
             break;
         case VK_PRIOR:
+            pane.ClearLocatedHighlight();
             pane.MoveFocus(-12, shift);
             pane.EnsureRowVisible(pane.focused_row, row_h, pane.viewport_rect.Height());
             KickAnimation();
             Render();
             break;
         case VK_NEXT:
+            pane.ClearLocatedHighlight();
             pane.MoveFocus(12, shift);
             pane.EnsureRowVisible(pane.focused_row, row_h, pane.viewport_rect.Height());
             KickAnimation();
             Render();
             break;
         case VK_HOME:
+            pane.ClearLocatedHighlight();
             pane.ClickRow(0, false, shift);
             pane.EnsureRowVisible(0, row_h, pane.viewport_rect.Height());
             KickAnimation();
@@ -2767,6 +2862,7 @@ void BlinkWindow::OnKeyDown(WPARAM vk) {
             break;
         case VK_END:
             if (!pane.visible_indices.empty()) {
+                pane.ClearLocatedHighlight();
                 const int last = static_cast<int>(pane.visible_indices.size()) - 1;
                 pane.ClickRow(last, false, shift);
                 pane.EnsureRowVisible(last, row_h, pane.viewport_rect.Height());
@@ -2806,6 +2902,15 @@ void BlinkWindow::OnTimer(UINT_PTR timer_id) {
     }
     if (transfer_active_) {
         transfer_phase_ = std::fmod(transfer_phase_ + dt * 1.15f, 1.0f);
+        moving = true;
+    }
+    const uint64_t tick_ms = GetTickCount64();
+    if (!ws.panes[0].located_names_lower.empty() && ws.panes[0].locate_anim_start_ms > 0 &&
+        (tick_ms - ws.panes[0].locate_anim_start_ms) < 2600) {
+        moving = true;
+    }
+    if (ws.split_mode && !ws.panes[1].located_names_lower.empty() && ws.panes[1].locate_anim_start_ms > 0 &&
+        (tick_ms - ws.panes[1].locate_anim_start_ms) < 2600) {
         moving = true;
     }
 
@@ -3387,6 +3492,22 @@ void BlinkWindow::SyncPaneWatchers() {
             pane_watchers_[p].Stop();
         }
     }
+    SyncShellSelectFolder();
+}
+
+void BlinkWindow::SyncShellSelectFolder() {
+    if (!hwnd_ || is_spare_ || shutting_down_.load(std::memory_order_relaxed) ||
+        opts_.measure_startup || !opts_.bench_dir.empty() ||
+        active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) {
+        shell_select_bridge_.UpdateCurrentFolder(L"");
+        return;
+    }
+    const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (!pane.IsRemote() && !pane.is_search_view && !pane.current_path.empty()) {
+        shell_select_bridge_.UpdateCurrentFolder(pane.current_path);
+    } else {
+        shell_select_bridge_.UpdateCurrentFolder(L"");
+    }
 }
 
 void BlinkWindow::SaveTabSession() {
@@ -3752,33 +3873,83 @@ void BlinkWindow::ExpandFromQuickSearch(const std::wstring& query) {
     }
 }
 
+void BlinkWindow::RevealTargetsInPane(int tab_idx, int pane_idx,
+                                      const std::wstring& parent_dir,
+                                      const std::vector<std::wstring>& leaf_names,
+                                      bool push_history) {
+    if (tab_idx < 0 || tab_idx >= static_cast<int>(tabs_.size())) return;
+    if (pane_idx < 0 || pane_idx > 1) return;
+
+    const std::wstring norm_dir = core::NormalizeDirectoryPath(parent_dir);
+    auto& pane = tabs_[static_cast<size_t>(tab_idx)].panes[pane_idx];
+    std::unordered_set<std::wstring> low_targets;
+    std::vector<std::wstring> clean_names;
+    for (const auto& nm : leaf_names) {
+        if (nm.empty()) continue;
+        clean_names.push_back(nm);
+        low_targets.insert(core::ToLowerFast(nm));
+    }
+    if (norm_dir.empty() || clean_names.empty()) {
+        pane.ClearLocatedHighlight();
+        NavigatePane(tab_idx, pane_idx, norm_dir, push_history);
+        return;
+    }
+
+    const bool same_loaded_dir = (!pane.IsRemote() && !pane.is_search_view &&
+                                  !pane.is_loading && !pane.entries.empty() &&
+                                  core::ToLowerFast(pane.current_path) == core::ToLowerFast(norm_dir));
+    if (same_loaded_dir) {
+        if (!pane.filter_text.empty()) {
+            pane.SetFilter(L"");
+        }
+        int first_vi = -1;
+        std::fill(pane.selected.begin(), pane.selected.end(), static_cast<uint8_t>(0));
+        for (size_t vi = 0; vi < pane.visible_indices.size(); ++vi) {
+            const auto& e = pane.entries[pane.visible_indices[vi]];
+            if (low_targets.find(e.name_lower) != low_targets.end()) {
+                pane.selected[vi] = 1;
+                if (first_vi < 0) first_vi = static_cast<int>(vi);
+            }
+        }
+        if (first_vi >= 0) {
+            pane.located_names_lower = std::move(low_targets);
+            pane.locate_anim_start_ms = GetTickCount64();
+            pane.focused_row = first_vi;
+            pane.anchor_row = first_vi;
+            pane.pending_center_row = first_vi;
+            if (push_history) pane.PushHistory(norm_dir);
+            SyncPaneWatchers();
+            if (tab_idx == active_tab_) {
+                RefreshPreviewForSelection();
+                KickAnimation();
+                Render();
+            }
+            return;
+        }
+    }
+
+    pane.located_names_lower = std::move(low_targets);
+    pane.locate_anim_start_ms = GetTickCount64();
+    pane.pending_select_names = std::move(clean_names);
+    NavigatePane(tab_idx, pane_idx, norm_dir, push_history);
+}
+
 void BlinkWindow::RevealTargetInBlink(const std::wstring& target_path) {
     if (!hwnd_ || target_path.empty()) return;
     if (!IsWindowVisible(hwnd_)) {
         ui::ShowGlassWindow(hwnd_, SW_SHOW, [this]() { Render(); }, &host_);
     } else {
-        if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
-        SetForegroundWindow(hwnd_);
-        BringWindowToTop(hwnd_);
+        ForceWindowToForeground(hwnd_);
     }
     global_search_mode_ = false;
-    bool is_dir = false;
-    if (core::IsPotentiallySlowOrVirtualPath(target_path) || remote::IsPathOnMountedRemoteDrive(target_path)) {
-        is_dir = target_path.ends_with(L"\\") || target_path.ends_with(L"/");
-    } else {
-        const DWORD attrs = GetFileAttributesW(target_path.c_str());
-        is_dir = (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
-    }
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     const int p_idx = ws.split_mode ? ws.active_pane : 0;
-    if (is_dir) {
-        NavigatePane(active_tab_, p_idx, target_path, true);
+    std::wstring parent_dir, leaf_name;
+    if (core::SplitRevealTarget(target_path, parent_dir, leaf_name) && !leaf_name.empty()) {
+        RevealTargetsInPane(active_tab_, p_idx, parent_dir, {leaf_name}, true);
     } else {
-        const std::wstring parent = core::ParentDirectoryPath(target_path);
-        const size_t sep = target_path.find_last_of(L"\\/");
-        const std::wstring fname = (sep != std::wstring::npos) ? target_path.substr(sep + 1) : target_path;
-        ws.panes[p_idx].pending_select_name = fname;
-        NavigatePane(active_tab_, p_idx, parent, true);
+        ws.panes[p_idx].ClearLocatedHighlight();
+        NavigatePane(active_tab_, p_idx, parent_dir.empty() ? target_path : parent_dir, true);
     }
 }
 
@@ -4137,6 +4308,7 @@ BlinkWindow* BlinkWindow::SpawnInProcessWindowWithOptions(StartupOptions child_o
     child_opts.shared_is_default_fm = is_default_fm_;
     child_opts.shared_wallpaper_bmp = wallpaper_bmp_;
     child_opts.shared_logo_bmp = app_logo_bmp_;
+    child_opts.shared_locate_badge_bmp = locate_badge_bmp_;
     {
         std::lock_guard<std::mutex> lk(data_mutex_);
         child_opts.shared_drives = drives_;
@@ -4183,6 +4355,7 @@ void BlinkWindow::PrewarmSpareWindow() {
     sp.shared_is_default_fm = is_default_fm_;
     sp.shared_wallpaper_bmp = wallpaper_bmp_;
     sp.shared_logo_bmp = app_logo_bmp_;
+    sp.shared_locate_badge_bmp = locate_badge_bmp_;
     {
         std::lock_guard<std::mutex> lk(data_mutex_);
         sp.shared_drives = drives_;
@@ -4206,6 +4379,7 @@ void BlinkWindow::ActivateFromSpare(StartupOptions child_opts) {
     is_default_fm_ = child_opts.shared_is_default_fm;
     wallpaper_bmp_ = child_opts.shared_wallpaper_bmp;
     app_logo_bmp_ = child_opts.shared_logo_bmp;
+    locate_badge_bmp_ = child_opts.shared_locate_badge_bmp;
     {
         std::lock_guard<std::mutex> lk(data_mutex_);
         drives_ = child_opts.shared_drives;
@@ -4244,15 +4418,11 @@ void BlinkWindow::ActivateFromSpare(StartupOptions child_opts) {
         tabs_[0].panes[0].view_mode = child_opts.initial_view_mode;
     }
     if (!child_opts.initial_select.empty()) {
-        const DWORD attrs = GetFileAttributesW(child_opts.initial_select.c_str());
-        const bool is_dir = (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
-        if (is_dir) {
-            NavigatePane(0, 0, child_opts.initial_select, true);
+        std::wstring parent_dir, leaf_name;
+        if (core::SplitRevealTarget(child_opts.initial_select, parent_dir, leaf_name) && !leaf_name.empty()) {
+            RevealTargetsInPane(0, 0, parent_dir, {leaf_name}, true);
         } else {
-            const std::wstring parent = core::ParentDirectoryPath(child_opts.initial_select);
-            const size_t sep = child_opts.initial_select.find_last_of(L"\\/");
-            tabs_[0].panes[0].pending_select_name = (sep != std::wstring::npos) ? child_opts.initial_select.substr(sep + 1) : child_opts.initial_select;
-            NavigatePane(0, 0, parent, true);
+            NavigatePane(0, 0, parent_dir.empty() ? child_opts.initial_select : parent_dir, true);
         }
     } else if (child_opts.initial_remote_idx >= 0 && child_opts.initial_remote_idx < static_cast<int>(remotes_.size())) {
         BrowseRemoteProfileInPane(0, 0, child_opts.initial_remote_idx, child_opts.initial_remote_dir, true);
@@ -4371,7 +4541,14 @@ void BlinkWindow::DrainPendingExternalRequests() {
             ExpandFromQuickSearch(r.arg);
             ForceWindowToForeground(hwnd_);
         } else if (r.kind == 0x424C4B33u) {
-            if (!IsWindowVisible(hwnd_)) {
+            std::wstring p_dir, p_leaf;
+            core::SplitRevealTarget(r.arg, p_dir, p_leaf);
+            const auto& cur_pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+            const bool same_visible_dir = IsWindowVisible(hwnd_) &&
+                                          !cur_pane.IsRemote() && !cur_pane.is_search_view &&
+                                          !p_dir.empty() &&
+                                          core::ToLowerFast(cur_pane.current_path) == core::ToLowerFast(p_dir);
+            if (!IsWindowVisible(hwnd_) || same_visible_dir) {
                 RevealTargetInBlink(r.arg);
                 ForceWindowToForeground(hwnd_);
             } else {
@@ -4394,6 +4571,7 @@ void BlinkWindow::DrainPendingExternalRequests() {
                     RevealTargetInBlink(select_path);
                 } else {
                     ShowWindow(hwnd_, SW_SHOW);
+                    tabs_[static_cast<size_t>(active_tab_)].active_pane = 0;
                     NavigatePane(active_tab_, 0, open_path, true);
                     Render();
                 }

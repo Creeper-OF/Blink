@@ -37,7 +37,8 @@ bool DrawExtIconBitmap(ID2D1DeviceContext* dc, const ShellExtIcon& icon, float l
 void CtxMenuState::OpenForItem(int pane_idx, float x, float y, float win_w, float win_h,
                                bool is_dir, bool is_archive,
                                std::vector<StaticShellVerb> static_ext,
-                               bool include_dynamic_ext_entry) {
+                               bool include_dynamic_ext_entry,
+                               bool is_search_view) {
     open = true;
     for_items = true;
     target_pane = pane_idx;
@@ -59,6 +60,9 @@ void CtxMenuState::OpenForItem(int pane_idx, float x, float y, float win_w, floa
 
     items.clear();
     items.push_back({L"▶", L"打开", L"Enter", CtxAction::Open});
+    if (is_search_view) {
+        items.push_back({L"⌖", L"打开文件所在位置", L"", CtxAction::OpenFileLocation});
+    }
     if (is_dir) {
         items.push_back({L"⊞", L"在新标签页中打开", L"", CtxAction::OpenInNewTab});
         items.push_back({L"❐", L"在新窗口中打开", L"", CtxAction::OpenInNewWindow});

@@ -78,6 +78,22 @@ std::vector<KnownPlace> EnumerateKnownPlaces();
 std::wstring NormalizeDirectoryPath(const std::wstring& raw_path);
 std::wstring ParentDirectoryPath(const std::wstring& dir_path);
 std::wstring JoinPath(const std::wstring& base, const std::wstring& child);
+
+// Splits a file or subfolder target path into (parent_dir, leaf_name) for "Show in folder" / "/select".
+// For drive roots ("C:\") or UNC share roots ("\\server\share"), out_parent_dir is the root and out_leaf_name is empty.
+bool SplitRevealTarget(const std::wstring& raw_target,
+                       std::wstring& out_parent_dir,
+                       std::wstring& out_leaf_name);
+
+// Parses all Windows Explorer & Blink "/select" CLI flag variants at args[io_index], advancing io_index if a separate path token is consumed.
+// Supports: --select <p>, -select <p>, /select <p>, /select,<p>, /select, <p>, /select=<p>, /e,/select,<p>, /n,/e,/select,<p>, etc.
+bool TryParseSelectCliArg(const std::vector<std::wstring>& args,
+                          size_t& io_index,
+                          std::wstring& out_select_path);
+
+// Returns true if arg is a standalone legacy Explorer switch token (e.g. "/e", "/e,", "/n", "/n,", "/root") that should not be treated as a path.
+bool IsIgnoredExplorerSwitchArg(const std::wstring& arg);
+
 std::wstring FormatFileSize(uint64_t bytes);
 std::wstring FormatFileTimeShort(uint64_t ft64);
 FileCategory ClassifyExtension(const std::wstring& ext_lower, bool is_dir);

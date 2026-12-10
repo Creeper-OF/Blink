@@ -142,6 +142,104 @@ std::wstring JoinPath(const std::wstring& base, const std::wstring& child) {
     return base + L"\\" + child;
 }
 
+namespace {
+
+std::wstring TrimCliPathQuotesAndCommas(const std::wstring& raw) {
+    std::wstring s = raw;
+    while (!s.empty() && (s.front() == L' ' || s.front() == L'\t' || s.front() == L',' || s.front() == L'"')) {
+        s.erase(s.begin());
+    }
+    while (!s.empty() && (s.back() == L' ' || s.back() == L'\t' || s.back() == L'"')) {
+        s.pop_back();
+    }
+    return NormalizeDirectoryPath(s);
+}
+
+} // namespace
+
+bool SplitRevealTarget(const std::wstring& raw_target,
+                       std::wstring& out_parent_dir,
+                       std::wstring& out_leaf_name) {
+    out_parent_dir.clear();
+    out_leaf_name.clear();
+    const std::wstring norm = NormalizeDirectoryPath(raw_target);
+    if (norm.empty()) return false;
+
+    const std::wstring parent = ParentDirectoryPath(norm);
+    if (parent.empty()) {
+        // Drive root ("C:\") or UNC share root ("\\server\share"): open root directly
+        out_parent_dir = norm;
+        return true;
+    }
+    const size_t slash = norm.find_last_of(L'\\');
+    if (slash == std::wstring::npos || slash + 1 >= norm.size()) {
+        out_parent_dir = norm;
+        return true;
+    }
+    out_parent_dir = parent;
+    out_leaf_name = norm.substr(slash + 1);
+    return true;
+}
+
+bool TryParseSelectCliArg(const std::vector<std::wstring>& args,
+                          size_t& io_index,
+                          std::wstring& out_select_path) {
+    out_select_path.clear();
+    if (io_index >= args.size()) return false;
+    const std::wstring& cur = args[io_index];
+    const std::wstring low = ToLowerFast(cur);
+
+    // 1. "--select <path>", "-select <path>", "/select <path>"
+    if (low == L"--select" || low == L"-select" || low == L"/select") {
+        if (io_index + 1 < args.size()) {
+            out_select_path = TrimCliPathQuotesAndCommas(args[++io_index]);
+            return !out_select_path.empty();
+        }
+        return false;
+    }
+
+    // 2. "--select=<path>" or "-select=<path>"
+    if (low.starts_with(L"--select=") || low.starts_with(L"-select=")) {
+        const size_t eq = cur.find(L'=');
+        out_select_path = TrimCliPathQuotesAndCommas(cur.substr(eq + 1));
+        return !out_select_path.empty();
+    }
+
+    // 3. Explorer slash-switch forms:
+    //    "/select,C:\a\b.txt", "/select, C:\a\b.txt", "/select=C:\a\b.txt",
+    //    "/e,/select,C:\a\b.txt", "/n,/e,/select, C:\a\b.txt"
+    if (!low.empty() && low.front() == L'/') {
+        size_t pos = low.find(L"/select");
+        while (pos != std::wstring::npos) {
+            const bool valid_boundary = (pos == 0 || low[pos - 1] == L',' || low[pos - 1] == L' ');
+            const size_t after = pos + 7;
+            if (valid_boundary && (after == cur.size() || cur[after] == L',' || cur[after] == L'=')) {
+                if (after < cur.size()) {
+                    const std::wstring inline_rem = TrimCliPathQuotesAndCommas(cur.substr(after + 1));
+                    if (!inline_rem.empty()) {
+                        out_select_path = inline_rem;
+                        return true;
+                    }
+                }
+                if (io_index + 1 < args.size()) {
+                    out_select_path = TrimCliPathQuotesAndCommas(args[++io_index]);
+                    return !out_select_path.empty();
+                }
+                return false;
+            }
+            pos = low.find(L"/select", pos + 1);
+        }
+    }
+    return false;
+}
+
+bool IsIgnoredExplorerSwitchArg(const std::wstring& arg) {
+    if (arg.empty() || arg.front() != L'/') return false;
+    std::wstring low = ToLowerFast(arg);
+    while (!low.empty() && (low.back() == L',' || low.back() == L' ')) low.pop_back();
+    return low == L"/e" || low == L"/n" || low == L"/separate" || low == L"/root";
+}
+
 DirectoryListing EnumerateDirectory(const std::wstring& dir_path, bool show_hidden) {
     LARGE_INTEGER t0{}, t1{}, freq{};
     QueryPerformanceFrequency(&freq);
