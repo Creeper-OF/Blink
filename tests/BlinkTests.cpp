@@ -1051,6 +1051,8 @@ int wmain(int argc, wchar_t** argv) {
 
         // Verify ClipboardStormGuard blocks OS PNG->JPEG re-encoded echo after remote image apply
         {
+            blink::remote::ClipboardImagePayload inv_wire_png;
+            blink::remote::EncodeBgraToWireImage(inverted_bgra.data(), kTestImgW, kTestImgH, inv_wire_png, false);
             blink::remote::ClipboardStormGuard img_guard("win_dev");
             const std::string remote_png_sha = blink::remote::ComputeSha256Hex(wire_png.encoded_bytes);
             Check(img_guard.ShouldAcceptRemote("android_dev", 10, remote_png_sha, 10000),
@@ -1060,7 +1062,7 @@ int wmain(int argc, wchar_t** argv) {
             std::string img_out_sha;
             Check(!img_guard.ShouldBroadcastLocalImage(wire_jpg.encoded_bytes, dig_jpg, 10400, img_seq, img_out_sha),
                   "ClipboardStormGuard suppresses re-encoded JPEG echo of just-applied remote PNG (zero ping-pong!)");
-            Check(img_guard.ShouldBroadcastLocalImage(wire_png.encoded_bytes, dig_inv, 12000, img_seq, img_out_sha) && img_seq == 1,
+            Check(img_guard.ShouldBroadcastLocalImage(inv_wire_png.encoded_bytes, dig_inv, 12000, img_seq, img_out_sha) && img_seq == 1,
                   "ClipboardStormGuard broadcasts genuinely distinct local screenshot after suppression window");
         }
 
