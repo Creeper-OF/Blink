@@ -520,7 +520,7 @@ HINTERNET AcquirePooledWinHttpConnect(const std::wstring& host, INTERNET_PORT po
     for (wchar_t& ch : low_host) {
         if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
     }
-    const std::wstring key = (is_https ? L"s|" : L"h|") + (no_proxy ? L"np|" : L"ap|") +
+    const std::wstring key = std::wstring(is_https ? L"s|" : L"h|") + (no_proxy ? L"np|" : L"ap|") +
                              low_host + L":" + std::to_wstring(port);
 
     auto& pool = HttpPool();
