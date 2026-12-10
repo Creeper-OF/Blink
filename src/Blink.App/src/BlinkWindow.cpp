@@ -2265,11 +2265,11 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                 OPENFILENAMEW ofn{};
                 ofn.lStructSize = sizeof(ofn);
                 ofn.hwndOwner = hwnd_;
-                ofn.lpstrFilter = L"提示贴图与图标 (*.png;*.webp;*.gif;*.ico;*.jpg;*.jpeg;*.bmp) *.png;*.webp;*.gif;*.ico;*.jpg;*.jpeg;*.bmp 所有文件 (*.*) *.* ";
+                ofn.lpstrFilter = L"提示贴图与图标 (*.png;*.webp;*.gif;*.ico;*.jpg;*.jpeg;*.bmp)\0*.png;*.webp;*.gif;*.ico;*.jpg;*.jpeg;*.bmp\0所有文件 (*.*)\0*.*\0";
                 ofn.lpstrFile = fbuf;
                 ofn.nMaxFile = MAX_PATH;
                 ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-                if (GetOpenFileNameW(&ofn) && fbuf[0] != L' ') {
+                if (GetOpenFileNameW(&ofn) && fbuf[0] != L'\0') {
                     settings_.theme.locate_badge_image = fbuf;
                     ReloadLocateBadgeBitmap();
                     core::SaveSettings(settings_);
