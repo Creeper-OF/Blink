@@ -70,6 +70,7 @@ add_library(Blink.Core STATIC
 target_include_directories(Blink.Core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.Core/include
 )
+target_link_libraries(Blink.Core PUBLIC dwmapi)
 
 # ---------------------------------------------------------------------------
 # Blink.UI (Win32 + D3D11 + Direct2D 1.1 + DirectWrite + DirectComposition)
@@ -281,7 +282,7 @@ set_target_properties(BlinkRay PROPERTIES
 add_executable(BlinkTests
     tests/BlinkTests.cpp
 )
-target_link_libraries(BlinkTests PRIVATE Blink.Core Blink.FileOps Blink.Remote ole32 shell32)
+target_link_libraries(BlinkTests PRIVATE Blink.Core Blink.FileOps Blink.Remote ole32 shell32 dwmapi)
 set_target_properties(BlinkTests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
