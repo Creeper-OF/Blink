@@ -55,6 +55,22 @@ std::wstring UniqueChildPath(const std::wstring& parent, const std::wstring& ste
     return candidate;
 }
 
+bool WriteAllToHandle(HANDLE hf, const void* data, size_t len) {
+    if (len == 0) return true;
+    if (!data) return false;
+    const auto* ptr = static_cast<const uint8_t*>(data);
+    size_t offset = 0;
+    while (offset < len) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - offset, 16u * 1024u * 1024u));
+        DWORD wr = 0;
+        if (!WriteFile(hf, ptr + offset, chunk, &wr, nullptr) || wr != chunk) {
+            return false;
+        }
+        offset += chunk;
+    }
+    return true;
+}
+
 } // namespace
 
 OpResult CopyOrMovePaths(HWND owner, const std::vector<std::wstring>& sources,
@@ -247,6 +263,99 @@ OpResult CreateNewTextFile(const std::wstring& parent_dir, const std::wstring& b
     return res;
 }
 
+std::wstring BuildTimestampedClipboardFileName(const std::wstring& prefix,
+                                               const std::wstring& ext_with_dot,
+                                               const SYSTEMTIME* fixed_local_time) {
+    SYSTEMTIME st{};
+    if (fixed_local_time) {
+        st = *fixed_local_time;
+    } else {
+        GetLocalTime(&st);
+    }
+    std::wstring ext = ext_with_dot;
+    if (!ext.empty() && ext.front() != L'.') {
+        ext.insert(ext.begin(), L'.');
+    }
+    wchar_t ts[32]{};
+    std::swprintf(ts, std::size(ts), L"%04u%02u%02u_%02u%02u%02u",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    return (prefix.empty() ? L"剪贴板" : prefix) + L"_" + ts + ext;
+}
+
+std::wstring ResolveUniqueChildFileName(const std::wstring& base_file_name,
+                                        const std::function<bool(const std::wstring&)>& exists_fn) {
+    if (!exists_fn || !exists_fn(base_file_name)) {
+        return base_file_name;
+    }
+    const size_t dot = base_file_name.find_last_of(L'.');
+    const std::wstring stem = (dot != std::wstring::npos && dot > 0)
+        ? base_file_name.substr(0, dot)
+        : base_file_name;
+    const std::wstring ext = (dot != std::wstring::npos && dot > 0)
+        ? base_file_name.substr(dot)
+        : std::wstring{};
+
+    for (int i = 2; i < 10000; ++i) {
+        const std::wstring cand = stem + L" (" + std::to_wstring(i) + L")" + ext;
+        if (!exists_fn(cand)) return cand;
+    }
+    return base_file_name;
+}
+
+OpResult WriteBinaryFileToDirectory(const std::wstring& parent_dir,
+                                    const std::wstring& base_file_name,
+                                    const void* data,
+                                    size_t len) {
+    OpResult res;
+    if (parent_dir.empty() || base_file_name.empty()) {
+        res.message = L"目标目录或文件名为空";
+        return res;
+    }
+    const std::wstring chosen_name = ResolveUniqueChildFileName(
+        base_file_name,
+        [&](const std::wstring& cand) {
+            return GetFileAttributesW(core::JoinPath(parent_dir, cand).c_str()) != INVALID_FILE_ATTRIBUTES;
+        });
+    const std::wstring full_path = core::JoinPath(parent_dir, chosen_name);
+
+    HANDLE hf = CreateFileW(full_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) {
+        res.win32_error = GetLastError();
+        res.message = L"无法在当前目录创建文件（可能无写入权限）";
+        return res;
+    }
+    const bool ok = WriteAllToHandle(hf, data, len);
+    const DWORD werr = ok ? 0 : GetLastError();
+    CloseHandle(hf);
+    if (!ok) {
+        DeleteFileW(full_path.c_str());
+        res.win32_error = werr;
+        res.message = L"写入文件内容失败";
+        return res;
+    }
+    res.ok = true;
+    res.created_or_target_path = full_path;
+    res.message = L"已保存 " + chosen_name;
+    return res;
+}
+
+OpResult WriteUtf8TextFileToDirectory(const std::wstring& parent_dir,
+                                      const std::wstring& base_file_name,
+                                      const std::wstring& wide_text) {
+    std::string utf8;
+    if (!wide_text.empty()) {
+        const int n = WideCharToMultiByte(CP_UTF8, 0, wide_text.data(), static_cast<int>(wide_text.size()),
+                                          nullptr, 0, nullptr, nullptr);
+        if (n > 0) {
+            utf8.resize(static_cast<size_t>(n));
+            WideCharToMultiByte(CP_UTF8, 0, wide_text.data(), static_cast<int>(wide_text.size()),
+                                utf8.data(), n, nullptr, nullptr);
+        }
+    }
+    return WriteBinaryFileToDirectory(parent_dir, base_file_name, utf8.data(), utf8.size());
+}
+
 bool SetClipboardFiles(HWND owner, const std::vector<std::wstring>& paths, bool is_cut) {
     if (paths.empty()) return false;
 
@@ -398,12 +507,13 @@ OpResult UndoManager::Undo() {
         }
     } else if (rec.kind == UndoKind::NewFile) {
         rec.saved_bytes.clear();
+        const LONGLONG max_snap = rec.allow_large_snapshot ? (32LL * 1024LL * 1024LL) : (1024LL * 1024LL);
         HANDLE hf = CreateFileW(rec.after_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         bool can_snapshot = false;
         if (hf != INVALID_HANDLE_VALUE) {
             LARGE_INTEGER sz{};
-            if (GetFileSizeEx(hf, &sz) && sz.QuadPart >= 0 && sz.QuadPart <= 1024 * 1024) {
+            if (GetFileSizeEx(hf, &sz) && sz.QuadPart >= 0 && sz.QuadPart <= max_snap) {
                 rec.saved_bytes.resize(static_cast<size_t>(sz.QuadPart));
                 DWORD got = 0;
                 can_snapshot = (sz.QuadPart == 0) ||
@@ -454,10 +564,7 @@ OpResult UndoManager::Redo() {
         HANDLE hf = CreateFileW(rec.after_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                                 CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hf != INVALID_HANDLE_VALUE) {
-            DWORD wr = 0;
-            const bool wok = rec.saved_bytes.empty() ||
-                (WriteFile(hf, rec.saved_bytes.data(), static_cast<DWORD>(rec.saved_bytes.size()), &wr, nullptr) &&
-                 wr == rec.saved_bytes.size());
+            const bool wok = WriteAllToHandle(hf, rec.saved_bytes.data(), rec.saved_bytes.size());
             CloseHandle(hf);
             if (wok) {
                 res.ok = true;

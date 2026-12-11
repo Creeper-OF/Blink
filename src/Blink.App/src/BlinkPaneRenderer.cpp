@@ -46,9 +46,13 @@ void BlinkWindow::RenderHomeView(ID2D1DeviceContext* dc, int pane_idx, const ui:
     auto br_muted = host_.CreateBrush(palette_.text_secondary);
     auto br_accent = host_.CreateBrush(palette_.accent);
 
+    // Clip every scrollable Home card HitTarget strictly to viewport `b` so partially scrolled
+    // cards never intercept hover or clicks in the Title/Tab Bar, Toolbar, or Status Bar!
     auto push_hit = [&](const ui::RectF& r, HitKind k, int p) -> bool {
+        ui::RectF clipped{};
+        if (!ui::ClipRectToViewport(r, b, clipped)) return false;
         const int idx = static_cast<int>(hits_.size());
-        hits_.push_back({r, k, p, pane_idx});
+        hits_.push_back({clipped, k, p, pane_idx});
         return idx == hovered_hit_;
     };
     auto draw_text = [&](const std::wstring& s, const ui::RectF& r, IDWriteTextFormat* f, ID2D1Brush* br) {
@@ -476,13 +480,23 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
         draw_text(L"无法打开目录：" + pane.error_message, vp, fmt_center_.Get(), br_muted.Get());
         return;
     }
-    if (pane.visible_indices.empty()) {
+    if (pane.visible_indices.empty() && pane.groups.empty()) {
         const wchar_t* empty_lbl = !pane.filter_text.empty()
             ? L"没有匹配筛选条件的文件"
             : (pane.IsRecycleBin() ? L"回收站为空" : L"此文件夹为空");
         draw_text(empty_lbl, vp, fmt_center_.Get(), br_muted.Get());
         return;
     }
+
+    // Universal viewport hit-box clipper: guarantees partially scrolled items & headers in ANY view
+    // (Grid, PhotoWall, Details, Compact) NEVER spill hit rects into the Tab Bar, Toolbar, or Status Bar!
+    auto push_vp_hit = [&](const ui::RectF& r, HitKind k, int p) -> int {
+        ui::RectF clipped{};
+        if (!ui::ClipRectToViewport(r, vp, clipped)) return -1;
+        const int idx = static_cast<int>(hits_.size());
+        hits_.push_back({clipped, k, p, pane_idx});
+        return idx;
+    };
 
     auto folder_preset_for = [&](const core::FileEntry& e) -> std::wstring {
         if (!e.is_directory || settings_.theme.folder_icons.empty()) return {};
@@ -492,9 +506,15 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
     };
 
     const size_t total = pane.visible_indices.size();
+    pane.vis_item_top.assign(total, 0.0f);
+    pane.vis_item_height.assign(total, 0.0f);
+
     dc->PushAxisAlignedClip(ToD2D(vp), D2D1_ANTIALIAS_MODE_ALIASED);
 
     const float zoom = std::clamp(settings_.view_zoom, 0.75f, 1.60f);
+    const bool has_groups = !pane.groups.empty();
+    const float group_hdr_h = std::clamp(30.0f * zoom, 26.0f, 40.0f);
+
     std::unordered_map<std::wstring, std::pair<uint64_t, uint64_t>> other_map;
     const bool do_compare = compare_mode_ && tabs_[static_cast<size_t>(active_tab_)].split_mode &&
                             !pane.is_search_view && !pane.current_path.empty();
@@ -510,6 +530,13 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
     auto br_diff_older = host_.CreateBrush({0.98f, 0.68f, 0.18f, palette_.is_dark ? 0.22f : 0.18f});
     auto br_saved_bg   = host_.CreateBrush({0.12f, 0.74f, 0.44f, 0.96f});
     auto br_saved_fg   = host_.CreateBrush({1.0f, 1.0f, 1.0f, 0.98f});
+    auto br_size_bar_dir = host_.CreateBrush({palette_.accent.r, palette_.accent.g, palette_.accent.b,
+                                              palette_.is_dark ? 0.20f : 0.16f});
+    auto br_size_bar_file = host_.CreateBrush({palette_.accent.r, palette_.accent.g, palette_.accent.b,
+                                               palette_.is_dark ? 0.12f : 0.10f});
+    auto br_grp_line = host_.CreateBrush({palette_.border.r, palette_.border.g, palette_.border.b,
+                                          palette_.is_dark ? 0.72f : 0.85f});
+
     auto draw_saved_badge = [&](float cx_b, float cy_b, float radius) {
         dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx_b, cy_b), radius, radius), br_saved_bg.Get());
         const float sw = std::max(1.15f, radius * 0.26f);
@@ -517,6 +544,67 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                      D2D1::Point2F(cx_b - radius * 0.10f, cy_b + radius * 0.36f), br_saved_fg.Get(), sw);
         dc->DrawLine(D2D1::Point2F(cx_b - radius * 0.12f, cy_b + radius * 0.36f),
                      D2D1::Point2F(cx_b + radius * 0.48f, cy_b - radius * 0.34f), br_saved_fg.Get(), sw);
+    };
+
+    // Crisp Explorer-style collapsible group header renderer (shared across Details, Compact, Grid & PhotoWall!)
+    auto draw_group_header = [&](int g_idx, float screen_y, float right_limit) {
+        const auto& grp = pane.groups[static_cast<size_t>(g_idx)];
+        const ui::RectF hr{vp.left + 2.0f, screen_y + 1.0f, std::max(vp.left + 120.0f, right_limit), screen_y + group_hdr_h - 1.0f};
+        if (hr.bottom < vp.top || hr.top > vp.bottom) return;
+
+        const bool all_sel = pane.IsGroupFullySelected(g_idx);
+        const ui::RectF sel_btn{hr.right - 64.0f, hr.top + 3.0f, hr.right - 6.0f, hr.bottom - 3.0f};
+        const int h_hdr = push_vp_hit(hr, HitKind::GroupHeaderToggle, g_idx);
+        int h_sel = -1;
+        if (!grp.collapsed && grp.vis_count > 0 && hr.Width() > 210.0f) {
+            h_sel = push_vp_hit(sel_btn, HitKind::GroupHeaderSelect, g_idx);
+        }
+        const bool hov_hdr = (h_hdr >= 0 && h_hdr == hovered_hit_);
+        const bool hov_sel = (h_sel >= 0 && h_sel == hovered_hit_);
+
+        if (hov_hdr && !hov_sel) {
+            dc->FillRoundedRectangle(ToRounded(hr, 6.0f), br_hover.Get());
+        }
+
+        // Vector chevron (▾ expanded / ▸ collapsed)
+        const float cx = hr.left + 13.0f;
+        const float cy = (hr.top + hr.bottom) * 0.5f;
+        ID2D1Brush* chev_br = (hov_hdr || !grp.collapsed) ? br_accent.Get() : br_muted.Get();
+        if (grp.collapsed) {
+            dc->DrawLine(D2D1::Point2F(cx - 1.8f, cy - 3.8f), D2D1::Point2F(cx + 2.4f, cy), chev_br, 1.55f);
+            dc->DrawLine(D2D1::Point2F(cx + 2.4f, cy), D2D1::Point2F(cx - 1.8f, cy + 3.8f), chev_br, 1.55f);
+        } else {
+            dc->DrawLine(D2D1::Point2F(cx - 3.8f, cy - 1.6f), D2D1::Point2F(cx, cy + 2.4f), chev_br, 1.55f);
+            dc->DrawLine(D2D1::Point2F(cx, cy + 2.4f), D2D1::Point2F(cx + 3.8f, cy - 1.6f), chev_br, 1.55f);
+        }
+
+        std::wstring title = grp.label + L" (" + std::to_wstring(grp.total_count) + L")";
+        if (grp.total_bytes > 0) {
+            title += L"  ·  " + core::FormatFileSize(grp.total_bytes);
+        }
+        float est_txt_w = 14.0f;
+        for (wchar_t ch : title) est_txt_w += (ch > 127) ? 13.2f : 7.4f;
+        const float txt_l = hr.left + 26.0f;
+        const float max_txt_r = (h_sel >= 0) ? (sel_btn.left - 10.0f) : (hr.right - 10.0f);
+        const float txt_r = std::min(max_txt_r, txt_l + est_txt_w);
+
+        draw_text(title, {txt_l, hr.top, std::max(txt_l + 40.0f, max_txt_r), hr.bottom},
+                  fmt_body_bold_.Get(), grp.collapsed ? br_muted.Get() : br_accent.Get());
+
+        // Subtle Explorer horizontal group separator hairline
+        const float line_l = txt_r + 8.0f;
+        const float line_r = (h_sel >= 0 && (hov_hdr || hov_sel || all_sel)) ? (sel_btn.left - 8.0f) : (hr.right - 8.0f);
+        if (line_r > line_l + 16.0f) {
+            dc->DrawLine(D2D1::Point2F(line_l, cy + 0.5f), D2D1::Point2F(line_r, cy + 0.5f),
+                         br_grp_line.Get(), 1.0f);
+        }
+
+        if (h_sel >= 0 && (hov_hdr || hov_sel || all_sel)) {
+            dc->FillRoundedRectangle(ToRounded(sel_btn, 5.0f),
+                                     (all_sel || hov_sel) ? br_sel.Get() : br_hover.Get());
+            draw_text(all_sel ? L"已全选" : L"选整组", sel_btn, fmt_center_.Get(),
+                      (all_sel || hov_sel) ? br_accent.Get() : br_muted.Get());
+        }
     };
 
     const bool has_located_set = !pane.located_names_lower.empty();
@@ -594,6 +682,7 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
 
         struct WallRow { int start_vi; int end_vi; float y; float h; };
         std::vector<WallRow> rows;
+        std::vector<float> grp_hdr_y(pane.groups.size(), 0.0f);
         std::vector<float> ratios(total, 1.0f);
         for (int vi = 0; vi < total_i; ++vi) {
             const auto& e = pane.entries[pane.visible_indices[static_cast<size_t>(vi)]];
@@ -608,43 +697,71 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
             }
         }
 
+        auto append_wall_rows = [&](int range_begin, int range_end, float& cur_y) {
+            int idx = range_begin;
+            while (idx < range_end) {
+                int row_start = idx;
+                float sum_ratio = 0.0f;
+                while (idx < range_end) {
+                    const float r = ratios[static_cast<size_t>(idx)];
+                    const int cnt = idx - row_start + 1;
+                    const float est_w = (sum_ratio + r) * target_h + static_cast<float>(cnt - 1) * gap;
+                    sum_ratio += r;
+                    ++idx;
+                    if (est_w >= avail_w) break;
+                }
+                const int cnt = idx - row_start;
+                const bool is_last = (idx == range_end);
+                float row_h = target_h;
+                if (!is_last && sum_ratio > 0.01f) {
+                    row_h = std::clamp((avail_w - static_cast<float>(cnt - 1) * gap) / sum_ratio,
+                                       target_h * 0.65f, target_h * 1.45f);
+                }
+                for (int k = row_start; k < idx; ++k) {
+                    pane.vis_item_top[static_cast<size_t>(k)] = cur_y;
+                    pane.vis_item_height[static_cast<size_t>(k)] = row_h;
+                }
+                rows.push_back({row_start, idx, cur_y, row_h});
+                cur_y += row_h + gap;
+            }
+        };
+
         float cur_y = 6.0f;
-        int idx = 0;
-        while (idx < total_i) {
-            int row_start = idx;
-            float sum_ratio = 0.0f;
-            while (idx < total_i) {
-                const float r = ratios[static_cast<size_t>(idx)];
-                const int cnt = idx - row_start + 1;
-                const float est_w = (sum_ratio + r) * target_h + static_cast<float>(cnt - 1) * gap;
-                sum_ratio += r;
-                ++idx;
-                if (est_w >= avail_w) break;
+        if (!has_groups) {
+            append_wall_rows(0, total_i, cur_y);
+        } else {
+            for (size_t g = 0; g < pane.groups.size(); ++g) {
+                const auto& grp = pane.groups[g];
+                grp_hdr_y[g] = cur_y;
+                cur_y += group_hdr_h + 4.0f;
+                if (!grp.collapsed && grp.vis_count > 0) {
+                    append_wall_rows(grp.first_vis_idx, grp.first_vis_idx + grp.vis_count, cur_y);
+                    cur_y += 6.0f;
+                } else {
+                    cur_y += 4.0f;
+                }
             }
-            const int cnt = idx - row_start;
-            const bool is_last = (idx == total_i);
-            float row_h = target_h;
-            if (!is_last && sum_ratio > 0.01f) {
-                row_h = std::clamp((avail_w - static_cast<float>(cnt - 1) * gap) / sum_ratio,
-                                   target_h * 0.65f, target_h * 1.45f);
-            }
-            rows.push_back({row_start, idx, cur_y, row_h});
-            cur_y += row_h + gap;
         }
 
         const float content_h = cur_y + 48.0f;
         pane.max_scroll = std::max(0.0f, content_h - vp_h);
         if (pane.pending_center_row >= 0 && pane.pending_center_row < total_i) {
-            for (const auto& r_info : rows) {
-                if (pane.pending_center_row >= r_info.start_vi && pane.pending_center_row < r_info.end_vi) {
-                    const float ideal = std::clamp(r_info.y + r_info.h * 0.5f - vp_h * 0.5f, 0.0f, pane.max_scroll);
-                    pane.scroll_y.Snap(ideal);
-                    break;
-                }
-            }
+            const float it_y = pane.vis_item_top[static_cast<size_t>(pane.pending_center_row)];
+            const float it_h = pane.vis_item_height[static_cast<size_t>(pane.pending_center_row)];
+            const float ideal = std::clamp(it_y + it_h * 0.5f - vp_h * 0.5f, 0.0f, pane.max_scroll);
+            pane.scroll_y.Snap(ideal);
             pane.pending_center_row = -1;
         }
         const float scroll = std::clamp(pane.scroll_y.value, 0.0f, pane.max_scroll);
+
+        if (has_groups) {
+            for (size_t g = 0; g < pane.groups.size(); ++g) {
+                const float hy = grp_hdr_y[g];
+                if (hy + group_hdr_h < scroll - 10.0f) continue;
+                if (hy > scroll + vp_h + 10.0f) break;
+                draw_group_header(static_cast<int>(g), vp.top + hy - scroll, vp.right - 6.0f);
+            }
+        }
 
         auto br_cap_bg = host_.CreateBrush({0.04f, 0.05f, 0.07f, 0.72f});
         auto br_white = host_.CreateBrush({1.0f, 1.0f, 1.0f, 0.96f});
@@ -661,10 +778,9 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                 const ui::RectF cr{cx, cy, cx + cw, cy + row.h};
                 cx += cw + gap;
 
-                const int hidx = static_cast<int>(hits_.size());
-                hits_.push_back({cr, HitKind::FileItem, vi, pane_idx});
+                const int hidx = push_vp_hit(cr, HitKind::FileItem, vi);
                 const bool sel = pane.selected[static_cast<size_t>(vi)] != 0;
-                const bool hov = (hidx == hovered_hit_);
+                const bool hov = (hidx >= 0 && hidx == hovered_hit_);
 
                 const std::wstring full_path = pane.FullPathAtVisible(vi);
                 if (!TryDrawEntryThumbnail(dc, cr, full_path, e.name, e.category,
@@ -704,93 +820,145 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
         const float cell_w = 114.0f * zoom;
         const float cell_h = 98.0f * zoom;
         const int cols = std::max(1, static_cast<int>(vp.Width() / cell_w));
-        const int total_rows = static_cast<int>((total + static_cast<size_t>(cols) - 1) / static_cast<size_t>(cols));
-        const float content_h = static_cast<float>(total_rows) * cell_h;
-        pane.max_scroll = std::max(0.0f, content_h - vp_h);
-        if (pane.pending_center_row >= 0 && pane.pending_center_row < static_cast<int>(total)) {
-            const int target_r = pane.pending_center_row / cols;
-            const float ideal = std::clamp(static_cast<float>(target_r) * cell_h + cell_h * 0.5f - vp_h * 0.5f,
-                                           0.0f, pane.max_scroll);
-            pane.scroll_y.Snap(ideal);
-            pane.pending_center_row = -1;
-        }
-        const float sy = std::clamp(pane.scroll_y.value, 0.0f, pane.max_scroll);
 
-        const int r0 = std::max(0, static_cast<int>(sy / cell_h));
-        const int r1 = std::min(total_rows - 1, static_cast<int>((sy + vp_h) / cell_h) + 1);
-        for (int r = r0; r <= r1; ++r) {
-            for (int c = 0; c < cols; ++c) {
-                const int vi = r * cols + c;
-                if (vi >= static_cast<int>(total)) break;
-                const auto& e = pane.entries[pane.visible_indices[static_cast<size_t>(vi)]];
-                const ui::RectF cr{vp.left + c * cell_w + 4.0f, vp.top + r * cell_h - sy + 4.0f,
-                                   vp.left + (c + 1) * cell_w - 4.0f, vp.top + (r + 1) * cell_h - sy - 4.0f};
-                const int hidx = static_cast<int>(hits_.size());
-                hits_.push_back({cr, HitKind::FileItem, vi, pane_idx});
-                const bool sel = pane.selected[static_cast<size_t>(vi)] != 0;
-                const bool located = is_entry_located(e);
-                if (located) dc->FillRoundedRectangle(ToRounded(cr, 8.0f), br_loc_bg.Get());
-                else if (sel) dc->FillRoundedRectangle(ToRounded(cr, 8.0f), br_sel.Get());
-                else if (hidx == hovered_hit_) dc->FillRoundedRectangle(ToRounded(cr, 8.0f), br_hover.Get());
-                if (located) dc->DrawRoundedRectangle(ToRounded(cr, 8.0f), br_loc_gold.Get(), 1.9f);
-                else if (vi == pane.focused_row) dc->DrawRoundedRectangle(ToRounded(cr, 8.0f), br_accent.Get(), 1.0f);
+        auto draw_grid_cell = [&](int vi, int c, float row_screen_y) {
+            const auto& e = pane.entries[pane.visible_indices[static_cast<size_t>(vi)]];
+            const ui::RectF cr{vp.left + c * cell_w + 4.0f, row_screen_y + 4.0f,
+                               vp.left + (c + 1) * cell_w - 4.0f, row_screen_y + cell_h - 4.0f};
+            const int hidx = push_vp_hit(cr, HitKind::FileItem, vi);
+            const bool sel = pane.selected[static_cast<size_t>(vi)] != 0;
+            const bool hov = (hidx >= 0 && hidx == hovered_hit_);
+            const bool located = is_entry_located(e);
+            if (located) dc->FillRoundedRectangle(ToRounded(cr, 8.0f), br_loc_bg.Get());
+            else if (sel) dc->FillRoundedRectangle(ToRounded(cr, 8.0f), br_sel.Get());
+            else if (hov) dc->FillRoundedRectangle(ToRounded(cr, 8.0f), br_hover.Get());
+            if (located) dc->DrawRoundedRectangle(ToRounded(cr, 8.0f), br_loc_gold.Get(), 1.9f);
+            else if (vi == pane.focused_row) dc->DrawRoundedRectangle(ToRounded(cr, 8.0f), br_accent.Get(), 1.0f);
 
-                const std::wstring full_path = pane.FullPathAtVisible(vi);
-                const float thumb_b = cr.top + (cell_h - 42.0f);
-                const ui::RectF thumb_rc{cr.left + 8.0f, cr.top + 6.0f, cr.right - 8.0f, thumb_b};
-                ui::RectF visual_icon_rc = thumb_rc;
-                if (!TryDrawEntryThumbnail(dc, thumb_rc, full_path, e.name, e.category,
-                                           e.size_bytes, e.is_cloud_offline, 6.0f, pane.remote_idx, e.modified_ft)) {
-                    const float ic_s = std::clamp(46.0f * zoom, 32.0f, 76.0f);
-                    const float ic_l = (cr.left + cr.right - ic_s) * 0.5f;
-                    const float ic_t = cr.top + std::max(4.0f, (thumb_b - cr.top - ic_s) * 0.5f);
-                    visual_icon_rc = {ic_l, ic_t, ic_l + ic_s, ic_t + ic_s};
-                    const std::wstring icon_path = IsPaneRemote(pane)
-                        ? (L"remote://" + std::to_wstring(pane.remote_idx) + L"|" + full_path)
-                        : full_path;
-                    ui::DrawSystemFileIcon(dc, visual_icon_rc,
-                                           icon_path, e.extension, e.category,
-                                           e.is_directory, e.is_reparse, e.is_cloud_offline,
-                                           IsPaneRemote(pane), palette_.is_dark, folder_preset_for(e));
+            const std::wstring full_path = pane.FullPathAtVisible(vi);
+            const float thumb_b = cr.top + (cell_h - 42.0f);
+            const ui::RectF thumb_rc{cr.left + 8.0f, cr.top + 6.0f, cr.right - 8.0f, thumb_b};
+            ui::RectF visual_icon_rc = thumb_rc;
+            if (!TryDrawEntryThumbnail(dc, thumb_rc, full_path, e.name, e.category,
+                                       e.size_bytes, e.is_cloud_offline, 6.0f, pane.remote_idx, e.modified_ft)) {
+                const float ic_s = std::clamp(46.0f * zoom, 32.0f, 76.0f);
+                const float ic_l = (cr.left + cr.right - ic_s) * 0.5f;
+                const float ic_t = cr.top + std::max(4.0f, (thumb_b - cr.top - ic_s) * 0.5f);
+                visual_icon_rc = {ic_l, ic_t, ic_l + ic_s, ic_t + ic_s};
+                const std::wstring icon_path = IsPaneRemote(pane)
+                    ? (L"remote://" + std::to_wstring(pane.remote_idx) + L"|" + full_path)
+                    : full_path;
+                ui::DrawSystemFileIcon(dc, visual_icon_rc,
+                                       icon_path, e.extension, e.category,
+                                       e.is_directory, e.is_reparse, e.is_cloud_offline,
+                                       IsPaneRemote(pane), palette_.is_dark, folder_preset_for(e));
+            }
+            if (IsPaneRemote(pane) && e.is_saved_locally && !e.is_directory) {
+                draw_saved_badge(thumb_rc.right - 6.0f, thumb_rc.bottom - 6.0f, 6.2f);
+            }
+            if (located) {
+                draw_locate_badge(visual_icon_rc.right - 1.5f,
+                                  visual_icon_rc.top + 3.5f,
+                                  std::clamp(8.4f * zoom, 6.8f, 12.2f));
+            }
+            draw_text(e.name, {cr.left + 4.0f, thumb_b + 2.0f, cr.right - 4.0f, cr.bottom - 4.0f},
+                      fmt_center_.Get(), br_text.Get());
+        };
+
+        if (!has_groups) {
+            const int total_rows = static_cast<int>((total + static_cast<size_t>(cols) - 1) / static_cast<size_t>(cols));
+            for (size_t vi = 0; vi < total; ++vi) {
+                pane.vis_item_top[vi] = static_cast<float>(static_cast<int>(vi) / cols) * cell_h;
+                pane.vis_item_height[vi] = cell_h;
+            }
+            const float content_h = static_cast<float>(total_rows) * cell_h + 48.0f;
+            pane.max_scroll = std::max(0.0f, content_h - vp_h);
+            if (pane.pending_center_row >= 0 && pane.pending_center_row < static_cast<int>(total)) {
+                const int target_r = pane.pending_center_row / cols;
+                const float ideal = std::clamp(static_cast<float>(target_r) * cell_h + cell_h * 0.5f - vp_h * 0.5f,
+                                               0.0f, pane.max_scroll);
+                pane.scroll_y.Snap(ideal);
+                pane.pending_center_row = -1;
+            }
+            const float sy = std::clamp(pane.scroll_y.value, 0.0f, pane.max_scroll);
+
+            const int r0 = std::max(0, static_cast<int>(sy / cell_h));
+            const int r1 = std::min(total_rows - 1, static_cast<int>((sy + vp_h) / cell_h) + 1);
+            for (int r = r0; r <= r1; ++r) {
+                const float row_sy = vp.top + static_cast<float>(r) * cell_h - sy;
+                for (int c = 0; c < cols; ++c) {
+                    const int vi = r * cols + c;
+                    if (vi >= static_cast<int>(total)) break;
+                    draw_grid_cell(vi, c, row_sy);
                 }
-                if (IsPaneRemote(pane) && e.is_saved_locally && !e.is_directory) {
-                    draw_saved_badge(thumb_rc.right - 6.0f, thumb_rc.bottom - 6.0f, 6.2f);
+            }
+        } else {
+            struct GridGrpLayout {
+                float hdr_y = 0.0f;
+                float cells_y = 0.0f;
+                int rows = 0;
+                float bottom_y = 0.0f;
+            };
+            std::vector<GridGrpLayout> glayout(pane.groups.size());
+            float cur_y = 2.0f;
+            for (size_t g = 0; g < pane.groups.size(); ++g) {
+                const auto& grp = pane.groups[g];
+                const int grows = (grp.collapsed || grp.vis_count <= 0)
+                    ? 0
+                    : ((grp.vis_count + cols - 1) / cols);
+                glayout[g].hdr_y = cur_y;
+                glayout[g].cells_y = cur_y + group_hdr_h + 2.0f;
+                glayout[g].rows = grows;
+                for (int local_i = 0; local_i < grp.vis_count; ++local_i) {
+                    const size_t vi = static_cast<size_t>(grp.first_vis_idx + local_i);
+                    if (vi < total) {
+                        pane.vis_item_top[vi] = glayout[g].cells_y + static_cast<float>(local_i / cols) * cell_h;
+                        pane.vis_item_height[vi] = cell_h;
+                    }
                 }
-                if (located) {
-                    draw_locate_badge(visual_icon_rc.right - 1.5f,
-                                      visual_icon_rc.top + 3.5f,
-                                      std::clamp(8.4f * zoom, 6.8f, 12.2f));
+                cur_y = glayout[g].cells_y + static_cast<float>(grows) * cell_h + 8.0f;
+                glayout[g].bottom_y = cur_y;
+            }
+            const float content_h = cur_y + 48.0f;
+            pane.max_scroll = std::max(0.0f, content_h - vp_h);
+            if (pane.pending_center_row >= 0 && pane.pending_center_row < static_cast<int>(total)) {
+                const float it_y = pane.vis_item_top[static_cast<size_t>(pane.pending_center_row)];
+                const float ideal = std::clamp(it_y + cell_h * 0.5f - vp_h * 0.5f, 0.0f, pane.max_scroll);
+                pane.scroll_y.Snap(ideal);
+                pane.pending_center_row = -1;
+            }
+            const float sy = std::clamp(pane.scroll_y.value, 0.0f, pane.max_scroll);
+
+            for (size_t g = 0; g < pane.groups.size(); ++g) {
+                const auto& grp = pane.groups[g];
+                const auto& gl = glayout[g];
+                if (gl.bottom_y < sy - 10.0f) continue;
+                if (gl.hdr_y > sy + vp_h + 10.0f) break;
+
+                draw_group_header(static_cast<int>(g), vp.top + gl.hdr_y - sy, vp.right - 4.0f);
+                if (gl.rows > 0) {
+                    const int r0 = std::max(0, static_cast<int>((sy - gl.cells_y) / cell_h));
+                    const int r1 = std::min(gl.rows - 1, static_cast<int>((sy + vp_h - gl.cells_y) / cell_h) + 1);
+                    for (int r = r0; r <= r1; ++r) {
+                        const float row_sy = vp.top + gl.cells_y + static_cast<float>(r) * cell_h - sy;
+                        for (int c = 0; c < cols; ++c) {
+                            const int local_i = r * cols + c;
+                            if (local_i >= grp.vis_count) break;
+                            draw_grid_cell(grp.first_vis_idx + local_i, c, row_sy);
+                        }
+                    }
                 }
-                draw_text(e.name, {cr.left + 4.0f, thumb_b + 2.0f, cr.right - 4.0f, cr.bottom - 4.0f},
-                          fmt_center_.Get(), br_text.Get());
             }
         }
     } else {
         const float row_h = ((pane.view_mode == core::ViewMode::Compact) ? 26.0f : 32.0f) * zoom;
-        // Add 64px tail blank space at bottom so user can always right-click empty area!
-        const float content_h = static_cast<float>(total) * row_h + 64.0f;
-        pane.max_scroll = std::max(0.0f, content_h - vp_h);
-        if (pane.pending_center_row >= 0 && pane.pending_center_row < static_cast<int>(total)) {
-            const float ideal = std::clamp(static_cast<float>(pane.pending_center_row) * row_h + row_h * 0.5f - vp_h * 0.5f,
-                                           0.0f, pane.max_scroll);
-            pane.scroll_y.Snap(ideal);
-            pane.pending_center_row = -1;
-        }
-        const float sy = std::clamp(pane.scroll_y.value, 0.0f, pane.max_scroll);
+        const float row_r = show_cols ? cols_right : (vp.right - 4.0f);
 
-        const int i0 = std::max(0, static_cast<int>(sy / row_h));
-        const int i1 = std::min(static_cast<int>(total) - 1, static_cast<int>((sy + vp_h) / row_h) + 1);
-        for (int vi = i0; vi <= i1; ++vi) {
+        auto draw_list_row = [&](int vi, float ry) {
             const auto& e = pane.entries[pane.visible_indices[static_cast<size_t>(vi)]];
-            const float ry = vp.top + static_cast<float>(vi) * row_h - sy;
-            // In Details view, rows end at cols_right leaving genuine blank background on the right!
-            const float row_r = show_cols ? cols_right : (vp.right - 4.0f);
             const ui::RectF rr{vp.left + 2.0f, ry + 1.0f, row_r, ry + row_h - 1.0f};
-            const ui::RectF rr_hit{rr.left, std::max(rr.top, vp.top), rr.right, std::min(rr.bottom, vp.bottom)};
-            const int hidx = static_cast<int>(hits_.size());
-            if (rr_hit.bottom > rr_hit.top) {
-                hits_.push_back({rr_hit, HitKind::FileItem, vi, pane_idx});
-            }
+            const int hidx = push_vp_hit(rr, HitKind::FileItem, vi);
+            const bool hov = (hidx >= 0 && hidx == hovered_hit_);
 
             const bool sel = pane.selected[static_cast<size_t>(vi)] != 0;
             const wchar_t* diff_badge = nullptr;
@@ -824,7 +992,7 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
             if (located) dc->FillRoundedRectangle(ToRounded(rr, 6.0f), br_loc_bg.Get());
             else if (sel) dc->FillRoundedRectangle(ToRounded(rr, 6.0f), br_sel.Get());
             else if (diff_br) dc->FillRoundedRectangle(ToRounded(rr, 6.0f), diff_br);
-            else if (hidx == hovered_hit_) dc->FillRoundedRectangle(ToRounded(rr, 6.0f), br_hover.Get());
+            else if (hov) dc->FillRoundedRectangle(ToRounded(rr, 6.0f), br_hover.Get());
             if (diff_badge) {
                 draw_text(diff_badge, {rr.right - 44.0f, rr.top, rr.right - 8.0f, rr.bottom},
                           fmt_small_.Get(), br_accent.Get());
@@ -866,6 +1034,9 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
             draw_text(e.name, {rr.left + icon_s + 16.0f, rr.top, name_r, rr.bottom},
                       fmt_body_.Get(), e.is_hidden ? br_muted.Get() : br_text.Get());
 
+            const bool show_dir_sz = e.is_directory &&
+                ((settings_.show_folder_sizes && pane.HasKnownFolderSize(e.name_lower)) || e.size_bytes > 0);
+
             if (show_cols) {
                 for (size_t ci = 1; ci < active_cols.size(); ++ci) {
                     const auto& col = active_cols[ci];
@@ -890,7 +1061,25 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                     } else if (col.col_idx == 2) {
                         val = TypeLabelForEntry(e);
                     } else if (col.col_idx == 3) {
-                        if (!e.is_directory || e.size_bytes > 0) val = core::FormatFileSize(e.size_bytes);
+                        if (!e.is_directory || show_dir_sz) {
+                            val = core::FormatFileSize(e.size_bytes);
+                        }
+                        // Subtle WizTree-style right-aligned proportional size bar
+                        if (!pane.IsRecycleBin() && pane.max_entry_size_bytes > 0 && e.size_bytes > 0 &&
+                            (!e.is_directory || show_dir_sz)) {
+                            const float ratio = std::clamp(
+                                static_cast<float>(static_cast<double>(e.size_bytes) /
+                                                   static_cast<double>(pane.max_entry_size_bytes)),
+                                0.0f, 1.0f);
+                            const float cell_avail_w = std::max(0.0f, (cr_r + 2.0f) - (col.l + 6.0f));
+                            const float bar_w = cell_avail_w * ratio;
+                            if (bar_w >= 2.2f) {
+                                const float bar_r = cr_r + 2.0f;
+                                const ui::RectF bar_rc{bar_r - bar_w, rr.top + 4.5f, bar_r, rr.bottom - 4.5f};
+                                dc->FillRoundedRectangle(ToRounded(bar_rc, 3.0f),
+                                                         e.is_directory ? br_size_bar_dir.Get() : br_size_bar_file.Get());
+                            }
+                        }
                     } else if (col.col_idx == 4) {
                         val = core::FormatFileTimeShort(e.created_ft);
                     } else if (col.col_idx == 5) {
@@ -904,13 +1093,86 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                     }
                     if (!val.empty()) {
                         draw_text(val, {col.l + (col.right_align ? 4.0f : 6.0f), rr.top, cr_r, rr.bottom},
-                                  col.right_align ? fmt_right_.Get() : fmt_small_.Get(), br_muted.Get());
+                                  col.right_align ? fmt_right_.Get() : fmt_small_.Get(),
+                                  (col.col_idx == 3 && e.is_directory && show_dir_sz) ? br_text.Get() : br_muted.Get());
                     }
                 }
-            } else if (!e.is_directory) {
+            } else if (!e.is_directory || show_dir_sz) {
                 draw_text(core::FormatFileSize(e.size_bytes),
                           {rr.right - 88.0f, rr.top, rr.right - 8.0f, rr.bottom},
                           fmt_right_.Get(), br_muted.Get());
+            }
+        };
+
+        if (!has_groups) {
+            for (size_t vi = 0; vi < total; ++vi) {
+                pane.vis_item_top[vi] = static_cast<float>(vi) * row_h;
+                pane.vis_item_height[vi] = row_h;
+            }
+            // Add 64px tail blank space at bottom so user can always right-click empty area!
+            const float content_h = static_cast<float>(total) * row_h + 64.0f;
+            pane.max_scroll = std::max(0.0f, content_h - vp_h);
+            if (pane.pending_center_row >= 0 && pane.pending_center_row < static_cast<int>(total)) {
+                const float ideal = std::clamp(static_cast<float>(pane.pending_center_row) * row_h + row_h * 0.5f - vp_h * 0.5f,
+                                               0.0f, pane.max_scroll);
+                pane.scroll_y.Snap(ideal);
+                pane.pending_center_row = -1;
+            }
+            const float sy = std::clamp(pane.scroll_y.value, 0.0f, pane.max_scroll);
+
+            const int i0 = std::max(0, static_cast<int>(sy / row_h));
+            const int i1 = std::min(static_cast<int>(total) - 1, static_cast<int>((sy + vp_h) / row_h) + 1);
+            for (int vi = i0; vi <= i1; ++vi) {
+                const float ry = vp.top + static_cast<float>(vi) * row_h - sy;
+                draw_list_row(vi, ry);
+            }
+        } else {
+            struct ListGrpLayout {
+                float hdr_y = 0.0f;
+                float rows_y = 0.0f;
+                float bottom_y = 0.0f;
+            };
+            std::vector<ListGrpLayout> llayout(pane.groups.size());
+            float cur_y = 2.0f;
+            for (size_t g = 0; g < pane.groups.size(); ++g) {
+                const auto& grp = pane.groups[g];
+                llayout[g].hdr_y = cur_y;
+                llayout[g].rows_y = cur_y + group_hdr_h;
+                for (int local_i = 0; local_i < grp.vis_count; ++local_i) {
+                    const size_t vi = static_cast<size_t>(grp.first_vis_idx + local_i);
+                    if (vi < total) {
+                        pane.vis_item_top[vi] = llayout[g].rows_y + static_cast<float>(local_i) * row_h;
+                        pane.vis_item_height[vi] = row_h;
+                    }
+                }
+                cur_y = llayout[g].rows_y + static_cast<float>(grp.vis_count) * row_h + 6.0f;
+                llayout[g].bottom_y = cur_y;
+            }
+            const float content_h = cur_y + 64.0f;
+            pane.max_scroll = std::max(0.0f, content_h - vp_h);
+            if (pane.pending_center_row >= 0 && pane.pending_center_row < static_cast<int>(total)) {
+                const float it_y = pane.vis_item_top[static_cast<size_t>(pane.pending_center_row)];
+                const float ideal = std::clamp(it_y + row_h * 0.5f - vp_h * 0.5f, 0.0f, pane.max_scroll);
+                pane.scroll_y.Snap(ideal);
+                pane.pending_center_row = -1;
+            }
+            const float sy = std::clamp(pane.scroll_y.value, 0.0f, pane.max_scroll);
+
+            for (size_t g = 0; g < pane.groups.size(); ++g) {
+                const auto& grp = pane.groups[g];
+                const auto& gl = llayout[g];
+                if (gl.bottom_y < sy - 10.0f) continue;
+                if (gl.hdr_y > sy + vp_h + 10.0f) break;
+
+                draw_group_header(static_cast<int>(g), vp.top + gl.hdr_y - sy, row_r);
+                if (!grp.collapsed && grp.vis_count > 0) {
+                    const int l0 = std::max(0, static_cast<int>((sy - gl.rows_y) / row_h));
+                    const int l1 = std::min(grp.vis_count - 1, static_cast<int>((sy + vp_h - gl.rows_y) / row_h) + 1);
+                    for (int li = l0; li <= l1; ++li) {
+                        const float ry = vp.top + gl.rows_y + static_cast<float>(li) * row_h - sy;
+                        draw_list_row(grp.first_vis_idx + li, ry);
+                    }
+                }
             }
         }
     }

@@ -548,13 +548,23 @@ void BlinkWindow::Render() {
         }
     };
 
+    // Clip every scrollable Left Sidebar hit target strictly against `side_r` so partially scrolled
+    // sidebar rows never leak hover/click interception into the Toolbar above or Status Bar below!
+    auto push_side_hit = [&](const ui::RectF& r, HitKind k, int p = 0, int p2 = 0) -> bool {
+        ui::RectF clipped{};
+        if (!ui::ClipRectToViewport(r, side_r, clipped)) return false;
+        const int idx = static_cast<int>(hits_.size());
+        hits_.push_back({clipped, k, p, p2});
+        return idx == hovered_hit_;
+    };
+
     auto push_root_tree_toggle = [&](const ui::RectF& cr, const std::wstring& scope_id,
                                      const std::wstring& path, int remote_idx, bool sel_row) {
         const std::wstring nkey = core::SidebarTreeState::MakeNodeKey(scope_id, path, remote_idx >= 0);
         if (sidebar_tree_.IsKnownEmpty(nkey)) return;
         const int tidx = static_cast<int>(sidebar_toggle_targets_.size());
         sidebar_toggle_targets_.push_back({scope_id, nkey, path, remote_idx});
-        const bool hov_c = push_hit(cr, HitKind::SidebarTreeToggle, tidx);
+        const bool hov_c = push_side_hit(cr, HitKind::SidebarTreeToggle, tidx);
         draw_tree_chevron(cr, sidebar_tree_.IsExpanded(nkey), sidebar_tree_.IsLoading(nkey), hov_c, sel_row);
     };
 
@@ -591,13 +601,13 @@ void BlinkWindow::Render() {
                     sel = (core::ToLowerFast(core::ExpandLocalShortPath(row.full_path)) == cur_exp_lower);
                 }
 
-                const bool hov_row = push_hit(tr, HitKind::SidebarTreeItem, static_cast<int>(ri));
+                const bool hov_row = push_side_hit(tr, HitKind::SidebarTreeItem, static_cast<int>(ri));
                 bool hov_chev = false;
                 const ui::RectF chev_r{7.0f + indent, tr.top + 1.0f, 23.0f + indent, tr.bottom - 1.0f};
                 if (!row.known_empty) {
                     const int tidx = static_cast<int>(sidebar_toggle_targets_.size());
                     sidebar_toggle_targets_.push_back({row.scope_id, row.node_key, row.full_path, row.remote_idx});
-                    hov_chev = push_hit(chev_r, HitKind::SidebarTreeToggle, tidx);
+                    hov_chev = push_side_hit(chev_r, HitKind::SidebarTreeToggle, tidx);
                 }
 
                 if (sel) {
@@ -651,7 +661,7 @@ void BlinkWindow::Render() {
         const ui::RectF nr{6.0f, sy, side_w - 8.0f, sy + 30.0f};
         if (in_side(nr.top, nr.bottom)) {
             const bool sel = (!active_is_remote && core::ToLowerFast(pl.path) == cur_lower);
-            const bool hov = push_hit(nr, HitKind::SidebarPlace, i);
+            const bool hov = push_side_hit(nr, HitKind::SidebarPlace, i);
             if (sel) {
                 dc->FillRoundedRectangle(ToRounded(nr, 7.0f), br_accent_sub.Get());
                 dc->FillRoundedRectangle(
@@ -684,7 +694,7 @@ void BlinkWindow::Render() {
                       fmt_small_.Get(), br_muted.Get());
             if (can_pin_cur) {
                 const ui::RectF pin_btn{side_w - 54.0f, sy + 1.0f, side_w - 12.0f, sy + 20.0f};
-                if (push_hit(pin_btn, HitKind::SidebarPinAdd)) {
+                if (push_side_hit(pin_btn, HitKind::SidebarPinAdd)) {
                     dc->FillRoundedRectangle(ToRounded(pin_btn, 5.0f), br_hover.Get());
                 }
                 draw_text(L"+ 固定", pin_btn, fmt_center_.Get(), br_accent.Get());
@@ -711,8 +721,8 @@ void BlinkWindow::Render() {
                 } else if (!is_rpin && !active_is_remote && !cur_exp_lower.empty()) {
                     sel = (core::ToLowerFast(core::ExpandLocalShortPath(pf)) == cur_exp_lower);
                 }
-                const bool hov = push_hit(pr, HitKind::SidebarPinnedItem, i);
-                const bool hov_rm = push_hit(rm_r, HitKind::SidebarPinnedRemove, i);
+                const bool hov = push_side_hit(pr, HitKind::SidebarPinnedItem, i);
+                const bool hov_rm = push_side_hit(rm_r, HitKind::SidebarPinnedRemove, i);
                 if (sel) dc->FillRoundedRectangle(ToRounded(pr, 7.0f), br_accent_sub.Get());
                 else if (hov || hov_rm) dc->FillRoundedRectangle(ToRounded(pr, 7.0f), br_hover.Get());
 
@@ -760,7 +770,7 @@ void BlinkWindow::Render() {
         const ui::RectF dr{6.0f, sy, side_w - 8.0f, sy + 33.0f};
         if (in_side(dr.top, dr.bottom)) {
             const bool sel = (!active_is_remote && core::ToLowerFast(d.root) == cur_lower);
-            const bool hov = push_hit(dr, HitKind::SidebarDrive, i);
+            const bool hov = push_side_hit(dr, HitKind::SidebarDrive, i);
             if (sel) dc->FillRoundedRectangle(ToRounded(dr, 7.0f), br_accent_sub.Get());
             else if (hov) dc->FillRoundedRectangle(ToRounded(dr, 7.0f), br_hover.Get());
 
@@ -797,7 +807,7 @@ void BlinkWindow::Render() {
 
     const ui::RectF add_rem{6.0f, sy, side_w - 8.0f, sy + 28.0f};
     if (in_side(add_rem.top, add_rem.bottom)) {
-        if (push_hit(add_rem, HitKind::SidebarRemoteAdd)) {
+        if (push_side_hit(add_rem, HitKind::SidebarRemoteAdd)) {
             dc->FillRoundedRectangle(ToRounded(add_rem, 7.0f), br_hover.Get());
         }
         ui::DrawFluentGlyph(dc, {24.0f, add_rem.top + 7.0f, 38.0f, add_rem.top + 21.0f},
@@ -816,8 +826,8 @@ void BlinkWindow::Render() {
             const ui::RectF rm_r{rr.right - 22.0f, rr.top + 3.0f, rr.right - 4.0f, rr.bottom - 3.0f};
             const bool sel = (active_is_remote && i == active_pane.remote_idx &&
                               remote::NormalizeRemotePath(active_pane.remote_dir) == r_root);
-            const bool hov = push_hit(rr, HitKind::SidebarRemoteItem, i);
-            const bool hov_rm = push_hit(rm_r, HitKind::SidebarRemoteRemove, i);
+            const bool hov = push_side_hit(rr, HitKind::SidebarRemoteItem, i);
+            const bool hov_rm = push_side_hit(rm_r, HitKind::SidebarRemoteRemove, i);
             if (sel) dc->FillRoundedRectangle(ToRounded(rr, 7.0f), br_accent_sub.Get());
             else if (hov || hov_rm) dc->FillRoundedRectangle(ToRounded(rr, 7.0f), br_hover.Get());
 
@@ -870,7 +880,7 @@ void BlinkWindow::Render() {
 
     const ui::RectF share_btn{6.0f, sy, side_w - 8.0f, sy + 26.0f};
     if (in_side(share_btn.top, share_btn.bottom)) {
-        if (push_hit(share_btn, HitKind::SidebarShareManager)) {
+        if (push_side_hit(share_btn, HitKind::SidebarShareManager)) {
             dc->FillRoundedRectangle(ToRounded(share_btn, 7.0f), br_hover.Get());
         }
         const bool srv_on = remote::IsShareServerRunning();
@@ -885,7 +895,7 @@ void BlinkWindow::Render() {
 
     const ui::RectF scan_btn{6.0f, sy, side_w - 8.0f, sy + 26.0f};
     if (in_side(scan_btn.top, scan_btn.bottom)) {
-        if (push_hit(scan_btn, HitKind::SidebarLanScan)) {
+        if (push_side_hit(scan_btn, HitKind::SidebarLanScan)) {
             dc->FillRoundedRectangle(ToRounded(scan_btn, 7.0f), br_hover.Get());
         }
         ui::DrawFluentGlyph(dc, {24.0f, scan_btn.top + 6.0f, 38.0f, scan_btn.top + 20.0f},
@@ -904,7 +914,7 @@ void BlinkWindow::Render() {
     for (int i = 0; i < static_cast<int>(local_peers.size()); ++i) {
         const ui::RectF pr{6.0f, sy, side_w - 8.0f, sy + 26.0f};
         if (in_side(pr.top, pr.bottom)) {
-            if (push_hit(pr, HitKind::SidebarLanPeer, i)) {
+            if (push_side_hit(pr, HitKind::SidebarLanPeer, i)) {
                 dc->FillRoundedRectangle(ToRounded(pr, 7.0f), br_hover.Get());
             }
             ui::DrawFluentGlyph(dc, {24.0f, pr.top + 6.0f, 38.0f, pr.top + 20.0f},
@@ -966,7 +976,16 @@ void BlinkWindow::Render() {
         const ui::RectF prev_clip{pane_right + 8.0f, body_top + 6.0f, W - 10.0f, body_bottom - 6.0f};
         const ui::RectF prev_full{pane_right + 8.0f, body_top + 6.0f, pane_right + 8.0f + 290.0f, body_bottom - 6.0f};
         dc->PushAxisAlignedClip(ToD2D(prev_clip), D2D1_ANTIALIAS_MODE_ALIASED);
+        const size_t prev_hit_start = hits_.size();
         RenderPreviewPane(dc, prev_full);
+        for (size_t hi = prev_hit_start; hi < hits_.size(); ++hi) {
+            ui::RectF clipped{};
+            if (ui::ClipRectToViewport(hits_[hi].rect, prev_clip, clipped)) {
+                hits_[hi].rect = clipped;
+            } else {
+                hits_[hi].rect = {};
+            }
+        }
         dc->PopAxisAlignedClip();
     }
 
@@ -1011,13 +1030,28 @@ void BlinkWindow::Render() {
         }
     } else if (active_pane.current_path.empty()) {
         std::swprintf(stat_left, std::size(stat_left), L"主页 · %zu 个驱动器", local_drives.size());
-    } else if (sel_cnt > 0) {
-        const std::wstring sel_sz = core::FormatFileSize(active_pane.SelectedTotalBytes());
-        std::swprintf(stat_left, std::size(stat_left), L"%zu 项（已选 %zu 项 · %ls）",
-                      active_pane.visible_indices.size(), sel_cnt, sel_sz.c_str());
     } else {
-        std::swprintf(stat_left, std::size(stat_left), L"%zu 项 · %.1f ms",
-                      active_pane.visible_indices.size(), active_pane.last_load_ms);
+        size_t total_matched = active_pane.visible_indices.size();
+        if (!active_pane.groups.empty()) {
+            size_t sum_grp = 0;
+            for (const auto& g : active_pane.groups) sum_grp += g.total_count;
+            total_matched = sum_grp;
+        }
+        if (sel_cnt > 0) {
+            const std::wstring sel_sz = core::FormatFileSize(active_pane.SelectedTotalBytes());
+            std::swprintf(stat_left, std::size(stat_left), L"%zu 项（已选 %zu 项 · %ls）",
+                          total_matched, sel_cnt, sel_sz.c_str());
+        } else if (!active_pane.groups.empty() && active_pane.AnyGroupCollapsed()) {
+            std::swprintf(stat_left, std::size(stat_left), L"共 %zu 项（展开 %zu 项 · 按%ls分组）",
+                          total_matched, active_pane.visible_indices.size(),
+                          core::GroupByModeLabel(active_pane.group_by));
+        } else if (active_pane.group_by != core::GroupByMode::None) {
+            std::swprintf(stat_left, std::size(stat_left), L"%zu 项 · 按%ls分组 · %.1f ms",
+                          total_matched, core::GroupByModeLabel(active_pane.group_by), active_pane.last_load_ms);
+        } else {
+            std::swprintf(stat_left, std::size(stat_left), L"%zu 项 · %.1f ms",
+                          total_matched, active_pane.last_load_ms);
+        }
     }
     std::wstring left_status(stat_left);
     if (!status_toast_.empty()) left_status += L"   ·   " + status_toast_;
@@ -1182,14 +1216,10 @@ void BlinkWindow::RenderThemeDrawer(ID2D1DeviceContext* dc, float W, float H) {
     const float start_y = clip_rc.top - std::clamp(drawer_scroll_y_, 0.0f, std::max(0.0f, drawer_max_scroll_));
     float y = start_y;
 
+    const ui::RectF drawer_hit_vp{clip_rc.left, clip_rc.top, clip_rc.right - 10.0f, clip_rc.bottom};
     auto push_hit_clipped = [&](const ui::RectF& r, HitKind k, int p = 0) -> bool {
-        const ui::RectF cr{
-            std::max(r.left, clip_rc.left),
-            std::max(r.top, clip_rc.top),
-            std::min(r.right, clip_rc.right - 10.0f),
-            std::min(r.bottom, clip_rc.bottom)
-        };
-        if (cr.right <= cr.left || cr.bottom <= cr.top) return false;
+        ui::RectF cr{};
+        if (!ui::ClipRectToViewport(r, drawer_hit_vp, cr)) return false;
         const int idx = static_cast<int>(hits_.size());
         hits_.push_back({cr, k, p, 0});
         return idx == hovered_hit_;
@@ -1555,6 +1585,14 @@ void BlinkWindow::RenderCommandPalette(ID2D1DeviceContext* dc, float W, float H)
         {L"开关显示隐藏文件",                  L"Hidden",     L"hidden 隐藏文件"},
         {L"重建全盘秒搜索引 (BLK6)",           L"Index",      L"index 索引 重建"},
         {L"检查软件更新",                      L"Update",     L"update 更新"},
+        {L"分组依据：不分组",                  L"Group Off",  L"group none 不分组 取消分组"},
+        {L"分组依据：按修改日期",              L"Group Date", L"group date 分组 日期 今天 昨天"},
+        {L"分组依据：按文件类型",              L"Group Type", L"group type 分组 类型"},
+        {L"分组依据：按文件大小",              L"Group Size", L"group size 分组 大小 体积"},
+        {L"分组依据：按名称首字母（支持拼音）",L"Group A-Z",  L"group initial pinyin 分组 首字母 拼音"},
+        {L"开关计算并显示文件夹大小",          L"Folder Size",L"folder size 文件夹大小 目录体积 占比"},
+        {L"将剪贴板截图粘贴为 PNG 文件",       L"Ctrl+V",     L"paste image png 截图 粘贴图片"},
+        {L"将剪贴板文本粘贴为 TXT 文件",       L"Ctrl+Shift+V",L"paste text txt 剪贴板文本 落盘"},
     };
 
     wchar_t qbuf[256]{};

@@ -1,6 +1,8 @@
 #include "FilePane.h"
 
 #include <algorithm>
+#include <unordered_map>
+#include <windows.h>
 
 namespace blink::app {
 
@@ -88,13 +90,23 @@ void FilePane::PushHistory(const std::wstring& path) {
     history_index = static_cast<int>(history.size()) - 1;
 }
 
+void FilePane::RecomputeMaxEntrySize() noexcept {
+    uint64_t mx = 0;
+    for (const auto& e : entries) {
+        if (e.size_bytes > mx) mx = e.size_bytes;
+    }
+    max_entry_size_bytes = mx;
+}
+
 void FilePane::ApplyListing(core::DirectoryListing listing, uint64_t generation) {
     if (generation != load_generation) return; // Stale async completion
     is_loading = false;
     last_load_ms = listing.elapsed_ms;
     error_message = std::move(listing.error_message);
     recycle_items.clear();
+    known_sized_folders_lower.clear();
     entries = std::move(listing.entries);
+    RecomputeMaxEntrySize();
     core::SortEntries(entries, sort_field, sort_asc);
     RebuildVisible();
 
@@ -162,6 +174,7 @@ void FilePane::ApplyRecycleBinItems(std::vector<ops::RecycleBinItem> items, doub
     is_loading = false;
     last_load_ms = elapsed_ms;
     error_message.clear();
+    known_sized_folders_lower.clear();
     recycle_items = std::move(items);
     entries.clear();
     entry_full_paths.clear();
@@ -185,6 +198,7 @@ void FilePane::ApplyRecycleBinItems(std::vector<ops::RecycleBinItem> items, doub
         entries.push_back(std::move(e));
         entry_full_paths.push_back(rb.data_r_path);
     }
+    RecomputeMaxEntrySize();
     SortRecycleEntries();
     RebuildVisible();
     if (preserve_scroll_next_load) {
@@ -208,8 +222,13 @@ void FilePane::SetFilter(const std::wstring& query) {
 
 void FilePane::RebuildVisible() {
     visible_indices.clear();
+    groups.clear();
+    vis_item_top.clear();
+    vis_item_height.clear();
+
     const std::wstring needle = core::ToLowerFast(filter_text);
-    visible_indices.reserve(entries.size());
+    std::vector<uint32_t> matched;
+    matched.reserve(entries.size());
     const bool is_rb = IsRecycleBin() && recycle_items.size() == entries.size();
     for (uint32_t i = 0; i < static_cast<uint32_t>(entries.size()); ++i) {
         bool match = needle.empty() || core::ContainsCaseInsensitive(entries[i].name_lower, needle);
@@ -217,12 +236,117 @@ void FilePane::RebuildVisible() {
             match = core::ContainsCaseInsensitive(core::ToLowerFast(recycle_items[i].original_parent), needle);
         }
         if (match) {
-            visible_indices.push_back(i);
+            matched.push_back(i);
         }
     }
+
+    if (group_by == core::GroupByMode::None || matched.empty()) {
+        visible_indices = std::move(matched);
+    } else {
+        FILETIME nft{};
+        GetSystemTimeAsFileTime(&nft);
+        const uint64_t now_ft = (static_cast<uint64_t>(nft.dwHighDateTime) << 32) | nft.dwLowDateTime;
+
+        struct TempBucket {
+            core::EntryGroupBucket meta;
+            std::vector<uint32_t> raw_indices;
+            uint64_t sum_bytes = 0;
+        };
+        std::vector<TempBucket> buckets;
+        std::unordered_map<std::wstring, size_t> key_to_idx;
+        buckets.reserve(16);
+
+        for (uint32_t raw_i : matched) {
+            const auto& e = entries[raw_i];
+            const bool dir_sized = e.is_directory && HasKnownFolderSize(e.name_lower);
+            auto bmeta = core::ComputeEntryGroupBucket(e, group_by, now_ft, dir_sized);
+            auto it = key_to_idx.find(bmeta.key);
+            if (it == key_to_idx.end()) {
+                const size_t bidx = buckets.size();
+                key_to_idx[bmeta.key] = bidx;
+                TempBucket tb;
+                tb.meta = std::move(bmeta);
+                tb.raw_indices.push_back(raw_i);
+                tb.sum_bytes = e.size_bytes;
+                buckets.push_back(std::move(tb));
+            } else {
+                auto& tb = buckets[it->second];
+                tb.raw_indices.push_back(raw_i);
+                tb.sum_bytes += e.size_bytes;
+            }
+        }
+
+        std::sort(buckets.begin(), buckets.end(), [](const TempBucket& a, const TempBucket& b) {
+            if (a.meta.order != b.meta.order) return a.meta.order < b.meta.order;
+            return a.meta.key < b.meta.key;
+        });
+
+        visible_indices.reserve(matched.size());
+        groups.reserve(buckets.size());
+        for (const auto& tb : buckets) {
+            const bool is_col = (collapsed_groups.find(tb.meta.key) != collapsed_groups.end());
+            PaneGroupSection sec;
+            sec.key = tb.meta.key;
+            sec.label = tb.meta.label;
+            sec.order = tb.meta.order;
+            sec.total_count = static_cast<uint32_t>(tb.raw_indices.size());
+            sec.total_bytes = tb.sum_bytes;
+            sec.first_vis_idx = static_cast<int>(visible_indices.size());
+            sec.vis_count = is_col ? 0 : static_cast<int>(tb.raw_indices.size());
+            sec.collapsed = is_col;
+            if (!is_col) {
+                visible_indices.insert(visible_indices.end(), tb.raw_indices.begin(), tb.raw_indices.end());
+            }
+            groups.push_back(std::move(sec));
+        }
+    }
+
     selected.assign(visible_indices.size(), 0);
     focused_row = visible_indices.empty() ? -1 : 0;
     anchor_row = focused_row;
+}
+
+void FilePane::ResortPreservingSelection() {
+    std::unordered_set<std::wstring> sel_names;
+    std::wstring focused_name;
+    for (size_t vi = 0; vi < visible_indices.size() && vi < selected.size(); ++vi) {
+        const auto& e = entries[visible_indices[vi]];
+        if (selected[vi]) sel_names.insert(e.name_lower);
+        if (static_cast<int>(vi) == focused_row) focused_name = e.name_lower;
+    }
+
+    RecomputeMaxEntrySize();
+    if (IsRecycleBin()) {
+        SortRecycleEntries();
+    } else if (!is_search_view) {
+        core::SortEntries(entries, sort_field, sort_asc);
+        if (IsRemote()) {
+            entry_full_paths.clear();
+            entry_full_paths.reserve(entries.size());
+            std::wstring base = remote_dir;
+            if (base.empty() || base.back() != L'/') base.push_back(L'/');
+            for (const auto& e : entries) {
+                entry_full_paths.push_back(base + e.name);
+            }
+        }
+    }
+
+    RebuildVisible();
+
+    int new_focus = -1;
+    for (size_t vi = 0; vi < visible_indices.size(); ++vi) {
+        const auto& e = entries[visible_indices[vi]];
+        if (sel_names.find(e.name_lower) != sel_names.end()) {
+            selected[vi] = 1;
+        }
+        if (!focused_name.empty() && e.name_lower == focused_name) {
+            new_focus = static_cast<int>(vi);
+        }
+    }
+    if (new_focus >= 0) {
+        focused_row = new_focus;
+        anchor_row = new_focus;
+    }
 }
 
 void FilePane::ToggleSort(core::SortField field) {
@@ -230,24 +354,105 @@ void FilePane::ToggleSort(core::SortField field) {
         sort_asc = !sort_asc;
     } else {
         sort_field = field;
-        sort_asc = true;
+        sort_asc = (field != core::SortField::Size && field != core::SortField::Modified);
     }
-    if (IsRecycleBin()) {
-        SortRecycleEntries();
-        RebuildVisible();
-        return;
+    ResortPreservingSelection();
+}
+
+void FilePane::SetGroupBy(core::GroupByMode mode) {
+    if (group_by == mode) return;
+    group_by = mode;
+    collapsed_groups.clear();
+    scroll_y.Snap(0.0f);
+    ResortPreservingSelection();
+}
+
+void FilePane::ToggleGroupCollapsed(const std::wstring& group_key) {
+    if (group_key.empty()) return;
+    if (collapsed_groups.find(group_key) != collapsed_groups.end()) {
+        collapsed_groups.erase(group_key);
+    } else {
+        collapsed_groups.insert(group_key);
     }
-    core::SortEntries(entries, sort_field, sort_asc);
-    if (IsRemote()) {
-        entry_full_paths.clear();
-        entry_full_paths.reserve(entries.size());
-        std::wstring base = remote_dir;
-        if (base.empty() || base.back() != L'/') base.push_back(L'/');
-        for (const auto& e : entries) {
-            entry_full_paths.push_back(base + e.name);
+    ResortPreservingSelection();
+}
+
+void FilePane::SetAllGroupsCollapsed(bool collapse) {
+    if (!collapse) {
+        if (collapsed_groups.empty()) return;
+        collapsed_groups.clear();
+    } else {
+        for (const auto& g : groups) {
+            if (!g.key.empty()) collapsed_groups.insert(g.key);
         }
     }
-    RebuildVisible();
+    ResortPreservingSelection();
+}
+
+bool FilePane::IsGroupFullySelected(int group_idx) const noexcept {
+    if (group_idx < 0 || group_idx >= static_cast<int>(groups.size())) return false;
+    const auto& g = groups[static_cast<size_t>(group_idx)];
+    if (g.collapsed || g.vis_count <= 0) return false;
+    const int end_vi = std::min(static_cast<int>(selected.size()), g.first_vis_idx + g.vis_count);
+    if (end_vi <= g.first_vis_idx) return false;
+    for (int vi = g.first_vis_idx; vi < end_vi; ++vi) {
+        if (!selected[static_cast<size_t>(vi)]) return false;
+    }
+    return true;
+}
+
+void FilePane::SelectGroup(int group_idx, bool additive_toggle) {
+    if (group_idx < 0 || group_idx >= static_cast<int>(groups.size())) return;
+    const auto& g = groups[static_cast<size_t>(group_idx)];
+    if (g.collapsed) {
+        // Uncollapse first, then select all items in this group!
+        const std::wstring target_key = g.key;
+        collapsed_groups.erase(target_key);
+        ResortPreservingSelection();
+        for (size_t k = 0; k < groups.size(); ++k) {
+            if (groups[k].key == target_key) {
+                SelectGroup(static_cast<int>(k), additive_toggle);
+                return;
+            }
+        }
+        return;
+    }
+    if (g.vis_count <= 0) return;
+
+    const bool already_all = IsGroupFullySelected(group_idx);
+    if (!additive_toggle) {
+        ClearSelection();
+    }
+    const uint8_t fill_val = (additive_toggle && already_all) ? 0 : 1;
+    const int end_vi = std::min(static_cast<int>(selected.size()), g.first_vis_idx + g.vis_count);
+    for (int vi = g.first_vis_idx; vi < end_vi; ++vi) {
+        selected[static_cast<size_t>(vi)] = fill_val;
+    }
+    if (fill_val == 1 && g.first_vis_idx < static_cast<int>(visible_indices.size())) {
+        focused_row = g.first_vis_idx;
+        anchor_row = g.first_vis_idx;
+    }
+}
+
+void FilePane::EnsureUncollapsedForTargets(const std::unordered_set<std::wstring>& target_names_lower) {
+    if (group_by == core::GroupByMode::None || collapsed_groups.empty() || target_names_lower.empty()) return;
+    FILETIME nft{};
+    GetSystemTimeAsFileTime(&nft);
+    const uint64_t now_ft = (static_cast<uint64_t>(nft.dwHighDateTime) << 32) | nft.dwLowDateTime;
+
+    bool any_erased = false;
+    for (const auto& e : entries) {
+        if (target_names_lower.find(e.name_lower) != target_names_lower.end()) {
+            const bool dir_sized = e.is_directory && HasKnownFolderSize(e.name_lower);
+            const auto b = core::ComputeEntryGroupBucket(e, group_by, now_ft, dir_sized);
+            if (collapsed_groups.erase(b.key) > 0) {
+                any_erased = true;
+            }
+        }
+    }
+    if (any_erased) {
+        RebuildVisible();
+    }
 }
 
 void FilePane::ClearSelection() {
@@ -289,8 +494,15 @@ void FilePane::MoveFocus(int delta, bool shift) {
 
 void FilePane::EnsureRowVisible(int row, float row_height, float viewport_height) {
     if (row < 0 || viewport_height <= 1.0f) return;
-    const float top = static_cast<float>(row) * row_height;
-    const float bottom = top + row_height;
+    float top = static_cast<float>(row) * row_height;
+    float h = row_height;
+    if (static_cast<size_t>(row) < vis_item_top.size() &&
+        static_cast<size_t>(row) < vis_item_height.size() &&
+        vis_item_height[static_cast<size_t>(row)] > 0.5f) {
+        top = vis_item_top[static_cast<size_t>(row)];
+        h = vis_item_height[static_cast<size_t>(row)];
+    }
+    const float bottom = top + h;
     if (top < scroll_y.target) {
         scroll_y.target = top;
     } else if (bottom > scroll_y.target + viewport_height) {

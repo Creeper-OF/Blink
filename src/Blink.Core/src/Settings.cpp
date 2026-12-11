@@ -85,7 +85,8 @@ const std::vector<ShortcutActionMeta>& AllShortcutActions() {
         {"select_all",    L"全选当前列表",     {'A', true, false, false}},
         {"copy",          L"复制选中项",       {'C', true, false, false}},
         {"cut",           L"剪切选中项",       {'X', true, false, false}},
-        {"paste",         L"粘贴到当前目录",   {'V', true, false, false}},
+        {"paste",         L"粘贴到当前目录（支持截图/文本落盘）", {'V', true, false, false}},
+        {"paste_as_text", L"将剪贴板文本存为 TXT 文件", {'V', true, true, false}},
         {"undo",          L"撤销文件操作",     {'Z', true, false, false}},
         {"redo",          L"重做文件操作",     {'Y', true, false, false}},
         {"zoom_reset",    L"重置视图缩放 100%",{'0', true, false, false}},
@@ -237,6 +238,11 @@ AppSettings LoadSettings() {
             } else if (k == "default_view") {
                 const int val = std::clamp(std::stoi(v), 0, 3);
                 s.default_view = static_cast<ViewMode>(val);
+            } else if (k == "group_by") {
+                const int val = std::clamp(std::stoi(v), 0, 4);
+                s.group_by = static_cast<GroupByMode>(val);
+            } else if (k == "show_folder_sizes") {
+                s.show_folder_sizes = (v != "0");
             } else if (k == "show_hidden") {
                 s.show_hidden = (v != "0");
             } else if (k == "split_pane") {
@@ -361,6 +367,8 @@ bool SaveSettings(const AppSettings& s) {
     out << "folder_content_preview=" << (s.theme.folder_content_preview ? 1 : 0) << "\n";
     out << "global_icon_override_custom=" << (s.theme.global_icon_override_custom ? 1 : 0) << "\n";
     out << "default_view=" << static_cast<int>(s.default_view) << "\n";
+    out << "group_by=" << static_cast<int>(s.group_by) << "\n";
+    out << "show_folder_sizes=" << (s.show_folder_sizes ? 1 : 0) << "\n";
     out << "show_hidden=" << (s.show_hidden ? 1 : 0) << "\n";
     out << "split_pane=" << (s.split_pane ? 1 : 0) << "\n";
     out << "default_fm_prompted=" << (s.default_fm_prompted ? 1 : 0) << "\n";

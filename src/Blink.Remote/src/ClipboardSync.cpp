@@ -95,7 +95,8 @@ bool EncodeWicContainer(IWICImagingFactory* wic,
                         const WICPixelFormatGUID& src_pf,
                         const GUID& container_guid,
                         float jpeg_quality,
-                        std::string& out_bytes) {
+                        std::string& out_bytes,
+                        size_t max_out_bytes = kClipMaxImageFrameBytes) {
     out_bytes.clear();
     if (!wic || !pixels || width == 0 || height == 0) return false;
 
@@ -148,7 +149,7 @@ bool EncodeWicContainer(IWICImagingFactory* wic,
 
     STATSTG st{};
     if (FAILED(stream->Stat(&st, STATFLAG_NONAME)) || st.cbSize.QuadPart == 0 ||
-        st.cbSize.QuadPart > kClipMaxImageFrameBytes) {
+        static_cast<uint64_t>(st.cbSize.QuadPart) > static_cast<uint64_t>(max_out_bytes)) {
         return false;
     }
     HGLOBAL hg = nullptr;
@@ -743,6 +744,158 @@ LocalClipboardKind ReadWindowsClipboardForSync(HWND owner_hwnd,
         if (DecodeCfDibBytesToBgra(raw_dib_copy.data(), raw_dib_copy.size(), w, h, bgra) &&
             EncodeBgraToWireImage(bgra.data(), w, h, out_image, false)) {
             return LocalClipboardKind::Image;
+        }
+    }
+
+    if (!text_copy.empty()) {
+        out_text = std::move(text_copy);
+        return LocalClipboardKind::Text;
+    }
+    return LocalClipboardKind::None;
+}
+
+void QueryWindowsClipboardDirectPasteFormats(bool& out_has_hdrop,
+                                             bool& out_has_image,
+                                             bool& out_has_text) noexcept {
+    const UINT cf_png = RegisterClipboardFormatW(L"PNG");
+    const UINT cf_png_mime = RegisterClipboardFormatW(L"image/png");
+    const UINT cf_cida = RegisterClipboardFormatW(L"Shell IDList Array");
+    out_has_hdrop = IsClipboardFormatAvailable(CF_HDROP) != FALSE ||
+                    (cf_cida != 0 && IsClipboardFormatAvailable(cf_cida) != FALSE);
+    out_has_image = (cf_png != 0 && IsClipboardFormatAvailable(cf_png) != FALSE) ||
+                    (cf_png_mime != 0 && IsClipboardFormatAvailable(cf_png_mime) != FALSE) ||
+                    IsClipboardFormatAvailable(CF_DIB) != FALSE;
+    out_has_text = IsClipboardFormatAvailable(CF_UNICODETEXT) != FALSE;
+}
+
+LocalClipboardKind ReadWindowsClipboardForDirectPaste(HWND owner_hwnd,
+                                                      bool prefer_text_only,
+                                                      std::wstring& out_text,
+                                                      ClipboardImagePayload& out_png_image) {
+    out_text.clear();
+    out_png_image = {};
+
+    const UINT cf_png = RegisterClipboardFormatW(L"PNG");
+    const UINT cf_png_mime = RegisterClipboardFormatW(L"image/png");
+
+    bool opened = false;
+    for (int retry = 0; retry < 5; ++retry) {
+        if (OpenClipboard(owner_hwnd)) { opened = true; break; }
+        Sleep(12);
+    }
+    if (!opened) return LocalClipboardKind::None;
+
+    bool has_dib = false;
+    bool has_unicode_text = false;
+    UINT matched_png_fmt = 0;
+    for (UINT fmt = EnumClipboardFormats(0); fmt != 0; fmt = EnumClipboardFormats(fmt)) {
+        if (fmt == cf_png && matched_png_fmt == 0) matched_png_fmt = cf_png;
+        else if (fmt == cf_png_mime && matched_png_fmt == 0) matched_png_fmt = cf_png_mime;
+        else if (fmt == CF_DIB) has_dib = true;
+        else if (fmt == CF_UNICODETEXT) has_unicode_text = true;
+    }
+
+    constexpr size_t kMaxDirectSaveBytes = 64ULL * 1024ULL * 1024ULL; // 64 MB ceiling
+    std::string raw_png_copy;
+    std::vector<uint8_t> raw_dib_copy;
+    std::wstring text_copy;
+
+    if (!prefer_text_only) {
+        if (matched_png_fmt != 0) {
+            if (HANDLE h = GetClipboardData(matched_png_fmt)) {
+                const SIZE_T sz = GlobalSize(h);
+                if (sz > 0 && sz <= kMaxDirectSaveBytes) {
+                    if (const void* ptr = GlobalLock(h)) {
+                        raw_png_copy.assign(static_cast<const char*>(ptr), sz);
+                        GlobalUnlock(h);
+                    }
+                }
+            }
+        }
+        if (raw_png_copy.empty() && has_dib) {
+            if (HANDLE h = GetClipboardData(CF_DIB)) {
+                const SIZE_T sz = GlobalSize(h);
+                if (sz >= sizeof(BITMAPINFOHEADER) && sz <= 256ULL * 1024ULL * 1024ULL) {
+                    if (const void* ptr = GlobalLock(h)) {
+                        raw_dib_copy.resize(sz);
+                        std::memcpy(raw_dib_copy.data(), ptr, sz);
+                        GlobalUnlock(h);
+                    }
+                }
+            }
+        }
+    }
+
+    if ((prefer_text_only || (raw_png_copy.empty() && raw_dib_copy.empty())) && has_unicode_text) {
+        if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+            if (const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(h))) {
+                const SIZE_T max_wchars = std::min<SIZE_T>(GlobalSize(h) / sizeof(wchar_t), kMaxDirectSaveBytes / sizeof(wchar_t));
+                size_t len = 0;
+                while (len < max_wchars && p[len] != L'\0') {
+                    ++len;
+                }
+                if (len > 0) {
+                    text_copy.assign(p, len);
+                }
+                GlobalUnlock(h);
+            }
+        }
+    }
+
+    CloseClipboard();
+
+    if (!raw_png_copy.empty()) {
+        if (raw_png_copy.size() >= 12) {
+            for (size_t pos = raw_png_copy.size() - 8; pos >= 8; --pos) {
+                if (std::memcmp(raw_png_copy.data() + pos, "IEND\xAE\x42\x60\x82", 8) == 0) {
+                    raw_png_copy.resize(pos + 8);
+                    break;
+                }
+                if (raw_png_copy.size() - pos > 64) break;
+            }
+        }
+        uint32_t w = 0, h = 0;
+        std::vector<uint8_t> bgra;
+        if (DecodeWireImageToBgra(raw_png_copy.data(), raw_png_copy.size(), w, h, bgra)) {
+            if (raw_png_copy.size() >= 8 &&
+                std::memcmp(raw_png_copy.data(), "\x89PNG\r\n\x1a\n", 8) == 0) {
+                out_png_image.mime = "image/png";
+                out_png_image.width = w;
+                out_png_image.height = h;
+                out_png_image.encoded_bytes = std::move(raw_png_copy);
+                return LocalClipboardKind::Image;
+            }
+            ScopedComInit com;
+            auto wic = CreateWicFactory();
+            std::string png_out;
+            if (wic && EncodeWicContainer(wic.Get(), bgra.data(), w, h, w * 4,
+                                          GUID_WICPixelFormat32bppBGRA, GUID_ContainerFormatPng,
+                                          1.0f, png_out, kMaxDirectSaveBytes)) {
+                out_png_image.mime = "image/png";
+                out_png_image.width = w;
+                out_png_image.height = h;
+                out_png_image.encoded_bytes = std::move(png_out);
+                return LocalClipboardKind::Image;
+            }
+        }
+    }
+
+    if (!raw_dib_copy.empty()) {
+        uint32_t w = 0, h = 0;
+        std::vector<uint8_t> bgra;
+        if (DecodeCfDibBytesToBgra(raw_dib_copy.data(), raw_dib_copy.size(), w, h, bgra)) {
+            ScopedComInit com;
+            auto wic = CreateWicFactory();
+            std::string png_out;
+            if (wic && EncodeWicContainer(wic.Get(), bgra.data(), w, h, w * 4,
+                                          GUID_WICPixelFormat32bppBGRA, GUID_ContainerFormatPng,
+                                          1.0f, png_out, kMaxDirectSaveBytes)) {
+                out_png_image.mime = "image/png";
+                out_png_image.width = w;
+                out_png_image.height = h;
+                out_png_image.encoded_bytes = std::move(png_out);
+                return LocalClipboardKind::Image;
+            }
         }
     }
 

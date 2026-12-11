@@ -33,4 +33,14 @@ struct RectF {
     }
 };
 
+// Intersects a scrollable item rect against its active Direct2D clip viewport so partially
+// scrolled items never leak hit-testing into the Title/Tab Bar, Toolbar, or Status Bar.
+inline bool ClipRectToViewport(const RectF& r, const RectF& clip, RectF& out) noexcept {
+    out.left   = (r.left > clip.left) ? r.left : clip.left;
+    out.top    = (r.top > clip.top) ? r.top : clip.top;
+    out.right  = (r.right < clip.right) ? r.right : clip.right;
+    out.bottom = (r.bottom < clip.bottom) ? r.bottom : clip.bottom;
+    return (out.right - out.left) > 0.5f && (out.bottom - out.top) > 0.5f;
+}
+
 } // namespace blink::ui

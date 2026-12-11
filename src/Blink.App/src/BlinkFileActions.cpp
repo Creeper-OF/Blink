@@ -137,7 +137,10 @@ void BlinkWindow::PasteIntoActivePane() {
     remote_clipboard_.active = false;
     const auto payload = ops::ReadClipboardFiles(hwnd_);
     if (payload.paths.empty()) {
-        status_toast_ = L"剪贴板中没有可粘贴的文件";
+        if (PasteClipboardDirectToActivePane(0)) {
+            return;
+        }
+        status_toast_ = L"剪贴板中没有可粘贴的文件、截图或文本";
         Render();
         return;
     }
@@ -163,6 +166,145 @@ void BlinkWindow::PasteIntoActivePane() {
     }
 }
 
+bool BlinkWindow::PasteClipboardDirectToActivePane(int mode) {
+    if (active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return false;
+    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    const int active_p = ws.split_mode ? ws.active_pane : 0;
+    auto& pane = ws.panes[active_p];
+    if (pane.IsRecycleBin() || pane.is_search_view) return false;
+    if (!IsPaneRemote(pane) && pane.current_path.empty()) return false;
+
+    std::wstring clip_text;
+    remote::ClipboardImagePayload clip_img;
+    const bool prefer_text = (mode == 2);
+    const auto kind = remote::ReadWindowsClipboardForDirectPaste(hwnd_, prefer_text, clip_text, clip_img);
+
+    if (mode == 1 && kind != remote::LocalClipboardKind::Image) {
+        status_toast_ = L"剪贴板中当前没有可用的图片或截图";
+        Render();
+        return true;
+    }
+    if (mode == 2 && kind != remote::LocalClipboardKind::Text) {
+        status_toast_ = L"剪贴板中当前没有可用的文本内容";
+        Render();
+        return true;
+    }
+    if (kind != remote::LocalClipboardKind::Image && kind != remote::LocalClipboardKind::Text) {
+        return false;
+    }
+
+    const bool is_img = (kind == remote::LocalClipboardKind::Image);
+    const std::wstring base_name = is_img
+        ? ops::BuildTimestampedClipboardFileName(L"截图", L".png")
+        : ops::BuildTimestampedClipboardFileName(L"剪贴板", L".txt");
+
+    if (IsPaneRemote(pane)) {
+        const std::wstring chosen_name = ops::ResolveUniqueChildFileName(
+            base_name,
+            [&](const std::wstring& cand) {
+                const std::wstring cl = core::ToLowerFast(cand);
+                for (const auto& e : pane.entries) {
+                    if (e.name_lower == cl) return true;
+                }
+                return false;
+            });
+        std::string upload_bytes;
+        if (is_img) {
+            upload_bytes = std::move(clip_img.encoded_bytes);
+        } else {
+            upload_bytes = WideToUtf8(clip_text);
+        }
+        const int ridx = pane.remote_idx;
+        const auto prof = remotes_[static_cast<size_t>(ridx)];
+        const std::wstring base_rdir = remote::NormalizeRemotePath(pane.remote_dir);
+        const std::wstring dst_rpath = (base_rdir == L"/") ? (L"/" + chosen_name) : (base_rdir + L"/" + chosen_name);
+        const uint64_t byte_len = upload_bytes.size();
+
+        status_toast_ = L"正在上传剪贴板" + std::wstring(is_img ? L"截图：" : L"文本：") + chosen_name + L"…";
+        Render();
+
+        HWND target = hwnd_;
+        pool_.Post(core::TaskLane::HeavyIo,
+                   [this, target, ridx, prof, base_rdir, dst_rpath, chosen_name, byte_len, is_img,
+                    payload = std::move(upload_bytes)]() {
+                       const auto r = remote::RemoteUploadBytes(prof, payload.data(), payload.size(), dst_rpath, true);
+                       if (r.ok) {
+                           RemotePaneMutation mut;
+                           mut.kind = RemoteMutationKind::AddFile;
+                           mut.remote_idx = ridx;
+                           mut.remote_dir = base_rdir;
+                           mut.new_path = dst_rpath;
+                           mut.new_name = chosen_name;
+                           mut.new_size_bytes = byte_len;
+                           mut.highlight_new_item = true;
+                           mut.toast = std::wstring(is_img ? L"已将剪贴板截图上传为 " : L"已将剪贴板文本上传为 ") +
+                                       chosen_name + L" (" + core::FormatFileSize(byte_len) + L")";
+                           {
+                               std::lock_guard<std::mutex> lk(data_mutex_);
+                               remote_mutation_queue_.push(std::move(mut));
+                           }
+                           if (target && IsWindow(target)) PostMessageW(target, kMsgRemoteMutated, 0, 0);
+                           return;
+                       }
+                       if (r.auth_failed) RequestRemoteAuthPrompt(ridx, active_tab_, -1, base_rdir, r.message);
+                       {
+                           std::lock_guard<std::mutex> lk(data_mutex_);
+                           transfer_result_toast_ = r.message.empty() ? L"上传剪贴板文件失败" : r.message;
+                       }
+                       if (target && IsWindow(target)) PostMessageW(target, kMsgTransferDone, 2, 0);
+                   });
+        return true;
+    }
+
+    ops::OpResult wres;
+    if (is_img) {
+        wres = ops::WriteBinaryFileToDirectory(
+            pane.current_path, base_name, clip_img.encoded_bytes.data(), clip_img.encoded_bytes.size());
+    } else {
+        wres = ops::WriteUtf8TextFileToDirectory(pane.current_path, base_name, clip_text);
+    }
+
+    if (!wres.ok) {
+        status_toast_ = wres.message.empty() ? L"保存剪贴板文件失败" : wres.message;
+        Render();
+        return true;
+    }
+
+    folder_size_cache_.InvalidatePathAndAncestors(pane.current_path);
+    ops::UndoRecord urec;
+    urec.kind = ops::UndoKind::NewFile;
+    urec.after_path = wres.created_or_target_path;
+    urec.allow_large_snapshot = true;
+    undo_mgr_.Push(std::move(urec));
+
+    std::wstring pdir, pleaf;
+    core::SplitRevealTarget(wres.created_or_target_path, pdir, pleaf);
+    if (is_img && clip_img.width > 0 && clip_img.height > 0) {
+        status_toast_ = L"已将剪贴板截图保存为 " + pleaf + L" (" +
+                        std::to_wstring(clip_img.width) + L"×" + std::to_wstring(clip_img.height) + L")";
+    } else {
+        status_toast_ = L"已将剪贴板文本保存为 " + pleaf + L"（Ctrl+Z 可撤销）";
+    }
+    if (!pleaf.empty()) {
+        RevealTargetsInPane(active_tab_, active_p, pane.current_path, {pleaf}, false);
+    } else {
+        RefreshActivePane();
+    }
+    return true;
+}
+
+void BlinkWindow::ApplyGroupByModeToActivePane(core::GroupByMode mode) {
+    if (active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return;
+    auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    pane.SetGroupBy(mode);
+    settings_.group_by = mode;
+    core::SaveSettings(settings_);
+    status_toast_ = (mode == core::GroupByMode::None)
+        ? L"已关闭文件分组"
+        : (std::wstring(L"已按「") + core::GroupByModeLabel(mode) + L"」分组");
+    Render();
+}
+
 void BlinkWindow::StartAsyncTransfer(std::vector<std::wstring> sources, std::wstring dest_dir, bool is_move) {
     if (sources.empty() || dest_dir.empty()) return;
     if (transfer_active_) {
@@ -179,6 +321,10 @@ void BlinkWindow::StartAsyncTransfer(std::vector<std::wstring> sources, std::wst
     LARGE_INTEGER qpc{};
     QueryPerformanceCounter(&qpc);
     transfer_start_qpc_ = qpc.QuadPart;
+    folder_size_cache_.InvalidatePathAndAncestors(dest_dir);
+    if (is_move && !sources.empty()) {
+        folder_size_cache_.InvalidatePathAndAncestors(core::ParentDirectoryPath(sources[0]));
+    }
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
         pending_sidebar_refresh_local_ = dest_dir;
@@ -239,6 +385,9 @@ void BlinkWindow::DeleteSelected(bool permanent) {
         res = ops::DeletePathsPermanently(hwnd_, paths, true);
     } else {
         res = ops::DeletePathsToRecycleBin(hwnd_, paths);
+    }
+    if (res.ok) {
+        folder_size_cache_.InvalidatePathAndAncestors(tabs_[static_cast<size_t>(active_tab_)].Active().current_path);
     }
     status_toast_ = res.ok
         ? (permanent ? L"已永久删除选中项" : L"已移入回收站")
@@ -533,6 +682,8 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
                 TabWorkspace nw;
                 nw.panes[0].view_mode = settings_.default_view;
                 nw.panes[1].view_mode = settings_.default_view;
+                nw.panes[0].group_by = settings_.group_by;
+                nw.panes[1].group_by = settings_.group_by;
                 tabs_.push_back(std::move(nw));
                 active_tab_ = static_cast<int>(tabs_.size()) - 1;
                 if (from_remote) {
@@ -560,6 +711,8 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
                 TabWorkspace nw;
                 nw.panes[0].view_mode = settings_.default_view;
                 nw.panes[1].view_mode = settings_.default_view;
+                nw.panes[0].group_by = settings_.group_by;
+                nw.panes[1].group_by = settings_.group_by;
                 tabs_.push_back(std::move(nw));
                 active_tab_ = static_cast<int>(tabs_.size()) - 1;
                 SyncPaneWatchers();
@@ -615,6 +768,8 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
         case CtxAction::Cut: CopySelected(true); break;
         case CtxAction::Copy: CopySelected(false); break;
         case CtxAction::Paste: PasteIntoActivePane(); break;
+        case CtxAction::PasteClipboardImage: PasteClipboardDirectToActivePane(1); break;
+        case CtxAction::PasteClipboardText: PasteClipboardDirectToActivePane(2); break;
         case CtxAction::Rename: BeginRenameSelected(); break;
         case CtxAction::DeleteRecycle: DeleteSelected(false); break;
         case CtxAction::DeletePermanent: DeleteSelected(true); break;
@@ -810,6 +965,8 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
                 TabWorkspace nw;
                 nw.panes[0].view_mode = settings_.default_view;
                 nw.panes[1].view_mode = settings_.default_view;
+                nw.panes[0].group_by = settings_.group_by;
+                nw.panes[1].group_by = settings_.group_by;
                 tabs_.push_back(std::move(nw));
                 active_tab_ = static_cast<int>(tabs_.size()) - 1;
                 dst_tab = active_tab_;
@@ -970,6 +1127,41 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
             }
             break;
         }
+        case CtxAction::GroupByNone:    ApplyGroupByModeToActivePane(core::GroupByMode::None); break;
+        case CtxAction::GroupByDate:    ApplyGroupByModeToActivePane(core::GroupByMode::ModifiedDate); break;
+        case CtxAction::GroupByType:    ApplyGroupByModeToActivePane(core::GroupByMode::FileType); break;
+        case CtxAction::GroupBySize:    ApplyGroupByModeToActivePane(core::GroupByMode::FileSize); break;
+        case CtxAction::GroupByInitial: ApplyGroupByModeToActivePane(core::GroupByMode::NameInitial); break;
+        case CtxAction::ExpandAllGroups:
+            pane.SetAllGroupsCollapsed(false);
+            Render();
+            break;
+        case CtxAction::CollapseAllGroups:
+            pane.SetAllGroupsCollapsed(true);
+            Render();
+            break;
+        case CtxAction::ToggleFolderSizes: {
+            settings_.show_folder_sizes = !settings_.show_folder_sizes;
+            core::SaveSettings(settings_);
+            if (settings_.show_folder_sizes) {
+                status_toast_ = L"已开启子文件夹大小自动计算与占比条";
+                for (int p = 0; p < (ws.split_mode ? 2 : 1); ++p) {
+                    SchedulePaneFolderSizes(active_tab_, p);
+                }
+            } else {
+                CancelAllFolderSizeJobs();
+                for (int p = 0; p < 2; ++p) {
+                    ws.panes[p].known_sized_folders_lower.clear();
+                    for (auto& e : ws.panes[p].entries) {
+                        if (e.is_directory) e.size_bytes = 0;
+                    }
+                    ws.panes[p].RecomputeMaxEntrySize();
+                }
+                status_toast_ = L"已关闭子文件夹大小自动计算";
+            }
+            Render();
+            break;
+        }
         case CtxAction::ToggleHiddenFiles:
             settings_.show_hidden = !settings_.show_hidden;
             core::SaveSettings(settings_);
@@ -1020,6 +1212,8 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
                 TabWorkspace nw;
                 nw.panes[0].view_mode = settings_.default_view;
                 nw.panes[1].view_mode = settings_.default_view;
+                nw.panes[0].group_by = settings_.group_by;
+                nw.panes[1].group_by = settings_.group_by;
                 tabs_.push_back(std::move(nw));
                 active_tab_ = static_cast<int>(tabs_.size()) - 1;
                 dst_tab = active_tab_;
@@ -1212,12 +1406,18 @@ void BlinkWindow::CommitRenameText(const std::wstring& new_name) {
 
 void BlinkWindow::UndoLastOp() {
     const auto res = undo_mgr_.Undo();
+    if (res.ok && active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
+        folder_size_cache_.InvalidatePathAndAncestors(tabs_[static_cast<size_t>(active_tab_)].Active().current_path);
+    }
     status_toast_ = res.ok ? L"已撤销上一步操作" : res.message;
     RefreshActivePane();
 }
 
 void BlinkWindow::RedoLastOp() {
     const auto res = undo_mgr_.Redo();
+    if (res.ok && active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
+        folder_size_cache_.InvalidatePathAndAncestors(tabs_[static_cast<size_t>(active_tab_)].Active().current_path);
+    }
     status_toast_ = res.ok ? L"已重做操作" : res.message;
     RefreshActivePane();
 }

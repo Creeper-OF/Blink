@@ -7,6 +7,8 @@
 #include "Blink/Core/BlkIndex.h"
 #include "Blink/Core/DirWatcher.h"
 #include "Blink/Core/FileBrowser.h"
+#include "Blink/Core/FileGrouping.h"
+#include "Blink/Core/FolderSizeScanner.h"
 #include "Blink/Core/Settings.h"
 #include "Blink/Core/SidebarTree.h"
 #include "Blink/Core/Theme.h"
@@ -23,10 +25,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <windows.h>
 
@@ -79,6 +83,8 @@ enum class HitKind : uint8_t {
     ColHeaderBar,
     SortHeader,
     ColResizeGrip,
+    GroupHeaderToggle,
+    GroupHeaderSelect,
     FileItem,
     // Theme drawer controls
     DrawerBackdrop,
@@ -209,6 +215,8 @@ struct RemotePaneMutation {
     std::wstring new_path;
     std::wstring new_name;
     std::wstring toast;
+    uint64_t new_size_bytes = 0;
+    bool highlight_new_item = false;
 };
 
 struct RemoteClipboardState {
@@ -231,6 +239,14 @@ struct SidebarTreeLoadResult {
     std::wstring node_key;
     uint64_t generation = 0;
     std::vector<core::SubdirEntry> children;
+};
+
+struct FolderSizeBatchResult {
+    int tab_idx = 0;
+    int pane_idx = 0;
+    uint64_t generation = 0;
+    std::wstring parent_dir;
+    std::vector<std::pair<std::wstring, uint64_t>> sizes;
 };
 
 class BlinkWindow final {
@@ -272,6 +288,9 @@ private:
     void RefreshActivePane();
     void ActivateVisibleItem(int pane_idx, int vis_idx);
     void DrainListingResults();
+    void SchedulePaneFolderSizes(int tab_idx, int pane_idx);
+    void CancelAllFolderSizeJobs();
+    void DrainFolderSizeResults();
     void ApplyRemoteMutations();
     void LoadIndexAsync();
     void RebuildIndexAsync();
@@ -330,6 +349,8 @@ private:
     std::vector<std::wstring> SelectedPathsOfActivePane() const;
     void CopySelected(bool is_cut);
     void PasteIntoActivePane();
+    bool PasteClipboardDirectToActivePane(int mode); // 0=auto (PNG or TXT), 1=image PNG, 2=text TXT
+    void ApplyGroupByModeToActivePane(core::GroupByMode mode);
     void StartAsyncTransfer(std::vector<std::wstring> sources, std::wstring dest_dir, bool is_move);
     void DeleteSelected(bool permanent);
     void CreateNewFolderInActivePane();
@@ -431,6 +452,7 @@ private:
     static constexpr UINT kMsgRemotePreviewReady = WM_APP + 21;
     static constexpr UINT kMsgShellSelectItems = WM_APP + 22;
     static constexpr UINT kMsgSidebarTreeReady = WM_APP + 23;
+    static constexpr UINT kMsgFolderSizesReady = WM_APP + 24;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr UINT_PTR kSpareWarmTimerId = 2;
     static constexpr UINT_PTR kClipDebounceTimerId = 3;
@@ -477,7 +499,10 @@ private:
     bool index_building_ = false;
     bool inactive_opaque_ = false;
     bool window_is_active_ = true;
+    mutable std::mutex blk_index_mutex_;
     core::BlkIndex blk_index_;
+    core::FolderSizeCache folder_size_cache_;
+    std::shared_ptr<std::atomic<bool>> folder_size_cancel_[2];
     ops::UndoManager undo_mgr_;
     PreviewData preview_data_;
     CtxMenuState ctx_menu_;
@@ -658,6 +683,7 @@ private:
     std::queue<AsyncListingResult> listing_queue_;
     std::queue<RemotePaneMutation> remote_mutation_queue_;
     std::queue<SidebarTreeLoadResult> sidebar_tree_queue_;
+    std::queue<FolderSizeBatchResult> folder_size_queue_;
 
     // Cached D2D text formats
     ui::ComPtr<IDWriteTextFormat> fmt_title_;

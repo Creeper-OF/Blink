@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 #include <windows.h>
@@ -31,6 +33,7 @@ struct UndoRecord {
     std::wstring before_path;
     std::wstring after_path;
     std::vector<uint8_t> saved_bytes;
+    bool allow_large_snapshot = false; // Up to 32 MB for pasted clipboard screenshots / text files
 };
 
 struct BatchRenamePreview {
@@ -54,6 +57,20 @@ OpResult DeletePathsPermanently(HWND owner, const std::vector<std::wstring>& pat
 OpResult RenamePath(const std::wstring& old_full_path, const std::wstring& new_name);
 OpResult CreateNewFolder(const std::wstring& parent_dir, const std::wstring& base_name = L"新建文件夹");
 OpResult CreateNewTextFile(const std::wstring& parent_dir, const std::wstring& base_name = L"新建文本文档.txt");
+
+// Direct clipboard screenshot / text paste-to-file helpers (auto-disambiguated filenames).
+std::wstring BuildTimestampedClipboardFileName(const std::wstring& prefix,
+                                               const std::wstring& ext_with_dot,
+                                               const SYSTEMTIME* fixed_local_time = nullptr);
+std::wstring ResolveUniqueChildFileName(const std::wstring& base_file_name,
+                                        const std::function<bool(const std::wstring&)>& exists_fn);
+OpResult WriteBinaryFileToDirectory(const std::wstring& parent_dir,
+                                    const std::wstring& base_file_name,
+                                    const void* data,
+                                    size_t len);
+OpResult WriteUtf8TextFileToDirectory(const std::wstring& parent_dir,
+                                      const std::wstring& base_file_name,
+                                      const std::wstring& wide_text);
 
 // Third-party-friendly Windows Clipboard (CF_HDROP + Preferred DropEffect).
 bool SetClipboardFiles(HWND owner, const std::vector<std::wstring>& paths, bool is_cut);

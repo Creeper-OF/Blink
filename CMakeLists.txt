@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlinkV2 VERSION 2.9.7 LANGUAGES C CXX)
+project(BlinkV2 VERSION 2.9.8 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -55,12 +55,14 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
-# Blink.Core (multi-core thread pool, theme model, upcoming BLK6 index)
+# Blink.Core (multi-core thread pool, theme model, BLK6 index, grouping, folder sizes)
 # ---------------------------------------------------------------------------
 add_library(Blink.Core STATIC
     src/Blink.Core/src/ThreadPool.cpp
     src/Blink.Core/src/Theme.cpp
     src/Blink.Core/src/FileBrowser.cpp
+    src/Blink.Core/src/FileGrouping.cpp
+    src/Blink.Core/src/FolderSizeScanner.cpp
     src/Blink.Core/src/SidebarTree.cpp
     src/Blink.Core/src/Settings.cpp
     src/Blink.Core/src/Pinyin.cpp

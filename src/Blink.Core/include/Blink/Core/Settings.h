@@ -16,6 +16,14 @@ enum class ViewMode : uint8_t {
     PhotoWall = 3
 };
 
+enum class GroupByMode : uint8_t {
+    None = 0,
+    ModifiedDate = 1,
+    FileType = 2,
+    FileSize = 3,
+    NameInitial = 4
+};
+
 enum class WallpaperPauseMode : uint8_t {
     NeverPlay = 0,
     AlwaysPlay = 1,
@@ -43,6 +51,8 @@ struct ShortcutActionMeta {
 struct AppSettings {
     ThemeConfig theme;
     ViewMode default_view = ViewMode::Details;
+    GroupByMode group_by = GroupByMode::None;
+    bool show_folder_sizes = true;
     bool show_hidden = true;
     bool split_pane = false;
     float wallpaper_opacity = 0.55f; // 0.10..1.00

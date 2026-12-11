@@ -39,7 +39,10 @@ void CtxMenuState::OpenForItem(int pane_idx, float x, float y, float win_w, floa
                                bool is_dir, bool is_archive,
                                std::vector<StaticShellVerb> static_ext,
                                bool include_dynamic_ext_entry,
-                               bool is_search_view) {
+                               bool is_search_view,
+                               bool can_paste_image,
+                               bool can_paste_text,
+                               bool has_file_clip) {
     open = true;
     for_items = true;
     target_pane = pane_idx;
@@ -84,6 +87,12 @@ void CtxMenuState::OpenForItem(int pane_idx, float x, float y, float win_w, floa
         nf.has_submenu = true;
         nf.is_new_file_root = true;
         items.push_back(std::move(nf));
+        if (can_paste_image) {
+            items.push_back({L"🖼", L"粘贴截图为 PNG", has_file_clip ? L"" : L"Ctrl+V", CtxAction::PasteClipboardImage});
+        }
+        if (can_paste_text) {
+            items.push_back({L"📝", L"粘贴文本为 TXT", L"Ctrl+Shift+V", CtxAction::PasteClipboardText});
+        }
     }
 
     if (!static_verbs.empty() || include_dynamic_ext_entry) {
@@ -118,7 +127,12 @@ void CtxMenuState::OpenForItem(int pane_idx, float x, float y, float win_w, floa
 
 void CtxMenuState::OpenForEmpty(int pane_idx, float x, float y, float win_w, float win_h,
                                 std::vector<StaticShellVerb> static_ext,
-                                bool include_dynamic_ext_entry) {
+                                bool include_dynamic_ext_entry,
+                                bool can_paste_image,
+                                bool can_paste_text,
+                                bool has_file_clip,
+                                int group_by_mode,
+                                bool has_collapsed_groups) {
     open = true;
     for_items = false;
     target_pane = pane_idx;
@@ -139,16 +153,38 @@ void CtxMenuState::OpenForEmpty(int pane_idx, float x, float y, float win_w, flo
     nf_root.has_submenu = true;
     nf_root.is_new_file_root = true;
 
-    items = {
-        {L"＋", L"新建文件夹", L"Ctrl+Shift+N", CtxAction::NewFolder},
-        std::move(nf_root),
-        {L"📋", L"粘贴", L"Ctrl+V", CtxAction::Paste},
-        {L"", L"", L"", CtxAction::None, true},
-        {L"↻", L"刷新", L"F5", CtxAction::Refresh},
-        {L"↩", L"撤销", L"Ctrl+Z", CtxAction::Undo},
-        {L"☰", L"切换视图模式", L"", CtxAction::ToggleView},
-        {L"◫", L"切换左右分屏", L"F3", CtxAction::ToggleSplit},
-    };
+    current_group_by = group_by_mode;
+    any_group_collapsed = has_collapsed_groups;
+
+    CtxMenuItem grp_root;
+    grp_root.icon = L"▤";
+    grp_root.label = L"分组依据";
+    grp_root.action = CtxAction::None;
+    grp_root.has_submenu = true;
+    grp_root.is_group_by_root = true;
+
+    items.clear();
+    items.push_back({L"＋", L"新建文件夹", L"Ctrl+Shift+N", CtxAction::NewFolder});
+    items.push_back(std::move(nf_root));
+    items.push_back({L"📋", L"粘贴", L"Ctrl+V", CtxAction::Paste});
+    if (can_paste_image) {
+        items.push_back({L"🖼", L"粘贴截图为 PNG", has_file_clip ? L"" : L"Ctrl+V", CtxAction::PasteClipboardImage});
+    }
+    if (can_paste_text) {
+        items.push_back({L"📝", L"粘贴文本为 TXT", L"Ctrl+Shift+V", CtxAction::PasteClipboardText});
+    }
+    if (can_paste_image) {
+        items.push_back({L"🖼", L"粘贴截图为 PNG", has_file_clip ? L"" : L"Ctrl+V", CtxAction::PasteClipboardImage});
+    }
+    if (can_paste_text) {
+        items.push_back({L"📝", L"粘贴文本为 TXT", L"Ctrl+Shift+V", CtxAction::PasteClipboardText});
+    }
+    items.push_back({L"", L"", L"", CtxAction::None, true});
+    items.push_back({L"↻", L"刷新", L"F5", CtxAction::Refresh});
+    items.push_back({L"↩", L"撤销", L"Ctrl+Z", CtxAction::Undo});
+    items.push_back({L"☰", L"切换视图模式", L"", CtxAction::ToggleView});
+    items.push_back(std::move(grp_root));
+    items.push_back({L"◫", L"切换左右分屏", L"F3", CtxAction::ToggleSplit});
 
     if (!static_verbs.empty() || include_dynamic_ext_entry) {
         items.push_back({L"", L"", L"", CtxAction::None, true});
@@ -412,7 +448,8 @@ void CtxMenuState::OpenForRemote(int remote_idx, float x, float y, float win_w, 
     LayoutPopup(x, y, win_w, win_h);
 }
 
-void CtxMenuState::OpenForRemoteItem(int pane_idx, float x, float y, float win_w, float win_h, bool is_dir) {
+void CtxMenuState::OpenForRemoteItem(int pane_idx, float x, float y, float win_w, float win_h, bool is_dir,
+                                     bool can_paste_image, bool can_paste_text, bool has_file_clip) {
     open = true;
     for_items = true;
     target_pane = pane_idx;
@@ -452,7 +489,9 @@ void CtxMenuState::OpenForRemoteItem(int pane_idx, float x, float y, float win_w
     LayoutPopup(x, y, win_w, win_h);
 }
 
-void CtxMenuState::OpenForRemoteEmpty(int pane_idx, float x, float y, float win_w, float win_h) {
+void CtxMenuState::OpenForRemoteEmpty(int pane_idx, float x, float y, float win_w, float win_h,
+                                      bool can_paste_image, bool can_paste_text, bool has_file_clip,
+                                      int group_by_mode, bool has_collapsed_groups) {
     open = true;
     for_items = false;
     target_pane = pane_idx;
@@ -460,22 +499,37 @@ void CtxMenuState::OpenForRemoteEmpty(int pane_idx, float x, float y, float win_
     anchor_y = y;
     hovered_quick = -1;
     hovered_item = -1;
+    current_group_by = group_by_mode;
+    any_group_collapsed = has_collapsed_groups;
     ResetSubmenu();
     static_verbs.clear();
     shell_ext_loaded = false;
     shell_ext_items.clear();
     quick_bar.clear();
 
-    items = {
-        {L"＋", L"新建文件夹", L"Ctrl+Shift+N", CtxAction::NewFolder},
-        {L"📄", L"新建文本文档", L"", CtxAction::NewTextFile},
-        {L"📋", L"粘贴", L"Ctrl+V", CtxAction::Paste},
-        {L"⬆", L"上传本地文件到此处...", L"", CtxAction::RemoteUploadFiles},
-        {L"", L"", L"", CtxAction::None, true},
-        {L"↻", L"刷新", L"F5", CtxAction::Refresh},
-        {L"☰", L"切换视图模式", L"", CtxAction::ToggleView},
-        {L"◫", L"切换左右分屏", L"F3", CtxAction::ToggleSplit},
-    };
+    CtxMenuItem grp_root;
+    grp_root.icon = L"▤";
+    grp_root.label = L"分组依据";
+    grp_root.action = CtxAction::None;
+    grp_root.has_submenu = true;
+    grp_root.is_group_by_root = true;
+
+    items.clear();
+    items.push_back({L"＋", L"新建文件夹", L"Ctrl+Shift+N", CtxAction::NewFolder});
+    items.push_back({L"📄", L"新建文本文档", L"", CtxAction::NewTextFile});
+    items.push_back({L"📋", L"粘贴", L"Ctrl+V", CtxAction::Paste});
+    if (can_paste_image) {
+        items.push_back({L"🖼", L"粘贴截图为 PNG", has_file_clip ? L"" : L"Ctrl+V", CtxAction::PasteClipboardImage});
+    }
+    if (can_paste_text) {
+        items.push_back({L"📝", L"粘贴文本为 TXT", L"Ctrl+Shift+V", CtxAction::PasteClipboardText});
+    }
+    items.push_back({L"⬆", L"上传本地文件到此处...", L"", CtxAction::RemoteUploadFiles});
+    items.push_back({L"", L"", L"", CtxAction::None, true});
+    items.push_back({L"↻", L"刷新", L"F5", CtxAction::Refresh});
+    items.push_back({L"☰", L"切换视图模式", L"", CtxAction::ToggleView});
+    items.push_back(std::move(grp_root));
+    items.push_back({L"◫", L"切换左右分屏", L"F3", CtxAction::ToggleSplit});
 
     LayoutPopup(x, y, win_w, win_h);
 }
@@ -517,7 +571,8 @@ void CtxMenuState::OpenForColumnHeader(int pane_idx, float x, float y, float win
     LayoutPopup(x, y, win_w, win_h);
 }
 
-void CtxMenuState::OpenForViewDropdown(float x, float y, float win_w, float win_h, int view_mode, bool show_hidden) {
+void CtxMenuState::OpenForViewDropdown(float x, float y, float win_w, float win_h, int view_mode, bool show_hidden,
+                                       int group_by_mode, bool show_folder_sizes, bool has_collapsed_groups) {
     open = true;
     for_items = false;
     target_pane = 0;
@@ -525,20 +580,32 @@ void CtxMenuState::OpenForViewDropdown(float x, float y, float win_w, float win_
     anchor_y = y;
     hovered_quick = -1;
     hovered_item = -1;
+    current_group_by = group_by_mode;
+    any_group_collapsed = has_collapsed_groups;
     ResetSubmenu();
     static_verbs.clear();
     shell_ext_loaded = false;
     shell_ext_items.clear();
     quick_bar.clear();
 
-    items = {
-        {view_mode == 0 ? L"✓" : L" ", L"详细信息", L"", CtxAction::ViewDetails},
-        {view_mode == 1 ? L"✓" : L" ", L"网格 / 缩略图", L"", CtxAction::ViewGrid},
-        {view_mode == 2 ? L"✓" : L" ", L"紧凑列表", L"", CtxAction::ViewCompact},
-        {view_mode == 3 ? L"✓" : L" ", L"照片墙（原比例瀑布流）", L"", CtxAction::ViewPhotoWall},
-        {L"", L"", L"", CtxAction::None, true},
-        {show_hidden ? L"✓" : L" ", L"显示隐藏文件", L"", CtxAction::ToggleHiddenFiles},
-    };
+    CtxMenuItem grp_root;
+    grp_root.icon = (group_by_mode != 0) ? L"✓" : L"▤";
+    grp_root.label = L"分组依据";
+    grp_root.action = CtxAction::None;
+    grp_root.has_submenu = true;
+    grp_root.is_group_by_root = true;
+    grp_root.highlighted = (group_by_mode != 0);
+
+    items.clear();
+    items.push_back({view_mode == 0 ? L"✓" : L" ", L"详细信息", L"", CtxAction::ViewDetails});
+    items.push_back({view_mode == 1 ? L"✓" : L" ", L"网格 / 缩略图", L"", CtxAction::ViewGrid});
+    items.push_back({view_mode == 2 ? L"✓" : L" ", L"紧凑列表", L"", CtxAction::ViewCompact});
+    items.push_back({view_mode == 3 ? L"✓" : L" ", L"照片墙（原比例瀑布流）", L"", CtxAction::ViewPhotoWall});
+    items.push_back({L"", L"", L"", CtxAction::None, true});
+    items.push_back(std::move(grp_root));
+    items.push_back({L"", L"", L"", CtxAction::None, true});
+    items.push_back({show_folder_sizes ? L"✓" : L" ", L"计算并显示文件夹大小", L"", CtxAction::ToggleFolderSizes});
+    items.push_back({show_hidden ? L"✓" : L" ", L"显示隐藏文件", L"", CtxAction::ToggleHiddenFiles});
 
     LayoutPopup(x, y, win_w, win_h);
 }
@@ -752,6 +819,44 @@ void CtxMenuState::OpenNewFileSubmenu(int item_idx) {
         }
         sub_items.push_back(std::move(mi));
     }
+    LayoutSubmenu(item_idx);
+}
+
+void CtxMenuState::OpenGroupBySubmenu(int item_idx) {
+    if (item_idx < 0 || item_idx >= static_cast<int>(items.size())) {
+        ResetSubmenu();
+        return;
+    }
+    if (sub_open && sub_parent_idx == item_idx) return;
+
+    ResetSub2();
+    sub_open = true;
+    sub_parent_idx = item_idx;
+    sub_hovered_item = -1;
+    sub_items.clear();
+
+    auto add_opt = [&](int mode_val, const wchar_t* lbl, CtxAction act) {
+        const bool sel = (current_group_by == mode_val);
+        CtxMenuItem mi;
+        mi.icon = sel ? L"✓" : L" ";
+        mi.label = lbl;
+        mi.action = act;
+        mi.highlighted = sel;
+        sub_items.push_back(std::move(mi));
+    };
+    add_opt(0, L"不分组（默认）", CtxAction::GroupByNone);
+    sub_items.push_back({L"", L"", L"", CtxAction::None, true});
+    add_opt(1, L"按修改日期", CtxAction::GroupByDate);
+    add_opt(2, L"按文件类型", CtxAction::GroupByType);
+    add_opt(3, L"按文件大小", CtxAction::GroupBySize);
+    add_opt(4, L"按名称首字母（支持拼音）", CtxAction::GroupByInitial);
+
+    if (current_group_by != 0) {
+        sub_items.push_back({L"", L"", L"", CtxAction::None, true});
+        sub_items.push_back({L"▾", L"展开全部分组", L"", CtxAction::ExpandAllGroups});
+        sub_items.push_back({L"▸", L"折叠全部分组", L"", CtxAction::CollapseAllGroups});
+    }
+
     LayoutSubmenu(item_idx);
 }
 
@@ -1009,6 +1114,8 @@ bool CtxMenuState::UpdateHover(float x, float y) {
             OpenSidebarPlacesSubmenu(hi);
         } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_new_file_root) {
             OpenNewFileSubmenu(hi);
+        } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_group_by_root) {
+            OpenGroupBySubmenu(hi);
         } else if (popup_rect.Contains(x, y)) {
             ResetSubmenu();
         } else if (sub_hovered_item != -1) {
@@ -1020,6 +1127,8 @@ bool CtxMenuState::UpdateHover(float x, float y) {
         OpenSidebarPlacesSubmenu(hi);
     } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_new_file_root) {
         OpenNewFileSubmenu(hi);
+    } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_group_by_root) {
+        OpenGroupBySubmenu(hi);
     }
 
     if (hq != hovered_quick || hi != hovered_item ||
@@ -1074,6 +1183,10 @@ CtxAction CtxMenuState::HitTestClick(float x, float y, uint32_t* out_shell_cmd_i
             }
             if (items[i].is_new_file_root) {
                 OpenNewFileSubmenu(static_cast<int>(i));
+                return CtxAction::None;
+            }
+            if (items[i].is_group_by_root) {
+                OpenGroupBySubmenu(static_cast<int>(i));
                 return CtxAction::None;
             }
             if (out_shell_cmd_id) *out_shell_cmd_id = items[i].shell_cmd_id;

@@ -4,8 +4,8 @@
 101 RCDATA "blink_logo.png"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 2,9,7,0
- PRODUCTVERSION 2,9,7,0
+ FILEVERSION 2,9,8,0
+ PRODUCTVERSION 2,9,8,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -18,11 +18,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Blink Project"
             VALUE "FileDescription", "Blink v2 Native File Manager"
-            VALUE "FileVersion", "2.9.7.0"
+            VALUE "FileVersion", "2.9.8.0"
             VALUE "InternalName", "Blink.exe"
             VALUE "OriginalFilename", "Blink.exe"
             VALUE "ProductName", "Blink v2"
-            VALUE "ProductVersion", "2.9.7.0"
+            VALUE "ProductVersion", "2.9.8.0"
         END
     END
     BLOCK "VarFileInfo"

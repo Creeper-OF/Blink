@@ -22,6 +22,8 @@ enum class CtxAction : uint8_t {
     Cut,
     Copy,
     Paste,
+    PasteClipboardImage,
+    PasteClipboardText,
     Rename,
     DeleteRecycle,
     DeletePermanent,
@@ -73,6 +75,14 @@ enum class CtxAction : uint8_t {
     ViewGrid,
     ViewCompact,
     ViewPhotoWall,
+    GroupByNone,
+    GroupByDate,
+    GroupByType,
+    GroupBySize,
+    GroupByInitial,
+    ExpandAllGroups,
+    CollapseAllGroups,
+    ToggleFolderSizes,
     ToggleHiddenFiles,
     ToggleDetailColumn,
     PrefAppearance,
@@ -111,6 +121,7 @@ struct CtxMenuItem {
     bool is_dynamic_ext_root = false;
     bool is_sidebar_places_root = false;
     bool is_new_file_root = false;
+    bool is_group_by_root = false;
     bool highlighted = false;
     uint32_t shell_cmd_id = 0;
     int shell_ext_idx = -1;
@@ -134,6 +145,9 @@ struct CtxMenuState {
     int hovered_quick = -1;
     int hovered_item = -1;
 
+    int current_group_by = 0;
+    bool any_group_collapsed = false;
+
     // Instant cached static registry verbs (0ms, rendered on Frame 0)
     std::vector<StaticShellVerb> static_verbs;
 
@@ -146,7 +160,7 @@ struct CtxMenuState {
     std::vector<ShellExtItem> shell_ext_items;
     std::function<bool(int menu_pos, std::vector<ShellExtSubItem>&)> lazy_load_submenu;
 
-    // Level-1 cascading submenu ("第三方扩展 ▸")
+    // Level-1 cascading submenu ("第三方扩展 ▸" / "分组依据 ▸" / "新建文件 ▸")
     bool sub_open = false;
     int sub_parent_idx = -1;
     ui::RectF sub_popup_rect{};
@@ -188,16 +202,27 @@ struct CtxMenuState {
                      bool is_dir, bool is_archive,
                      std::vector<StaticShellVerb> static_ext = {},
                      bool include_dynamic_ext_entry = true,
-                     bool is_search_view = false);
+                     bool is_search_view = false,
+                     bool can_paste_image = false,
+                     bool can_paste_text = false,
+                     bool has_file_clip = false);
     void OpenForEmpty(int pane_idx, float x, float y, float win_w, float win_h,
                       std::vector<StaticShellVerb> static_ext = {},
-                      bool include_dynamic_ext_entry = true);
+                      bool include_dynamic_ext_entry = true,
+                      bool can_paste_image = false,
+                      bool can_paste_text = false,
+                      bool has_file_clip = false,
+                      int group_by_mode = 0,
+                      bool has_collapsed_groups = false);
     void OpenForRecycleBinItem(int pane_idx, float x, float y, float win_w, float win_h);
     void OpenForRecycleBinEmpty(int pane_idx, float x, float y, float win_w, float win_h, bool has_items);
     void OpenForRemote(int remote_idx, float x, float y, float win_w, float win_h,
                        bool can_mount = false, const std::wstring& mounted_drive = L"");
-    void OpenForRemoteItem(int pane_idx, float x, float y, float win_w, float win_h, bool is_dir);
-    void OpenForRemoteEmpty(int pane_idx, float x, float y, float win_w, float win_h);
+    void OpenForRemoteItem(int pane_idx, float x, float y, float win_w, float win_h, bool is_dir,
+                           bool can_paste_image = false, bool can_paste_text = false, bool has_file_clip = false);
+    void OpenForRemoteEmpty(int pane_idx, float x, float y, float win_w, float win_h,
+                            bool can_paste_image = false, bool can_paste_text = false, bool has_file_clip = false,
+                            int group_by_mode = 0, bool has_collapsed_groups = false);
     void OpenForDrive(int drive_idx, float x, float y, float win_w, float win_h, bool can_format = true, bool can_eject = false);
     void OpenForHomeEmpty(int pane_idx, float x, float y, float win_w, float win_h);
     void OpenForSidebar(int target_idx, bool is_pinned, bool is_home_or_blank,
@@ -206,7 +231,8 @@ struct CtxMenuState {
                         bool is_recycle_bin = false);
     void OpenForSidebarTreeNode(int tree_row_idx, bool is_expanded, bool is_known_empty, bool is_remote,
                                 float x, float y, float win_w, float win_h);
-    void OpenForViewDropdown(float x, float y, float win_w, float win_h, int view_mode, bool show_hidden);
+    void OpenForViewDropdown(float x, float y, float win_w, float win_h, int view_mode, bool show_hidden,
+                             int group_by_mode = 0, bool show_folder_sizes = true, bool has_collapsed_groups = false);
     void OpenForColumnHeader(int pane_idx, float x, float y, float win_w, float win_h, uint32_t col_mask);
     void OpenForAppPrefs(float x, float y, float win_w, float win_h, int close_action, bool is_default_fm);
     void OpenForTab(int tab_idx, float x, float y, float win_w, float win_h, int tab_count, bool has_closed_tabs);
@@ -226,6 +252,7 @@ private:
     void OpenDynamicRootSubmenu(int item_idx);
     void OpenSidebarPlacesSubmenu(int item_idx);
     void OpenNewFileSubmenu(int item_idx);
+    void OpenGroupBySubmenu(int item_idx);
     void OpenSub2ForItem(int sub_idx);
     void LayoutPopup(float x, float y, float win_w, float win_h);
     void LayoutSubmenu(int parent_idx);

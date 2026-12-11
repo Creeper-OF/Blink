@@ -103,10 +103,22 @@ enum class LocalClipboardKind : uint8_t {
     Image
 };
 
+// Zero-lock (<0.01ms) format availability probe for context menu paste actions.
+void QueryWindowsClipboardDirectPasteFormats(bool& out_has_hdrop,
+                                             bool& out_has_image,
+                                             bool& out_has_text) noexcept;
+
 // Reads current Windows clipboard safely in one OpenClipboard session (EnumClipboardFormats, zero CF_DIBV5).
 LocalClipboardKind ReadWindowsClipboardForSync(HWND owner_hwnd,
                                                std::wstring& out_text,
                                                ClipboardImagePayload& out_image);
+
+// Lossless direct paste-to-file reader (always outputs lossless image/png up to 64 MB or full UTF-16 text up to 64 MB).
+LocalClipboardKind ReadWindowsClipboardForDirectPaste(HWND owner_hwnd,
+                                                      bool prefer_text_only,
+                                                      std::wstring& out_text,
+                                                      ClipboardImagePayload& out_png_image);
+
 bool WriteRemoteImageToWindowsClipboard(HWND owner_hwnd,
                                         const void* encoded_bytes,
                                         size_t encoded_len,

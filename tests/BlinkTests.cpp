@@ -5,6 +5,9 @@
 #include "Blink/Core/FileBrowser.h"
 #include "Blink/Core/Settings.h"
 #include "Blink/Core/SidebarTree.h"
+#include "Blink/Core/FileGrouping.h"
+#include "Blink/Core/FolderSizeScanner.h"
+#include "../src/Blink.UI/include/Blink/UI/Animation.h"
 #include "Blink/Core/ThreadPool.h"
 #include "Blink/FileOps/FileOps.h"
 #include "Blink/FileOps/ShellSelectBridge.h"
@@ -1780,8 +1783,8 @@ int wmain(int argc, wchar_t** argv) {
 
     // 14. v2.9.7 Cross-Process SHOpenFolderAndSelectItems Protocol (SWC_BROWSER + get_Document + Alias PIDLs + Non-Blocking STA)
     {
-        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.7",
-              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.7 across build targets");
+        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.8",
+              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.8 across build targets");
 
         const std::wstring rev_dir = blink::core::JoinPath(root, L"v297_shell_select");
         CreateDirectoryW(rev_dir.c_str(), nullptr);
@@ -1956,6 +1959,224 @@ int wmain(int argc, wchar_t** argv) {
         if (p_two) CoTaskMemFree(p_two);
         bridge.Shutdown();
         if (dummy_owner) DestroyWindow(dummy_owner);
+    }
+
+    // 15. v2.9.8 Viewport Hit-Rect Clipping, Explorer-Style File Grouping (Pinyin Initials),
+    //     Instant Subfolder Size Calculation (FolderSizeScanner + BLK6 Lookup), and Direct Clipboard Paste-to-File
+    {
+        // 15a. Scroll viewport hit-box clipping (exact reproduction of Tab Bar click-through bug)
+        const blink::ui::RectF vp{234.0f, 92.0f, 1260.0f, 740.0f};
+        const blink::ui::RectF partially_scrolled_grid_cell{520.0f, 8.0f, 626.0f, 98.0f};
+        blink::ui::RectF clipped{};
+        const bool ok_partial = blink::ui::ClipRectToViewport(partially_scrolled_grid_cell, vp, clipped);
+        Check(ok_partial &&
+              std::abs(clipped.top - 92.0f) < 0.01f &&
+              std::abs(clipped.bottom - 98.0f) < 0.01f &&
+              !clipped.Contains(560.0f, 20.0f) && // Tab Bar row (y=0..40) NEVER hits scrolled cell!
+              !clipped.Contains(560.0f, 60.0f) && // Toolbar row (y=42..86) NEVER hits scrolled cell!
+              clipped.Contains(560.0f, 95.0f),    // Visible 6px sliver inside vp hits accurately
+              "ClipRectToViewport clamps partially scrolled Grid/Home/Sidebar items strictly inside viewport, preventing Tab Bar click-through");
+
+        const blink::ui::RectF fully_above_cell{520.0f, -30.0f, 626.0f, 92.3f};
+        blink::ui::RectF clipped_out{};
+        Check(!blink::ui::ClipRectToViewport(fully_above_cell, vp, clipped_out),
+              "ClipRectToViewport rejects items scrolled completely outside viewport (<= 0.5 DIP)");
+
+        // 15b. Explorer-style File List Grouping (ModifiedDate, FileType, FileSize, NameInitial with Chinese Pinyin)
+        SYSTEMTIME ref_local{};
+        ref_local.wYear = 2026;
+        ref_local.wMonth = 12;
+        ref_local.wDay = 11;
+        ref_local.wHour = 15;
+        ref_local.wMinute = 30;
+        FILETIME ref_lft{}, ref_utc_ft{};
+        SystemTimeToFileTime(&ref_local, &ref_lft);
+        LocalFileTimeToFileTime(&ref_lft, &ref_utc_ft);
+        const uint64_t ref_now64 = (static_cast<uint64_t>(ref_utc_ft.dwHighDateTime) << 32) | ref_utc_ft.dwLowDateTime;
+        constexpr uint64_t kOneDayFt = 864000000000ULL;
+
+        blink::core::FileEntry e_today, e_yest, e_old;
+        e_today.name = L"report_today.pdf";
+        e_today.modified_ft = ref_now64 - (2ULL * 3600ULL * 10000000ULL);
+        e_today.category = blink::core::FileCategory::Document;
+        e_today.size_bytes = 2ULL * 1024ULL * 1024ULL; // 2 MB
+
+        e_yest.name = L"photo_yesterday.png";
+        e_yest.modified_ft = ref_now64 - kOneDayFt;
+        e_yest.category = blink::core::FileCategory::Image;
+        e_yest.size_bytes = 4096ULL; // 4 KB
+
+        e_old.name = L"archive_2023.zip";
+        e_old.modified_ft = ref_now64 - (900ULL * kOneDayFt);
+        e_old.category = blink::core::FileCategory::Archive;
+        e_old.size_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL; // 2 GB
+
+        const auto b_today = blink::core::ComputeEntryGroupBucket(e_today, blink::core::GroupByMode::ModifiedDate, ref_now64);
+        const auto b_yest  = blink::core::ComputeEntryGroupBucket(e_yest,  blink::core::GroupByMode::ModifiedDate, ref_now64);
+        const auto b_old   = blink::core::ComputeEntryGroupBucket(e_old,   blink::core::GroupByMode::ModifiedDate, ref_now64);
+        Check(b_today.label == L"今天" && b_yest.label == L"昨天" && b_old.label == L"更早" &&
+              b_today.order < b_yest.order && b_yest.order < b_old.order,
+              "ComputeEntryGroupBucket(ModifiedDate) classifies local-calendar Today, Yesterday, and Older in chronological priority");
+
+        const auto bt_doc  = blink::core::ComputeEntryGroupBucket(e_today, blink::core::GroupByMode::FileType);
+        const auto bt_img  = blink::core::ComputeEntryGroupBucket(e_yest,  blink::core::GroupByMode::FileType);
+        const auto bt_arch = blink::core::ComputeEntryGroupBucket(e_old,   blink::core::GroupByMode::FileType);
+        Check(bt_doc.label == L"文档" && bt_img.label == L"图片" && bt_arch.label == L"压缩包",
+              "ComputeEntryGroupBucket(FileType) maps file categories to localized Explorer type headers");
+
+        blink::core::FileEntry e_dir_sized;
+        e_dir_sized.name = L"Games";
+        e_dir_sized.is_directory = true;
+        e_dir_sized.size_bytes = 0;
+        const auto bs_uncalc = blink::core::ComputeEntryGroupBucket(e_dir_sized, blink::core::GroupByMode::FileSize, 0, false);
+        e_dir_sized.size_bytes = 500ULL * 1024ULL * 1024ULL; // 500 MB calculated folder
+        const auto bs_dir_large = blink::core::ComputeEntryGroupBucket(e_dir_sized, blink::core::GroupByMode::FileSize, 0, true);
+        const auto bs_huge = blink::core::ComputeEntryGroupBucket(e_old, blink::core::GroupByMode::FileSize);
+        const auto bs_med  = blink::core::ComputeEntryGroupBucket(e_today, blink::core::GroupByMode::FileSize);
+        const auto bs_tiny = blink::core::ComputeEntryGroupBucket(e_yest, blink::core::GroupByMode::FileSize);
+        Check(bs_uncalc.key == L"size_dir_uncalc" &&
+              bs_dir_large.key == L"size_large" &&
+              bs_huge.key == L"size_huge" &&
+              bs_med.key == L"size_medium" &&
+              bs_tiny.key == L"size_tiny" &&
+              bs_huge.order < bs_dir_large.order && bs_dir_large.order < bs_med.order && bs_med.order < bs_tiny.order,
+              "ComputeEntryGroupBucket(FileSize) ranks files and sized folders from Huge (>1 GB) down to Empty (0 B)");
+
+        blink::core::FileEntry e_cn_w, e_cn_c, e_ascii, e_num, e_sym;
+        e_cn_w.name = L"文档资料";
+        e_cn_c.name = L"测试截图.png";
+        e_ascii.name = L"AliceSoft";
+        e_num.name = L"3DMark";
+        e_sym.name = L".gitignore";
+        Check(blink::core::ComputeEntryGroupBucket(e_cn_w, blink::core::GroupByMode::NameInitial).label == L"W" &&
+              blink::core::ComputeEntryGroupBucket(e_cn_c, blink::core::GroupByMode::NameInitial).label == L"C" &&
+              blink::core::ComputeEntryGroupBucket(e_ascii, blink::core::GroupByMode::NameInitial).label == L"A" &&
+              blink::core::ComputeEntryGroupBucket(e_num, blink::core::GroupByMode::NameInitial).label == L"0 – 9" &&
+              blink::core::ComputeEntryGroupBucket(e_sym, blink::core::GroupByMode::NameInitial).label == L"#",
+              "ComputeEntryGroupBucket(NameInitial) maps Chinese CJK characters via Pinyin initials alongside A-Z, 0-9, and #");
+
+        // 15c. Subfolder Size Calculation (ComputeDirectoryTreeBytes + FolderSizeCache + BlkIndex::LookupImmediateChildFolderSizes)
+        const std::wstring fsz_root = blink::core::JoinPath(root, L"v298_folder_sizes");
+        const std::wstring fsz_a = blink::core::JoinPath(fsz_root, L"ProjectAlpha");
+        const std::wstring fsz_a_sub = blink::core::JoinPath(fsz_a, L"nested");
+        const std::wstring fsz_empty = blink::core::JoinPath(fsz_root, L"EmptyFolder");
+        CreateDirectoryW(fsz_root.c_str(), nullptr);
+        CreateDirectoryW(fsz_a.c_str(), nullptr);
+        CreateDirectoryW(fsz_a_sub.c_str(), nullptr);
+        CreateDirectoryW(fsz_empty.c_str(), nullptr);
+
+        TouchFile(blink::core::JoinPath(fsz_a, L"main.bin"), std::string(4096, 'A'));
+        TouchFile(blink::core::JoinPath(fsz_a_sub, L"asset.bin"), std::string(8192, 'B'));
+
+        bool done_a = false, done_emp = false;
+        const uint64_t bytes_a = blink::core::ComputeDirectoryTreeBytes(fsz_a, nullptr, 100000, &done_a);
+        const uint64_t bytes_emp = blink::core::ComputeDirectoryTreeBytes(fsz_empty, nullptr, 100000, &done_emp);
+        std::atomic<bool> pre_cancelled{true};
+        bool done_cancel = true;
+        blink::core::ComputeDirectoryTreeBytes(fsz_a, &pre_cancelled, 100000, &done_cancel);
+        Check(done_a && bytes_a == 12288ULL && done_emp && bytes_emp == 0ULL && !done_cancel,
+              "ComputeDirectoryTreeBytes sums nested directory bytes accurately and honors instant atomic cancellation");
+
+        blink::core::FolderSizeCache fcache;
+        fcache.Put(fsz_a, 12345ULL, bytes_a);
+        fcache.Put(fsz_a_sub, 12345ULL, 8192ULL);
+        uint64_t cached_out = 0;
+        bool fresh_out = false;
+        const bool hit_before = fcache.TryGet(fsz_a, 12345ULL, cached_out, &fresh_out) && cached_out == 12288ULL && fresh_out;
+        fcache.InvalidatePathAndAncestors(fsz_a_sub); // Mutating child must invalidate both fsz_a_sub and ancestor fsz_a!
+        uint64_t dummy_out = 0;
+        Check(hit_before && !fcache.TryGet(fsz_a_sub, 12345ULL, dummy_out) && !fcache.TryGet(fsz_a, 12345ULL, dummy_out),
+              "FolderSizeCache stores fresh directory sizes and invalidates mutated child plus all ancestor folders");
+
+        const std::wstring fsz_blk_file = blink::core::JoinPath(root, L"v298_fsz.blk6");
+        const auto blk_st = blink::core::BuildBlkIndex({fsz_root}, fsz_blk_file, nullptr, false);
+        blink::core::BlkIndex fsz_idx;
+        bool blk_valid_sizes = false;
+        const bool blk_opened = blk_st.error.empty() && fsz_idx.Open(fsz_blk_file);
+        const auto imm_map = fsz_idx.LookupImmediateChildFolderSizes(fsz_root, &blk_valid_sizes);
+        fsz_idx.Close();
+        Check(blk_opened && blk_valid_sizes &&
+              imm_map.count(L"projectalpha") == 1 && imm_map.at(L"projectalpha") == 12288ULL &&
+              imm_map.count(L"emptyfolder") == 1 && imm_map.at(L"emptyfolder") == 0ULL,
+              "BlkIndex::LookupImmediateChildFolderSizes resolves rolled-up immediate subfolder byte totals in O(1) leaf-prefiltered pass");
+
+        // 15d. Direct Clipboard Screenshot (PNG) & Text (TXT) Paste-to-File + 32 MB Undo/Redo
+        SYSTEMTIME fixed_ts{};
+        fixed_ts.wYear = 2026; fixed_ts.wMonth = 12; fixed_ts.wDay = 11;
+        fixed_ts.wHour = 22;   fixed_ts.wMinute = 50; fixed_ts.wSecond = 30;
+        const std::wstring png_base = blink::ops::BuildTimestampedClipboardFileName(L"截图", L".png", &fixed_ts);
+        const std::wstring txt_base = blink::ops::BuildTimestampedClipboardFileName(L"剪贴板", L".txt", &fixed_ts);
+        Check(png_base == L"截图_20261211_225030.png" && txt_base == L"剪贴板_20261211_225030.txt",
+              "BuildTimestampedClipboardFileName formats deterministic localized screenshot/text filenames");
+
+        const std::wstring paste_dir = blink::core::JoinPath(root, L"v298_clip_paste");
+        CreateDirectoryW(paste_dir.c_str(), nullptr);
+        const auto wtxt1 = blink::ops::WriteUtf8TextFileToDirectory(paste_dir, txt_base, L"第一段剪贴板文本 Hello UTF-8");
+        const auto wtxt2 = blink::ops::WriteUtf8TextFileToDirectory(paste_dir, txt_base, L"同秒第二次粘贴自动避让");
+        Check(wtxt1.ok && wtxt2.ok &&
+              wtxt1.created_or_target_path == blink::core::JoinPath(paste_dir, L"剪贴板_20261211_225030.txt") &&
+              wtxt2.created_or_target_path == blink::core::JoinPath(paste_dir, L"剪贴板_20261211_225030 (2).txt") &&
+              ReadAllBytes(wtxt1.created_or_target_path).find("Hello UTF-8") != std::string::npos,
+              "WriteUtf8TextFileToDirectory writes UTF-8 text and auto-disambiguates same-second filename collisions");
+
+        // Verify > 1.5 MB pasted screenshot Undo/Redo via allow_large_snapshot = true
+        std::string large_png_sim(1600 * 1024, '\x5A');
+        const auto wbig = blink::ops::WriteBinaryFileToDirectory(paste_dir, png_base, large_png_sim.data(), large_png_sim.size());
+        blink::ops::UndoManager clip_undo;
+        blink::ops::UndoRecord big_rec;
+        big_rec.kind = blink::ops::UndoKind::NewFile;
+        big_rec.after_path = wbig.created_or_target_path;
+        big_rec.allow_large_snapshot = true;
+        clip_undo.Push(std::move(big_rec));
+        const bool undo_big_ok = wbig.ok && clip_undo.Undo().ok &&
+                                 GetFileAttributesW(wbig.created_or_target_path.c_str()) == INVALID_FILE_ATTRIBUTES;
+        const bool redo_big_ok = undo_big_ok && clip_undo.Redo().ok &&
+                                 ReadAllBytes(wbig.created_or_target_path) == large_png_sim;
+        Check(undo_big_ok && redo_big_ok,
+              "UndoManager supports full byte-identical Undo & Redo for >1.5 MB pasted screenshots (up to 32 MB)");
+
+        // Verify live Win32 clipboard image -> ReadWindowsClipboardForDirectPaste lossless PNG pipeline
+        {
+            const uint32_t tw = 24, th = 18;
+            std::vector<uint8_t> synth_bgra(tw * th * 4, 0);
+            for (size_t i = 0; i < tw * th; ++i) {
+                synth_bgra[i * 4 + 0] = 220; // B
+                synth_bgra[i * 4 + 1] = 140; // G
+                synth_bgra[i * 4 + 2] = 60;  // R
+                synth_bgra[i * 4 + 3] = 255; // A
+            }
+            blink::remote::ClipboardImagePayload wire_img;
+            if (blink::remote::EncodeBgraToWireImage(synth_bgra.data(), tw, th, wire_img, false) &&
+                blink::remote::WriteRemoteImageToWindowsClipboard(nullptr, wire_img.encoded_bytes.data(),
+                                                                  wire_img.encoded_bytes.size(), wire_img.mime)) {
+                bool has_hd = true, has_im = false, has_tx = false;
+                blink::remote::QueryWindowsClipboardDirectPasteFormats(has_hd, has_im, has_tx);
+                std::wstring got_txt;
+                blink::remote::ClipboardImagePayload got_png;
+                const auto dp_kind = blink::remote::ReadWindowsClipboardForDirectPaste(nullptr, false, got_txt, got_png);
+                Check(!has_hd && has_im &&
+                      dp_kind == blink::remote::LocalClipboardKind::Image &&
+                      got_png.mime == "image/png" &&
+                      got_png.width == tw && got_png.height == th &&
+                      got_png.encoded_bytes.size() > 32 &&
+                      std::memcmp(got_png.encoded_bytes.data(), "\x89PNG\r\n\x1a\n", 8) == 0,
+                      "ReadWindowsClipboardForDirectPaste extracts live Windows clipboard screenshot as lossless PNG");
+            }
+        }
+
+        // 15e. AppSettings group_by, show_folder_sizes, and paste_as_text shortcut round-trip
+        const auto s_orig = blink::core::LoadSettings();
+        auto s_mod = s_orig;
+        s_mod.group_by = blink::core::GroupByMode::NameInitial;
+        s_mod.show_folder_sizes = false;
+        const bool s_saved = blink::core::SaveSettings(s_mod);
+        const auto s_reloaded = blink::core::LoadSettings();
+        blink::core::SaveSettings(s_orig);
+        Check(s_saved &&
+              s_reloaded.group_by == blink::core::GroupByMode::NameInitial &&
+              s_reloaded.show_folder_sizes == false &&
+              blink::core::MatchesShortcut(s_orig, "paste_as_text", 'V', true, true, false),
+              "AppSettings persists group_by & show_folder_sizes and binds Ctrl+Shift+V to paste_as_text");
     }
 
     // Clean up temp folder

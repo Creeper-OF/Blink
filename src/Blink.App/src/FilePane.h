@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Blink/Core/FileBrowser.h"
+#include "Blink/Core/FileGrouping.h"
 #include "Blink/Core/Settings.h"
 #include "Blink/FileOps/RecycleBinOps.h"
 #include "Blink/UI/Animation.h"
@@ -15,6 +16,17 @@ namespace blink::app {
 struct PathCrumb {
     std::wstring label;
     std::wstring full_path;
+};
+
+struct PaneGroupSection {
+    std::wstring key;
+    std::wstring label;
+    int order = 0;
+    uint32_t total_count = 0;
+    uint64_t total_bytes = 0;
+    int first_vis_idx = 0;
+    int vis_count = 0;
+    bool collapsed = false;
 };
 
 struct FilePane {
@@ -39,8 +51,19 @@ struct FilePane {
     std::wstring remote_dir;
     bool IsRemote() const noexcept { return remote_idx >= 0; }
     bool IsRecycleBin() const noexcept { return remote_idx < 0 && core::IsRecycleBinPath(current_path); }
-    std::vector<uint32_t> visible_indices; // Indices into entries after filter
+    std::vector<uint32_t> visible_indices; // Indices into entries after filter (only expanded group items)
     std::vector<uint8_t> selected;         // Parallel to visible_indices
+
+    // Grouping & Subfolder Size state
+    core::GroupByMode group_by = core::GroupByMode::None;
+    std::unordered_set<std::wstring> collapsed_groups;
+    std::vector<PaneGroupSection> groups;
+    std::unordered_set<std::wstring> known_sized_folders_lower;
+    uint64_t max_entry_size_bytes = 0;
+
+    // Layout metrics per visible item (for accurate keyboard scrolling across grouped / grid views)
+    std::vector<float> vis_item_top;
+    std::vector<float> vis_item_height;
 
     int focused_row = -1;
     int anchor_row = -1;
@@ -66,6 +89,11 @@ struct FilePane {
         pending_center_row = -1;
     }
 
+    bool HasKnownFolderSize(const std::wstring& name_lower) const noexcept {
+        return known_sized_folders_lower.find(name_lower) != known_sized_folders_lower.end();
+    }
+    bool AnyGroupCollapsed() const noexcept { return !collapsed_groups.empty(); }
+
     // State helpers
     std::wstring DisplayTitle() const;
     std::vector<PathCrumb> BuildBreadcrumbs() const;
@@ -82,7 +110,16 @@ struct FilePane {
     void SortRecycleEntries();
     void SetFilter(const std::wstring& query);
     void RebuildVisible();
+    void RecomputeMaxEntrySize() noexcept;
+    void ResortPreservingSelection();
     void ToggleSort(core::SortField field);
+
+    void SetGroupBy(core::GroupByMode mode);
+    void ToggleGroupCollapsed(const std::wstring& group_key);
+    void SetAllGroupsCollapsed(bool collapse);
+    void SelectGroup(int group_idx, bool additive_toggle);
+    bool IsGroupFullySelected(int group_idx) const noexcept;
+    void EnsureUncollapsedForTargets(const std::unordered_set<std::wstring>& target_names_lower);
 
     void ClearSelection();
     void SelectAll();

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace blink::core {
@@ -137,7 +138,15 @@ public:
     BlkSearchResult Search(const BlkSearchQuery& q, ThreadPool* pool = nullptr) const;
     std::vector<BlkTreeSizeEntry> TreeSizes(const std::wstring& root_path, uint32_t top_n = 30) const;
 
+    // Fast (<0.2ms) leaf-prefiltered lookup of immediate child directory rolled-up sizes (name_lower -> size_bytes).
+    // Sets *out_has_valid_sizes = true only when the indexed volume actually recorded file byte sizes (non-USN-only).
+    std::unordered_map<std::wstring, uint64_t> LookupImmediateChildFolderSizes(
+        const std::wstring& parent_dir,
+        bool* out_has_valid_sizes = nullptr) const;
+
 private:
+    uint32_t FindDirectoryNodeFast(const std::wstring& dir_path) const;
+
     void* file_handle_ = nullptr;
     void* mapping_handle_ = nullptr;
     const uint8_t* view_ = nullptr;

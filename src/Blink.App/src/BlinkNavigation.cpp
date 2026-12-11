@@ -234,6 +234,10 @@ void BlinkWindow::NavigatePane(int tab_idx, int pane_idx, const std::wstring& ra
     pane.total_search_matches = 0;
     pane.error_message.clear();
     pane.load_generation++;
+    if (!same_dir && folder_size_cancel_[pane_idx]) {
+        folder_size_cancel_[pane_idx]->store(true, std::memory_order_relaxed);
+        folder_size_cancel_[pane_idx].reset();
+    }
     if (push_history) {
         pane.PushHistory(norm);
     }
@@ -491,12 +495,17 @@ void BlinkWindow::DrainListingResults() {
             } else {
                 target_pane.ApplyListing(std::move(item.listing), item.generation);
             }
+            if (gen_match && !item.is_recycle_bin && !target_pane.IsRemote() &&
+                !target_pane.is_search_view && !target_pane.current_path.empty()) {
+                SchedulePaneFolderSizes(item.tab_idx, item.pane_idx);
+            }
             if (gen_match && !target_pane.pending_select_names.empty()) {
                 std::unordered_set<std::wstring> want_low;
                 for (const auto& w : target_pane.pending_select_names) {
                     if (!w.empty()) want_low.insert(core::ToLowerFast(w));
                 }
                 target_pane.pending_select_names.clear();
+                target_pane.EnsureUncollapsedForTargets(want_low);
                 int first_vi = -1;
                 std::fill(target_pane.selected.begin(), target_pane.selected.end(), static_cast<uint8_t>(0));
                 for (size_t vi = 0; vi < target_pane.visible_indices.size(); ++vi) {
@@ -649,6 +658,7 @@ void BlinkWindow::ApplyRemoteMutations() {
                         FILETIME now_ft{};
                         GetSystemTimeAsFileTime(&now_ft);
                         e.modified_ft = (static_cast<uint64_t>(now_ft.dwHighDateTime) << 32) | now_ft.dwLowDateTime;
+                        e.size_bytes = is_dir ? 0 : m.new_size_bytes;
                         e.category = core::ClassifyExtension(e.extension, is_dir);
                         pane.entries.push_back(std::move(e));
                         core::SortEntries(pane.entries, pane.sort_field, pane.sort_asc);
@@ -659,11 +669,36 @@ void BlinkWindow::ApplyRemoteMutations() {
                     }
                 }
 
+                pane.RecomputeMaxEntrySize();
+                if (m.highlight_new_item && !m.new_name.empty()) {
+                    const std::wstring nl = core::ToLowerFast(m.new_name);
+                    pane.EnsureUncollapsedForTargets({nl});
+                }
                 pane.RebuildVisible();
-                pane.scroll_y.Snap(std::max(0.0f, saved_scroll));
-                if (saved_focus >= 0 && !pane.visible_indices.empty()) {
-                    pane.focused_row = std::clamp(saved_focus, 0, static_cast<int>(pane.visible_indices.size()) - 1);
-                    pane.anchor_row = pane.focused_row;
+                if (m.highlight_new_item && !m.new_name.empty()) {
+                    const std::wstring nl = core::ToLowerFast(m.new_name);
+                    int found_vi = -1;
+                    for (size_t vi = 0; vi < pane.visible_indices.size(); ++vi) {
+                        if (pane.entries[pane.visible_indices[vi]].name_lower == nl) {
+                            pane.selected[vi] = 1;
+                            found_vi = static_cast<int>(vi);
+                            break;
+                        }
+                    }
+                    if (found_vi >= 0) {
+                        pane.located_names_lower = {nl};
+                        pane.locate_anim_start_ms = GetTickCount64();
+                        pane.focused_row = found_vi;
+                        pane.anchor_row = found_vi;
+                        pane.pending_center_row = found_vi;
+                        KickAnimation();
+                    }
+                } else {
+                    pane.scroll_y.Snap(std::max(0.0f, saved_scroll));
+                    if (saved_focus >= 0 && !pane.visible_indices.empty()) {
+                        pane.focused_row = std::clamp(saved_focus, 0, static_cast<int>(pane.visible_indices.size()) - 1);
+                        pane.anchor_row = pane.focused_row;
+                    }
                 }
                 if (!synced_cache && m.remote_idx >= 0 && m.remote_idx < static_cast<int>(remotes_.size())) {
                     std::vector<remote::RemoteEntry> cache_list;
@@ -687,11 +722,17 @@ void BlinkWindow::LoadIndexAsync() {
     HWND target = hwnd_;
     pool_.Post(core::TaskLane::BackgroundUi, [this, target]() {
         const std::wstring idx_path = core::ResolveBestIndexPath();
-        const bool ok = blk_index_.Open(idx_path);
+        bool ok = false;
+        uint32_t cnt = 0;
+        {
+            std::lock_guard<std::mutex> blk_lk(blk_index_mutex_);
+            ok = blk_index_.Open(idx_path);
+            cnt = blk_index_.NodeCount();
+        }
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             index_status_text_ = ok
-                ? (L"索引就绪 (" + std::to_wstring(blk_index_.NodeCount()) + L" 项)")
+                ? (L"索引就绪 (" + std::to_wstring(cnt) + L" 项)")
                 : L"未建索引 (点⚡建立)";
         }
         if (target && IsWindow(target)) PostMessageW(target, kMsgIndexReady, 2, 0);
@@ -731,7 +772,10 @@ void BlinkWindow::RebuildIndexAsync() {
     }
 
     // CRITICAL: Release MapViewOfFile handle BEFORE replacing index.blk6 on disk!
-    blk_index_.Close();
+    {
+        std::lock_guard<std::mutex> blk_lk(blk_index_mutex_);
+        blk_index_.Close();
+    }
     index_building_ = true;
     index_status_text_ = use_uac_mft ? L"正在等待 MFT 极速建索引…" : L"正在建立全盘索引…";
     Render();
@@ -825,10 +869,22 @@ void BlinkWindow::RunGlobalSearch(const std::wstring& query) {
         return;
     }
 
-    if (!blk_index_.IsOpen()) {
-        blk_index_.Open(core::ResolveBestIndexPath());
+    core::BlkSearchResult res;
+    bool idx_open = false;
+    {
+        std::lock_guard<std::mutex> blk_lk(blk_index_mutex_);
+        if (!blk_index_.IsOpen()) {
+            blk_index_.Open(core::ResolveBestIndexPath());
+        }
+        idx_open = blk_index_.IsOpen();
+        if (idx_open) {
+            core::BlkSearchQuery q;
+            q.text = query;
+            q.max_results = 400;
+            res = blk_index_.Search(q, &pool_);
+        }
     }
-    if (!blk_index_.IsOpen()) {
+    if (!idx_open) {
         pane.is_search_view = true;
         pane.entries.clear();
         pane.entry_full_paths.clear();
@@ -838,11 +894,6 @@ void BlinkWindow::RunGlobalSearch(const std::wstring& query) {
         Render();
         return;
     }
-
-    core::BlkSearchQuery q;
-    q.text = query;
-    q.max_results = 400;
-    const auto res = blk_index_.Search(q, &pool_);
 
     pane.is_search_view = true;
     pane.is_loading = false;
@@ -2221,6 +2272,221 @@ void BlinkWindow::RefreshAllExpandedSidebarNodes() {
         if (sidebar_tree_.BeginRefreshIfExpanded(info.node_key, gen)) {
             DispatchSidebarTreeLoad(info.node_key, info.canonical_path, info.remote_idx, gen);
         }
+    }
+}
+
+void BlinkWindow::CancelAllFolderSizeJobs() {
+    for (int p = 0; p < 2; ++p) {
+        if (folder_size_cancel_[p]) {
+            folder_size_cancel_[p]->store(true, std::memory_order_relaxed);
+            folder_size_cancel_[p].reset();
+        }
+    }
+}
+
+void BlinkWindow::SchedulePaneFolderSizes(int tab_idx, int pane_idx) {
+    if (!settings_.show_folder_sizes || shutting_down_.load(std::memory_order_relaxed)) return;
+    if (tab_idx < 0 || tab_idx >= static_cast<int>(tabs_.size())) return;
+    if (pane_idx < 0 || pane_idx > 1) return;
+
+    auto& pane = tabs_[static_cast<size_t>(tab_idx)].panes[pane_idx];
+    if (pane.IsRemote() || pane.IsRecycleBin() || pane.is_search_view || pane.current_path.empty()) return;
+
+    if (folder_size_cancel_[pane_idx]) {
+        folder_size_cancel_[pane_idx]->store(true, std::memory_order_relaxed);
+        folder_size_cancel_[pane_idx].reset();
+    }
+
+    // Tier 1 (0ms synchronous): FolderSizeCache + BLK6 walked index pre-fill!
+    bool blk_has_sizes = false;
+    std::unordered_map<std::wstring, uint64_t> blk_map;
+    if (!index_building_) {
+        std::lock_guard<std::mutex> blk_lk(blk_index_mutex_);
+        if (blk_index_.IsOpen()) {
+            blk_map = blk_index_.LookupImmediateChildFolderSizes(pane.current_path, &blk_has_sizes);
+        }
+    }
+
+    const bool is_slow_or_virtual = core::IsPotentiallySlowOrVirtualPath(pane.current_path) ||
+                                    remote::IsPathOnMountedRemoteDrive(pane.current_path);
+
+    struct PendingDirJob {
+        std::wstring name_lower;
+        std::wstring full_path;
+        uint64_t modified_ft = 0;
+    };
+    std::vector<PendingDirJob> bg_jobs;
+    bool any_sync_applied = false;
+
+    for (auto& e : pane.entries) {
+        if (!e.is_directory) continue;
+        const std::wstring child_full = core::JoinPath(pane.current_path, e.name);
+        uint64_t cached_bytes = 0;
+        bool is_fresh = false;
+        if (folder_size_cache_.TryGet(child_full, e.modified_ft, cached_bytes, &is_fresh)) {
+            e.size_bytes = cached_bytes;
+            pane.known_sized_folders_lower.insert(e.name_lower);
+            any_sync_applied = true;
+            if (!is_fresh && !is_slow_or_virtual && !e.is_reparse && !e.is_cloud_offline && bg_jobs.size() < 256) {
+                bg_jobs.push_back({e.name_lower, child_full, e.modified_ft});
+            }
+            continue;
+        }
+        if (blk_has_sizes) {
+            auto bit = blk_map.find(e.name_lower);
+            if (bit != blk_map.end()) {
+                e.size_bytes = bit->second;
+                pane.known_sized_folders_lower.insert(e.name_lower);
+                any_sync_applied = true;
+            }
+        }
+        if (!is_slow_or_virtual && !e.is_reparse && !e.is_cloud_offline && bg_jobs.size() < 256) {
+            bg_jobs.push_back({e.name_lower, child_full, e.modified_ft});
+        }
+    }
+
+    if (any_sync_applied) {
+        if (pane.sort_field == core::SortField::Size || pane.group_by == core::GroupByMode::FileSize) {
+            pane.ResortPreservingSelection();
+        } else {
+            pane.RecomputeMaxEntrySize();
+            if (!pane.groups.empty()) {
+                pane.ResortPreservingSelection();
+            }
+        }
+    }
+
+    // Skip background recursive walks on drive roots like "C:\" where huge system dirs live unless <= 64 dirs,
+    // while capping visited entries per subfolder so background I/O always completes smoothly.
+    if (bg_jobs.empty() || !hwnd_) return;
+    const bool is_drive_root = (pane.current_path.size() <= 3 && pane.current_path.size() >= 2 && pane.current_path[1] == L':');
+    const uint32_t per_dir_entry_cap = is_drive_root ? 120000u : 400000u;
+
+    auto cancel_tok = std::make_shared<std::atomic<bool>>(false);
+    folder_size_cancel_[pane_idx] = cancel_tok;
+    const uint64_t gen = pane.load_generation;
+    const std::wstring parent_dir = pane.current_path;
+    HWND target = hwnd_;
+
+    pool_.Post(core::TaskLane::HeavyIo,
+               [this, target, tab_idx, pane_idx, gen, parent_dir, per_dir_entry_cap,
+                cancel_tok, jobs = std::move(bg_jobs)]() {
+                   std::vector<std::pair<std::wstring, uint64_t>> batch;
+                   batch.reserve(jobs.size());
+                   uint64_t last_flush_ms = GetTickCount64();
+
+                   for (const auto& j : jobs) {
+                       if (cancel_tok->load(std::memory_order_relaxed) ||
+                           shutting_down_.load(std::memory_order_relaxed)) {
+                           return;
+                       }
+                       // Skip Windows\WinSxS style massive system roots on C:\ root browse
+                       if (_wcsicmp(j.name_lower.c_str(), L"windows") == 0 && parent_dir.size() <= 3) {
+                           continue;
+                       }
+                       bool completed = false;
+                       const uint64_t sz = core::ComputeDirectoryTreeBytes(
+                           j.full_path, cancel_tok.get(), per_dir_entry_cap, &completed);
+                       if (cancel_tok->load(std::memory_order_relaxed) ||
+                           shutting_down_.load(std::memory_order_relaxed)) {
+                           return;
+                       }
+                       if (completed) {
+                           folder_size_cache_.Put(j.full_path, j.modified_ft, sz);
+                           batch.emplace_back(j.name_lower, sz);
+                       }
+
+                       const uint64_t now_ms = GetTickCount64();
+                       if (!batch.empty() && (now_ms - last_flush_ms) >= 240) {
+                           last_flush_ms = now_ms;
+                           {
+                               std::lock_guard<std::mutex> lk(data_mutex_);
+                               folder_size_queue_.push({tab_idx, pane_idx, gen, parent_dir, std::move(batch)});
+                           }
+                           batch.clear();
+                           if (target && IsWindow(target)) {
+                               PostMessageW(target, kMsgFolderSizesReady, 0, 0);
+                           }
+                       }
+                   }
+
+                   if (!batch.empty() && !cancel_tok->load(std::memory_order_relaxed) &&
+                       !shutting_down_.load(std::memory_order_relaxed)) {
+                       {
+                           std::lock_guard<std::mutex> lk(data_mutex_);
+                           folder_size_queue_.push({tab_idx, pane_idx, gen, parent_dir, std::move(batch)});
+                       }
+                       if (target && IsWindow(target)) {
+                           PostMessageW(target, kMsgFolderSizesReady, 0, 0);
+                       }
+                   }
+               });
+}
+
+void BlinkWindow::DrainFolderSizeResults() {
+    std::queue<FolderSizeBatchResult> q;
+    {
+        std::lock_guard<std::mutex> lk(data_mutex_);
+        std::swap(q, folder_size_queue_);
+    }
+    if (!settings_.show_folder_sizes) return;
+
+    bool any_updated = false;
+    while (!q.empty()) {
+        auto res = std::move(q.front());
+        q.pop();
+        if (res.tab_idx < 0 || res.tab_idx >= static_cast<int>(tabs_.size())) continue;
+        if (res.pane_idx < 0 || res.pane_idx > 1) continue;
+        auto& pane = tabs_[static_cast<size_t>(res.tab_idx)].panes[res.pane_idx];
+        if (pane.load_generation != res.generation || pane.IsRemote() || pane.is_search_view) continue;
+        if (core::ToLowerFast(pane.current_path) != core::ToLowerFast(res.parent_dir)) continue;
+
+        std::unordered_map<std::wstring, uint64_t> sz_map;
+        sz_map.reserve(res.sizes.size());
+        for (auto& kv : res.sizes) {
+            sz_map[kv.first] = kv.second;
+        }
+
+        bool pane_changed = false;
+        for (auto& e : pane.entries) {
+            if (!e.is_directory) continue;
+            auto it = sz_map.find(e.name_lower);
+            if (it != sz_map.end()) {
+                if (e.size_bytes != it->second || !pane.HasKnownFolderSize(e.name_lower)) {
+                    e.size_bytes = it->second;
+                    pane.known_sized_folders_lower.insert(e.name_lower);
+                    pane_changed = true;
+                }
+            }
+        }
+
+        if (pane_changed) {
+            const float saved_scroll = pane.scroll_y.target;
+            if (pane.sort_field == core::SortField::Size || pane.group_by == core::GroupByMode::FileSize) {
+                pane.ResortPreservingSelection();
+                pane.scroll_y.Snap(std::clamp(saved_scroll, 0.0f, std::max(0.0f, pane.max_scroll)));
+            } else {
+                pane.RecomputeMaxEntrySize();
+                if (!pane.groups.empty()) {
+                    for (auto& g : pane.groups) {
+                        uint64_t gsum = 0;
+                        const int end_vi = std::min(static_cast<int>(pane.visible_indices.size()), g.first_vis_idx + g.vis_count);
+                        for (int vi = g.first_vis_idx; vi < end_vi; ++vi) {
+                            gsum += pane.entries[pane.visible_indices[static_cast<size_t>(vi)]].size_bytes;
+                        }
+                        if (!g.collapsed) g.total_bytes = gsum;
+                    }
+                }
+            }
+            if (res.tab_idx == active_tab_) {
+                any_updated = true;
+            }
+        }
+    }
+
+    if (any_updated) {
+        if (show_preview_pane_) RefreshPreviewForSelection();
+        Render();
     }
 }
 
