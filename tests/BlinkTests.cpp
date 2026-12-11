@@ -821,9 +821,25 @@ int wmain(int argc, wchar_t** argv) {
 
             blink::remote::ShareConfig sftp_cfg;
             sftp_cfg.enabled = true;
+            uint16_t dyn_sftp_port = 22229;
+            {
+                SOCKET probe = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                if (probe != INVALID_SOCKET) {
+                    sockaddr_in pa{};
+                    pa.sin_family = AF_INET;
+                    pa.sin_addr.s_addr = htonl(INADDR_ANY);
+                    pa.sin_port = 0;
+                    int alen = sizeof(pa);
+                    if (bind(probe, reinterpret_cast<const sockaddr*>(&pa), sizeof(pa)) == 0 &&
+                        getsockname(probe, reinterpret_cast<sockaddr*>(&pa), &alen) == 0) {
+                        dyn_sftp_port = ntohs(pa.sin_port);
+                    }
+                    closesocket(probe);
+                }
+            }
             sftp_cfg.enable_webdav = false;
             sftp_cfg.enable_sftp = true;
-            sftp_cfg.sftp_port = 22229;
+            sftp_cfg.sftp_port = dyn_sftp_port;
             sftp_cfg.require_auth = true;
             sftp_cfg.username = L"blink_sftp";
             sftp_cfg.password = L"SftpPass!2026";
@@ -836,7 +852,7 @@ int wmain(int argc, wchar_t** argv) {
             blink::remote::RemoteProfile bad_sp;
             bad_sp.protocol = blink::remote::RemoteProtocol::Sftp;
             bad_sp.endpoint = L"127.0.0.1";
-            bad_sp.port = 22229;
+            bad_sp.port = dyn_sftp_port;
             bad_sp.username = L"blink_sftp";
             bad_sp.password = L"WrongPassword";
             const auto bad_sftp_ls = blink::remote::SftpList(bad_sp, L"/", true);
@@ -876,7 +892,7 @@ int wmain(int argc, wchar_t** argv) {
             blink::remote::RemoteProfile sp_none;
             sp_none.protocol = blink::remote::RemoteProtocol::Sftp;
             sp_none.endpoint = L"127.0.0.1";
-            sp_none.port = 22229;
+            sp_none.port = dyn_sftp_port;
             sp_none.username = L"blink";
             sp_none.password.clear(); // Empty password!
             const auto none_ls = blink::remote::SftpList(sp_none, L"/", true);
@@ -890,7 +906,7 @@ int wmain(int argc, wchar_t** argv) {
                 SOCKET ks = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
                 sockaddr_in kaddr{};
                 kaddr.sin_family = AF_INET;
-                kaddr.sin_port = htons(22229);
+                kaddr.sin_port = htons(dyn_sftp_port);
                 InetPtonA(AF_INET, "127.0.0.1", &kaddr.sin_addr);
                 bool keepalive_ok = false;
                 if (ks != INVALID_SOCKET && connect(ks, reinterpret_cast<const sockaddr*>(&kaddr), sizeof(kaddr)) == 0) {

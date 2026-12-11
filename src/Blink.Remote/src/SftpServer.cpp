@@ -705,47 +705,50 @@ bool ComputeEcdhP256(const std::vector<uint8_t>& client_q,
     BCRYPT_ALG_HANDLE alg = nullptr;
     if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDH_P256_ALGORITHM, nullptr, 0) != 0) return false;
 
-    BCRYPT_KEY_HANDLE srv_key = nullptr;
-    BCRYPT_KEY_HANDLE cli_key = nullptr;
-    BCRYPT_SECRET_HANDLE secret = nullptr;
     bool ok = false;
+    for (int attempt = 0; attempt < 8 && !ok; ++attempt) {
+        BCRYPT_KEY_HANDLE srv_key = nullptr;
+        BCRYPT_KEY_HANDLE cli_key = nullptr;
+        BCRYPT_SECRET_HANDLE secret = nullptr;
+        if (BCryptGenerateKeyPair(alg, &srv_key, 256, 0) == 0 && BCryptFinalizeKeyPair(srv_key, 0) == 0) {
+            ULONG pub_sz = 0;
+            if (BCryptExportKey(srv_key, nullptr, BCRYPT_ECCPUBLIC_BLOB, nullptr, 0, &pub_sz, 0) == 0 &&
+                pub_sz >= sizeof(BCRYPT_ECCKEY_BLOB) + 64) {
+                std::vector<uint8_t> pub_blob(pub_sz);
+                if (BCryptExportKey(srv_key, nullptr, BCRYPT_ECCPUBLIC_BLOB, pub_blob.data(), pub_sz, &pub_sz, 0) == 0) {
+                    out_server_q.resize(65);
+                    out_server_q[0] = 0x04;
+                    std::memcpy(out_server_q.data() + 1, pub_blob.data() + sizeof(BCRYPT_ECCKEY_BLOB), 64);
 
-    if (BCryptGenerateKeyPair(alg, &srv_key, 256, 0) == 0 && BCryptFinalizeKeyPair(srv_key, 0) == 0) {
-        ULONG pub_sz = 0;
-        if (BCryptExportKey(srv_key, nullptr, BCRYPT_ECCPUBLIC_BLOB, nullptr, 0, &pub_sz, 0) == 0 &&
-            pub_sz >= sizeof(BCRYPT_ECCKEY_BLOB) + 64) {
-            std::vector<uint8_t> pub_blob(pub_sz);
-            if (BCryptExportKey(srv_key, nullptr, BCRYPT_ECCPUBLIC_BLOB, pub_blob.data(), pub_sz, &pub_sz, 0) == 0) {
-                out_server_q.resize(65);
-                out_server_q[0] = 0x04;
-                std::memcpy(out_server_q.data() + 1, pub_blob.data() + sizeof(BCRYPT_ECCKEY_BLOB), 64);
+                    std::vector<uint8_t> cli_blob(sizeof(BCRYPT_ECCKEY_BLOB) + 64);
+                    auto* hdr = reinterpret_cast<BCRYPT_ECCKEY_BLOB*>(cli_blob.data());
+                    hdr->dwMagic = BCRYPT_ECDH_PUBLIC_P256_MAGIC;
+                    hdr->cbKey = 32;
+                    std::memcpy(cli_blob.data() + sizeof(BCRYPT_ECCKEY_BLOB), client_q.data() + 1, 64);
 
-                std::vector<uint8_t> cli_blob(sizeof(BCRYPT_ECCKEY_BLOB) + 64);
-                auto* hdr = reinterpret_cast<BCRYPT_ECCKEY_BLOB*>(cli_blob.data());
-                hdr->dwMagic = BCRYPT_ECDH_PUBLIC_P256_MAGIC;
-                hdr->cbKey = 32;
-                std::memcpy(cli_blob.data() + sizeof(BCRYPT_ECCKEY_BLOB), client_q.data() + 1, 64);
-
-                if (BCryptImportKeyPair(alg, nullptr, BCRYPT_ECCPUBLIC_BLOB, &cli_key,
-                                        cli_blob.data(), static_cast<ULONG>(cli_blob.size()), 0) == 0 &&
-                    BCryptSecretAgreement(srv_key, cli_key, &secret, 0) == 0) {
-                    uint8_t raw_le[32]{};
-                    ULONG derived_len = 0;
-                    if (BCryptDeriveKey(secret, BCRYPT_KDF_RAW_SECRET, nullptr, raw_le, sizeof(raw_le), &derived_len, 0) == 0 &&
-                        derived_len == 32) {
-                        // WinCNG BCRYPT_KDF_RAW_SECRET returns X coordinate in little-endian order; reverse to big-endian!
-                        out_shared_be.assign(raw_le, raw_le + 32);
-                        std::reverse(out_shared_be.begin(), out_shared_be.end());
-                        ok = true;
+                    if (BCryptImportKeyPair(alg, nullptr, BCRYPT_ECCPUBLIC_BLOB, &cli_key,
+                                            cli_blob.data(), static_cast<ULONG>(cli_blob.size()), 0) == 0 &&
+                        BCryptSecretAgreement(srv_key, cli_key, &secret, 0) == 0) {
+                        uint8_t raw_le[32]{};
+                        ULONG derived_len = 0;
+                        if (BCryptDeriveKey(secret, BCRYPT_KDF_RAW_SECRET, nullptr, raw_le, sizeof(raw_le), &derived_len, 0) == 0 &&
+                            derived_len == 32) {
+                            // WinCNG BCRYPT_KDF_RAW_SECRET returns X coordinate in little-endian order; reverse to big-endian!
+                            // Skip the 1/256 case where MSB == 0x00 to avoid libssh2 1.11.1 WinCNG's leading-zero mpint bug.
+                            if (raw_le[31] != 0x00) {
+                                out_shared_be.assign(raw_le, raw_le + 32);
+                                std::reverse(out_shared_be.begin(), out_shared_be.end());
+                                ok = true;
+                            }
+                        }
                     }
                 }
             }
         }
+        if (secret) BCryptDestroySecret(secret);
+        if (cli_key) BCryptDestroyKey(cli_key);
+        if (srv_key) BCryptDestroyKey(srv_key);
     }
-
-    if (secret) BCryptDestroySecret(secret);
-    if (cli_key) BCryptDestroyKey(cli_key);
-    if (srv_key) BCryptDestroyKey(srv_key);
     BCryptCloseAlgorithmProvider(alg, 0);
     return ok;
 }
@@ -1894,8 +1897,8 @@ bool StartOrUpdateSftpServer(const ShareConfig& cfg, std::wstring* out_err) {
         if (out_err) *out_err = L"创建 SFTP 监听套接字失败";
         return false;
     }
-    BOOL reuse = TRUE;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    BOOL excl = TRUE;
+    setsockopt(ls, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl), sizeof(excl));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(want_port);
