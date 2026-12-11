@@ -386,16 +386,17 @@ uint32_t BlkIndex::FindDirectoryNodeFast(const std::wstring& dir_path) const {
     const std::wstring norm = ToLowerFast(NormalizeDirectoryPath(dir_path));
     if (norm.empty()) return kInvalidNode;
 
-    // Fast path 1: check volume roots directly in O(V)
+    // Fast path 1: check untruncated volume root nodes directly in O(V)
+    // (BlkVolume::root_path is a 16-wchar summary preview, whereas root_node_idx stores the full path in name_arena_)
     for (uint32_t v = 0; v < header_->volume_count; ++v) {
-        if (ToLowerFast(NormalizeDirectoryPath(volumes_[v].root_path)) == norm) {
-            if (volumes_[v].root_node_idx < header_->node_count) {
-                return volumes_[v].root_node_idx;
-            }
+        const uint32_t ridx = volumes_[v].root_node_idx;
+        if (ridx < header_->node_count &&
+            ToLowerFast(NormalizeDirectoryPath(NodeNameWide(ridx))) == norm) {
+            return ridx;
         }
     }
 
-    // Fast path 2: prefilter by lowercase UTF-8 leaf name before calling ReconstructPath()
+    // Fast path 2: prefilter non-root directories by lowercase UTF-8 leaf name before calling ReconstructPath()
     // (cuts 500k-node directory lookup from ~18ms down to <0.18ms!)
     std::wstring leaf_w = norm;
     if (leaf_w.size() > 3 && leaf_w.back() == L'\\') leaf_w.pop_back();
@@ -408,7 +409,7 @@ uint32_t BlkIndex::FindDirectoryNodeFast(const std::wstring& dir_path) const {
     for (uint32_t i = 0; i < header_->node_count; ++i) {
         const auto& node = nodes_[i];
         if ((node.flags & kBlkFlagDir) == 0) continue;
-        if (!leaf_utf8.empty()) {
+        if (node.parent_idx != kInvalidNode && !leaf_utf8.empty()) {
             const size_t loff = node.lower_off;
             if (loff >= header_->lower_arena_bytes) continue;
             const void* nul = std::memchr(lower_arena_ + loff, '\0',
@@ -421,7 +422,7 @@ uint32_t BlkIndex::FindDirectoryNodeFast(const std::wstring& dir_path) const {
                 continue;
             }
         }
-        if (ToLowerFast(ReconstructPath(i)) == norm) {
+        if (ToLowerFast(NormalizeDirectoryPath(ReconstructPath(i))) == norm) {
             return i;
         }
     }

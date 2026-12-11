@@ -2094,11 +2094,14 @@ int wmain(int argc, wchar_t** argv) {
         bool blk_valid_sizes = false;
         const bool blk_opened = blk_st.error.empty() && fsz_idx.Open(fsz_blk_file);
         const auto imm_map = fsz_idx.LookupImmediateChildFolderSizes(fsz_root, &blk_valid_sizes);
+        bool blk_nested_valid = false;
+        const auto nested_map = fsz_idx.LookupImmediateChildFolderSizes(fsz_a, &blk_nested_valid);
         fsz_idx.Close();
-        Check(blk_opened && blk_valid_sizes &&
+        Check(blk_opened && blk_valid_sizes && blk_nested_valid &&
               imm_map.count(L"projectalpha") == 1 && imm_map.at(L"projectalpha") == 12288ULL &&
-              imm_map.count(L"emptyfolder") == 1 && imm_map.at(L"emptyfolder") == 0ULL,
-              "BlkIndex::LookupImmediateChildFolderSizes resolves rolled-up immediate subfolder byte totals in O(1) leaf-prefiltered pass");
+              imm_map.count(L"emptyfolder") == 1 && imm_map.at(L"emptyfolder") == 0ULL &&
+              nested_map.count(L"nested") == 1 && nested_map.at(L"nested") == 8192ULL,
+              "BlkIndex::LookupImmediateChildFolderSizes resolves rolled-up immediate & nested subfolder byte totals in O(1) leaf-prefiltered pass");
 
         // 15d. Direct Clipboard Screenshot (PNG) & Text (TXT) Paste-to-File + 32 MB Undo/Redo
         SYSTEMTIME fixed_ts{};
