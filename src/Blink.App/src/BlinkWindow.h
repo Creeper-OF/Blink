@@ -177,6 +177,8 @@ struct AsyncListingResult {
     int pane_idx = 0;
     uint64_t generation = 0;
     core::DirectoryListing listing;
+    bool is_recycle_bin = false;
+    std::vector<ops::RecycleBinItem> recycle_items;
 };
 
 struct RemoteTransferItem {
@@ -309,6 +311,12 @@ private:
     void DeleteSelected(bool permanent);
     void CreateNewFolderInActivePane();
     void CreateNewTextFileInActivePane();
+    void CreateFileFromTemplateInActivePane(uint32_t tpl_idx);
+    void CompressSelectedToZipAsync();
+    void RestoreSelectedRecycleBinItems(bool restore_all);
+    void OpenSelectedRecycleBinOrigDir();
+    void PurgeSelectedRecycleBinItems();
+    void EmptyRecycleBinInteractive();
     void CopySelectedPathText();
     void OpenTerminalInActivePane();
     void ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id = 0);
@@ -587,6 +595,7 @@ private:
     float transfer_phase_ = 0.0f;
     std::wstring transfer_label_;
     std::wstring transfer_result_toast_;
+    std::wstring pending_reveal_after_transfer_;
     std::atomic<bool> transfer_cancel_{false};
     std::atomic<uint64_t> transfer_done_bytes_{0};
     std::atomic<uint64_t> transfer_total_bytes_{0};

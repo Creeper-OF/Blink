@@ -39,6 +39,7 @@ ui::FluentGlyph GlyphForPlace(const std::wstring& name) {
     if (name.find(L"音乐") != std::wstring::npos) return ui::FluentGlyph::Music;
     if (name.find(L"视频") != std::wstring::npos) return ui::FluentGlyph::Videos;
     if (name.find(L"OneDrive") != std::wstring::npos) return ui::FluentGlyph::Cloud;
+    if (name.find(L"回收站") != std::wstring::npos) return ui::FluentGlyph::Trash;
     return ui::FluentGlyph::Home;
 }
 
@@ -536,7 +537,7 @@ void BlinkWindow::Render() {
     }
 
     // Pinned Favorites section (supports both local folders and remote storage locations!)
-    const bool can_pin_cur = active_is_remote || (!active_pane.current_path.empty() && !active_pane.is_search_view);
+    const bool can_pin_cur = active_is_remote || (!active_pane.current_path.empty() && !active_pane.is_search_view && !active_pane.IsRecycleBin());
     if (!settings_.pinned_folders.empty() || can_pin_cur) {
         sy += 6.0f;
         if (in_side(sy - 4.0f, sy + 22.0f)) {
@@ -827,6 +828,15 @@ void BlinkWindow::Render() {
     if (active_pane.is_search_view && !active_is_remote) {
         std::swprintf(stat_left, std::size(stat_left), L"全盘秒搜命中 %u 项（展示 %zu 项 · %.2f ms）",
                       active_pane.total_search_matches, active_pane.visible_indices.size(), active_pane.last_load_ms);
+    } else if (active_pane.IsRecycleBin()) {
+        if (sel_cnt > 0) {
+            const std::wstring sel_sz = core::FormatFileSize(active_pane.SelectedTotalBytes());
+            std::swprintf(stat_left, std::size(stat_left), L"回收站 %zu 项（已选 %zu 项 · %ls）",
+                          active_pane.visible_indices.size(), sel_cnt, sel_sz.c_str());
+        } else {
+            std::swprintf(stat_left, std::size(stat_left), L"回收站 · %zu 项 · %.1f ms",
+                          active_pane.visible_indices.size(), active_pane.last_load_ms);
+        }
     } else if (active_pane.current_path.empty()) {
         std::swprintf(stat_left, std::size(stat_left), L"主页 · %zu 个驱动器", local_drives.size());
     } else if (sel_cnt > 0) {

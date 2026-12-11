@@ -75,6 +75,9 @@ std::vector<DriveInfo> EnumerateDrives();
 bool IsPotentiallySlowOrVirtualPath(const std::wstring& path);
 std::vector<KnownPlace> EnumerateKnownPlaces();
 
+inline constexpr const wchar_t* kRecycleBinVirtualPath = L"shell:RecycleBinFolder";
+bool IsRecycleBinPath(const std::wstring& raw_path);
+
 std::wstring NormalizeDirectoryPath(const std::wstring& raw_path);
 // Expands 8.3 DOS short components (e.g. "C:\Users\RUNNER~1\...\SCREEN~1.PNG") on fast local drives via GetLongPathNameW; zero I/O when no '~' is present.
 std::wstring ExpandLocalShortPath(const std::wstring& raw_path);

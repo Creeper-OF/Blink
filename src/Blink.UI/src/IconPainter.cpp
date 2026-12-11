@@ -405,6 +405,15 @@ void DrawFluentGlyph(ID2D1DeviceContext* dc, const RectF& b, FluentGlyph g,
             rrect(0.16f, 0.56f, 0.44f, 0.84f, 0.06f);
             rrect(0.56f, 0.56f, 0.84f, 0.84f, 0.06f);
             break;
+        case FluentGlyph::Trash:
+            line(0.20f, 0.24f, 0.80f, 0.24f);
+            line(0.38f, 0.14f, 0.62f, 0.14f);
+            line(0.38f, 0.14f, 0.38f, 0.24f);
+            line(0.62f, 0.14f, 0.62f, 0.24f);
+            rrect(0.26f, 0.24f, 0.74f, 0.86f, 0.08f);
+            line(0.42f, 0.38f, 0.42f, 0.72f);
+            line(0.58f, 0.38f, 0.58f, 0.72f);
+            break;
         case FluentGlyph::ViewCompact:
             line(0.16f, 0.24f, 0.84f, 0.24f);
             line(0.16f, 0.42f, 0.84f, 0.42f);

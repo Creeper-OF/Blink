@@ -218,9 +218,18 @@ void BlinkWindow::NavigatePane(int tab_idx, int pane_idx, const std::wstring& ra
             KickAnimation();
         }
     }
+    const bool entering_rb = core::IsRecycleBinPath(norm);
+    if (entering_rb && !same_dir) {
+        pane.sort_field = core::SortField::Modified;
+        pane.sort_asc = false;
+    } else if (!entering_rb && pane.IsRecycleBin()) {
+        pane.sort_field = core::SortField::Name;
+        pane.sort_asc = true;
+    }
     pane.current_path = norm;
     pane.filter_text.clear();
     pane.is_search_view = false;
+    if (!entering_rb) pane.recycle_items.clear();
     pane.entry_full_paths.clear();
     pane.total_search_matches = 0;
     pane.error_message.clear();
@@ -247,11 +256,29 @@ void BlinkWindow::NavigatePane(int tab_idx, int pane_idx, const std::wstring& ra
     const bool show_hidden = settings_.show_hidden;
     HWND target = hwnd_;
 
-    pool_.Post(core::TaskLane::Realtime, [this, target, tab_idx, pane_idx, gen, norm, show_hidden]() {
+    pool_.Post(core::TaskLane::Realtime, [this, target, tab_idx, pane_idx, gen, norm, show_hidden, entering_rb]() {
+        if (entering_rb) {
+            LARGE_INTEGER fq{}, t0{}, t1{};
+            QueryPerformanceFrequency(&fq);
+            QueryPerformanceCounter(&t0);
+            auto rb_items = ops::EnumerateSystemRecycleBin();
+            QueryPerformanceCounter(&t1);
+            core::DirectoryListing dummy;
+            dummy.path = norm;
+            dummy.elapsed_ms = (fq.QuadPart > 0)
+                ? (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(fq.QuadPart))
+                : 0.0;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                listing_queue_.push({tab_idx, pane_idx, gen, std::move(dummy), true, std::move(rb_items)});
+            }
+            PostMessageW(target, kMsgListingReady, 0, 0);
+            return;
+        }
         core::DirectoryListing listing = core::EnumerateDirectory(norm, show_hidden);
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
-            listing_queue_.push({tab_idx, pane_idx, gen, std::move(listing)});
+            listing_queue_.push({tab_idx, pane_idx, gen, std::move(listing), false, {}});
         }
         PostMessageW(target, kMsgListingReady, 0, 0);
     });
@@ -382,6 +409,19 @@ void BlinkWindow::ActivateVisibleItem(int pane_idx, int vis_idx) {
     const auto* entry = pane.EntryAtVisible(vis_idx);
     if (!entry) return;
 
+    if (pane.IsRecycleBin()) {
+        const uint32_t raw_i = pane.visible_indices[static_cast<size_t>(vis_idx)];
+        const std::wstring orig = (raw_i < pane.recycle_items.size())
+            ? pane.recycle_items[raw_i].original_path
+            : entry->name;
+        const std::wstring msg = L"该项目位于回收站中：\n" + orig + L"\n\n是否将其还原到原位置？";
+        if (MessageBoxW(hwnd_, msg.c_str(), L"Blink — 回收站项目", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+            pane.ClickRow(vis_idx, false, false);
+            RestoreSelectedRecycleBinItems(false);
+        }
+        return;
+    }
+
     const std::wstring full = pane.FullPathAtVisible(vis_idx);
     if (IsPaneRemote(pane)) {
         if (entry->is_directory) {
@@ -447,7 +487,11 @@ void BlinkWindow::DrainListingResults() {
                 target_pane.saved_scroll_y = target_pane.scroll_y.target;
                 target_pane.saved_focused_row = target_pane.focused_row;
             }
-            target_pane.ApplyListing(std::move(item.listing), item.generation);
+            if (item.is_recycle_bin) {
+                target_pane.ApplyRecycleBinItems(std::move(item.recycle_items), item.listing.elapsed_ms, item.generation);
+            } else {
+                target_pane.ApplyListing(std::move(item.listing), item.generation);
+            }
             if (gen_match && !target_pane.pending_select_names.empty()) {
                 std::unordered_set<std::wstring> want_low;
                 for (const auto& w : target_pane.pending_select_names) {
@@ -843,7 +887,7 @@ void BlinkWindow::RunGlobalSearch(const std::wstring& query) {
 }
 
 std::vector<std::pair<std::wstring, bool>> BlinkWindow::BuildSidebarPlaceToggles() const {
-    static constexpr const wchar_t* kDefaults[] = {L"桌面", L"下载", L"文档", L"图片", L"音乐", L"视频", L"OneDrive"};
+    static constexpr const wchar_t* kDefaults[] = {L"桌面", L"下载", L"文档", L"图片", L"音乐", L"视频", L"OneDrive", L"回收站"};
     std::vector<std::pair<std::wstring, bool>> out;
     for (const wchar_t* name : kDefaults) {
         out.push_back({name, !core::IsSidebarPlaceHidden(settings_, name)});
@@ -858,7 +902,7 @@ void BlinkWindow::PinActiveLocationToFavorites() {
     if (IsPaneRemote(pane)) {
         const auto& prof = remotes_[static_cast<size_t>(pane.remote_idx)];
         pin_val = EncodeRemotePin(prof.name, pane.remote_dir);
-    } else if (!pane.current_path.empty() && !pane.is_search_view) {
+    } else if (!pane.current_path.empty() && !pane.is_search_view && !pane.IsRecycleBin()) {
         pin_val = pane.current_path;
     } else {
         return;

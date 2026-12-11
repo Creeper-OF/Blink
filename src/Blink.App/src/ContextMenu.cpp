@@ -1,4 +1,5 @@
 #include "ContextMenu.h"
+#include "Blink/FileOps/ShellNewTemplates.h"
 
 #include <algorithm>
 #include <cmath>
@@ -72,9 +73,18 @@ void CtxMenuState::OpenForItem(int pane_idx, float x, float y, float win_w, floa
     if (is_archive) {
         items.push_back({L"▤", L"解压到同名文件夹", L"", CtxAction::ExtractArchive});
     }
-    items.push_back({L"", L"", L"", CtxAction::None, true});
-    items.push_back({L"＋", L"新建文件夹", L"Ctrl+Shift+N", CtxAction::NewFolder});
-    items.push_back({L"▤", L"新建文本文档", L"", CtxAction::NewTextFile});
+    items.push_back({L"📦", L"压缩为 ZIP 压缩包", L"", CtxAction::CompressToZip});
+    if (!is_search_view) {
+        items.push_back({L"", L"", L"", CtxAction::None, true});
+        items.push_back({L"＋", L"新建文件夹", L"Ctrl+Shift+N", CtxAction::NewFolder});
+        CtxMenuItem nf;
+        nf.icon = L"▤";
+        nf.label = L"新建文件";
+        nf.action = CtxAction::None;
+        nf.has_submenu = true;
+        nf.is_new_file_root = true;
+        items.push_back(std::move(nf));
+    }
 
     if (!static_verbs.empty() || include_dynamic_ext_entry) {
         items.push_back({L"", L"", L"", CtxAction::None, true});
@@ -122,9 +132,16 @@ void CtxMenuState::OpenForEmpty(int pane_idx, float x, float y, float win_w, flo
     shell_ext_items.clear();
     quick_bar.clear();
 
+    CtxMenuItem nf_root;
+    nf_root.icon = L"▤";
+    nf_root.label = L"新建文件";
+    nf_root.action = CtxAction::None;
+    nf_root.has_submenu = true;
+    nf_root.is_new_file_root = true;
+
     items = {
         {L"＋", L"新建文件夹", L"Ctrl+Shift+N", CtxAction::NewFolder},
-        {L"▤", L"新建文本文档", L"", CtxAction::NewTextFile},
+        std::move(nf_root),
         {L"📋", L"粘贴", L"Ctrl+V", CtxAction::Paste},
         {L"", L"", L"", CtxAction::None, true},
         {L"↻", L"刷新", L"F5", CtxAction::Refresh},
@@ -221,9 +238,62 @@ void CtxMenuState::OpenForHomeEmpty(int pane_idx, float x, float y, float win_w,
     LayoutPopup(x, y, win_w, win_h);
 }
 
+void CtxMenuState::OpenForRecycleBinItem(int pane_idx, float x, float y, float win_w, float win_h) {
+    open = true;
+    for_items = false;
+    target_pane = pane_idx;
+    anchor_x = x;
+    anchor_y = y;
+    hovered_quick = -1;
+    hovered_item = -1;
+    ResetSubmenu();
+    static_verbs.clear();
+    shell_ext_loaded = false;
+    shell_ext_items.clear();
+    quick_bar.clear();
+
+    items = {
+        {L"↺", L"还原到原位置", L"Enter", CtxAction::RecycleRestore},
+        {L"⌖", L"打开原所在文件夹", L"", CtxAction::RecycleOpenOrigDir},
+        {L"", L"", L"", CtxAction::None, true},
+        {L"✕", L"彻底删除选中项…", L"Del", CtxAction::RecycleDeletePerm, false, true},
+        {L"♻", L"清空回收站…", L"", CtxAction::RecycleEmptyBin, false, true},
+        {L"", L"", L"", CtxAction::None, true},
+        {L"ℹ", L"属性", L"Alt+Enter", CtxAction::Properties},
+    };
+    LayoutPopup(x, y, win_w, win_h);
+}
+
+void CtxMenuState::OpenForRecycleBinEmpty(int pane_idx, float x, float y, float win_w, float win_h, bool has_items) {
+    open = true;
+    for_items = false;
+    target_pane = pane_idx;
+    anchor_x = x;
+    anchor_y = y;
+    hovered_quick = -1;
+    hovered_item = -1;
+    ResetSubmenu();
+    static_verbs.clear();
+    shell_ext_loaded = false;
+    shell_ext_items.clear();
+    quick_bar.clear();
+
+    items.clear();
+    if (has_items) {
+        items.push_back({L"↺", L"全部还原", L"", CtxAction::RecycleRestoreAll});
+        items.push_back({L"♻", L"清空回收站…", L"", CtxAction::RecycleEmptyBin, false, true});
+        items.push_back({L"", L"", L"", CtxAction::None, true});
+    }
+    items.push_back({L"↻", L"刷新", L"F5", CtxAction::Refresh});
+    items.push_back({L"☰", L"切换视图模式", L"", CtxAction::ToggleView});
+    items.push_back({L"◫", L"切换左右分屏", L"F3", CtxAction::ToggleSplit});
+    LayoutPopup(x, y, win_w, win_h);
+}
+
 void CtxMenuState::OpenForSidebar(int target_idx, bool is_pinned, bool is_home_or_blank,
                                   float x, float y, float win_w, float win_h,
-                                  std::vector<std::pair<std::wstring, bool>> place_toggles) {
+                                  std::vector<std::pair<std::wstring, bool>> place_toggles,
+                                  bool is_recycle_bin) {
     open = true;
     for_items = false;
     target_pane = target_idx;
@@ -243,6 +313,9 @@ void CtxMenuState::OpenForSidebar(int target_idx, bool is_pinned, bool is_home_o
     if (!is_home_or_blank && target_idx >= 0) {
         items.push_back({L"▶", L"打开", L"", CtxAction::SidebarOpenTarget});
         items.push_back({L"⊞", L"在新标签页中打开", L"", CtxAction::SidebarOpenTargetNewTab});
+        if (is_recycle_bin) {
+            items.push_back({L"♻", L"清空回收站…", L"", CtxAction::RecycleEmptyBin, false, true});
+        }
         items.push_back({L"", L"", L"", CtxAction::None, true});
     }
 
@@ -610,6 +683,41 @@ void CtxMenuState::OpenSidebarPlacesSubmenu(int item_idx) {
     LayoutSubmenu(item_idx);
 }
 
+void CtxMenuState::OpenNewFileSubmenu(int item_idx) {
+    if (item_idx < 0 || item_idx >= static_cast<int>(items.size())) {
+        ResetSubmenu();
+        return;
+    }
+    if (sub_open && sub_parent_idx == item_idx) return;
+
+    ResetSub2();
+    sub_open = true;
+    sub_parent_idx = item_idx;
+    sub_hovered_item = -1;
+    sub_items.clear();
+
+    const auto& tpls = ops::GetCachedShellNewTemplates();
+    sub_items.reserve(tpls.size() + 1);
+    for (size_t i = 0; i < tpls.size(); ++i) {
+        if (i == 3 && tpls.size() > 3) {
+            sub_items.push_back({L"", L"", L"", CtxAction::None, true});
+        }
+        const auto& tpl = tpls[i];
+        CtxMenuItem mi;
+        mi.icon = L"📄";
+        mi.label = tpl.label;
+        mi.action = CtxAction::NewFromTemplate;
+        mi.shell_cmd_id = static_cast<uint32_t>(i);
+        if (tpl.icon_w > 0 && tpl.icon_h > 0 && !tpl.icon_bgra.empty()) {
+            mi.ext_icon.width = static_cast<uint16_t>(tpl.icon_w);
+            mi.ext_icon.height = static_cast<uint16_t>(tpl.icon_h);
+            mi.ext_icon.bgra = tpl.icon_bgra;
+        }
+        sub_items.push_back(std::move(mi));
+    }
+    LayoutSubmenu(item_idx);
+}
+
 void CtxMenuState::OpenSub2ForItem(int sub_idx) {
     if (sub_idx < 0 || sub_idx >= static_cast<int>(sub_items.size())) {
         ResetSub2();
@@ -862,6 +970,8 @@ bool CtxMenuState::UpdateHover(float x, float y) {
             OpenDynamicRootSubmenu(hi);
         } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_sidebar_places_root) {
             OpenSidebarPlacesSubmenu(hi);
+        } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_new_file_root) {
+            OpenNewFileSubmenu(hi);
         } else if (popup_rect.Contains(x, y)) {
             ResetSubmenu();
         } else if (sub_hovered_item != -1) {
@@ -871,6 +981,8 @@ bool CtxMenuState::UpdateHover(float x, float y) {
         OpenDynamicRootSubmenu(hi);
     } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_sidebar_places_root) {
         OpenSidebarPlacesSubmenu(hi);
+    } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_new_file_root) {
+        OpenNewFileSubmenu(hi);
     }
 
     if (hq != hovered_quick || hi != hovered_item ||
@@ -921,6 +1033,10 @@ CtxAction CtxMenuState::HitTestClick(float x, float y, uint32_t* out_shell_cmd_i
             }
             if (items[i].is_sidebar_places_root) {
                 OpenSidebarPlacesSubmenu(static_cast<int>(i));
+                return CtxAction::None;
+            }
+            if (items[i].is_new_file_root) {
+                OpenNewFileSubmenu(static_cast<int>(i));
                 return CtxAction::None;
             }
             if (out_shell_cmd_id) *out_shell_cmd_id = items[i].shell_cmd_id;

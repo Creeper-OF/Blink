@@ -22,13 +22,15 @@ struct ClipboardPayload {
 enum class UndoKind : uint8_t {
     Rename = 0,
     Move = 1,
-    NewFolder = 2
+    NewFolder = 2,
+    NewFile = 3
 };
 
 struct UndoRecord {
     UndoKind kind = UndoKind::Rename;
     std::wstring before_path;
     std::wstring after_path;
+    std::vector<uint8_t> saved_bytes;
 };
 
 struct BatchRenamePreview {
@@ -81,9 +83,11 @@ std::vector<BatchRenamePreview> PreviewBatchRename(
     bool add_counter = false);
 OpResult ExecuteBatchRename(const std::vector<BatchRenamePreview>& plan, UndoManager* undo = nullptr);
 
-// Native Archive listing & extraction via Windows 11 libarchive (ZIP, 7z, RAR, TAR, GZ, XZ, ZST).
+// Native Archive listing, extraction, and pure C++20 zero-dependency ZIP creation.
 bool IsSupportedArchiveExt(const std::wstring& ext_lower);
 std::vector<ArchiveItem> ListArchiveEntries(const std::wstring& archive_path);
 OpResult ExtractArchiveToDir(const std::wstring& archive_path, const std::wstring& dest_dir);
+std::wstring SuggestZipOutputPath(const std::vector<std::wstring>& source_paths);
+OpResult CreateZipArchive(const std::vector<std::wstring>& source_paths, const std::wstring& dest_zip_path);
 
 } // namespace blink::ops

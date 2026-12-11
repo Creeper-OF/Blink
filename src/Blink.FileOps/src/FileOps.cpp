@@ -377,7 +377,7 @@ OpResult UndoManager::Undo() {
         res.message = L"没有可撤销的操作";
         return res;
     }
-    const UndoRecord rec = undo_.back();
+    UndoRecord rec = std::move(undo_.back());
     undo_.pop_back();
 
     if (rec.kind == UndoKind::Rename || rec.kind == UndoKind::Move) {
@@ -391,10 +391,35 @@ OpResult UndoManager::Undo() {
     } else if (rec.kind == UndoKind::NewFolder) {
         if (RemoveDirectoryW(rec.after_path.c_str())) {
             res.ok = true;
-            redo_.push_back(rec);
+            redo_.push_back(std::move(rec));
         } else {
             res.win32_error = GetLastError();
             res.message = L"只能撤销仍为空的新建文件夹";
+        }
+    } else if (rec.kind == UndoKind::NewFile) {
+        rec.saved_bytes.clear();
+        HANDLE hf = CreateFileW(rec.after_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        bool can_snapshot = false;
+        if (hf != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER sz{};
+            if (GetFileSizeEx(hf, &sz) && sz.QuadPart >= 0 && sz.QuadPart <= 1024 * 1024) {
+                rec.saved_bytes.resize(static_cast<size_t>(sz.QuadPart));
+                DWORD got = 0;
+                can_snapshot = (sz.QuadPart == 0) ||
+                    (ReadFile(hf, rec.saved_bytes.data(), static_cast<DWORD>(sz.QuadPart), &got, nullptr) &&
+                     got == static_cast<DWORD>(sz.QuadPart));
+            }
+            CloseHandle(hf);
+        }
+        if (!can_snapshot) {
+            res.message = L"新建文件已被写入较大内容，为防数据丢失已跳过撤销删除";
+        } else if (DeleteFileW(rec.after_path.c_str())) {
+            res.ok = true;
+            redo_.push_back(std::move(rec));
+        } else {
+            res.win32_error = GetLastError();
+            res.message = L"撤销新建文件失败";
         }
     }
     return res;
@@ -406,7 +431,7 @@ OpResult UndoManager::Redo() {
         res.message = L"没有可重做的操作";
         return res;
     }
-    const UndoRecord rec = redo_.back();
+    UndoRecord rec = std::move(redo_.back());
     redo_.pop_back();
 
     if (rec.kind == UndoKind::Rename || rec.kind == UndoKind::Move) {
@@ -420,10 +445,30 @@ OpResult UndoManager::Redo() {
     } else if (rec.kind == UndoKind::NewFolder) {
         if (CreateDirectoryW(rec.after_path.c_str(), nullptr)) {
             res.ok = true;
-            undo_.push_back(rec);
+            undo_.push_back(std::move(rec));
         } else {
             res.win32_error = GetLastError();
             res.message = L"重做新建文件夹失败";
+        }
+    } else if (rec.kind == UndoKind::NewFile) {
+        HANDLE hf = CreateFileW(rec.after_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD wr = 0;
+            const bool wok = rec.saved_bytes.empty() ||
+                (WriteFile(hf, rec.saved_bytes.data(), static_cast<DWORD>(rec.saved_bytes.size()), &wr, nullptr) &&
+                 wr == rec.saved_bytes.size());
+            CloseHandle(hf);
+            if (wok) {
+                res.ok = true;
+                undo_.push_back(std::move(rec));
+            } else {
+                DeleteFileW(rec.after_path.c_str());
+                res.message = L"重做新建文件写入失败";
+            }
+        } else {
+            res.win32_error = GetLastError();
+            res.message = L"重做新建文件失败";
         }
     }
     return res;

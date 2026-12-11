@@ -7,6 +7,8 @@
 #include "Blink/Core/ThreadPool.h"
 #include "Blink/FileOps/FileOps.h"
 #include "Blink/FileOps/ShellSelectBridge.h"
+#include "Blink/FileOps/RecycleBinOps.h"
+#include "Blink/FileOps/ShellNewTemplates.h"
 #include "Blink/Remote/RemoteClient.h"
 #include "Blink/Remote/ShareServer.h"
 #include "Blink/Remote/ClipboardSync.h"
@@ -1441,6 +1443,185 @@ int wmain(int argc, wchar_t** argv) {
         blink::core::SaveSettings(orig_settings);
         Check(saved_ok && reloaded_settings.theme.locate_badge_image == L"C:\\Icons\\custom_pin_badge.png",
               "AppSettings persists and reloads custom locate_badge_image path");
+    }
+
+    // 12. v2.9.5 Native Recycle Bin (V1/V2 $I parse, SID scan, safe restore & disambiguation, purge),
+    //     System ShellNew file templates + UndoKind::NewFile, and Pure C++20 DEFLATE/UTF-8 ZIP packing
+    {
+        // 12a. Virtual Recycle Bin path normalization & KnownPlaces entry
+        Check(blink::core::IsRecycleBinPath(L"shell:RecycleBinFolder") &&
+              blink::core::IsRecycleBinPath(L"回收站") &&
+              blink::core::IsRecycleBinPath(L"blink://recycle-bin") &&
+              blink::core::IsRecycleBinPath(L"::{645FF040-5081-101B-9F08-00AA002F954E}") &&
+              blink::core::NormalizeDirectoryPath(L" 回收站 ") == blink::core::kRecycleBinVirtualPath &&
+              blink::core::ParentDirectoryPath(blink::core::kRecycleBinVirtualPath).empty() &&
+              blink::core::IsPotentiallySlowOrVirtualPath(blink::core::kRecycleBinVirtualPath),
+              "IsRecycleBinPath normalizes all aliases to shell:RecycleBinFolder and treats it as virtual");
+
+        bool has_rb_place = false;
+        for (const auto& pl : blink::core::EnumerateKnownPlaces()) {
+            if (blink::core::IsRecycleBinPath(pl.path)) { has_rb_place = true; break; }
+        }
+        Check(has_rb_place, "EnumerateKnownPlaces exposes native Recycle Bin quick-access entry");
+
+        // 12b. ParseRecycleBinMetaBytes V1 (544-byte Vista/Win7) & V2 (Win10/Win11)
+        {
+            std::vector<uint8_t> v1(24 + 260 * sizeof(wchar_t), 0);
+            const uint64_t ver1 = 1;
+            const uint64_t sz1 = 4096;
+            const uint64_t ft1 = 133789000000000000ULL;
+            std::memcpy(v1.data(), &ver1, 8);
+            std::memcpy(v1.data() + 8, &sz1, 8);
+            std::memcpy(v1.data() + 16, &ft1, 8);
+            const std::wstring p1 = L"D:\\Legacy\\季度报表_v1.xls";
+            std::memcpy(v1.data() + 24, p1.c_str(), (p1.size() + 1) * sizeof(wchar_t));
+
+            uint64_t out_sz = 0, out_ft = 0;
+            std::wstring out_p;
+            Check(blink::ops::ParseRecycleBinMetaBytes(v1.data(), v1.size(), out_sz, out_ft, out_p) &&
+                  out_sz == sz1 && out_ft == ft1 && out_p == p1,
+                  "ParseRecycleBinMetaBytes decodes V1 (544-byte) $I header with Chinese path");
+        }
+
+        auto write_v2_meta = [](const std::wstring& i_path, const std::wstring& orig_path,
+                                uint64_t fsize, uint64_t del_ft) {
+            const uint64_t ver2 = 2;
+            const uint32_t cch = static_cast<uint32_t>(orig_path.size() + 1);
+            std::vector<uint8_t> buf(28 + cch * sizeof(wchar_t), 0);
+            std::memcpy(buf.data(), &ver2, 8);
+            std::memcpy(buf.data() + 8, &fsize, 8);
+            std::memcpy(buf.data() + 16, &del_ft, 8);
+            std::memcpy(buf.data() + 24, &cch, 4);
+            std::memcpy(buf.data() + 28, orig_path.c_str(), cch * sizeof(wchar_t));
+            std::ofstream f(i_path, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        };
+
+        const std::wstring sim_sid_dir = blink::core::JoinPath(root, L"sim_recycle_sid");
+        const std::wstring restore_parent = blink::core::JoinPath(root, L"restored_missing_parent\\sub");
+        CreateDirectoryW(sim_sid_dir.c_str(), nullptr);
+
+        const std::wstring orig_doc = blink::core::JoinPath(restore_parent, L"财务预算.xlsx");
+        const std::wstring r_doc = blink::core::JoinPath(sim_sid_dir, L"$R1A2B3C.xlsx");
+        const std::wstring i_doc = blink::core::JoinPath(sim_sid_dir, L"$I1A2B3C.xlsx");
+        const std::string doc_payload = "xlsx-important-budget-bytes-2026";
+        TouchFile(r_doc, doc_payload);
+        write_v2_meta(i_doc, L"\\\\?\\" + orig_doc, doc_payload.size(), 133790000200000000ULL);
+
+        const std::wstring orig_folder = blink::core::JoinPath(restore_parent, L"已删设计稿");
+        const std::wstring r_folder = blink::core::JoinPath(sim_sid_dir, L"$R9F8E7D");
+        const std::wstring i_folder = blink::core::JoinPath(sim_sid_dir, L"$I9F8E7D");
+        CreateDirectoryW(r_folder.c_str(), nullptr);
+        TouchFile(blink::core::JoinPath(r_folder, L"cover.svg"), "<svg/>");
+        write_v2_meta(i_folder, orig_folder, 0, 133790000500000000ULL);
+
+        auto scanned_rb = blink::ops::ScanRecycleBinSidFolder(sim_sid_dir);
+        Check(scanned_rb.size() == 2 &&
+              scanned_rb[0].display_name == L"已删设计稿" && scanned_rb[0].is_directory &&
+              scanned_rb[1].display_name == L"财务预算.xlsx" && !scanned_rb[1].is_directory &&
+              scanned_rb[1].size_bytes == doc_payload.size(),
+              "ScanRecycleBinSidFolder parses V2 ($I,$R) file & folder pairs sorted newest-deleted first");
+
+        // Pre-create a conflicting file at orig_doc to verify zero-data-loss auto-disambiguation
+        CreateDirectoryW(blink::core::JoinPath(root, L"restored_missing_parent").c_str(), nullptr);
+        CreateDirectoryW(restore_parent.c_str(), nullptr);
+        TouchFile(orig_doc, "existing-newer-file-must-not-be-overwritten");
+        // Also test missing parent recreation on a third item
+        const std::wstring deep_orig = blink::core::JoinPath(root, L"auto_recreated_dir\\deep\\note.txt");
+        const std::wstring r_deep = blink::core::JoinPath(sim_sid_dir, L"$R556677.txt");
+        const std::wstring i_deep = blink::core::JoinPath(sim_sid_dir, L"$I556677.txt");
+        TouchFile(r_deep, "deep-restored-note");
+        write_v2_meta(i_deep, deep_orig, 18, 133790000100000000ULL);
+
+        scanned_rb = blink::ops::ScanRecycleBinSidFolder(sim_sid_dir);
+        const auto restore_res = blink::ops::RestoreRecycleBinItems(scanned_rb);
+        const std::wstring disambig_doc = blink::core::JoinPath(restore_parent, L"财务预算 (还原).xlsx");
+        Check(restore_res.ok &&
+              ReadAllBytes(orig_doc) == "existing-newer-file-must-not-be-overwritten" &&
+              ReadAllBytes(disambig_doc) == doc_payload &&
+              ReadAllBytes(blink::core::JoinPath(orig_folder, L"cover.svg")) == "<svg/>" &&
+              ReadAllBytes(deep_orig) == "deep-restored-note" &&
+              GetFileAttributesW(i_doc.c_str()) == INVALID_FILE_ATTRIBUTES &&
+              GetFileAttributesW(i_folder.c_str()) == INVALID_FILE_ATTRIBUTES,
+              "RestoreRecycleBinItems recreates missing parent dirs, preserves conflicting files via (还原), and cleans $I");
+
+        // Test PurgeRecycleBinItems
+        const std::wstring r_purge = blink::core::JoinPath(sim_sid_dir, L"$RPURGE1.tmp");
+        const std::wstring i_purge = blink::core::JoinPath(sim_sid_dir, L"$IPURGE1.tmp");
+        TouchFile(r_purge, "temp-trash");
+        write_v2_meta(i_purge, blink::core::JoinPath(root, L"trash.tmp"), 10, 133790000900000000ULL);
+        const auto to_purge = blink::ops::ScanRecycleBinSidFolder(sim_sid_dir);
+        Check(to_purge.size() == 1 && blink::ops::PurgeRecycleBinItems(to_purge).ok &&
+              GetFileAttributesW(r_purge.c_str()) == INVALID_FILE_ATTRIBUTES &&
+              GetFileAttributesW(i_purge.c_str()) == INVALID_FILE_ATTRIBUTES,
+              "PurgeRecycleBinItems permanently removes selected $R payload and $I metadata");
+
+        // 12c. ShellNew templates + UndoKind::NewFile snapshot Undo/Redo
+        const auto& tpls = blink::ops::GetCachedShellNewTemplates(true);
+        int zip_tpl_idx = -1;
+        for (size_t i = 0; i < tpls.size(); ++i) {
+            if (tpls[i].ext == L".zip") { zip_tpl_idx = static_cast<int>(i); break; }
+        }
+        Check(tpls.size() >= 3 && tpls[0].ext == L".txt" && tpls[1].ext == L".md" && zip_tpl_idx >= 0,
+              "GetCachedShellNewTemplates provides .txt, .md, .zip and system registry ShellNew templates");
+
+        const std::wstring sn_dir = blink::core::JoinPath(root, L"shellnew_box");
+        CreateDirectoryW(sn_dir.c_str(), nullptr);
+        if (zip_tpl_idx >= 0) {
+            const auto c1 = blink::ops::CreateFileFromShellNew(sn_dir, tpls[static_cast<size_t>(zip_tpl_idx)]);
+            const auto c2 = blink::ops::CreateFileFromShellNew(sn_dir, tpls[static_cast<size_t>(zip_tpl_idx)]);
+            const std::string zbytes = ReadAllBytes(c1.created_or_target_path);
+            Check(c1.ok && c2.ok && c1.created_or_target_path != c2.created_or_target_path &&
+                  zbytes.size() == 22 && zbytes.substr(0, 4) == "PK\x05\x06",
+                  "CreateFileFromShellNew writes valid 22-byte PKZIP template and auto-disambiguates duplicates");
+
+            blink::ops::UndoManager sn_undo;
+            sn_undo.Push({blink::ops::UndoKind::NewFile, L"", c1.created_or_target_path});
+            const bool u_ok = sn_undo.Undo().ok &&
+                              GetFileAttributesW(c1.created_or_target_path.c_str()) == INVALID_FILE_ATTRIBUTES;
+            const bool r_ok = sn_undo.Redo().ok &&
+                              ReadAllBytes(c1.created_or_target_path) == zbytes;
+            Check(u_ok && r_ok,
+                  "UndoManager UndoKind::NewFile snapshots template bytes on Undo and restores identically on Redo");
+        }
+
+        // 12d. Pure C++20 DEFLATE + UTF-8 CreateZipArchive round-trip with Windows tar.exe
+        const std::wstring zip_src_dir = blink::core::JoinPath(root, L"zip_打包源");
+        const std::wstring zip_sub_dir = blink::core::JoinPath(zip_src_dir, L"子目录");
+        const std::wstring zip_empty_dir = blink::core::JoinPath(zip_src_dir, L"空文件夹");
+        CreateDirectoryW(zip_src_dir.c_str(), nullptr);
+        CreateDirectoryW(zip_sub_dir.c_str(), nullptr);
+        CreateDirectoryW(zip_empty_dir.c_str(), nullptr);
+
+        std::string big_json;
+        for (int i = 0; i < 400; ++i) {
+            big_json += "{\"index\":" + std::to_string(i) + ",\"title\":\"Blink Pure C++20 DEFLATE Engine\"}\n";
+        }
+        const std::wstring f_json = blink::core::JoinPath(zip_src_dir, L"数据清单.json");
+        const std::wstring f_nested = blink::core::JoinPath(zip_sub_dir, L"说明文档.txt");
+        const std::string nested_text = "UTF-8 中文子目录内容完好无损！\nLine 2.";
+        TouchFile(f_json, big_json);
+        TouchFile(f_nested, nested_text);
+
+        const std::wstring out_zip = blink::ops::SuggestZipOutputPath({zip_src_dir});
+        const auto zip_res = blink::ops::CreateZipArchive({zip_src_dir}, out_zip);
+        WIN32_FILE_ATTRIBUTE_DATA zfad{};
+        const bool z_exists = zip_res.ok && GetFileAttributesExW(out_zip.c_str(), GetFileExInfoStandard, &zfad);
+        const uint64_t z_size = (static_cast<uint64_t>(zfad.nFileSizeHigh) << 32) | zfad.nFileSizeLow;
+        Check(z_exists && z_size > 64 && z_size < big_json.size() / 2,
+              "CreateZipArchive compresses UTF-8 directory tree (<50% size via native C++20 Fixed-Huffman DEFLATE)");
+
+        const auto listed_arch = blink::ops::ListArchiveEntries(out_zip);
+        const std::wstring unzip_dir = blink::core::JoinPath(root, L"zip_解压验证");
+        const auto ext_res = blink::ops::ExtractArchiveToDir(out_zip, unzip_dir);
+        const std::wstring ext_json = blink::core::JoinPath(unzip_dir, L"zip_打包源\\数据清单.json");
+        const std::wstring ext_nested = blink::core::JoinPath(unzip_dir, L"zip_打包源\\子目录\\说明文档.txt");
+        const std::wstring ext_empty = blink::core::JoinPath(unzip_dir, L"zip_打包源\\空文件夹");
+        Check(!listed_arch.empty() && ext_res.ok &&
+              ReadAllBytes(ext_json) == big_json &&
+              ReadAllBytes(ext_nested) == nested_text &&
+              GetFileAttributesW(ext_empty.c_str()) != INVALID_FILE_ATTRIBUTES,
+              "Windows native tar.exe lists and extracts Blink-created UTF-8 ZIP archive byte-for-byte");
     }
 
     // Clean up temp folder

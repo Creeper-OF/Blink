@@ -6,6 +6,8 @@
 #include "RemoteManagerDialog.h"
 #include "ShareManagerDialog.h"
 
+#include "Blink/FileOps/RecycleBinOps.h"
+#include "Blink/FileOps/ShellNewTemplates.h"
 #include "Blink/UI/IconPainter.h"
 
 #include <algorithm>
@@ -103,6 +105,11 @@ void BlinkWindow::CopySelected(bool is_cut) {
 
 void BlinkWindow::PasteIntoActivePane() {
     auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (pane.IsRecycleBin()) {
+        status_toast_ = L"回收站视图不支持直接粘贴文件";
+        Render();
+        return;
+    }
     const bool remote_clip_valid =
         remote_clipboard_.active &&
         !remote_clipboard_.items.empty() &&
@@ -210,6 +217,10 @@ void BlinkWindow::DeleteSelected(bool permanent) {
         DeleteSelectedRemoteItem();
         return;
     }
+    if (tabs_[static_cast<size_t>(active_tab_)].Active().IsRecycleBin()) {
+        PurgeSelectedRecycleBinItems();
+        return;
+    }
     const auto paths = SelectedPathsOfActivePane();
     if (paths.empty()) return;
 
@@ -237,7 +248,7 @@ void BlinkWindow::CreateNewFolderInActivePane() {
         BeginEditOverlay(EditOverlayMode::RemoteNewFolderBox);
         return;
     }
-    if (pane.current_path.empty() || pane.is_search_view) return;
+    if (pane.current_path.empty() || pane.is_search_view || pane.IsRecycleBin()) return;
     const auto res = ops::CreateNewFolder(pane.current_path);
     if (res.ok) {
         undo_mgr_.Push({ops::UndoKind::NewFolder, L"", res.created_or_target_path});
@@ -255,11 +266,190 @@ void BlinkWindow::CreateNewTextFileInActivePane() {
         BeginEditOverlay(EditOverlayMode::RemoteNewTextFileBox);
         return;
     }
-    if (pane.current_path.empty() || pane.is_search_view) return;
+    if (pane.current_path.empty() || pane.is_search_view || pane.IsRecycleBin()) return;
     const auto res = ops::CreateNewTextFile(pane.current_path);
     status_toast_ = res.ok ? L"已新建文本文档" : res.message;
-    if (res.ok) RefreshActivePane();
-    else Render();
+    if (res.ok) {
+        undo_mgr_.Push({ops::UndoKind::NewFile, L"", res.created_or_target_path});
+        RevealTargetInBlink(res.created_or_target_path);
+    } else {
+        Render();
+    }
+}
+
+void BlinkWindow::CreateFileFromTemplateInActivePane(uint32_t tpl_idx) {
+    auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (IsPaneRemote(pane)) {
+        if (tpl_idx == 0) BeginEditOverlay(EditOverlayMode::RemoteNewTextFileBox);
+        return;
+    }
+    if (pane.current_path.empty() || pane.is_search_view || pane.IsRecycleBin()) return;
+    const auto& tpls = ops::GetCachedShellNewTemplates();
+    if (tpl_idx >= tpls.size()) return;
+    const auto res = ops::CreateFileFromShellNew(pane.current_path, tpls[tpl_idx]);
+    status_toast_ = res.message;
+    if (res.ok) {
+        undo_mgr_.Push({ops::UndoKind::NewFile, L"", res.created_or_target_path});
+        RevealTargetInBlink(res.created_or_target_path);
+    } else {
+        Render();
+    }
+}
+
+void BlinkWindow::CompressSelectedToZipAsync() {
+    const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (IsPaneRemote(pane) || pane.IsRecycleBin()) return;
+    auto sources = SelectedPathsOfActivePane();
+    if (sources.empty()) return;
+    if (transfer_active_) {
+        status_toast_ = L"当前已有后台文件任务正在进行，请稍候…";
+        Render();
+        return;
+    }
+
+    const std::wstring dest_zip = ops::SuggestZipOutputPath(sources);
+    if (dest_zip.empty()) {
+        status_toast_ = L"无法确定目标 ZIP 输出路径";
+        Render();
+        return;
+    }
+
+    transfer_active_ = true;
+    transfer_phase_ = 0.0f;
+    transfer_cancel_.store(false);
+    transfer_done_bytes_.store(0);
+    transfer_total_bytes_.store(0);
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    transfer_start_qpc_ = qpc.QuadPart;
+    const size_t sl = dest_zip.find_last_of(L'\\');
+    const std::wstring zip_leaf = (sl != std::wstring::npos) ? dest_zip.substr(sl + 1) : dest_zip;
+    transfer_label_ = L"正在打包为 " + zip_leaf + L"…";
+    status_toast_ = transfer_label_;
+    KickAnimation();
+    Render();
+
+    HWND target = hwnd_;
+    pool_.Post(core::TaskLane::BackgroundUi,
+               [this, target, sources = std::move(sources), dest_zip]() {
+                   const auto res = ops::CreateZipArchive(sources, dest_zip);
+                   {
+                       std::lock_guard<std::mutex> lock(data_mutex_);
+                       transfer_result_toast_ = res.message;
+                       if (res.ok) {
+                           pending_reveal_after_transfer_ = res.created_or_target_path;
+                       }
+                   }
+                   PostMessageW(target, kMsgTransferDone, 0, 0);
+               });
+}
+
+void BlinkWindow::RestoreSelectedRecycleBinItems(bool restore_all) {
+    auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (!pane.IsRecycleBin()) return;
+
+    std::vector<ops::RecycleBinItem> targets;
+    if (restore_all) {
+        targets = pane.recycle_items;
+    } else {
+        for (size_t i = 0; i < pane.selected.size() && i < pane.visible_indices.size(); ++i) {
+            if (pane.selected[i]) {
+                const uint32_t raw_i = pane.visible_indices[i];
+                if (raw_i < pane.recycle_items.size()) {
+                    targets.push_back(pane.recycle_items[raw_i]);
+                }
+            }
+        }
+        if (targets.empty() && pane.focused_row >= 0 &&
+            pane.focused_row < static_cast<int>(pane.visible_indices.size())) {
+            const uint32_t raw_i = pane.visible_indices[static_cast<size_t>(pane.focused_row)];
+            if (raw_i < pane.recycle_items.size()) {
+                targets.push_back(pane.recycle_items[raw_i]);
+            }
+        }
+    }
+    if (targets.empty()) return;
+
+    const auto res = ops::RestoreRecycleBinItems(targets);
+    status_toast_ = res.message;
+    RefreshActivePane();
+}
+
+void BlinkWindow::OpenSelectedRecycleBinOrigDir() {
+    const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (!pane.IsRecycleBin() || pane.focused_row < 0 ||
+        pane.focused_row >= static_cast<int>(pane.visible_indices.size())) {
+        return;
+    }
+    const uint32_t raw_i = pane.visible_indices[static_cast<size_t>(pane.focused_row)];
+    if (raw_i >= pane.recycle_items.size()) return;
+    const std::wstring orig_parent = pane.recycle_items[raw_i].original_parent;
+    if (orig_parent.empty()) return;
+    if (GetFileAttributesW(orig_parent.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        status_toast_ = L"原所在文件夹当前已不存在（还原项目时将自动重建）";
+        Render();
+        return;
+    }
+    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    NavigatePane(active_tab_, ws.split_mode ? ws.active_pane : 0, orig_parent, true);
+}
+
+void BlinkWindow::PurgeSelectedRecycleBinItems() {
+    auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (!pane.IsRecycleBin()) return;
+
+    std::vector<ops::RecycleBinItem> targets;
+    for (size_t i = 0; i < pane.selected.size() && i < pane.visible_indices.size(); ++i) {
+        if (pane.selected[i]) {
+            const uint32_t raw_i = pane.visible_indices[i];
+            if (raw_i < pane.recycle_items.size()) {
+                targets.push_back(pane.recycle_items[raw_i]);
+            }
+        }
+    }
+    if (targets.empty() && pane.focused_row >= 0 &&
+        pane.focused_row < static_cast<int>(pane.visible_indices.size())) {
+        const uint32_t raw_i = pane.visible_indices[static_cast<size_t>(pane.focused_row)];
+        if (raw_i < pane.recycle_items.size()) {
+            targets.push_back(pane.recycle_items[raw_i]);
+        }
+    }
+    if (targets.empty()) return;
+
+    const std::wstring prompt = L"确定要从回收站彻底删除这 " + std::to_wstring(targets.size()) +
+                                L" 个项目吗？\n\n彻底删除后将无法再恢复。";
+    if (MessageBoxW(hwnd_, prompt.c_str(), L"Blink — 确认彻底删除",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+        return;
+    }
+    const auto res = ops::PurgeRecycleBinItems(targets);
+    status_toast_ = res.message;
+    RefreshActivePane();
+}
+
+void BlinkWindow::EmptyRecycleBinInteractive() {
+    const auto all_items = ops::EnumerateSystemRecycleBin();
+    if (all_items.empty()) {
+        status_toast_ = L"回收站当前已经是空的";
+        Render();
+        return;
+    }
+    uint64_t total_bytes = 0;
+    for (const auto& it : all_items) total_bytes += it.size_bytes;
+    const std::wstring prompt = L"确定要清空回收站中的全部 " + std::to_wstring(all_items.size()) +
+                                L" 个项目（共 " + core::FormatFileSize(total_bytes) +
+                                L"）吗？\n\n清空后将无法恢复。";
+    if (MessageBoxW(hwnd_, prompt.c_str(), L"Blink — 清空回收站",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+        return;
+    }
+    const auto res = ops::EmptySystemRecycleBin(hwnd_);
+    status_toast_ = res.message;
+    if (tabs_[static_cast<size_t>(active_tab_)].Active().IsRecycleBin()) {
+        RefreshActivePane();
+    } else {
+        Render();
+    }
 }
 
 void BlinkWindow::CopySelectedPathText() {
@@ -434,8 +624,15 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
             }
             ExtractSelectedArchive();
             break;
+        case CtxAction::CompressToZip: CompressSelectedToZipAsync(); break;
         case CtxAction::NewFolder: CreateNewFolderInActivePane(); break;
         case CtxAction::NewTextFile: CreateNewTextFileInActivePane(); break;
+        case CtxAction::NewFromTemplate: CreateFileFromTemplateInActivePane(shell_cmd_id); break;
+        case CtxAction::RecycleRestore: RestoreSelectedRecycleBinItems(false); break;
+        case CtxAction::RecycleRestoreAll: RestoreSelectedRecycleBinItems(true); break;
+        case CtxAction::RecycleOpenOrigDir: OpenSelectedRecycleBinOrigDir(); break;
+        case CtxAction::RecycleDeletePerm: PurgeSelectedRecycleBinItems(); break;
+        case CtxAction::RecycleEmptyBin: EmptyRecycleBinInteractive(); break;
         case CtxAction::Refresh: RefreshActivePane(); break;
         case CtxAction::Undo: UndoLastOp(); break;
         case CtxAction::ToggleView:
@@ -819,6 +1016,7 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
 
 void BlinkWindow::BeginRenameSelected() {
     auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (pane.IsRecycleBin()) return;
     if (IsPaneRemote(pane)) {
         if (pane.focused_row < 0) return;
         const auto* e = pane.EntryAtVisible(pane.focused_row);

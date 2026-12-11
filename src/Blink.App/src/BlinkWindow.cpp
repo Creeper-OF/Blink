@@ -888,13 +888,18 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 transfer_done_bytes_.store(0);
                 transfer_total_bytes_.store(0);
             }
+            std::wstring reveal_after;
             {
                 std::lock_guard<std::mutex> lock(data_mutex_);
                 status_toast_ = transfer_result_toast_;
                 transfer_result_toast_.clear();
+                reveal_after = std::move(pending_reveal_after_transfer_);
+                pending_reveal_after_transfer_.clear();
             }
             RefreshRemoteManagerDialogIfOpen(status_toast_);
-            if (wp == 0 && active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
+            if (!reveal_after.empty()) {
+                RevealTargetInBlink(reveal_after);
+            } else if (wp == 0 && active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
                 auto& ws = tabs_[static_cast<size_t>(active_tab_)];
                 for (int p = 0; p < (ws.split_mode ? 2 : 1); ++p) {
                     if (IsPaneRemote(ws.panes[p])) {
@@ -2455,7 +2460,14 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
         if (!h.rect.Contains(x, y)) continue;
         if (h.kind == HitKind::SidebarPlace && h.param >= 0) {
             const bool is_home = (h.param == 0);
-            ctx_menu_.OpenForSidebar(h.param, false, is_home, x, y, W, H, BuildSidebarPlaceToggles());
+            bool is_rb_place = false;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                if (h.param < static_cast<int>(places_.size())) {
+                    is_rb_place = core::IsRecycleBinPath(places_[static_cast<size_t>(h.param)].path);
+                }
+            }
+            ctx_menu_.OpenForSidebar(h.param, false, is_home, x, y, W, H, BuildSidebarPlaceToggles(), is_rb_place);
             ctx_anim_.Snap(0.0f);
             ctx_anim_.target = 1.0f;
             KickAnimation();
@@ -2496,6 +2508,8 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
             const bool is_dir = e ? e->is_directory : false;
             if (IsPaneRemote(pane)) {
                 ctx_menu_.OpenForRemoteItem(h.param2, x, y, W, H, is_dir);
+            } else if (pane.IsRecycleBin()) {
+                ctx_menu_.OpenForRecycleBinItem(h.param2, x, y, W, H);
             } else {
                 const bool is_arch = e ? (!e->is_directory && ops::IsSupportedArchiveExt(e->extension)) : false;
                 const bool ext_verbs = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -2541,6 +2555,14 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
             auto& pane = ws.panes[h.param];
             if (IsPaneRemote(pane)) {
                 ctx_menu_.OpenForRemoteEmpty(h.param, x, y, W, H);
+                ctx_anim_.Snap(0.0f);
+                ctx_anim_.target = 1.0f;
+                KickAnimation();
+                Render();
+                return;
+            }
+            if (pane.IsRecycleBin()) {
+                ctx_menu_.OpenForRecycleBinEmpty(h.param, x, y, W, H, !pane.entries.empty());
                 ctx_anim_.Snap(0.0f);
                 ctx_anim_.target = 1.0f;
                 KickAnimation();
@@ -3217,7 +3239,7 @@ bool BlinkWindow::ResolveDropTarget(float x_dip, float y_dip, std::wstring& out_
             const auto& pane = ws.panes[h.param2];
             if (h.param >= 0 && h.param < static_cast<int>(pane.visible_indices.size())) {
                 const uint32_t eidx = pane.visible_indices[static_cast<size_t>(h.param)];
-                if (eidx < pane.entries.size() && pane.entries[eidx].is_directory) {
+                if (!pane.IsRecycleBin() && eidx < pane.entries.size() && pane.entries[eidx].is_directory) {
                     if (IsPaneRemote(pane)) {
                         const std::wstring base = remote::NormalizeRemotePath(pane.remote_dir);
                         const std::wstring joined = (base == L"/") ? (L"/" + pane.entries[eidx].name)
@@ -3246,7 +3268,7 @@ bool BlinkWindow::ResolveDropTarget(float x_dip, float y_dip, std::wstring& out_
                 out_rect = h.rect;
                 return true;
             }
-            if (!pane.is_search_view && !pane.current_path.empty()) {
+            if (!pane.is_search_view && !pane.IsRecycleBin() && !pane.current_path.empty()) {
                 out_dir = pane.current_path;
                 out_rect = h.rect;
                 return true;
@@ -3503,7 +3525,7 @@ void BlinkWindow::SyncShellSelectFolder() {
         return;
     }
     const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
-    if (!pane.IsRemote() && !pane.is_search_view && !pane.current_path.empty()) {
+    if (!pane.IsRemote() && !pane.is_search_view && !pane.IsRecycleBin() && !pane.current_path.empty()) {
         shell_select_bridge_.UpdateCurrentFolder(pane.current_path);
     } else {
         shell_select_bridge_.UpdateCurrentFolder(L"");

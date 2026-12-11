@@ -342,6 +342,9 @@ bool ShowBlinkFolderPicker(HWND owner, const core::ThemeConfig& theme, const cor
     st.theme = theme;
     st.pal = palette;
     st.places = core::EnumerateKnownPlaces();
+    st.places.erase(std::remove_if(st.places.begin(), st.places.end(), [](const core::KnownPlace& pl) {
+        return core::IsRecycleBinPath(pl.path);
+    }), st.places.end());
     st.drives = core::EnumerateDrives();
     if (!st.drives.empty()) LoadSubdirs(&st, st.drives[0].root);
     else if (!st.places.empty()) LoadSubdirs(&st, st.places[0].path);

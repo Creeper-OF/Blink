@@ -2,6 +2,7 @@
 
 #include "Blink/Core/FileBrowser.h"
 #include "Blink/Core/Settings.h"
+#include "Blink/FileOps/RecycleBinOps.h"
 #include "Blink/UI/Animation.h"
 
 #include <cstdint>
@@ -28,7 +29,8 @@ struct FilePane {
     int history_index = -1;
 
     std::vector<core::FileEntry> entries;
-    std::vector<std::wstring> entry_full_paths; // Non-empty in Global Search or Remote view
+    std::vector<std::wstring> entry_full_paths; // Non-empty in Global Search, Remote, or Recycle Bin view
+    std::vector<ops::RecycleBinItem> recycle_items;
     bool is_search_view = false;
     uint32_t total_search_matches = 0;
 
@@ -36,6 +38,7 @@ struct FilePane {
     int remote_idx = -1;
     std::wstring remote_dir;
     bool IsRemote() const noexcept { return remote_idx >= 0; }
+    bool IsRecycleBin() const noexcept { return remote_idx < 0 && core::IsRecycleBinPath(current_path); }
     std::vector<uint32_t> visible_indices; // Indices into entries after filter
     std::vector<uint8_t> selected;         // Parallel to visible_indices
 
@@ -75,6 +78,8 @@ struct FilePane {
 
     void PushHistory(const std::wstring& path);
     void ApplyListing(core::DirectoryListing listing, uint64_t generation);
+    void ApplyRecycleBinItems(std::vector<ops::RecycleBinItem> items, double elapsed_ms, uint64_t generation);
+    void SortRecycleEntries();
     void SetFilter(const std::wstring& query);
     void RebuildVisible();
     void ToggleSort(core::SortField field);

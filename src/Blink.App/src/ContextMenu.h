@@ -27,8 +27,15 @@ enum class CtxAction : uint8_t {
     DeletePermanent,
     CopyPath,
     ExtractArchive,
+    CompressToZip,
     NewFolder,
     NewTextFile,
+    NewFromTemplate,
+    RecycleRestore,
+    RecycleRestoreAll,
+    RecycleOpenOrigDir,
+    RecycleDeletePerm,
+    RecycleEmptyBin,
     Refresh,
     Undo,
     ToggleView,
@@ -95,6 +102,7 @@ struct CtxMenuItem {
     bool has_submenu = false;
     bool is_dynamic_ext_root = false;
     bool is_sidebar_places_root = false;
+    bool is_new_file_root = false;
     bool highlighted = false;
     uint32_t shell_cmd_id = 0;
     int shell_ext_idx = -1;
@@ -176,6 +184,8 @@ struct CtxMenuState {
     void OpenForEmpty(int pane_idx, float x, float y, float win_w, float win_h,
                       std::vector<StaticShellVerb> static_ext = {},
                       bool include_dynamic_ext_entry = true);
+    void OpenForRecycleBinItem(int pane_idx, float x, float y, float win_w, float win_h);
+    void OpenForRecycleBinEmpty(int pane_idx, float x, float y, float win_w, float win_h, bool has_items);
     void OpenForRemote(int remote_idx, float x, float y, float win_w, float win_h,
                        bool can_mount = false, const std::wstring& mounted_drive = L"");
     void OpenForRemoteItem(int pane_idx, float x, float y, float win_w, float win_h, bool is_dir);
@@ -184,7 +194,8 @@ struct CtxMenuState {
     void OpenForHomeEmpty(int pane_idx, float x, float y, float win_w, float win_h);
     void OpenForSidebar(int target_idx, bool is_pinned, bool is_home_or_blank,
                         float x, float y, float win_w, float win_h,
-                        std::vector<std::pair<std::wstring, bool>> place_toggles);
+                        std::vector<std::pair<std::wstring, bool>> place_toggles,
+                        bool is_recycle_bin = false);
     void OpenForViewDropdown(float x, float y, float win_w, float win_h, int view_mode, bool show_hidden);
     void OpenForColumnHeader(int pane_idx, float x, float y, float win_w, float win_h, uint32_t col_mask);
     void OpenForAppPrefs(float x, float y, float win_w, float win_h, int close_action, bool is_default_fm);
@@ -204,6 +215,7 @@ private:
     void ResetSub2() noexcept;
     void OpenDynamicRootSubmenu(int item_idx);
     void OpenSidebarPlacesSubmenu(int item_idx);
+    void OpenNewFileSubmenu(int item_idx);
     void OpenSub2ForItem(int sub_idx);
     void LayoutPopup(float x, float y, float win_w, float win_h);
     void LayoutSubmenu(int parent_idx);

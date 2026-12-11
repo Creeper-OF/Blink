@@ -413,6 +413,10 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
     if (pane.is_search_view) {
         add_col(1, L"所在路径", core::SortField::Modified, false, false);
         add_col(3, L"大小", core::SortField::Size, true, true);
+    } else if (pane.IsRecycleBin()) {
+        add_col(1, L"原位置", core::SortField::Type, true, false);
+        add_col(2, L"删除时间", core::SortField::Modified, true, false);
+        add_col(3, L"大小", core::SortField::Size, true, true);
     } else {
         if (cmask & (1u << 0)) add_col(1, L"修改日期", core::SortField::Modified, true, false);
         if (cmask & (1u << 1)) add_col(2, L"类型", core::SortField::Type, true, false);
@@ -473,8 +477,10 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
         return;
     }
     if (pane.visible_indices.empty()) {
-        draw_text(pane.filter_text.empty() ? L"此文件夹为空" : L"没有匹配筛选条件的文件",
-                  vp, fmt_center_.Get(), br_muted.Get());
+        const wchar_t* empty_lbl = !pane.filter_text.empty()
+            ? L"没有匹配筛选条件的文件"
+            : (pane.IsRecycleBin() ? L"回收站为空" : L"此文件夹为空");
+        draw_text(empty_lbl, vp, fmt_center_.Get(), br_muted.Get());
         return;
     }
 
@@ -872,6 +878,13 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                         if (raw_i < pane.entry_full_paths.size()) {
                             val = core::ParentDirectoryPath(pane.entry_full_paths[raw_i]);
                         }
+                    } else if (pane.IsRecycleBin() && col.col_idx == 1) {
+                        const uint32_t raw_i = pane.visible_indices[static_cast<size_t>(vi)];
+                        if (raw_i < pane.recycle_items.size()) {
+                            val = pane.recycle_items[raw_i].original_parent;
+                        }
+                    } else if (pane.IsRecycleBin() && col.col_idx == 2) {
+                        val = core::FormatFileTimeShort(e.modified_ft);
                     } else if (col.col_idx == 1) {
                         val = core::FormatFileTimeShort(e.modified_ft);
                     } else if (col.col_idx == 2) {

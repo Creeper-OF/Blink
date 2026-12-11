@@ -99,11 +99,25 @@ FileCategory ClassifyExtension(const std::wstring& ext, bool is_dir) {
     return FileCategory::Generic;
 }
 
+bool IsRecycleBinPath(const std::wstring& raw_path) {
+    std::wstring p = raw_path;
+    while (!p.empty() && (p.front() == L' ' || p.front() == L'"')) p.erase(p.begin());
+    while (!p.empty() && (p.back() == L' ' || p.back() == L'"' || p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+    if (p.empty()) return false;
+    const std::wstring low = ToLowerFast(p);
+    return low == L"shell:recyclebinfolder" ||
+           low == L"blink://recycle-bin" ||
+           low == L"回收站" ||
+           low == L"recyclebin" ||
+           low == L"::{645ff040-5081-101b-9f08-00aa002f954e}";
+}
+
 std::wstring NormalizeDirectoryPath(const std::wstring& raw) {
     std::wstring p = raw;
     while (!p.empty() && (p.front() == L' ' || p.front() == L'"')) p.erase(p.begin());
     while (!p.empty() && (p.back() == L' ' || p.back() == L'"')) p.pop_back();
     if (p.empty()) return {};
+    if (IsRecycleBinPath(p)) return kRecycleBinVirtualPath;
 
     for (auto& ch : p) {
         if (ch == L'/') ch = L'\\';
@@ -134,7 +148,7 @@ std::wstring ExpandLocalShortPath(const std::wstring& raw_path) {
 
 std::wstring ParentDirectoryPath(const std::wstring& dir_path) {
     const std::wstring p = NormalizeDirectoryPath(dir_path);
-    if (p.empty()) return {};
+    if (p.empty() || IsRecycleBinPath(p)) return {};
     // Drive root like "C:\" -> go to Home ("")
     if (p.size() == 3 && p[1] == L':' && p[2] == L'\\') return {};
     const size_t slash = p.find_last_of(L'\\');
@@ -334,6 +348,7 @@ DirectoryListing EnumerateDirectory(const std::wstring& dir_path, bool show_hidd
 
 bool IsPotentiallySlowOrVirtualPath(const std::wstring& path) {
     if (path.empty()) return false;
+    if (IsRecycleBinPath(path)) return true;
     if (path.starts_with(L"\\\\")) return true;
     if (path.size() < 2 || path[1] != L':') return false;
     wchar_t ch = path[0];
@@ -482,6 +497,7 @@ std::vector<KnownPlace> EnumerateKnownPlaces() {
     if (GetEnvironmentVariableW(L"OneDrive", od, MAX_PATH) > 0) {
         places.push_back({L"OneDrive", od, L"☁"});
     }
+    places.push_back({L"回收站", kRecycleBinVirtualPath, L"♻"});
     return places;
 }
 
