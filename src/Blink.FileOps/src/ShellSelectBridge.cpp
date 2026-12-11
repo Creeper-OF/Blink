@@ -2,6 +2,7 @@
 #include "Blink/Core/FileBrowser.h"
 
 #include <exdisp.h>
+#include <knownfolders.h>
 #include <oleauto.h>
 #include <servprov.h>
 #include <shlobj.h>
@@ -10,9 +11,12 @@
 #include <wrl/client.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -31,21 +35,28 @@ constexpr GUID kSidTopLevelBrowser = {
 
 constexpr UINT kSvsiSelectMask = 0x0003u;      // SVSI_SELECT (0x1) | SVSI_EDIT (0x3)
 constexpr UINT kSvsiDeselectOthers = 0x0004u;  // SVSI_DESELECTOTHERS
+constexpr UINT kMsgBridgeSync = WM_APP + 0x51;
+constexpr UINT kMsgBridgeQuit = WM_APP + 0x52;
 
 struct SharedBridgeState {
     std::mutex mu;
     bool alive = true;
     HWND hwnd = nullptr;
     std::wstring current_dir;
-    PIDLIST_ABSOLUTE folder_pidl = nullptr;
+    std::vector<PIDLIST_ABSOLUTE> alias_pidls;
     ShellSelectBridge::SelectItemsCallback on_select;
     std::vector<std::wstring> accumulated_select;
+    ULONGLONG last_select_tick_ms = 0;
+
+    void ClearAliasPidlsLocked() {
+        for (auto* p : alias_pidls) {
+            if (p) CoTaskMemFree(p);
+        }
+        alias_pidls.clear();
+    }
 
     ~SharedBridgeState() {
-        if (folder_pidl) {
-            CoTaskMemFree(folder_pidl);
-            folder_pidl = nullptr;
-        }
+        ClearAliasPidlsLocked();
     }
 };
 
@@ -69,37 +80,64 @@ bool InitVariantFromPidlBytes(PCIDLIST_ABSOLUTE pidl, VARIANT* pvar) {
     return true;
 }
 
-std::wstring ResolveChildPidlToFullPath(PCIDLIST_ABSOLUTE folder_pidl,
-                                        const std::wstring& folder_dir,
-                                        PCUITEMID_CHILD child_pidl) {
-    if (!child_pidl) return {};
-    if (folder_pidl) {
-        if (PIDLIST_ABSOLUTE full = ILCombine(folder_pidl, child_pidl)) {
-            PWSTR psz = nullptr;
-            std::wstring out;
-            if (SUCCEEDED(SHGetNameFromIDList(full, SIGDN_FILESYSPATH, &psz)) && psz) {
-                out = psz;
-                CoTaskMemFree(psz);
-            }
-            CoTaskMemFree(full);
-            if (!out.empty()) return out;
+std::wstring TryResolveChildWithParentPidl(PCIDLIST_ABSOLUTE parent_pidl,
+                                           const std::wstring& folder_dir,
+                                           PCUITEMID_CHILD child_pidl) {
+    if (!parent_pidl || !child_pidl) return {};
+    if (PIDLIST_ABSOLUTE full = ILCombine(parent_pidl, child_pidl)) {
+        PWSTR psz = nullptr;
+        std::wstring out;
+        if (SUCCEEDED(SHGetNameFromIDList(full, SIGDN_FILESYSPATH, &psz)) && psz) {
+            out = psz;
+            CoTaskMemFree(psz);
         }
-        ComPtr<IShellFolder> sf;
-        if (SUCCEEDED(SHBindToObject(nullptr, folder_pidl, nullptr, IID_PPV_ARGS(&sf))) && sf) {
-            STRRET sr{};
-            if (SUCCEEDED(sf->GetDisplayNameOf(child_pidl, SHGDN_INFOLDER | SHGDN_FORPARSING, &sr))) {
-                PWSTR name_w = nullptr;
-                if (SUCCEEDED(StrRetToStrW(&sr, child_pidl, &name_w)) && name_w) {
-                    std::wstring leaf = name_w;
-                    CoTaskMemFree(name_w);
-                    if (!leaf.empty()) {
-                        return (leaf.find(L':') != std::wstring::npos || leaf.starts_with(L"\\\\"))
-                            ? leaf
-                            : core::JoinPath(folder_dir, leaf);
-                    }
+        CoTaskMemFree(full);
+        if (!out.empty()) return out;
+    }
+    ComPtr<IShellFolder> sf;
+    if (SUCCEEDED(SHBindToObject(nullptr, parent_pidl, nullptr, IID_PPV_ARGS(&sf))) && sf) {
+        STRRET sr{};
+        if (SUCCEEDED(sf->GetDisplayNameOf(child_pidl, SHGDN_FORPARSING, &sr))) {
+            PWSTR name_w = nullptr;
+            if (SUCCEEDED(StrRetToStrW(&sr, child_pidl, &name_w)) && name_w) {
+                std::wstring parsed = name_w;
+                CoTaskMemFree(name_w);
+                if (!parsed.empty() &&
+                    (parsed.find(L':') != std::wstring::npos || parsed.starts_with(L"\\\\"))) {
+                    return parsed;
                 }
             }
         }
+        STRRET sr_rel{};
+        if (SUCCEEDED(sf->GetDisplayNameOf(child_pidl, SHGDN_INFOLDER | SHGDN_FORPARSING, &sr_rel))) {
+            PWSTR name_w = nullptr;
+            if (SUCCEEDED(StrRetToStrW(&sr_rel, child_pidl, &name_w)) && name_w) {
+                std::wstring leaf = name_w;
+                CoTaskMemFree(name_w);
+                if (!leaf.empty()) {
+                    return (leaf.find(L':') != std::wstring::npos || leaf.starts_with(L"\\\\"))
+                        ? leaf
+                        : core::JoinPath(folder_dir, leaf);
+                }
+            }
+        }
+    }
+    return {};
+}
+
+std::wstring ResolveChildPidlToFullPath(PCIDLIST_ABSOLUTE slot_pidl,
+                                        const std::vector<PIDLIST_ABSOLUTE>& fallback_pidls,
+                                        const std::wstring& folder_dir,
+                                        PCUITEMID_CHILD child_pidl) {
+    if (!child_pidl) return {};
+    if (slot_pidl) {
+        std::wstring r = TryResolveChildWithParentPidl(slot_pidl, folder_dir, child_pidl);
+        if (!r.empty()) return r;
+    }
+    for (const auto* alt : fallback_pidls) {
+        if (!alt || (slot_pidl && ILIsEqual(alt, slot_pidl))) continue;
+        std::wstring r = TryResolveChildWithParentPidl(alt, folder_dir, child_pidl);
+        if (!r.empty()) return r;
     }
     PWSTR abs_psz = nullptr;
     if (SUCCEEDED(SHGetNameFromIDList(reinterpret_cast<PCIDLIST_ABSOLUTE>(child_pidl),
@@ -111,10 +149,114 @@ std::wstring ResolveChildPidlToFullPath(PCIDLIST_ABSOLUTE folder_pidl,
     return {};
 }
 
+std::vector<PIDLIST_ABSOLUTE> CollectDirectoryAliasPidls(const std::wstring& norm) {
+    std::vector<PIDLIST_ABSOLUTE> pidls;
+    if (norm.empty()) return pidls;
+
+    auto push_unique = [&](PIDLIST_ABSOLUTE p) {
+        if (!p) return;
+        for (const auto* existing : pidls) {
+            if (ILIsEqual(existing, p)) {
+                CoTaskMemFree(p);
+                return;
+            }
+        }
+        pidls.push_back(p);
+    };
+
+    if (core::IsPotentiallySlowOrVirtualPath(norm)) {
+        IBindCtx* pbc = nullptr;
+        if (SUCCEEDED(CreateBindCtx(0, &pbc)) && pbc) {
+            BIND_OPTS bo{sizeof(bo)};
+            bo.grfMode = STGM_CREATE;
+            pbc->SetBindOptions(&bo);
+            PIDLIST_ABSOLUTE sp = nullptr;
+            if (SUCCEEDED(SHParseDisplayName(norm.c_str(), pbc, &sp, 0, nullptr))) {
+                push_unique(sp);
+            }
+            pbc->Release();
+        }
+        if (pidls.empty()) {
+            push_unique(ILCreateFromPathW(norm.c_str()));
+        }
+        return pidls;
+    }
+
+    // 1. Canonical Shell-parsed PIDL
+    PIDLIST_ABSOLUTE parsed = nullptr;
+    if (SUCCEEDED(SHParseDisplayName(norm.c_str(), nullptr, &parsed, 0, nullptr))) {
+        push_unique(parsed);
+    }
+
+    // 2. Direct FileSystem PIDL (This PC \ C:\...)
+    push_unique(ILCreateFromPathW(norm.c_str()));
+
+    // 3. Standard KnownFolder virtual alias PIDLs (Desktop root PIDL, This PC\Downloads, Documents, etc.)
+    static const KNOWNFOLDERID kKnownFolders[] = {
+        FOLDERID_Desktop,
+        FOLDERID_Downloads,
+        FOLDERID_Documents,
+        FOLDERID_Pictures,
+        FOLDERID_Music,
+        FOLDERID_Videos,
+        FOLDERID_Profile
+    };
+    const std::wstring norm_low = core::ToLowerFast(norm);
+    for (const auto& fid : kKnownFolders) {
+        PWSTR kf_raw = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(fid, KF_FLAG_DONT_VERIFY, nullptr, &kf_raw)) && kf_raw) {
+            const std::wstring kf_norm = core::ExpandLocalShortPath(kf_raw);
+            CoTaskMemFree(kf_raw);
+            if (!kf_norm.empty() && core::ToLowerFast(kf_norm) == norm_low) {
+                PIDLIST_ABSOLUTE kf_pidl = nullptr;
+                if (SUCCEEDED(SHGetKnownFolderIDList(fid, KF_FLAG_DONT_VERIFY, nullptr, &kf_pidl))) {
+                    push_unique(kf_pidl);
+                }
+            }
+        }
+    }
+
+    // 4. UserFiles (::{59031a47-3f72-44a7-89c5-5595fe6b30ee}\<subpath>) alias for paths under C:\Users\<user>
+    PWSTR prof_raw = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, KF_FLAG_DONT_VERIFY, nullptr, &prof_raw)) && prof_raw) {
+        const std::wstring prof_norm = core::ExpandLocalShortPath(prof_raw);
+        CoTaskMemFree(prof_raw);
+        const std::wstring prof_low = core::ToLowerFast(prof_norm);
+        if (!prof_low.empty() && norm_low.size() >= prof_low.size() &&
+            norm_low.compare(0, prof_low.size(), prof_low) == 0 &&
+            (norm_low.size() == prof_low.size() || norm_low[prof_low.size()] == L'\\')) {
+            const std::wstring rel = norm.substr(prof_norm.size());
+            const std::wstring uf_parse = L"::{59031a47-3f72-44a7-89c5-5595fe6b30ee}" + rel;
+            PIDLIST_ABSOLUTE uf_pidl = nullptr;
+            if (SUCCEEDED(SHParseDisplayName(uf_parse.c_str(), nullptr, &uf_pidl, 0, nullptr))) {
+                push_unique(uf_pidl);
+            }
+        }
+    }
+
+    return pidls;
+}
+
 class BlinkShellView final : public IShellView, public IFolderView, public IPersistFolder2 {
 public:
-    explicit BlinkShellView(std::shared_ptr<SharedBridgeState> state)
-        : state_(std::move(state)) {}
+    BlinkShellView(std::shared_ptr<SharedBridgeState> state, PCIDLIST_ABSOLUTE bound_pidl)
+        : state_(std::move(state)),
+          slot_pidl_(bound_pidl ? ILCloneFull(bound_pidl) : nullptr) {}
+
+    ~BlinkShellView() {
+        if (slot_pidl_) {
+            CoTaskMemFree(slot_pidl_);
+            slot_pidl_ = nullptr;
+        }
+    }
+
+    void SetBoundPidl(PCIDLIST_ABSOLUTE pidl) {
+        if (slot_pidl_) {
+            CoTaskMemFree(slot_pidl_);
+            slot_pidl_ = nullptr;
+        }
+        if (pidl) slot_pidl_ = ILCloneFull(pidl);
+    }
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
@@ -178,12 +320,16 @@ public:
         {
             std::lock_guard<std::mutex> lk(state_->mu);
             if (!state_->alive) return S_OK;
-            if ((uFlags & kSvsiDeselectOthers) != 0 || pidlItem == nullptr) {
+            const ULONGLONG now_ms = GetTickCount64();
+            if ((uFlags & kSvsiDeselectOthers) != 0 || pidlItem == nullptr ||
+                (state_->last_select_tick_ms > 0 && (now_ms - state_->last_select_tick_ms) > 600)) {
                 state_->accumulated_select.clear();
             }
             if (pidlItem != nullptr && (uFlags & kSvsiSelectMask) != 0) {
-                std::wstring resolved = ResolveChildPidlToFullPath(state_->folder_pidl, state_->current_dir, pidlItem);
+                std::wstring resolved = ResolveChildPidlToFullPath(
+                    slot_pidl_, state_->alias_pidls, state_->current_dir, pidlItem);
                 if (!resolved.empty()) {
+                    state_->last_select_tick_ms = now_ms;
                     state_->accumulated_select.push_back(std::move(resolved));
                     cb = state_->on_select;
                     dir_copy = state_->current_dir;
@@ -216,10 +362,12 @@ public:
         if (riid == __uuidof(IPersistFolder2) || riid == __uuidof(IPersistFolder) || riid == __uuidof(IPersist)) {
             return QueryInterface(riid, ppv);
         }
-        PIDLIST_ABSOLUTE cloned = nullptr;
-        {
+        PIDLIST_ABSOLUTE cloned = slot_pidl_ ? ILCloneFull(slot_pidl_) : nullptr;
+        if (!cloned) {
             std::lock_guard<std::mutex> lk(state_->mu);
-            if (state_->folder_pidl) cloned = ILCloneFull(state_->folder_pidl);
+            if (!state_->alias_pidls.empty() && state_->alias_pidls[0]) {
+                cloned = ILCloneFull(state_->alias_pidls[0]);
+            }
         }
         if (!cloned) return E_FAIL;
         const HRESULT hr = SHBindToObject(nullptr, cloned, nullptr, riid, ppv);
@@ -272,18 +420,22 @@ public:
         {
             std::lock_guard<std::mutex> lk(state_->mu);
             if (!state_->alive) return S_OK;
-            if ((dwFlags & kSvsiDeselectOthers) != 0 || cidl == 0) {
+            const ULONGLONG now_ms = GetTickCount64();
+            if ((dwFlags & kSvsiDeselectOthers) != 0 || cidl == 0 ||
+                (state_->last_select_tick_ms > 0 && (now_ms - state_->last_select_tick_ms) > 600)) {
                 state_->accumulated_select.clear();
             }
             if (cidl > 0 && apidl != nullptr && ((dwFlags & kSvsiSelectMask) != 0 || dwFlags == 0)) {
                 for (UINT i = 0; i < cidl; ++i) {
                     if (!apidl[i]) continue;
-                    std::wstring resolved = ResolveChildPidlToFullPath(state_->folder_pidl, state_->current_dir, apidl[i]);
+                    std::wstring resolved = ResolveChildPidlToFullPath(
+                        slot_pidl_, state_->alias_pidls, state_->current_dir, apidl[i]);
                     if (!resolved.empty()) {
                         state_->accumulated_select.push_back(std::move(resolved));
                     }
                 }
                 if (!state_->accumulated_select.empty()) {
+                    state_->last_select_tick_ms = now_ms;
                     cb = state_->on_select;
                     dir_copy = state_->current_dir;
                     batch_copy = state_->accumulated_select;
@@ -306,15 +458,20 @@ public:
     HRESULT STDMETHODCALLTYPE GetCurFolder(PIDLIST_ABSOLUTE* ppidl) override {
         if (!ppidl) return E_POINTER;
         *ppidl = nullptr;
+        if (slot_pidl_) {
+            *ppidl = ILCloneFull(slot_pidl_);
+            return *ppidl ? S_OK : E_OUTOFMEMORY;
+        }
         std::lock_guard<std::mutex> lk(state_->mu);
-        if (!state_->folder_pidl) return S_FALSE;
-        *ppidl = ILCloneFull(state_->folder_pidl);
+        if (state_->alias_pidls.empty() || !state_->alias_pidls[0]) return S_FALSE;
+        *ppidl = ILCloneFull(state_->alias_pidls[0]);
         return *ppidl ? S_OK : E_OUTOFMEMORY;
     }
 
 private:
     std::atomic<ULONG> refs_{1};
     std::shared_ptr<SharedBridgeState> state_;
+    PIDLIST_ABSOLUTE slot_pidl_ = nullptr;
 };
 
 class BlinkShellBrowser final : public IShellBrowser, public IServiceProvider {
@@ -414,17 +571,100 @@ private:
     BlinkShellView* view_ = nullptr;
 };
 
-class BlinkWebBrowserApp final : public IWebBrowserApp, public IServiceProvider {
+// Document object returned by IWebBrowserApp::get_Document().
+// Windows SHOpenFolderAndSelectItems queries IDispatch -> IServiceProvider -> QueryService(IID_IFolderView, IID_IShellView)!
+class BlinkDocumentServiceProvider final : public IDispatch, public IServiceProvider {
 public:
-    BlinkWebBrowserApp(std::shared_ptr<SharedBridgeState> state,
-                       BlinkShellBrowser* browser,
-                       BlinkShellView* view)
-        : state_(std::move(state)), browser_(browser), view_(view) {
+    BlinkDocumentServiceProvider(BlinkShellBrowser* browser, BlinkShellView* view)
+        : browser_(browser), view_(view) {
         if (browser_) browser_->AddRef();
         if (view_) view_->AddRef();
     }
 
+    ~BlinkDocumentServiceProvider() {
+        if (view_) view_->Release();
+        if (browser_) browser_->Release();
+    }
+
+    // IUnknown
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDispatch)) {
+            *ppv = static_cast<IDispatch*>(this);
+        } else if (riid == __uuidof(IServiceProvider)) {
+            *ppv = static_cast<IServiceProvider*>(this);
+        } else {
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return refs_.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) delete this;
+        return r;
+    }
+
+    // IDispatch
+    HRESULT STDMETHODCALLTYPE GetTypeInfoCount(UINT* pctinfo) override {
+        if (pctinfo) *pctinfo = 0;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetTypeInfo(UINT, LCID, ITypeInfo** ppTInfo) override {
+        if (ppTInfo) *ppTInfo = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetIDsOfNames(REFIID, LPOLESTR*, UINT, LCID, DISPID*) override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(DISPID, REFIID, LCID, WORD, DISPPARAMS*, VARIANT*, EXCEPINFO*, UINT*) override {
+        return E_NOTIMPL;
+    }
+
+    // IServiceProvider
+    HRESULT STDMETHODCALLTYPE QueryService(REFGUID guidService, REFIID riid, void** ppvObject) override {
+        if (!ppvObject) return E_POINTER;
+        *ppvObject = nullptr;
+        if (guidService == __uuidof(IFolderView) || guidService == __uuidof(IShellView)) {
+            return view_ ? view_->QueryInterface(riid, ppvObject) : E_NOINTERFACE;
+        }
+        if (browser_) {
+            return browser_->QueryService(guidService, riid, ppvObject);
+        }
+        return E_NOINTERFACE;
+    }
+
+private:
+    std::atomic<ULONG> refs_{1};
+    BlinkShellBrowser* browser_ = nullptr;
+    BlinkShellView* view_ = nullptr;
+};
+
+class BlinkWebBrowserApp final : public IWebBrowserApp, public IServiceProvider {
+public:
+    BlinkWebBrowserApp(std::shared_ptr<SharedBridgeState> state,
+                       HWND fallback_hwnd,
+                       BlinkShellBrowser* browser,
+                       BlinkShellView* view,
+                       BlinkDocumentServiceProvider* doc)
+        : state_(std::move(state)),
+          fallback_hwnd_(fallback_hwnd),
+          browser_(browser),
+          view_(view),
+          doc_(doc) {
+        if (browser_) browser_->AddRef();
+        if (view_) view_->AddRef();
+        if (doc_) doc_->AddRef();
+    }
+
     ~BlinkWebBrowserApp() {
+        if (doc_) doc_->Release();
         if (view_) view_->Release();
         if (browser_) browser_->Release();
     }
@@ -459,8 +699,8 @@ public:
     HRESULT STDMETHODCALLTYPE QueryService(REFGUID guidService, REFIID riid, void** ppvObject) override {
         if (!ppvObject) return E_POINTER;
         *ppvObject = nullptr;
-        if (browser_) {
-            const HRESULT hr = browser_->QueryService(guidService, riid, ppvObject);
+        if (doc_) {
+            const HRESULT hr = doc_->QueryService(guidService, riid, ppvObject);
             if (SUCCEEDED(hr)) return hr;
         }
         return E_NOINTERFACE;
@@ -468,19 +708,18 @@ public:
 
     // IDispatch
     HRESULT STDMETHODCALLTYPE GetTypeInfoCount(UINT* pctinfo) override {
-        if (!pctinfo) return E_POINTER;
-        *pctinfo = 0;
-        return S_OK;
+        if (pctinfo) *pctinfo = 0;
+        return E_NOTIMPL;
     }
     HRESULT STDMETHODCALLTYPE GetTypeInfo(UINT, LCID, ITypeInfo** ppTInfo) override {
         if (ppTInfo) *ppTInfo = nullptr;
         return E_NOTIMPL;
     }
     HRESULT STDMETHODCALLTYPE GetIDsOfNames(REFIID, LPOLESTR*, UINT, LCID, DISPID*) override {
-        return DISP_E_UNKNOWNNAME;
+        return E_NOTIMPL;
     }
     HRESULT STDMETHODCALLTYPE Invoke(DISPID, REFIID, LCID, WORD, DISPPARAMS*, VARIANT*, EXCEPINFO*, UINT*) override {
-        return DISP_E_MEMBERNOTFOUND;
+        return E_NOTIMPL;
     }
 
     // IWebBrowser
@@ -489,9 +728,9 @@ public:
     HRESULT STDMETHODCALLTYPE GoHome() override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GoSearch() override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE Navigate(BSTR, VARIANT*, VARIANT*, VARIANT*, VARIANT*) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE Refresh() override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE Refresh2(VARIANT*) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE Stop() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE Refresh() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Refresh2(VARIANT*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Stop() override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE get_Application(IDispatch** ppDisp) override {
         if (!ppDisp) return E_POINTER;
         *ppDisp = static_cast<IWebBrowserApp*>(this);
@@ -500,15 +739,17 @@ public:
     }
     HRESULT STDMETHODCALLTYPE get_Parent(IDispatch** ppDisp) override {
         if (ppDisp) *ppDisp = nullptr;
-        return S_FALSE;
+        return E_NOTIMPL;
     }
     HRESULT STDMETHODCALLTYPE get_Container(IDispatch** ppDisp) override {
         if (ppDisp) *ppDisp = nullptr;
-        return S_FALSE;
+        return E_NOTIMPL;
     }
     HRESULT STDMETHODCALLTYPE get_Document(IDispatch** ppDisp) override {
-        if (ppDisp) *ppDisp = nullptr;
-        return E_NOTIMPL;
+        if (!ppDisp) return E_POINTER;
+        *ppDisp = nullptr;
+        if (!doc_) return E_FAIL;
+        return doc_->QueryInterface(__uuidof(IDispatch), reinterpret_cast<void**>(ppDisp));
     }
     HRESULT STDMETHODCALLTYPE get_TopLevelContainer(VARIANT_BOOL* pBool) override {
         if (!pBool) return E_POINTER;
@@ -574,12 +815,12 @@ public:
     }
 
     // IWebBrowserApp
-    HRESULT STDMETHODCALLTYPE Quit() override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE ClientToWindow(int*, int*) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE PutProperty(BSTR, VARIANT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE Quit() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ClientToWindow(int*, int*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE PutProperty(BSTR, VARIANT) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GetProperty(BSTR, VARIANT* pvtValue) override {
         if (pvtValue) VariantInit(pvtValue);
-        return S_OK;
+        return E_NOTIMPL;
     }
     HRESULT STDMETHODCALLTYPE get_Name(BSTR* Name) override {
         if (!Name) return E_POINTER;
@@ -588,8 +829,13 @@ public:
     }
     HRESULT STDMETHODCALLTYPE get_HWND(SHANDLE_PTR* pHWND) override {
         if (!pHWND) return E_POINTER;
-        std::lock_guard<std::mutex> lk(state_->mu);
-        *pHWND = reinterpret_cast<SHANDLE_PTR>(state_->hwnd);
+        HWND hw = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(state_->mu);
+            hw = state_->hwnd;
+        }
+        if (!hw) hw = fallback_hwnd_;
+        *pHWND = reinterpret_cast<SHANDLE_PTR>(hw);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE get_FullName(BSTR* FullName) override {
@@ -640,35 +886,286 @@ public:
 private:
     std::atomic<ULONG> refs_{1};
     std::shared_ptr<SharedBridgeState> state_;
+    HWND fallback_hwnd_ = nullptr;
     BlinkShellBrowser* browser_ = nullptr;
     BlinkShellView* view_ = nullptr;
+    BlinkDocumentServiceProvider* doc_ = nullptr;
+};
+
+struct RegisteredCookieSlot {
+    LONG cookie = 0;
+    bool registered = false;
+    BlinkShellView* view = nullptr;
+    BlinkShellBrowser* browser = nullptr;
+    BlinkDocumentServiceProvider* doc = nullptr;
+    BlinkWebBrowserApp* web_app = nullptr;
+
+    void ReleaseObjects() {
+        if (web_app) { web_app->Release(); web_app = nullptr; }
+        if (doc) { doc->Release(); doc = nullptr; }
+        if (browser) { browser->Release(); browser = nullptr; }
+        if (view) { view->Release(); view = nullptr; }
+    }
 };
 
 } // namespace
 
 struct ShellSelectBridge::Impl {
     std::shared_ptr<SharedBridgeState> state = std::make_shared<SharedBridgeState>();
-    BlinkShellView* view = nullptr;
-    BlinkShellBrowser* browser = nullptr;
-    BlinkWebBrowserApp* web_app = nullptr;
-    ComPtr<IShellWindows> shell_windows;
-    LONG cookie = 0;
-    bool registered = false;
-    bool shell_windows_probed = false;
 
-    void EnsureComObjects() {
-        if (web_app) return;
-        view = new BlinkShellView(state);
-        browser = new BlinkShellBrowser(state, view);
-        web_app = new BlinkWebBrowserApp(state, browser, view);
+    // In-process testing fallback objects (always accessible on caller thread)
+    BlinkShellView* test_view = nullptr;
+    BlinkShellBrowser* test_browser = nullptr;
+    BlinkDocumentServiceProvider* test_doc = nullptr;
+    BlinkWebBrowserApp* test_web_app = nullptr;
+
+    // Background STA thread coordination
+    mutable std::mutex req_mu;
+    mutable std::condition_variable req_cv;
+    uint64_t requested_seq = 0;
+    uint64_t completed_seq = 0;
+    std::wstring requested_dir;
+    bool requested_force = false;
+    bool worker_started = false;
+    bool worker_ready = false;
+    bool stopping = false;
+    HWND sta_msg_hwnd = nullptr;
+    std::atomic<bool> any_registered{false};
+    std::thread sta_thread;
+
+    void EnsureTestObjects() {
+        if (test_web_app) return;
+        test_view = new BlinkShellView(state, nullptr);
+        test_browser = new BlinkShellBrowser(state, test_view);
+        test_doc = new BlinkDocumentServiceProvider(test_browser, test_view);
+        test_web_app = new BlinkWebBrowserApp(state, nullptr, test_browser, test_view, test_doc);
     }
 
-    void RevokeOnly() {
-        if (registered && shell_windows) {
-            shell_windows->Revoke(cookie);
+    void StartWorkerIfNeeded() {
+        std::unique_lock<std::mutex> lk(req_mu);
+        if (worker_started) return;
+        stopping = false;
+        worker_ready = false;
+        worker_started = true;
+        sta_thread = std::thread([this]() { RunStaPump(); });
+        req_cv.wait(lk, [this]() { return worker_ready || stopping; });
+    }
+
+    void RunStaPump() {
+        const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        HWND msg_hwnd = CreateWindowExW(
+            0, L"STATIC", L"BlinkShellSelectSTA", 0,
+            0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+
+        {
+            std::lock_guard<std::mutex> lk(req_mu);
+            sta_msg_hwnd = msg_hwnd;
+            worker_ready = true;
         }
-        registered = false;
-        cookie = 0;
+        req_cv.notify_all();
+
+        ComPtr<IShellWindows> shell_windows;
+        bool shell_windows_probed = false;
+        std::vector<RegisteredCookieSlot> active_slots;
+        std::wstring applied_norm_low;
+
+        auto revoke_all_slots = [&]() {
+            for (auto& sl : active_slots) {
+                if (sl.registered && shell_windows) {
+                    shell_windows->Revoke(sl.cookie);
+                }
+                sl.registered = false;
+                sl.ReleaseObjects();
+            }
+            active_slots.clear();
+            any_registered.store(false, std::memory_order_release);
+        };
+
+        auto process_latest_request = [&]() {
+            for (;;) {
+                uint64_t seq = 0;
+                std::wstring raw_dir;
+                bool force_rereg = false;
+                {
+                    std::lock_guard<std::mutex> lk(req_mu);
+                    if (stopping || completed_seq == requested_seq) break;
+                    seq = requested_seq;
+                    raw_dir = requested_dir;
+                    force_rereg = requested_force;
+                    requested_force = false;
+                }
+
+                const std::wstring norm = core::ExpandLocalShortPath(raw_dir);
+                const std::wstring norm_low = core::ToLowerFast(norm);
+
+                if (norm.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lk(state->mu);
+                        state->current_dir.clear();
+                        state->accumulated_select.clear();
+                        state->ClearAliasPidlsLocked();
+                    }
+                    if (test_view) test_view->SetBoundPidl(nullptr);
+                    revoke_all_slots();
+                    applied_norm_low.clear();
+                } else if (force_rereg || norm_low != applied_norm_low || active_slots.empty()) {
+                    auto pidls = CollectDirectoryAliasPidls(norm);
+                    HWND owner_hwnd = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lk(state->mu);
+                        state->current_dir = norm;
+                        state->accumulated_select.clear();
+                        state->ClearAliasPidlsLocked();
+                        for (const auto* p : pidls) {
+                            state->alias_pidls.push_back(ILCloneFull(p));
+                        }
+                        owner_hwnd = state->hwnd;
+                    }
+                    if (test_view) {
+                        test_view->SetBoundPidl(pidls.empty() ? nullptr : pidls[0]);
+                    }
+
+                    revoke_all_slots();
+                    applied_norm_low = norm_low;
+
+                    if (!pidls.empty()) {
+                        if (!shell_windows && !shell_windows_probed) {
+                            shell_windows_probed = true;
+                            CoCreateInstance(
+                                kClsidShellWindows, nullptr,
+                                CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
+                                __uuidof(IShellWindows),
+                                reinterpret_cast<void**>(shell_windows.GetAddressOf()));
+                        }
+
+                        const HWND reg_hwnd = owner_hwnd ? owner_hwnd : msg_hwnd;
+                        const DWORD reg_tid = owner_hwnd
+                            ? GetWindowThreadProcessId(owner_hwnd, nullptr)
+                            : GetCurrentThreadId();
+
+                        auto try_register_all = [&]() -> bool {
+                            if (!shell_windows || !reg_hwnd) return false;
+                            bool any_ok = false;
+                            for (const auto* p : pidls) {
+                                VARIANT var_loc{};
+                                if (!InitVariantFromPidlBytes(p, &var_loc)) continue;
+                                VARIANT var_empty{};
+                                VariantInit(&var_empty);
+
+                                RegisteredCookieSlot sl;
+                                sl.view = new BlinkShellView(state, p);
+                                sl.browser = new BlinkShellBrowser(state, sl.view);
+                                sl.doc = new BlinkDocumentServiceProvider(sl.browser, sl.view);
+                                sl.web_app = new BlinkWebBrowserApp(state, msg_hwnd, sl.browser, sl.view, sl.doc);
+
+                                LONG pending_cookie = 0;
+                                const HRESULT hr_pend = shell_windows->RegisterPending(
+                                    static_cast<LONG>(reg_tid), &var_loc, &var_empty,
+                                    SWC_BROWSER, &pending_cookie);
+
+                                LONG reg_cookie = 0;
+#pragma warning(push)
+#pragma warning(disable : 4311 4302)
+                                const HRESULT hr_reg = shell_windows->Register(
+                                    static_cast<IWebBrowserApp*>(sl.web_app),
+                                    static_cast<LONG>(reinterpret_cast<intptr_t>(reg_hwnd)),
+                                    SWC_BROWSER,
+                                    &reg_cookie);
+#pragma warning(pop)
+                                if (SUCCEEDED(hr_reg)) {
+                                    sl.cookie = reg_cookie;
+                                    sl.registered = true;
+                                    shell_windows->OnNavigate(reg_cookie, &var_loc);
+                                    active_slots.push_back(sl);
+                                    any_ok = true;
+                                } else {
+                                    if (SUCCEEDED(hr_pend) && pending_cookie != 0) {
+                                        shell_windows->Revoke(pending_cookie);
+                                    }
+                                    sl.ReleaseObjects();
+                                }
+                                VariantClear(&var_loc);
+                            }
+                            return any_ok;
+                        };
+
+                        if (shell_windows && !try_register_all()) {
+                            // Reconnect once in case explorer.exe restarted since last probe
+                            shell_windows.Reset();
+                            if (SUCCEEDED(CoCreateInstance(
+                                    kClsidShellWindows, nullptr,
+                                    CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
+                                    __uuidof(IShellWindows),
+                                    reinterpret_cast<void**>(shell_windows.GetAddressOf())))) {
+                                try_register_all();
+                            }
+                        }
+                        any_registered.store(!active_slots.empty(), std::memory_order_release);
+                    }
+
+                    for (auto* p : pidls) {
+                        if (p) CoTaskMemFree(p);
+                    }
+                }
+
+                {
+                    std::lock_guard<std::mutex> lk(req_mu);
+                    if (completed_seq < seq) completed_seq = seq;
+                }
+                req_cv.notify_all();
+            }
+        };
+
+        process_latest_request();
+
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            if (msg.message == kMsgBridgeQuit) {
+                break;
+            }
+            if (msg.message == kMsgBridgeSync) {
+                process_latest_request();
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        revoke_all_slots();
+        shell_windows.Reset();
+        if (msg_hwnd) {
+            DestroyWindow(msg_hwnd);
+        }
+        {
+            std::lock_guard<std::mutex> lk(req_mu);
+            sta_msg_hwnd = nullptr;
+        }
+        if (SUCCEEDED(hr_com)) {
+            CoUninitialize();
+        }
+    }
+
+    void StopWorker() {
+        HWND msg_hwnd = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(req_mu);
+            if (!worker_started) return;
+            stopping = true;
+            msg_hwnd = sta_msg_hwnd;
+        }
+        req_cv.notify_all();
+        if (msg_hwnd) {
+            PostMessageW(msg_hwnd, kMsgBridgeQuit, 0, 0);
+        }
+        if (sta_thread.joinable()) {
+            sta_thread.join();
+        }
+        {
+            std::lock_guard<std::mutex> lk(req_mu);
+            worker_started = false;
+            worker_ready = false;
+            sta_msg_hwnd = nullptr;
+        }
     }
 
     ~Impl() {
@@ -677,11 +1174,11 @@ struct ShellSelectBridge::Impl {
             state->alive = false;
             state->on_select = nullptr;
         }
-        RevokeOnly();
-        shell_windows.Reset();
-        if (web_app) { web_app->Release(); web_app = nullptr; }
-        if (browser) { browser->Release(); browser = nullptr; }
-        if (view) { view->Release(); view = nullptr; }
+        StopWorker();
+        if (test_web_app) { test_web_app->Release(); test_web_app = nullptr; }
+        if (test_doc) { test_doc->Release(); test_doc = nullptr; }
+        if (test_browser) { test_browser->Release(); test_browser = nullptr; }
+        if (test_view) { test_view->Release(); test_view = nullptr; }
     }
 };
 
@@ -695,112 +1192,34 @@ void ShellSelectBridge::Initialize(HWND hwnd, SelectItemsCallback on_select) {
         impl_->state->hwnd = hwnd;
         impl_->state->on_select = std::move(on_select);
     }
-    impl_->EnsureComObjects();
+    impl_->EnsureTestObjects();
+    impl_->StartWorkerIfNeeded();
 }
 
-void ShellSelectBridge::UpdateCurrentFolder(const std::wstring& local_dir_path) {
-    impl_->EnsureComObjects();
-    const std::wstring norm = core::ExpandLocalShortPath(local_dir_path);
-
-    if (norm.empty()) {
-        {
-            std::lock_guard<std::mutex> lk(impl_->state->mu);
-            impl_->state->current_dir.clear();
-            impl_->state->accumulated_select.clear();
-            if (impl_->state->folder_pidl) {
-                CoTaskMemFree(impl_->state->folder_pidl);
-                impl_->state->folder_pidl = nullptr;
-            }
-        }
-        impl_->RevokeOnly();
-        return;
-    }
-
-    // Avoid synchronous PIDL parsing on slow disconnected UNC/FUSE paths
-    PIDLIST_ABSOLUTE new_pidl = nullptr;
-    if (core::IsPotentiallySlowOrVirtualPath(norm)) {
-        // Parse strictly syntactically via simple file-system bind context so slow mounts never block UI!
-        IBindCtx* pbc = nullptr;
-        if (SUCCEEDED(CreateBindCtx(0, &pbc)) && pbc) {
-            BIND_OPTS bo{sizeof(bo)};
-            bo.grfMode = STGM_CREATE;
-            pbc->SetBindOptions(&bo);
-            WIN32_FIND_DATAW fd{};
-            fd.dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
-            SHParseDisplayName(norm.c_str(), pbc, &new_pidl, 0, nullptr);
-            pbc->Release();
-        }
-    }
-    if (!new_pidl) {
-        new_pidl = ILCreateFromPathW(norm.c_str());
-    }
-
-    HWND target_hwnd = nullptr;
+void ShellSelectBridge::UpdateCurrentFolder(const std::wstring& local_dir_path, bool force_reregister) {
+    impl_->EnsureTestObjects();
+    impl_->StartWorkerIfNeeded();
+    HWND msg_hwnd = nullptr;
     {
-        std::lock_guard<std::mutex> lk(impl_->state->mu);
-        if (core::ToLowerFast(impl_->state->current_dir) == core::ToLowerFast(norm) &&
-            impl_->state->folder_pidl != nullptr && impl_->registered) {
-            if (new_pidl) CoTaskMemFree(new_pidl);
-            return;
-        }
-        impl_->state->current_dir = norm;
-        impl_->state->accumulated_select.clear();
-        if (impl_->state->folder_pidl) {
-            CoTaskMemFree(impl_->state->folder_pidl);
-        }
-        impl_->state->folder_pidl = new_pidl;
-        target_hwnd = impl_->state->hwnd;
+        std::lock_guard<std::mutex> lk(impl_->req_mu);
+        impl_->requested_dir = local_dir_path;
+        if (force_reregister) impl_->requested_force = true;
+        ++impl_->requested_seq;
+        msg_hwnd = impl_->sta_msg_hwnd;
     }
-
-    if (!new_pidl || !target_hwnd) return;
-
-    if (!impl_->shell_windows && !impl_->shell_windows_probed) {
-        impl_->shell_windows_probed = true;
-        CoCreateInstance(kClsidShellWindows, nullptr, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
-                         __uuidof(IShellWindows), reinterpret_cast<void**>(impl_->shell_windows.GetAddressOf()));
+    if (msg_hwnd) {
+        PostMessageW(msg_hwnd, kMsgBridgeSync, 0, 0);
     }
-    if (!impl_->shell_windows) return;
+}
 
-    if (!impl_->registered) {
-        LONG c = 0;
-        const HRESULT hr = impl_->shell_windows->Register(
-            static_cast<IWebBrowserApp*>(impl_->web_app),
-            static_cast<LONG>(reinterpret_cast< intptr_t >(target_hwnd)),
-            SWC_EXPLORER,
-            &c);
-        if (SUCCEEDED(hr)) {
-            impl_->cookie = c;
-            impl_->registered = true;
-        }
-    }
-
-    if (impl_->registered) {
-        VARIANT var_loc{};
-        if (InitVariantFromPidlBytes(new_pidl, &var_loc)) {
-            const HRESULT nav_hr = impl_->shell_windows->OnNavigate(impl_->cookie, &var_loc);
-            if (FAILED(nav_hr)) {
-                // Explorer shell may have restarted; reconnect cleanly once
-                impl_->registered = false;
-                impl_->cookie = 0;
-                impl_->shell_windows.Reset();
-                if (SUCCEEDED(CoCreateInstance(kClsidShellWindows, nullptr, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
-                                               __uuidof(IShellWindows),
-                                               reinterpret_cast<void**>(impl_->shell_windows.GetAddressOf()))) &&
-                    impl_->shell_windows) {
-                    LONG c2 = 0;
-                    if (SUCCEEDED(impl_->shell_windows->Register(
-                            static_cast<IWebBrowserApp*>(impl_->web_app),
-                            static_cast<LONG>(reinterpret_cast<intptr_t>(target_hwnd)),
-                            SWC_EXPLORER, &c2))) {
-                        impl_->cookie = c2;
-                        impl_->registered = true;
-                        impl_->shell_windows->OnNavigate(impl_->cookie, &var_loc);
-                    }
-                }
-            }
-            VariantClear(&var_loc);
-        }
-    }
+bool ShellSelectBridge::WaitUntilSynced(DWORD timeout_ms) const {
+    if (!impl_) return false;
+    std::unique_lock<std::mutex> lk(impl_->req_mu);
+    if (!impl_->worker_started) return true;
+    const uint64_t target = impl_->requested_seq;
+    return impl_->req_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this, target]() {
+        return impl_->completed_seq >= target || impl_->stopping;
+    });
 }
 
 void ShellSelectBridge::Shutdown() {
@@ -810,22 +1229,18 @@ void ShellSelectBridge::Shutdown() {
         impl_->state->on_select = nullptr;
         impl_->state->current_dir.clear();
         impl_->state->accumulated_select.clear();
-        if (impl_->state->folder_pidl) {
-            CoTaskMemFree(impl_->state->folder_pidl);
-            impl_->state->folder_pidl = nullptr;
-        }
+        impl_->state->ClearAliasPidlsLocked();
     }
-    impl_->RevokeOnly();
-    impl_->shell_windows.Reset();
+    impl_->StopWorker();
 }
 
 bool ShellSelectBridge::IsRegisteredInShellWindows() const noexcept {
-    return impl_ && impl_->registered;
+    return impl_ && impl_->any_registered.load(std::memory_order_acquire);
 }
 
 IDispatch* ShellSelectBridge::GetBrowserDispatchForTesting() const noexcept {
-    if (!impl_ || !impl_->web_app) return nullptr;
-    return static_cast<IWebBrowserApp*>(impl_->web_app);
+    if (!impl_ || !impl_->test_web_app) return nullptr;
+    return static_cast<IWebBrowserApp*>(impl_->test_web_app);
 }
 
 } // namespace blink::ops

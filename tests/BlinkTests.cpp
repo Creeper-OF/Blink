@@ -29,6 +29,9 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <exdisp.h>
+#include <knownfolders.h>
+#include <oleauto.h>
 #include <wrl/client.h>
 #include <sstream>
 #include <string>
@@ -1386,6 +1389,7 @@ int wmain(int argc, wchar_t** argv) {
             cb_paths = std::move(paths);
         });
         select_bridge.UpdateCurrentFolder(reveal_dir);
+        Check(select_bridge.WaitUntilSynced(3000), "ShellSelectBridge background STA pump syncs target directory");
 
         IDispatch* disp = select_bridge.GetBrowserDispatchForTesting();
         Microsoft::WRL::ComPtr<IServiceProvider> sp;
@@ -1772,6 +1776,186 @@ int wmain(int argc, wchar_t** argv) {
         SetFileAttributesW(d_hidden.c_str(), FILE_ATTRIBUTE_DIRECTORY);
         SetFileAttributesW(d_sysvol.c_str(), FILE_ATTRIBUTE_DIRECTORY);
         SetFileAttributesW(d_recycle.c_str(), FILE_ATTRIBUTE_DIRECTORY);
+    }
+
+    // 14. v2.9.7 Cross-Process SHOpenFolderAndSelectItems Protocol (SWC_BROWSER + get_Document + Alias PIDLs + Non-Blocking STA)
+    {
+        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.7",
+              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.7 across build targets");
+
+        const std::wstring rev_dir = blink::core::JoinPath(root, L"v297_shell_select");
+        CreateDirectoryW(rev_dir.c_str(), nullptr);
+        const std::wstring f_one = blink::core::JoinPath(rev_dir, L"first_item.png");
+        const std::wstring f_two = blink::core::JoinPath(rev_dir, L"second_item.zip");
+        TouchFile(f_one, "one");
+        TouchFile(f_two, "two");
+
+        const std::wstring canon_rev_dir = blink::core::ExpandLocalShortPath(rev_dir);
+        const std::wstring canon_one = blink::core::ExpandLocalShortPath(f_one);
+        const std::wstring canon_two = blink::core::ExpandLocalShortPath(f_two);
+
+        std::mutex cb_mu;
+        std::wstring got_folder;
+        std::vector<std::wstring> got_paths;
+
+        HWND dummy_owner = CreateWindowExW(
+            0, L"STATIC", L"BlinkTestOwner", WS_POPUP,
+            0, 0, 100, 100, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+
+        blink::ops::ShellSelectBridge bridge;
+        bridge.Initialize(dummy_owner, [&](const std::wstring& folder, std::vector<std::wstring> paths) {
+            std::lock_guard<std::mutex> lk(cb_mu);
+            got_folder = folder;
+            got_paths = std::move(paths);
+        });
+
+        LARGE_INTEGER fq{}, t0{}, t1{};
+        QueryPerformanceFrequency(&fq);
+        QueryPerformanceCounter(&t0);
+        bridge.UpdateCurrentFolder(rev_dir, true);
+        QueryPerformanceCounter(&t1);
+        const double ui_call_ms = (fq.QuadPart > 0)
+            ? (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(fq.QuadPart))
+            : 0.0;
+        Check(ui_call_ms < 25.0 && bridge.WaitUntilSynced(4000),
+              "ShellSelectBridge::UpdateCurrentFolder dispatches asynchronously (<25ms UI cost) to dedicated STA pump");
+
+        // 14a. Exact Windows SHOpenFolderAndSelectItems COM chain:
+        //      IWebBrowserApp -> get_Document() -> IServiceProvider -> QueryService(IID_IFolderView, IID_IShellView) -> SelectItem
+        IDispatch* disp = bridge.GetBrowserDispatchForTesting();
+        Microsoft::WRL::ComPtr<IWebBrowserApp> wba;
+        Microsoft::WRL::ComPtr<IDispatch> doc_disp;
+        Microsoft::WRL::ComPtr<IServiceProvider> doc_sp;
+        Microsoft::WRL::ComPtr<IShellView> doc_sv;
+        const bool doc_chain_ok =
+            disp != nullptr &&
+            SUCCEEDED(disp->QueryInterface(__uuidof(IWebBrowserApp), reinterpret_cast<void**>(wba.GetAddressOf()))) &&
+            wba != nullptr &&
+            SUCCEEDED(wba->get_Document(doc_disp.GetAddressOf())) &&
+            doc_disp != nullptr &&
+            SUCCEEDED(doc_disp->QueryInterface(__uuidof(IServiceProvider), reinterpret_cast<void**>(doc_sp.GetAddressOf()))) &&
+            doc_sp != nullptr &&
+            SUCCEEDED(doc_sp->QueryService(__uuidof(IFolderView), __uuidof(IShellView), reinterpret_cast<void**>(doc_sv.GetAddressOf()))) &&
+            doc_sv != nullptr;
+        Check(doc_chain_ok,
+              "IWebBrowserApp::get_Document exposes IDispatch -> IServiceProvider -> QueryService(IID_IFolderView, IID_IShellView)");
+
+        PIDLIST_ABSOLUTE p_one = ILCreateFromPathW(canon_one.c_str());
+        PIDLIST_ABSOLUTE p_two = ILCreateFromPathW(canon_two.c_str());
+        if (doc_sv && p_one && p_two) {
+            {
+                std::lock_guard<std::mutex> lk(cb_mu);
+                got_paths.clear();
+            }
+            const HRESULT hr1 = doc_sv->SelectItem(ILFindLastID(p_one), SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_FOCUSED | SVSI_ENSUREVISIBLE);
+            const HRESULT hr2 = doc_sv->SelectItem(ILFindLastID(p_two), SVSI_SELECT);
+            std::vector<std::wstring> snap;
+            {
+                std::lock_guard<std::mutex> lk(cb_mu);
+                snap = got_paths;
+            }
+            Check(SUCCEEDED(hr1) && SUCCEEDED(hr2) && snap.size() == 2 &&
+                  blink::core::ToLowerFast(blink::core::ExpandLocalShortPath(snap[0])) == blink::core::ToLowerFast(canon_one) &&
+                  blink::core::ToLowerFast(blink::core::ExpandLocalShortPath(snap[1])) == blink::core::ToLowerFast(canon_two),
+                  "Document IShellView::SelectItem resolves multi-item SVSI_SELECT batch identically to SHOpenFolderAndSelectItems");
+        }
+
+        // 14b. Live Windows OS IShellWindows::FindWindowSW(SWC_BROWSER) + SHOpenFolderAndSelectItems integration
+        //      (automatically runs whenever CLSID_ShellWindows Explorer service is active on the Windows host!)
+        if (bridge.IsRegisteredInShellWindows() && p_one && p_two) {
+            constexpr GUID kClsidSW = {
+                0x9ba05972, 0xf6a8, 0x11cf, {0xa4, 0x42, 0x00, 0xa0, 0xc9, 0x0a, 0x8f, 0x39}
+            };
+            Microsoft::WRL::ComPtr<IShellWindows> sw;
+            PIDLIST_ABSOLUTE dir_pidl = ILCreateFromPathW(canon_rev_dir.c_str());
+            if (dir_pidl && SUCCEEDED(CoCreateInstance(kClsidSW, nullptr, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
+                                                       __uuidof(IShellWindows), reinterpret_cast<void**>(sw.GetAddressOf()))) && sw) {
+                const UINT cb = ILGetSize(dir_pidl);
+                SAFEARRAY* psa = SafeArrayCreateVector(VT_UI1, 0, cb);
+                void* dst = nullptr;
+                if (psa && SUCCEEDED(SafeArrayAccessData(psa, &dst)) && dst) {
+                    std::memcpy(dst, dir_pidl, cb);
+                    SafeArrayUnaccessData(psa);
+                    VARIANT var_loc{};
+                    var_loc.vt = VT_ARRAY | VT_UI1;
+                    var_loc.parray = psa;
+                    VARIANT var_empty{};
+                    VariantInit(&var_empty);
+                    LONG found_hwnd = 0;
+                    Microsoft::WRL::ComPtr<IDispatch> found_disp;
+                    const HRESULT hr_find = sw->FindWindowSW(&var_loc, &var_empty, SWC_BROWSER,
+                                                             &found_hwnd, SWFO_NEEDDISPATCH, found_disp.GetAddressOf());
+                    Check(hr_find == S_OK && found_disp != nullptr,
+                          "Live Windows IShellWindows::FindWindowSW(SWC_BROWSER) locates Blink window across COM apartments");
+                    VariantClear(&var_loc);
+                } else if (psa) {
+                    SafeArrayDestroy(psa);
+                }
+
+                // Invoke REAL Win32 SHOpenFolderAndSelectItems!
+                {
+                    std::lock_guard<std::mutex> lk(cb_mu);
+                    got_paths.clear();
+                }
+                PCUITEMID_CHILD kids[2] = { ILFindLastID(p_one), ILFindLastID(p_two) };
+                LARGE_INTEGER s0{}, s1{};
+                QueryPerformanceCounter(&s0);
+                const HRESULT hr_sh = SHOpenFolderAndSelectItems(dir_pidl, 2, kids, 0);
+                QueryPerformanceCounter(&s1);
+                const double sh_ms = (fq.QuadPart > 0)
+                    ? (static_cast<double>(s1.QuadPart - s0.QuadPart) * 1000.0 / static_cast<double>(fq.QuadPart))
+                    : 0.0;
+                std::vector<std::wstring> sh_snap;
+                {
+                    std::lock_guard<std::mutex> lk(cb_mu);
+                    sh_snap = got_paths;
+                }
+                Check(SUCCEEDED(hr_sh) && sh_ms < 800.0 && sh_snap.size() == 2 &&
+                      blink::core::ToLowerFast(blink::core::ExpandLocalShortPath(sh_snap[0])) == blink::core::ToLowerFast(canon_one) &&
+                      blink::core::ToLowerFast(blink::core::ExpandLocalShortPath(sh_snap[1])) == blink::core::ToLowerFast(canon_two),
+                      "Live Win32 SHOpenFolderAndSelectItems completes fast (<800ms) and delivers exact target files to Blink");
+
+                // Also verify KnownFolder Downloads alias PIDL matching in IShellWindows!
+                PWSTR dl_raw = nullptr;
+                PIDLIST_ABSOLUTE dl_kf_pidl = nullptr;
+                if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_DONT_VERIFY, nullptr, &dl_raw)) && dl_raw &&
+                    SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_Downloads, KF_FLAG_DONT_VERIFY, nullptr, &dl_kf_pidl)) && dl_kf_pidl) {
+                    if (GetFileAttributesW(dl_raw) != INVALID_FILE_ATTRIBUTES) {
+                        bridge.UpdateCurrentFolder(dl_raw, true);
+                        bridge.WaitUntilSynced(4000);
+                        const UINT dl_cb = ILGetSize(dl_kf_pidl);
+                        SAFEARRAY* dl_psa = SafeArrayCreateVector(VT_UI1, 0, dl_cb);
+                        void* dl_dst = nullptr;
+                        if (dl_psa && SUCCEEDED(SafeArrayAccessData(dl_psa, &dl_dst)) && dl_dst) {
+                            std::memcpy(dl_dst, dl_kf_pidl, dl_cb);
+                            SafeArrayUnaccessData(dl_psa);
+                            VARIANT v_dl{};
+                            v_dl.vt = VT_ARRAY | VT_UI1;
+                            v_dl.parray = dl_psa;
+                            VARIANT v_emp{};
+                            VariantInit(&v_emp);
+                            LONG dl_hwnd = 0;
+                            Microsoft::WRL::ComPtr<IDispatch> dl_disp;
+                            const HRESULT hr_dl = sw->FindWindowSW(&v_dl, &v_emp, SWC_BROWSER,
+                                                                   &dl_hwnd, SWFO_NEEDDISPATCH, dl_disp.GetAddressOf());
+                            Check(hr_dl == S_OK && dl_disp != nullptr,
+                                  "IShellWindows::FindWindowSW matches FOLDERID_Downloads virtual KnownFolder alias PIDL");
+                            VariantClear(&v_dl);
+                        } else if (dl_psa) {
+                            SafeArrayDestroy(dl_psa);
+                        }
+                    }
+                }
+                if (dl_raw) CoTaskMemFree(dl_raw);
+                if (dl_kf_pidl) CoTaskMemFree(dl_kf_pidl);
+            }
+            if (dir_pidl) CoTaskMemFree(dir_pidl);
+        }
+
+        if (p_one) CoTaskMemFree(p_one);
+        if (p_two) CoTaskMemFree(p_two);
+        bridge.Shutdown();
+        if (dummy_owner) DestroyWindow(dummy_owner);
     }
 
     // Clean up temp folder

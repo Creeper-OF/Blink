@@ -6,6 +6,8 @@
 
 #include <ole2.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
 #include <string>
 #include <thread>
 
@@ -101,18 +103,39 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
                 (low_p == L"shell:::{20d04fe0-3aea-1069-a2d8-08002b30309d}");
             if (is_this_pc_only) {
                 opts.initial_path.clear();
+            } else if (blink::core::IsRecycleBinPath(opts.initial_path)) {
+                opts.initial_path = blink::core::kRecycleBinVirtualPath;
             } else {
-                wchar_t win_dir[MAX_PATH]{};
-                GetWindowsDirectoryW(win_dir, MAX_PATH);
-                const std::wstring exp_exe = std::wstring(win_dir) + L"\\explorer.exe";
-                std::wstring cmd = L"\"" + exp_exe + L"\" \"" + opts.initial_path + L"\"";
-                STARTUPINFOW si{sizeof(si)};
-                PROCESS_INFORMATION pi{};
-                if (CreateProcessW(exp_exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-                    CloseHandle(pi.hThread);
-                    CloseHandle(pi.hProcess);
+                // Resolve filesystem-backed Shell GUID / KnownFolder paths (e.g. Downloads, Desktop, UserFiles)
+                // directly to their real filesystem directory so SHOpenFolderAndSelectItems stays in Blink!
+                std::wstring resolved_fs;
+                const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                PIDLIST_ABSOLUTE ns_pidl = nullptr;
+                if (SUCCEEDED(SHParseDisplayName(opts.initial_path.c_str(), nullptr, &ns_pidl, 0, nullptr)) && ns_pidl) {
+                    PWSTR fs_raw = nullptr;
+                    if (SUCCEEDED(SHGetNameFromIDList(ns_pidl, SIGDN_FILESYSPATH, &fs_raw)) && fs_raw) {
+                        if (fs_raw[0] != L'\0') resolved_fs = fs_raw;
+                        CoTaskMemFree(fs_raw);
+                    }
+                    CoTaskMemFree(ns_pidl);
                 }
-                return 0;
+                if (SUCCEEDED(hr_co)) CoUninitialize();
+
+                if (!resolved_fs.empty()) {
+                    opts.initial_path = std::move(resolved_fs);
+                } else {
+                    wchar_t win_dir[MAX_PATH]{};
+                    GetWindowsDirectoryW(win_dir, MAX_PATH);
+                    const std::wstring exp_exe = std::wstring(win_dir) + L"\\explorer.exe";
+                    std::wstring cmd = L"\"" + exp_exe + L"\" \"" + opts.initial_path + L"\"";
+                    STARTUPINFOW si{sizeof(si)};
+                    PROCESS_INFORMATION pi{};
+                    if (CreateProcessW(exp_exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+                        CloseHandle(pi.hThread);
+                        CloseHandle(pi.hProcess);
+                    }
+                    return 0;
+                }
             }
         }
     }

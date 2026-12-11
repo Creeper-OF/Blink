@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlinkV2 VERSION 2.9.6 LANGUAGES C CXX)
+project(BlinkV2 VERSION 2.9.7 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -21,6 +21,7 @@ if(MSVC)
         NOMINMAX
         _WIN32_WINNT=0x0A00
         NTDDI_VERSION=0x0A00000C
+        BLINK_VERSION_WSTR=L"${PROJECT_VERSION}"
     )
     # Use static CRT in Release for a 100% standalone single-file exe
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -227,6 +228,12 @@ if(MSVC)
         /DELAYLOAD:oleaut32.dll
         /DELAYLOAD:bcrypt.dll
         /DELAYLOAD:psapi.dll
+        /DELAYLOAD:mfplat.dll
+        /DELAYLOAD:mfreadwrite.dll
+        /DELAYLOAD:winmm.dll
+        /DELAYLOAD:iphlpapi.dll
+        /DELAYLOAD:userenv.dll
+        /DELAYLOAD:shlwapi.dll
     )
 endif()
 set_target_properties(Blink PROPERTIES

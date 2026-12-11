@@ -463,6 +463,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
         ui::ShowGlassWindow(hwnd_, cmd_show, [this]() { Render(); }, &host_);
     }
     if (!is_spare_) {
+        SyncShellSelectFolder(true);
         PostMessageW(hwnd_, kMsgPostInit, 0, 0);
     }
     if (!is_spare_ && !settings_.default_fm_prompted && !opts_.measure_startup && opts_.bench_dir.empty() && !is_default_fm_) {
@@ -1113,6 +1114,9 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 if (!parent_dir.empty() && !leaves.empty()) {
                     if (!IsWindowVisible(hwnd_)) {
                         ui::ShowGlassWindow(hwnd_, SW_SHOW, [this]() { Render(); }, &host_);
+                    }
+                    if (IsIconic(hwnd_)) {
+                        ShowWindow(hwnd_, SW_RESTORE);
                     }
                     ForceWindowToForeground(hwnd_);
                     global_search_mode_ = false;
@@ -2087,7 +2091,11 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
             }
             case HitKind::SplitToggle:
                 ws.split_mode = !ws.split_mode;
-                if (!ws.split_mode) compare_mode_ = false;
+                if (!ws.split_mode) {
+                    compare_mode_ = false;
+                    ws.active_pane = 0;
+                }
+                SyncShellSelectFolder();
                 if (ws.split_mode && ws.panes[1].current_path.empty() && !ws.panes[0].current_path.empty()) {
                     NavigatePane(active_tab_, 1, ws.panes[0].current_path, true);
                 }
@@ -3747,18 +3755,18 @@ void BlinkWindow::SyncPaneWatchers() {
     SyncShellSelectFolder();
 }
 
-void BlinkWindow::SyncShellSelectFolder() {
+void BlinkWindow::SyncShellSelectFolder(bool force_reregister) {
     if (!hwnd_ || is_spare_ || shutting_down_.load(std::memory_order_relaxed) ||
         opts_.measure_startup || !opts_.bench_dir.empty() ||
         active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) {
-        shell_select_bridge_.UpdateCurrentFolder(L"");
+        shell_select_bridge_.UpdateCurrentFolder(L"", false);
         return;
     }
     const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
     if (!pane.IsRemote() && !pane.is_search_view && !pane.IsRecycleBin() && !pane.current_path.empty()) {
-        shell_select_bridge_.UpdateCurrentFolder(pane.current_path);
+        shell_select_bridge_.UpdateCurrentFolder(pane.current_path, force_reregister);
     } else {
-        shell_select_bridge_.UpdateCurrentFolder(L"");
+        shell_select_bridge_.UpdateCurrentFolder(L"", false);
     }
 }
 
@@ -4183,6 +4191,11 @@ void BlinkWindow::RevealTargetsInPane(int tab_idx, int pane_idx,
     pane.located_names_lower = std::move(low_targets);
     pane.locate_anim_start_ms = GetTickCount64();
     pane.pending_select_names = std::move(clean_names);
+    if (!pane.IsRemote() && !pane.is_search_view && pane.is_loading &&
+        core::ToLowerFast(core::ExpandLocalShortPath(pane.current_path)) == core::ToLowerFast(norm_dir)) {
+        pane.preserve_scroll_next_load = false;
+        return;
+    }
     NavigatePane(tab_idx, pane_idx, norm_dir, push_history);
 }
 
@@ -4684,6 +4697,7 @@ void BlinkWindow::ActivateFromSpare(StartupOptions child_opts) {
     Render();
     ShowWindow(hwnd_, SW_SHOWNORMAL);
     ForceWindowToForeground(hwnd_);
+    SyncShellSelectFolder(true);
     PostMessageW(hwnd_, kMsgPostInit, 0, 0);
 }
 
@@ -4818,16 +4832,29 @@ void BlinkWindow::DrainPendingExternalRequests() {
                     open_path.clear();
                 }
             }
+            const auto& cur_pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+            const bool same_visible_open =
+                IsWindowVisible(hwnd_) && select_path.empty() && !open_path.empty() &&
+                !cur_pane.IsRemote() && !cur_pane.is_search_view &&
+                core::ToLowerFast(core::ExpandLocalShortPath(cur_pane.current_path)) ==
+                    core::ToLowerFast(core::ExpandLocalShortPath(open_path));
+
             if (!IsWindowVisible(hwnd_)) {
                 if (!select_path.empty()) {
                     RevealTargetInBlink(select_path);
                 } else {
-                    ShowWindow(hwnd_, SW_SHOW);
+                    ui::ShowGlassWindow(hwnd_, SW_SHOW, [this]() { Render(); }, &host_);
+                    if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
                     tabs_[static_cast<size_t>(active_tab_)].active_pane = 0;
                     NavigatePane(active_tab_, 0, open_path, true);
+                    SyncShellSelectFolder(true);
                     Render();
                 }
                 ForceWindowToForeground(hwnd_);
+            } else if (same_visible_open) {
+                if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+                ForceWindowToForeground(hwnd_);
+                SyncShellSelectFolder(true);
             } else {
                 StartupOptions copts;
                 copts.initial_path = open_path;

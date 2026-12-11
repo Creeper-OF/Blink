@@ -1,4 +1,5 @@
 #include "SettingsDialog.h"
+#include "Updater.h"
 #include "Blink/Core/Logger.h"
 #include "Blink/Remote/RemoteClient.h"
 #include "FolderPickerDialog.h"
@@ -525,7 +526,7 @@ void RenderSettingsDlg(SettingsDlgState* st) {
                            1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
         }
         txt(L"Blink 文件管理器", D2D1::RectF(c1.left + 98, c1.top + 18, c1.right - 16, c1.top + 44), st->f_title.Get(), b_txt.Get());
-        txt(L"版本：v2.9.4（x64 原生单文件版）", D2D1::RectF(c1.left + 98, c1.top + 46, c1.right - 134, c1.top + 68), st->f_body.Get(), b_acc.Get());
+        txt(L"版本：v" + std::wstring(kAppVersion) + L"（x64 原生单文件版）", D2D1::RectF(c1.left + 98, c1.top + 46, c1.right - 134, c1.top + 68), st->f_body.Get(), b_acc.Get());
         pill({c1.right - 124, c1.top + 38, c1.right - 16, c1.top + 68}, L"↻ 检查更新", SetHitKind::BtnCheckUpdate, 0, true);
         txt(L"C++20 · Win32 · Direct2D 1.1 · DirectComposition · 零运行库依赖",
             D2D1::RectF(c1.left + 98, c1.top + 72, c1.right - 16, c1.top + 92), st->f_small.Get(), b_mut.Get());

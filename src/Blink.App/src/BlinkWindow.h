@@ -322,7 +322,7 @@ private:
     void PickWallpaperFile();
     void ReloadWallpaperBitmap();
     void ReloadLocateBadgeBitmap();
-    void SyncShellSelectFolder();
+    void SyncShellSelectFolder(bool force_reregister = false);
     void ApplyCustomFolderColor(const std::wstring& color_key);
     void RecordMetricsAndMaybeExit();
 
