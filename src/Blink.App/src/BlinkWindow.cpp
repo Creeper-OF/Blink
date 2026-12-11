@@ -638,9 +638,10 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             return DefWindowProcW(hwnd_, msg, wp, lp);
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {
-                const bool on_grip = (resizing_col_ >= 0) ||
+                const bool on_grip = resizing_sidebar_ || (resizing_col_ >= 0) ||
                     (hovered_hit_ >= 0 && hovered_hit_ < static_cast<int>(hits_.size()) &&
-                     hits_[static_cast<size_t>(hovered_hit_)].kind == HitKind::ColResizeGrip);
+                     (hits_[static_cast<size_t>(hovered_hit_)].kind == HitKind::ColResizeGrip ||
+                      hits_[static_cast<size_t>(hovered_hit_)].kind == HitKind::SidebarResizeGrip));
                 if (on_grip) {
                     SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
                     return TRUE;
@@ -684,22 +685,6 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSELEAVE:
             OnMouseLeave();
             return 0;
-        case WM_SETCURSOR: {
-            if (LOWORD(lp) == HTCLIENT) {
-                if (resizing_sidebar_ || resizing_col_ >= 0) {
-                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
-                    return TRUE;
-                }
-                if (hovered_hit_ >= 0 && hovered_hit_ < static_cast<int>(hits_.size())) {
-                    const auto hk = hits_[static_cast<size_t>(hovered_hit_)].kind;
-                    if (hk == HitKind::SidebarResizeGrip || hk == HitKind::ColResizeGrip) {
-                        SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
-                        return TRUE;
-                    }
-                }
-            }
-            return DefWindowProcW(hwnd_, msg, wp, lp);
-        }
         case WM_CAPTURECHANGED:
             if (resizing_sidebar_) {
                 resizing_sidebar_ = false;

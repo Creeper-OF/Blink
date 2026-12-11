@@ -2131,8 +2131,8 @@ void BlinkWindow::DispatchSidebarTreeLoad(const std::wstring& node_key,
     const std::wstring norm_rdir = remote::NormalizeRemotePath(path.empty() ? L"/" : path);
     pool_.Post(core::TaskLane::BackgroundUi,
                [this, target, node_key, remote_idx, prof, norm_rdir, gen, show_hidden]() {
-                   auto res = remote::RemoteListDirectory(prof, norm_rdir);
-                   std::vector<core::FileEntry> src_entries;
+                   auto res = remote::RemoteList(prof, norm_rdir);
+                   std::vector<remote::RemoteEntry> src_entries;
                    if (res.ok) {
                        src_entries = std::move(res.entries);
                        remote::SaveCachedRemoteDir(prof, norm_rdir, src_entries);
@@ -2149,7 +2149,7 @@ void BlinkWindow::DispatchSidebarTreeLoad(const std::wstring& node_key,
                        if (!show_hidden && dot_hidden) continue;
                        core::SubdirEntry sd;
                        sd.name = e.name;
-                       sd.name_lower = e.name_lower.empty() ? core::ToLowerFast(e.name) : e.name_lower;
+                       sd.name_lower = core::ToLowerFast(e.name);
                        sd.full_path = remote::NormalizeRemotePath(
                            (norm_rdir == L"/") ? (L"/" + e.name) : (norm_rdir + L"/" + e.name));
                        sd.is_hidden = dot_hidden;
