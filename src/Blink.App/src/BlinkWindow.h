@@ -8,6 +8,7 @@
 #include "Blink/Core/DirWatcher.h"
 #include "Blink/Core/FileBrowser.h"
 #include "Blink/Core/Settings.h"
+#include "Blink/Core/SidebarTree.h"
 #include "Blink/Core/Theme.h"
 #include "Blink/Core/ThreadPool.h"
 #include "Blink/FileOps/FileOps.h"
@@ -68,6 +69,9 @@ enum class HitKind : uint8_t {
     SidebarRemoteAdd,
     SidebarRemoteItem,
     SidebarRemoteRemove,
+    SidebarTreeToggle,
+    SidebarTreeItem,
+    SidebarResizeGrip,
     HomeDriveCard,
     HomePlaceCard,
     HomeRemoteCard,
@@ -216,6 +220,19 @@ struct RemoteClipboardState {
     DWORD clipboard_seq = 0;
 };
 
+struct SidebarToggleTarget {
+    std::wstring scope_id;
+    std::wstring node_key;
+    std::wstring path;
+    int remote_idx = -1;
+};
+
+struct SidebarTreeLoadResult {
+    std::wstring node_key;
+    uint64_t generation = 0;
+    std::vector<core::SubdirEntry> children;
+};
+
 class BlinkWindow final {
 public:
     explicit BlinkWindow(StartupOptions opts);
@@ -271,6 +288,12 @@ private:
     void PinActiveLocationToFavorites();
     void OpenPinnedFavorite(int pin_idx, int tab_idx, int pane_idx);
     std::vector<std::pair<std::wstring, bool>> BuildSidebarPlaceToggles() const;
+    void ToggleSidebarTreeTarget(const SidebarToggleTarget& tgt, bool force_reload = false);
+    void DispatchSidebarTreeLoad(const std::wstring& node_key, const std::wstring& path, int remote_idx, uint64_t gen);
+    void DrainSidebarTreeResults();
+    void RefreshExpandedSidebarNodesForLocalDir(const std::wstring& local_dir);
+    void RefreshExpandedSidebarNodesForRemoteDir(int remote_idx, const std::wstring& remote_dir);
+    void RefreshAllExpandedSidebarNodes();
     void BrowseRemoteProfile(int remote_idx, const std::wstring& remote_dir);
     void BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remote_idx, const std::wstring& remote_dir, bool push_history = true);
     void RequestRemoteAuthPrompt(int remote_idx, int tab_idx, int pane_idx,
@@ -407,6 +430,7 @@ private:
     static constexpr UINT kMsgRemoteClipboardImage = WM_APP + 20;
     static constexpr UINT kMsgRemotePreviewReady = WM_APP + 21;
     static constexpr UINT kMsgShellSelectItems = WM_APP + 22;
+    static constexpr UINT kMsgSidebarTreeReady = WM_APP + 23;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr UINT_PTR kSpareWarmTimerId = 2;
     static constexpr UINT_PTR kClipDebounceTimerId = 3;
@@ -596,6 +620,7 @@ private:
     std::wstring transfer_label_;
     std::wstring transfer_result_toast_;
     std::wstring pending_reveal_after_transfer_;
+    std::wstring pending_sidebar_refresh_local_;
     std::atomic<bool> transfer_cancel_{false};
     std::atomic<uint64_t> transfer_done_bytes_{0};
     std::atomic<uint64_t> transfer_total_bytes_{0};
@@ -607,6 +632,13 @@ private:
     ui::RectF sidebar_rect_{};
     float sidebar_scroll_y_ = 0.0f;
     float sidebar_max_scroll_ = 0.0f;
+    bool resizing_sidebar_ = false;
+    float sidebar_drag_start_x_ = 0.0f;
+    float sidebar_drag_start_w_ = 224.0f;
+    core::SidebarTreeState sidebar_tree_;
+    std::vector<SidebarToggleTarget> sidebar_toggle_targets_;
+    std::vector<core::FlatSidebarTreeItem> sidebar_tree_rows_;
+    core::FlatSidebarTreeItem ctx_tree_item_{};
     std::vector<PathCrumb> active_crumbs_;
     std::vector<HitTarget> hits_;
 
@@ -620,11 +652,12 @@ private:
     int64_t last_tick_qpc_ = 0;
     bool animating_ = false;
 
-    std::mutex data_mutex_;
+    mutable std::mutex data_mutex_;
     std::vector<core::DriveInfo> drives_;
     std::vector<core::KnownPlace> places_;
     std::queue<AsyncListingResult> listing_queue_;
     std::queue<RemotePaneMutation> remote_mutation_queue_;
+    std::queue<SidebarTreeLoadResult> sidebar_tree_queue_;
 
     // Cached D2D text formats
     ui::ComPtr<IDWriteTextFormat> fmt_title_;

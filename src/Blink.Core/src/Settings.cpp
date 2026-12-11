@@ -285,6 +285,8 @@ AppSettings LoadSettings() {
                 if (sscanf_s(v.c_str(), "%d,%d,%d,%u", &c, &sh, &a, &vk) == 4 && vk > 0 && (c || sh || a)) {
                     s.quick_search_hotkey = {static_cast<uint32_t>(vk), c != 0, sh != 0, a != 0};
                 }
+            } else if (k == "sidebar_width") {
+                s.sidebar_width = std::clamp(std::stof(v), 180.0f, 460.0f);
             } else if (k == "detail_columns_mask") {
                 s.detail_columns_mask = static_cast<uint32_t>(std::stoul(v)) & 0x3Fu;
             } else if (k == "place_order") {
@@ -387,6 +389,7 @@ bool SaveSettings(const AppSettings& s) {
         << (s.quick_search_hotkey.shift ? 1 : 0) << ","
         << (s.quick_search_hotkey.alt ? 1 : 0) << ","
         << s.quick_search_hotkey.vk << "\n";
+    out << "sidebar_width=" << s.sidebar_width << "\n";
     out << "detail_columns_mask=" << s.detail_columns_mask << "\n";
     out << "auto_check_update=" << (s.auto_check_update ? 1 : 0) << "\n";
     out << "full_debug_log=" << (s.full_debug_log ? 1 : 0) << "\n";

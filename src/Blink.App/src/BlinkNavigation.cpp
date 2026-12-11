@@ -301,6 +301,7 @@ void BlinkWindow::ClearRemoteProfileReferences(int removed_idx) {
     } else if (remote_clipboard_.remote_idx > removed_idx) {
         --remote_clipboard_.remote_idx;
     }
+    sidebar_tree_.ClearAll();
 }
 
 namespace {
@@ -392,12 +393,14 @@ void BlinkWindow::RefreshActivePane() {
     auto& pane = ws.panes[p];
     if (IsPaneRemote(pane)) {
         remote::RemoveCachedRemoteDir(remotes_[static_cast<size_t>(pane.remote_idx)], pane.remote_dir);
+        RefreshExpandedSidebarNodesForRemoteDir(pane.remote_idx, pane.remote_dir);
         BrowseRemoteProfileInPane(active_tab_, p, pane.remote_idx, pane.remote_dir, false);
         return;
     }
     if (pane.current_path.empty()) {
         QueryDrivesAsync();
     } else {
+        RefreshExpandedSidebarNodesForLocalDir(pane.current_path);
         NavigatePane(active_tab_, p, pane.current_path, false);
     }
 }
@@ -573,6 +576,7 @@ void BlinkWindow::ApplyRemoteMutations() {
         q.pop();
         if (!m.toast.empty()) status_toast_ = m.toast;
         const std::wstring target_dir = remote::NormalizeRemotePath(m.remote_dir);
+        RefreshExpandedSidebarNodesForRemoteDir(m.remote_idx, target_dir);
         bool synced_cache = false;
 
         for (auto& ws : tabs_) {
@@ -2086,6 +2090,141 @@ void BlinkWindow::RecordMetricsAndMaybeExit() {
             }
         }
         PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+    }
+}
+
+
+void BlinkWindow::ToggleSidebarTreeTarget(const SidebarToggleTarget& tgt, bool force_reload) {
+    if (tgt.node_key.empty() || tgt.path.empty()) return;
+    uint64_t gen = 0;
+    const auto act = sidebar_tree_.ToggleNode(tgt.node_key, tgt.path, tgt.remote_idx, gen, force_reload);
+    if (act == core::SidebarToggleAction::NeedsAsyncLoad) {
+        DispatchSidebarTreeLoad(tgt.node_key, tgt.path, tgt.remote_idx, gen);
+    }
+    Render();
+}
+
+void BlinkWindow::DispatchSidebarTreeLoad(const std::wstring& node_key,
+                                          const std::wstring& path,
+                                          int remote_idx,
+                                          uint64_t gen) {
+    if (!hwnd_ || shutting_down_.load(std::memory_order_relaxed)) return;
+    const bool show_hidden = settings_.show_hidden;
+    HWND target = hwnd_;
+
+    if (remote_idx < 0) {
+        pool_.Post(core::TaskLane::Realtime, [this, target, node_key, path, gen, show_hidden]() {
+            auto subdirs = core::EnumerateSubdirectories(path, show_hidden);
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                sidebar_tree_queue_.push({node_key, gen, std::move(subdirs)});
+            }
+            if (target && IsWindow(target)) {
+                PostMessageW(target, kMsgSidebarTreeReady, 0, 0);
+            }
+        });
+        return;
+    }
+
+    if (remote_idx >= static_cast<int>(remotes_.size())) return;
+    const auto prof = remotes_[static_cast<size_t>(remote_idx)];
+    const std::wstring norm_rdir = remote::NormalizeRemotePath(path.empty() ? L"/" : path);
+    pool_.Post(core::TaskLane::BackgroundUi,
+               [this, target, node_key, remote_idx, prof, norm_rdir, gen, show_hidden]() {
+                   auto res = remote::RemoteListDirectory(prof, norm_rdir);
+                   std::vector<core::FileEntry> src_entries;
+                   if (res.ok) {
+                       src_entries = std::move(res.entries);
+                       remote::SaveCachedRemoteDir(prof, norm_rdir, src_entries);
+                   } else {
+                       if (res.auth_failed) {
+                           RequestRemoteAuthPrompt(remote_idx, active_tab_, -1, norm_rdir, res.message);
+                       }
+                       remote::LoadCachedRemoteDir(prof, norm_rdir, src_entries);
+                   }
+                   std::vector<core::SubdirEntry> subdirs;
+                   for (const auto& e : src_entries) {
+                       if (!e.is_directory || e.name.empty() || e.name == L"." || e.name == L"..") continue;
+                       const bool dot_hidden = (e.name[0] == L'.');
+                       if (!show_hidden && dot_hidden) continue;
+                       core::SubdirEntry sd;
+                       sd.name = e.name;
+                       sd.name_lower = e.name_lower.empty() ? core::ToLowerFast(e.name) : e.name_lower;
+                       sd.full_path = remote::NormalizeRemotePath(
+                           (norm_rdir == L"/") ? (L"/" + e.name) : (norm_rdir + L"/" + e.name));
+                       sd.is_hidden = dot_hidden;
+                       subdirs.push_back(std::move(sd));
+                       if (subdirs.size() >= 1000) break;
+                   }
+                   std::sort(subdirs.begin(), subdirs.end(),
+                             [](const core::SubdirEntry& a, const core::SubdirEntry& b) {
+                                 const int c = a.name_lower.compare(b.name_lower);
+                                 return (c != 0) ? (c < 0) : (a.name < b.name);
+                             });
+                   {
+                       std::lock_guard<std::mutex> lock(data_mutex_);
+                       sidebar_tree_queue_.push({node_key, gen, std::move(subdirs)});
+                   }
+                   if (target && IsWindow(target)) {
+                       PostMessageW(target, kMsgSidebarTreeReady, 0, 0);
+                   }
+               });
+}
+
+void BlinkWindow::DrainSidebarTreeResults() {
+    std::queue<SidebarTreeLoadResult> q;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        std::swap(q, sidebar_tree_queue_);
+    }
+    bool changed = false;
+    while (!q.empty()) {
+        auto r = std::move(q.front());
+        q.pop();
+        if (sidebar_tree_.ApplyLoadedChildren(r.node_key, r.generation, std::move(r.children))) {
+            changed = true;
+        }
+    }
+    if (changed) {
+        Render();
+    }
+}
+
+void BlinkWindow::RefreshExpandedSidebarNodesForLocalDir(const std::wstring& local_dir) {
+    if (local_dir.empty() || core::IsRecycleBinPath(local_dir)) return;
+    sidebar_tree_.InvalidateCachedPath(local_dir, -1);
+    const auto keys = sidebar_tree_.FindExpandedKeysForLocalPath(local_dir);
+    for (const auto& k : keys) {
+        uint64_t gen = 0;
+        std::wstring cpath;
+        int ridx = -1;
+        if (sidebar_tree_.BeginRefreshIfExpanded(k, gen, &cpath, &ridx)) {
+            DispatchSidebarTreeLoad(k, cpath.empty() ? local_dir : cpath, -1, gen);
+        }
+    }
+}
+
+void BlinkWindow::RefreshExpandedSidebarNodesForRemoteDir(int remote_idx, const std::wstring& remote_dir) {
+    if (remote_idx < 0 || remote_idx >= static_cast<int>(remotes_.size())) return;
+    sidebar_tree_.InvalidateCachedPath(remote_dir, remote_idx);
+    const auto keys = sidebar_tree_.FindExpandedKeysForRemotePath(remote_idx, remote_dir);
+    for (const auto& k : keys) {
+        uint64_t gen = 0;
+        std::wstring cpath;
+        int ridx = remote_idx;
+        if (sidebar_tree_.BeginRefreshIfExpanded(k, gen, &cpath, &ridx)) {
+            DispatchSidebarTreeLoad(k, cpath.empty() ? remote_dir : cpath, remote_idx, gen);
+        }
+    }
+}
+
+void BlinkWindow::RefreshAllExpandedSidebarNodes() {
+    const auto expanded = sidebar_tree_.GetExpandedNodes();
+    for (const auto& info : expanded) {
+        uint64_t gen = 0;
+        if (sidebar_tree_.BeginRefreshIfExpanded(info.node_key, gen)) {
+            DispatchSidebarTreeLoad(info.node_key, info.canonical_path, info.remote_idx, gen);
+        }
     }
 }
 

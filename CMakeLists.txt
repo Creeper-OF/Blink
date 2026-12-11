@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlinkV2 VERSION 2.9.5 LANGUAGES C CXX)
+project(BlinkV2 VERSION 2.9.6 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -60,6 +60,7 @@ add_library(Blink.Core STATIC
     src/Blink.Core/src/ThreadPool.cpp
     src/Blink.Core/src/Theme.cpp
     src/Blink.Core/src/FileBrowser.cpp
+    src/Blink.Core/src/SidebarTree.cpp
     src/Blink.Core/src/Settings.cpp
     src/Blink.Core/src/Pinyin.cpp
     src/Blink.Core/src/BlkIndex.cpp

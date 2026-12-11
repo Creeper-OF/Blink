@@ -342,6 +342,43 @@ void CtxMenuState::OpenForSidebar(int target_idx, bool is_pinned, bool is_home_o
     LayoutPopup(x, y, win_w, win_h);
 }
 
+void CtxMenuState::OpenForSidebarTreeNode(int tree_row_idx, bool is_expanded, bool is_known_empty, bool is_remote,
+                                          float x, float y, float win_w, float win_h) {
+    open = true;
+    for_items = false;
+    target_pane = tree_row_idx;
+    sidebar_target_is_pinned = false;
+    anchor_x = x;
+    anchor_y = y;
+    hovered_quick = -1;
+    hovered_item = -1;
+    ResetSubmenu();
+    static_verbs.clear();
+    shell_ext_loaded = false;
+    shell_ext_items.clear();
+    quick_bar.clear();
+
+    items.clear();
+    items.push_back({L"▶", L"打开", L"", CtxAction::SidebarTreeOpen});
+    items.push_back({L"⊞", L"在新标签页中打开", L"", CtxAction::SidebarTreeOpenNewTab});
+    items.push_back({L"↗", L"在新窗口中打开", L"", CtxAction::SidebarTreeOpenNewWindow});
+    if (!is_known_empty) {
+        items.push_back({is_expanded ? L"▾" : L"▸",
+                         is_expanded ? L"折叠子目录" : L"展开子目录",
+                         L"", CtxAction::SidebarTreeToggleExpand});
+    }
+    items.push_back({L"", L"", L"", CtxAction::None, true});
+    items.push_back({L"★", L"添加到固定收藏", L"", CtxAction::SidebarTreePin});
+    if (!is_remote) {
+        items.push_back({L">_", L"在终端中打开", L"", CtxAction::SidebarTreeTerminal});
+        items.push_back({L"⇄", L"共享此文件夹…", L"", CtxAction::SidebarTreeShare});
+        items.push_back({L"", L"", L"", CtxAction::None, true});
+        items.push_back({L"ⓘ", L"属性", L"", CtxAction::SidebarTreeProperties});
+    }
+
+    LayoutPopup(x, y, win_w, win_h);
+}
+
 void CtxMenuState::OpenForRemote(int remote_idx, float x, float y, float win_w, float win_h,
                                  bool can_mount, const std::wstring& mounted_drive) {
     open = true;

@@ -89,7 +89,15 @@ enum class CtxAction : uint8_t {
     TabClose,
     TabCloseOthers,
     TabCloseRight,
-    TabReopenClosed
+    TabReopenClosed,
+    SidebarTreeOpen,
+    SidebarTreeOpenNewTab,
+    SidebarTreeOpenNewWindow,
+    SidebarTreeToggleExpand,
+    SidebarTreePin,
+    SidebarTreeTerminal,
+    SidebarTreeShare,
+    SidebarTreeProperties
 };
 
 struct CtxMenuItem {
@@ -196,6 +204,8 @@ struct CtxMenuState {
                         float x, float y, float win_w, float win_h,
                         std::vector<std::pair<std::wstring, bool>> place_toggles,
                         bool is_recycle_bin = false);
+    void OpenForSidebarTreeNode(int tree_row_idx, bool is_expanded, bool is_known_empty, bool is_remote,
+                                float x, float y, float win_w, float win_h);
     void OpenForViewDropdown(float x, float y, float win_w, float win_h, int view_mode, bool show_hidden);
     void OpenForColumnHeader(int pane_idx, float x, float y, float win_w, float win_h, uint32_t col_mask);
     void OpenForAppPrefs(float x, float y, float win_w, float win_h, int close_action, bool is_default_fm);

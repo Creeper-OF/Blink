@@ -179,6 +179,10 @@ void BlinkWindow::StartAsyncTransfer(std::vector<std::wstring> sources, std::wst
     LARGE_INTEGER qpc{};
     QueryPerformanceCounter(&qpc);
     transfer_start_qpc_ = qpc.QuadPart;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        pending_sidebar_refresh_local_ = dest_dir;
+    }
     transfer_label_ = (is_move ? L"正在移动 " : L"正在复制 ") +
                       std::to_wstring(sources.size()) + L" 项…";
     status_toast_ = transfer_label_;
@@ -969,6 +973,8 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
         case CtxAction::ToggleHiddenFiles:
             settings_.show_hidden = !settings_.show_hidden;
             core::SaveSettings(settings_);
+            sidebar_tree_.InvalidateAllLoadedChildren();
+            RefreshAllExpandedSidebarNodes();
             RefreshActivePane();
             break;
         case CtxAction::PrefAppearance:
@@ -1004,6 +1010,96 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
                 ? L"已开启：点击关闭按钮时最小化到系统托盘"
                 : L"已切换：点击关闭按钮时直接退出 Blink";
             Render();
+            break;
+        case CtxAction::SidebarTreeOpen:
+        case CtxAction::SidebarTreeOpenNewTab: {
+            if (ctx_tree_item_.full_path.empty()) break;
+            int dst_tab = active_tab_;
+            int dst_pane = active_p;
+            if (action == CtxAction::SidebarTreeOpenNewTab && tabs_.size() < 10) {
+                TabWorkspace nw;
+                nw.panes[0].view_mode = settings_.default_view;
+                nw.panes[1].view_mode = settings_.default_view;
+                tabs_.push_back(std::move(nw));
+                active_tab_ = static_cast<int>(tabs_.size()) - 1;
+                dst_tab = active_tab_;
+                dst_pane = 0;
+            }
+            if (ctx_tree_item_.remote_idx >= 0 &&
+                ctx_tree_item_.remote_idx < static_cast<int>(remotes_.size())) {
+                BrowseRemoteProfileInPane(dst_tab, dst_pane, ctx_tree_item_.remote_idx, ctx_tree_item_.full_path, true);
+            } else {
+                NavigatePane(dst_tab, dst_pane, ctx_tree_item_.full_path, true);
+            }
+            SyncPaneWatchers();
+            KickAnimation();
+            break;
+        }
+        case CtxAction::SidebarTreeOpenNewWindow: {
+            if (ctx_tree_item_.full_path.empty()) break;
+            StartupOptions copts;
+            if (ctx_tree_item_.remote_idx >= 0 &&
+                ctx_tree_item_.remote_idx < static_cast<int>(remotes_.size())) {
+                copts.initial_remote_idx = ctx_tree_item_.remote_idx;
+                copts.initial_remote_dir = ctx_tree_item_.full_path;
+            } else {
+                copts.initial_path = ctx_tree_item_.full_path;
+            }
+            SpawnInProcessWindowWithOptions(std::move(copts));
+            break;
+        }
+        case CtxAction::SidebarTreeToggleExpand: {
+            if (!ctx_tree_item_.node_key.empty() && !ctx_tree_item_.full_path.empty()) {
+                ToggleSidebarTreeTarget({ctx_tree_item_.scope_id, ctx_tree_item_.node_key,
+                                         ctx_tree_item_.full_path, ctx_tree_item_.remote_idx}, false);
+            }
+            break;
+        }
+        case CtxAction::SidebarTreePin: {
+            if (ctx_tree_item_.full_path.empty()) break;
+            std::wstring pin_val;
+            if (ctx_tree_item_.remote_idx >= 0 &&
+                ctx_tree_item_.remote_idx < static_cast<int>(remotes_.size())) {
+                pin_val = EncodeRemotePin(remotes_[static_cast<size_t>(ctx_tree_item_.remote_idx)].name,
+                                          remote::NormalizeRemotePath(ctx_tree_item_.full_path));
+            } else {
+                pin_val = core::NormalizeDirectoryPath(ctx_tree_item_.full_path);
+            }
+            const std::wstring pl = core::ToLowerFast(pin_val);
+            bool exists = false;
+            for (const auto& pf : settings_.pinned_folders) {
+                if (core::ToLowerFast(pf) == pl) { exists = true; break; }
+            }
+            if (!exists && settings_.pinned_folders.size() < 16) {
+                settings_.pinned_folders.push_back(pin_val);
+                core::SaveSettings(settings_);
+                status_toast_ = L"已添加到固定收藏：" + ctx_tree_item_.name;
+            } else if (exists) {
+                status_toast_ = L"该目录已在固定收藏中";
+            }
+            Render();
+            break;
+        }
+        case CtxAction::SidebarTreeTerminal: {
+            if (ctx_tree_item_.remote_idx < 0 && !ctx_tree_item_.full_path.empty()) {
+                const std::wstring dir = ctx_tree_item_.full_path;
+                const std::wstring args = L"-d \"" + dir + L"\"";
+                if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd_, L"open", L"wt.exe", args.c_str(),
+                                                            dir.c_str(), SW_SHOWNORMAL)) <= 32) {
+                    ShellExecuteW(hwnd_, L"open", L"powershell.exe", nullptr, dir.c_str(), SW_SHOWNORMAL);
+                }
+            }
+            break;
+        }
+        case CtxAction::SidebarTreeShare:
+            if (ctx_tree_item_.remote_idx < 0 && !ctx_tree_item_.full_path.empty()) {
+                OpenShareManager(ctx_tree_item_.full_path);
+            }
+            break;
+        case CtxAction::SidebarTreeProperties:
+            if (ctx_tree_item_.remote_idx < 0 && !ctx_tree_item_.full_path.empty()) {
+                OpenBlinkPropertiesForPath(ctx_tree_item_.full_path);
+            }
             break;
         case CtxAction::PrefExitApp:
             CloseAllBlinkInstances();

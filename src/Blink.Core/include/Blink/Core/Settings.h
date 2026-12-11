@@ -50,6 +50,7 @@ struct AppSettings {
     bool wallpaper_video_audio = false; // Default muted for video wallpaper
     WallpaperPauseMode wallpaper_pause_mode = WallpaperPauseMode::PauseOnOtherMaximizedOrFullscreen;
     int wallpaper_fps = 120;         // 10..native_fps (>= native_fps uses DComp zero-redraw hardware direct-out)
+    float sidebar_width = 224.0f;    // 180.0..460.0 (resizable left sidebar width in DIPs)
     float view_zoom = 1.00f;         // 0.75..1.60 (Ctrl+Wheel view zoom)
     bool ctrl_wheel_zoom = true;     // Ctrl + Wheel zooms grid/list view
     bool shift_wheel_view = true;    // Shift + Wheel cycles Details / Grid / Compact

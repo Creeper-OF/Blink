@@ -4,6 +4,7 @@
 #include "Blink/Core/DirWatcher.h"
 #include "Blink/Core/FileBrowser.h"
 #include "Blink/Core/Settings.h"
+#include "Blink/Core/SidebarTree.h"
 #include "Blink/Core/ThreadPool.h"
 #include "Blink/FileOps/FileOps.h"
 #include "Blink/FileOps/ShellSelectBridge.h"
@@ -17,6 +18,7 @@
 #include <libssh2_sftp.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -1638,6 +1640,138 @@ int wmain(int argc, wchar_t** argv) {
               ReadAllBytes(ext_nested) == nested_text &&
               GetFileAttributesW(ext_empty.c_str()) != INVALID_FILE_ATTRIBUTES,
               "Windows native tar.exe lists and extracts Blink-created UTF-8 ZIP archive byte-for-byte");
+    }
+
+    // 13. v2.9.6 Sidebar Lazy Subdirectory Tree Engine & Resizable Sidebar Width Persistence
+    {
+        const std::wstring tree_root = blink::core::JoinPath(root, L"sidebar_tree_box");
+        CreateDirectoryW(tree_root.c_str(), nullptr);
+
+        // Files must never appear in EnumerateSubdirectories
+        TouchFile(blink::core::JoinPath(tree_root, L"readme.txt"), "not a directory");
+
+        const std::wstring d_beta = blink::core::JoinPath(tree_root, L"Beta_项目");
+        const std::wstring d_alpha = blink::core::JoinPath(tree_root, L"alpha_源码");
+        const std::wstring d_hidden = blink::core::JoinPath(tree_root, L".git_hidden");
+        const std::wstring d_sysvol = blink::core::JoinPath(tree_root, L"System Volume Information");
+        const std::wstring d_recycle = blink::core::JoinPath(tree_root, L"$Recycle.Bin");
+        CreateDirectoryW(d_beta.c_str(), nullptr);
+        CreateDirectoryW(d_alpha.c_str(), nullptr);
+        CreateDirectoryW(d_hidden.c_str(), nullptr);
+        CreateDirectoryW(d_sysvol.c_str(), nullptr);
+        CreateDirectoryW(d_recycle.c_str(), nullptr);
+
+        SetFileAttributesW(d_hidden.c_str(), FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN);
+        SetFileAttributesW(d_sysvol.c_str(), FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+        SetFileAttributesW(d_recycle.c_str(), FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+
+        // Nested child inside alpha_源码
+        const std::wstring d_alpha_sub1 = blink::core::JoinPath(d_alpha, L"Core");
+        const std::wstring d_alpha_sub2 = blink::core::JoinPath(d_alpha, L"UI");
+        CreateDirectoryW(d_alpha_sub1.c_str(), nullptr);
+        CreateDirectoryW(d_alpha_sub2.c_str(), nullptr);
+
+        const auto vis_only = blink::core::EnumerateSubdirectories(tree_root, false);
+        Check(vis_only.size() == 2 &&
+              vis_only[0].name == L"alpha_源码" &&
+              vis_only[1].name == L"Beta_项目",
+              "EnumerateSubdirectories returns sorted directories only, omitting files, hidden dirs (show_hidden=false), and super-hidden OS metadata");
+
+        const auto with_hidden = blink::core::EnumerateSubdirectories(tree_root, true);
+        Check(with_hidden.size() == 3 &&
+              with_hidden[0].name == L".git_hidden" && with_hidden[0].is_hidden &&
+              with_hidden[1].name == L"alpha_源码" &&
+              with_hidden[2].name == L"Beta_项目",
+              "EnumerateSubdirectories includes user hidden folders when show_hidden=true while still excluding $Recycle.Bin & System Volume Information");
+
+        // Multi-level SidebarTreeState state machine & scope isolation ("P:..." vs "D:...")
+        blink::core::SidebarTreeState tree;
+        const std::wstring scope_drive = L"D:" + blink::core::ToLowerFast(tree_root);
+        const std::wstring scope_pin = L"P:" + blink::core::ToLowerFast(tree_root);
+        const std::wstring key_drive_root = blink::core::SidebarTreeState::MakeNodeKey(scope_drive, tree_root, false);
+        const std::wstring key_pin_root = blink::core::SidebarTreeState::MakeNodeKey(scope_pin, tree_root, false);
+
+        uint64_t gen1 = 0;
+        const auto act1 = tree.ToggleNode(key_drive_root, tree_root, -1, gen1, false);
+        Check(act1 == blink::core::SidebarToggleAction::NeedsAsyncLoad &&
+              tree.IsExpanded(key_drive_root) && tree.IsLoading(key_drive_root) &&
+              !tree.IsExpanded(key_pin_root),
+              "SidebarTreeState ToggleNode initiates async load and isolates expansion state per sidebar section scope");
+
+        // Stale generation must be rejected
+        Check(!tree.ApplyLoadedChildren(key_drive_root, gen1 + 99, vis_only) &&
+              tree.ApplyLoadedChildren(key_drive_root, gen1, vis_only) &&
+              !tree.IsLoading(key_drive_root) && !tree.IsKnownEmpty(key_drive_root),
+              "SidebarTreeState ApplyLoadedChildren validates generation token and stores loaded subdirectories");
+
+        // Expand nested child alpha_源码 (depth 2)
+        const std::wstring key_alpha = blink::core::SidebarTreeState::MakeNodeKey(scope_drive, d_alpha, false);
+        uint64_t gen_alpha = 0;
+        const auto act_alpha = tree.ToggleNode(key_alpha, d_alpha, -1, gen_alpha, false);
+        const auto alpha_children = blink::core::EnumerateSubdirectories(d_alpha, false);
+        Check(act_alpha == blink::core::SidebarToggleAction::NeedsAsyncLoad &&
+              tree.ApplyLoadedChildren(key_alpha, gen_alpha, alpha_children),
+              "SidebarTreeState expands nested depth-2 child subdirectory node");
+
+        std::vector<blink::core::FlatSidebarTreeItem> flat;
+        tree.AppendFlattenedChildren(scope_drive, tree_root, -1, flat);
+        Check(flat.size() == 4 &&
+              flat[0].name == L"alpha_源码" && flat[0].depth == 1 && flat[0].expanded && !flat[0].is_last_sibling &&
+              flat[1].name == L"Core" && flat[1].depth == 2 && !flat[1].is_last_sibling &&
+              flat[2].name == L"UI" && flat[2].depth == 2 && flat[2].is_last_sibling &&
+              flat[3].name == L"Beta_项目" && flat[3].depth == 1 && !flat[3].expanded && flat[3].is_last_sibling,
+              "SidebarTreeState AppendFlattenedChildren flattens multi-level expanded hierarchy in exact depth-first order with sibling markers");
+
+        // Collapsing and re-expanding root uses cached children without re-querying disk
+        uint64_t gen_col = 0, gen_re = 0;
+        const auto act_col = tree.ToggleNode(key_drive_root, tree_root, -1, gen_col, false);
+        std::vector<blink::core::FlatSidebarTreeItem> flat_collapsed;
+        tree.AppendFlattenedChildren(scope_drive, tree_root, -1, flat_collapsed);
+        const auto act_re = tree.ToggleNode(key_drive_root, tree_root, -1, gen_re, false);
+        std::vector<blink::core::FlatSidebarTreeItem> flat_reopened;
+        tree.AppendFlattenedChildren(scope_drive, tree_root, -1, flat_reopened);
+        Check(act_col == blink::core::SidebarToggleAction::Collapsed && flat_collapsed.empty() &&
+              act_re == blink::core::SidebarToggleAction::ExpandedCached && flat_reopened.size() == 4,
+              "SidebarTreeState collapses and instantaneously re-expands cached multi-level subtree");
+
+        // Empty leaf folder auto-collapses and sets known_empty=true, and InvalidateCachedPath resets it when mutated
+        const std::wstring key_beta = blink::core::SidebarTreeState::MakeNodeKey(scope_drive, d_beta, false);
+        uint64_t gen_beta = 0;
+        tree.ToggleNode(key_beta, d_beta, -1, gen_beta, false);
+        const auto beta_children = blink::core::EnumerateSubdirectories(d_beta, false);
+        tree.ApplyLoadedChildren(key_beta, gen_beta, beta_children);
+        Check(beta_children.empty() && !tree.IsExpanded(key_beta) && tree.IsKnownEmpty(key_beta),
+              "SidebarTreeState marks empty leaf folder as known_empty and auto-collapses chevron");
+
+        tree.InvalidateCachedPath(d_beta, -1);
+        Check(!tree.IsKnownEmpty(key_beta),
+              "SidebarTreeState InvalidateCachedPath clears known_empty when a directory receives new subfolders");
+
+        // Verify FindExpandedKeysForLocalPath & Remote node key normalization
+        const auto exp_keys = tree.FindExpandedKeysForLocalPath(d_alpha);
+        const std::wstring rkey1 = blink::core::SidebarTreeState::MakeNodeKey(L"PR:nas", L"/Media/Anime/", true);
+        const std::wstring rkey2 = blink::core::SidebarTreeState::MakeNodeKey(L"PR:nas", L"\\Media\\Anime", true);
+        Check(exp_keys.size() == 1 && exp_keys[0] == key_alpha && rkey1 == rkey2,
+              "SidebarTreeState FindExpandedKeysForLocalPath locates live expanded nodes and normalizes remote node keys");
+
+        // Verify AppSettings::sidebar_width persistence & bounds clamping
+        const auto orig_s = blink::core::LoadSettings();
+        auto mod_s = orig_s;
+        mod_s.sidebar_width = 312.0f;
+        const bool sw_saved = blink::core::SaveSettings(mod_s);
+        const auto rel_s = blink::core::LoadSettings();
+        mod_s.sidebar_width = 920.0f; // Out-of-range -> must clamp to 460.0f on reload
+        blink::core::SaveSettings(mod_s);
+        const auto clamped_s = blink::core::LoadSettings();
+        blink::core::SaveSettings(orig_s);
+        Check(sw_saved && std::abs(rel_s.sidebar_width - 312.0f) < 0.1f &&
+              std::abs(clamped_s.sidebar_width - 460.0f) < 0.1f,
+              "AppSettings persists custom sidebar_width and clamps out-of-range values to [180, 460] DIPs");
+
+        // Restore normal attributes on simulated super-hidden test dirs so temp cleanup removes them cleanly
+        SetFileAttributesW(d_hidden.c_str(), FILE_ATTRIBUTE_DIRECTORY);
+        SetFileAttributesW(d_sysvol.c_str(), FILE_ATTRIBUTE_DIRECTORY);
+        SetFileAttributesW(d_recycle.c_str(), FILE_ATTRIBUTE_DIRECTORY);
     }
 
     // Clean up temp folder

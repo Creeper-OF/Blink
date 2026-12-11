@@ -684,7 +684,28 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSELEAVE:
             OnMouseLeave();
             return 0;
+        case WM_SETCURSOR: {
+            if (LOWORD(lp) == HTCLIENT) {
+                if (resizing_sidebar_ || resizing_col_ >= 0) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
+                if (hovered_hit_ >= 0 && hovered_hit_ < static_cast<int>(hits_.size())) {
+                    const auto hk = hits_[static_cast<size_t>(hovered_hit_)].kind;
+                    if (hk == HitKind::SidebarResizeGrip || hk == HitKind::ColResizeGrip) {
+                        SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                        return TRUE;
+                    }
+                }
+            }
+            return DefWindowProcW(hwnd_, msg, wp, lp);
+        }
         case WM_CAPTURECHANGED:
+            if (resizing_sidebar_) {
+                resizing_sidebar_ = false;
+                core::SaveSettings(settings_);
+                Render();
+            }
             if (dragging_tab_ >= 0) {
                 dragging_tab_ = -1;
                 tab_drag_moved_ = false;
@@ -871,11 +892,15 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_ERASEBKGND:
             return 1;
+        case kMsgSidebarTreeReady:
+            DrainSidebarTreeResults();
+            return 0;
         case kMsgDirChanged: {
             const int p = static_cast<int>(wp);
             if (active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size()) && p >= 0 && p <= 1) {
                 const auto& pane = tabs_[static_cast<size_t>(active_tab_)].panes[p];
                 if (!pane.IsRemote() && !pane.current_path.empty() && !pane.is_search_view && !pane.is_loading) {
+                    RefreshExpandedSidebarNodesForLocalDir(pane.current_path);
                     NavigatePane(active_tab_, p, pane.current_path, false);
                 }
             }
@@ -889,22 +914,31 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 transfer_total_bytes_.store(0);
             }
             std::wstring reveal_after;
+            std::wstring side_refresh_local;
             {
                 std::lock_guard<std::mutex> lock(data_mutex_);
                 status_toast_ = transfer_result_toast_;
                 transfer_result_toast_.clear();
                 reveal_after = std::move(pending_reveal_after_transfer_);
                 pending_reveal_after_transfer_.clear();
+                side_refresh_local = std::move(pending_sidebar_refresh_local_);
+                pending_sidebar_refresh_local_.clear();
+            }
+            if (!side_refresh_local.empty()) {
+                RefreshExpandedSidebarNodesForLocalDir(side_refresh_local);
             }
             RefreshRemoteManagerDialogIfOpen(status_toast_);
             if (!reveal_after.empty()) {
+                RefreshExpandedSidebarNodesForLocalDir(core::ParentDirectoryPath(reveal_after));
                 RevealTargetInBlink(reveal_after);
             } else if (wp == 0 && active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
                 auto& ws = tabs_[static_cast<size_t>(active_tab_)];
                 for (int p = 0; p < (ws.split_mode ? 2 : 1); ++p) {
                     if (IsPaneRemote(ws.panes[p])) {
+                        RefreshExpandedSidebarNodesForRemoteDir(ws.panes[p].remote_idx, ws.panes[p].remote_dir);
                         BrowseRemoteProfileInPane(active_tab_, p, ws.panes[p].remote_idx, ws.panes[p].remote_dir, false);
                     } else if (!ws.panes[p].current_path.empty() && !ws.panes[p].is_search_view) {
+                        RefreshExpandedSidebarNodesForLocalDir(ws.panes[p].current_path);
                         NavigatePane(active_tab_, p, ws.panes[p].current_path, false);
                     }
                 }
@@ -1422,6 +1456,14 @@ void BlinkWindow::OnMouseMove(float x, float y) {
         }
     }
 
+    // Sidebar width drag-resizing
+    if (resizing_sidebar_ && (GetKeyState(VK_LBUTTON) & 0x8000)) {
+        const float max_side = std::max(180.0f, std::min(460.0f, host_.WidthDip() - 360.0f));
+        settings_.sidebar_width = std::clamp(sidebar_drag_start_w_ + (x - sidebar_drag_start_x_), 180.0f, max_side);
+        Render();
+        return;
+    }
+
     // Column width drag-resizing
     if (resizing_col_ >= 0 && (GetKeyState(VK_LBUTTON) & 0x8000)) {
         const float min_w = (resizing_col_ == 0) ? 140.0f : 64.0f;
@@ -1737,6 +1779,17 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
             home_drag_grab_dy_ = y - h.rect.top;
             return;
         }
+        if (h.kind == HitKind::SidebarResizeGrip) {
+            resizing_sidebar_ = true;
+            sidebar_drag_start_x_ = x;
+            sidebar_drag_start_w_ = std::clamp(settings_.sidebar_width, 180.0f, 460.0f);
+            SetCapture(hwnd_);
+            Render();
+            return;
+        }
+        if (h.kind == HitKind::SidebarTreeToggle || h.kind == HitKind::SidebarTreeItem) {
+            return;
+        }
         if (h.kind == HitKind::ColResizeGrip && h.param >= 0 && h.param < 7) {
             resizing_col_ = h.param;
             col_drag_start_x_ = x;
@@ -1852,6 +1905,13 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
             Render();
             return;
         }
+    }
+    if (resizing_sidebar_) {
+        resizing_sidebar_ = false;
+        ReleaseCapture();
+        core::SaveSettings(settings_);
+        Render();
+        return;
     }
     if (resizing_col_ >= 0) {
         resizing_col_ = -1;
@@ -2082,6 +2142,8 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
             case HitKind::HiddenToggle:
                 settings_.show_hidden = !settings_.show_hidden;
                 core::SaveSettings(settings_);
+                sidebar_tree_.InvalidateAllLoadedChildren();
+                RefreshAllExpandedSidebarNodes();
                 RefreshActivePane();
                 return;
             case HitKind::ThemeDrawerToggle:
@@ -2122,6 +2184,23 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
             }
             case HitKind::SidebarRemoteAdd:
                 AddRemoteConnection();
+                return;
+            case HitKind::SidebarTreeToggle:
+                if (h.param >= 0 && h.param < static_cast<int>(sidebar_toggle_targets_.size())) {
+                    const auto tgt = sidebar_toggle_targets_[static_cast<size_t>(h.param)];
+                    ToggleSidebarTreeTarget(tgt, false);
+                }
+                return;
+            case HitKind::SidebarTreeItem:
+                if (h.param >= 0 && h.param < static_cast<int>(sidebar_tree_rows_.size())) {
+                    const auto row = sidebar_tree_rows_[static_cast<size_t>(h.param)];
+                    ws.active_pane = active_p;
+                    if (row.remote_idx >= 0 && row.remote_idx < static_cast<int>(remotes_.size())) {
+                        BrowseRemoteProfileInPane(active_tab_, active_p, row.remote_idx, row.full_path, true);
+                    } else if (row.remote_idx < 0) {
+                        NavigatePane(active_tab_, active_p, row.full_path, true);
+                    }
+                }
                 return;
             case HitKind::SidebarPinAdd:
                 PinActiveLocationToFavorites();
@@ -2339,6 +2418,100 @@ void BlinkWindow::OnLButtonDblClk(float x, float y) {
             return;
         }
         if (h.kind == HitKind::ColHeaderBar) return;
+        if (h.kind == HitKind::SidebarResizeGrip) {
+            settings_.sidebar_width = 224.0f;
+            core::SaveSettings(settings_);
+            Render();
+            return;
+        }
+        if (h.kind == HitKind::SidebarTreeToggle) {
+            return;
+        }
+        if (h.kind == HitKind::SidebarTreeItem) {
+            if (h.param >= 0 && h.param < static_cast<int>(sidebar_tree_rows_.size())) {
+                const auto row = sidebar_tree_rows_[static_cast<size_t>(h.param)];
+                ToggleSidebarTreeTarget({row.scope_id, row.node_key, row.full_path, row.remote_idx}, false);
+            }
+            return;
+        }
+        if (h.kind == HitKind::SidebarDrive) {
+            std::wstring root;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                if (h.param >= 0 && h.param < static_cast<int>(drives_.size())) {
+                    root = drives_[static_cast<size_t>(h.param)].root;
+                }
+            }
+            if (!root.empty()) {
+                const std::wstring scope = L"D:" + core::ToLowerFast(root);
+                ToggleSidebarTreeTarget({scope, core::SidebarTreeState::MakeNodeKey(scope, root, false), root, -1}, false);
+            }
+            return;
+        }
+        if (h.kind == HitKind::SidebarTreeItem &&
+            h.param >= 0 && h.param < static_cast<int>(sidebar_tree_rows_.size())) {
+            const auto row = sidebar_tree_rows_[static_cast<size_t>(h.param)];
+            TabWorkspace nw;
+            nw.panes[0].view_mode = settings_.default_view;
+            nw.panes[1].view_mode = settings_.default_view;
+            tabs_.push_back(std::move(nw));
+            active_tab_ = static_cast<int>(tabs_.size()) - 1;
+            if (row.remote_idx >= 0 && row.remote_idx < static_cast<int>(remotes_.size())) {
+                BrowseRemoteProfileInPane(active_tab_, 0, row.remote_idx, row.full_path, true);
+            } else {
+                NavigatePane(active_tab_, 0, row.full_path, true);
+            }
+            SyncPaneWatchers();
+            KickAnimation();
+            Render();
+            return;
+        }
+        if (h.kind == HitKind::SidebarPinnedItem) {
+            if (h.param >= 0 && h.param < static_cast<int>(settings_.pinned_folders.size())) {
+                const std::wstring pf = settings_.pinned_folders[static_cast<size_t>(h.param)];
+                std::wstring rname, rdir;
+                if (DecodeRemotePin(pf, rname, rdir)) {
+                    int ridx = -1;
+                    for (int k = 0; k < static_cast<int>(remotes_.size()); ++k) {
+                        if (_wcsicmp(remotes_[static_cast<size_t>(k)].name.c_str(), rname.c_str()) == 0) {
+                            ridx = k;
+                            break;
+                        }
+                    }
+                    if (ridx >= 0) {
+                        const std::wstring scope = L"PR:" + core::ToLowerFast(pf);
+                        ToggleSidebarTreeTarget({scope, core::SidebarTreeState::MakeNodeKey(scope, rdir, true), rdir, ridx}, false);
+                    }
+                } else if (!pf.empty()) {
+                    const std::wstring scope = L"P:" + core::ToLowerFast(pf);
+                    ToggleSidebarTreeTarget({scope, core::SidebarTreeState::MakeNodeKey(scope, pf, false), pf, -1}, false);
+                }
+            }
+            return;
+        }
+        if (h.kind == HitKind::SidebarPlace) {
+            std::wstring target;
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                if (h.param >= 0 && h.param < static_cast<int>(places_.size())) {
+                    target = places_[static_cast<size_t>(h.param)].path;
+                }
+            }
+            if (!target.empty() && !core::IsRecycleBinPath(target)) {
+                const std::wstring scope = L"Q:" + core::ToLowerFast(target);
+                ToggleSidebarTreeTarget({scope, core::SidebarTreeState::MakeNodeKey(scope, target, false), target, -1}, false);
+            }
+            return;
+        }
+        if (h.kind == HitKind::SidebarRemoteItem) {
+            if (h.param >= 0 && h.param < static_cast<int>(remotes_.size())) {
+                const auto& rprof = remotes_[static_cast<size_t>(h.param)];
+                const std::wstring rroot = rprof.remote_root.empty() ? L"/" : remote::NormalizeRemotePath(rprof.remote_root);
+                const std::wstring scope = L"R:" + core::ToLowerFast(rprof.name);
+                ToggleSidebarTreeTarget({scope, core::SidebarTreeState::MakeNodeKey(scope, rroot, true), rroot, h.param}, false);
+            }
+            return;
+        }
         if (h.kind == HitKind::FileItem) {
             ActivateVisibleItem(h.param2, h.param);
             return;
@@ -2454,10 +2627,21 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
         }
     }
 
-    // 0d. Right-clicked on a sidebar quick place, pinned favorite, or sidebar blank area
+    // 0d. Right-clicked on a sidebar tree node, quick place, pinned favorite, or sidebar blank area
     for (int i = static_cast<int>(hits_.size()) - 1; i >= 0; --i) {
         const auto& h = hits_[static_cast<size_t>(i)];
         if (!h.rect.Contains(x, y)) continue;
+        if (h.kind == HitKind::SidebarTreeItem &&
+            h.param >= 0 && h.param < static_cast<int>(sidebar_tree_rows_.size())) {
+            ctx_tree_item_ = sidebar_tree_rows_[static_cast<size_t>(h.param)];
+            ctx_menu_.OpenForSidebarTreeNode(h.param, ctx_tree_item_.expanded, ctx_tree_item_.known_empty,
+                                             ctx_tree_item_.remote_idx >= 0, x, y, W, H);
+            ctx_anim_.Snap(0.0f);
+            ctx_anim_.target = 1.0f;
+            KickAnimation();
+            Render();
+            return;
+        }
         if (h.kind == HitKind::SidebarPlace && h.param >= 0) {
             const bool is_home = (h.param == 0);
             bool is_rb_place = false;
@@ -3259,6 +3443,67 @@ bool BlinkWindow::ResolveDropTarget(float x_dip, float y_dip, std::wstring& out_
                     }
                 }
             }
+        }
+        if (h.kind == HitKind::SidebarTreeItem &&
+            h.param >= 0 && h.param < static_cast<int>(sidebar_tree_rows_.size())) {
+            const auto& row = sidebar_tree_rows_[static_cast<size_t>(h.param)];
+            if (row.remote_idx >= 0 && row.remote_idx < static_cast<int>(remotes_.size())) {
+                out_dir = L"__BLINK_REMOTE__:" + std::to_wstring(row.remote_idx) + L":" +
+                          remote::NormalizeRemotePath(row.full_path);
+                out_rect = h.rect;
+                return true;
+            }
+            if (row.remote_idx < 0 && !row.full_path.empty()) {
+                out_dir = row.full_path;
+                out_rect = h.rect;
+                return true;
+            }
+        }
+        if (h.kind == HitKind::SidebarPinnedItem &&
+            h.param >= 0 && h.param < static_cast<int>(settings_.pinned_folders.size())) {
+            const std::wstring& pf = settings_.pinned_folders[static_cast<size_t>(h.param)];
+            std::wstring rname, rdir;
+            if (DecodeRemotePin(pf, rname, rdir)) {
+                for (int k = 0; k < static_cast<int>(remotes_.size()); ++k) {
+                    if (_wcsicmp(remotes_[static_cast<size_t>(k)].name.c_str(), rname.c_str()) == 0) {
+                        out_dir = L"__BLINK_REMOTE__:" + std::to_wstring(k) + L":" +
+                                  remote::NormalizeRemotePath(rdir);
+                        out_rect = h.rect;
+                        return true;
+                    }
+                }
+            } else if (!pf.empty()) {
+                out_dir = pf;
+                out_rect = h.rect;
+                return true;
+            }
+        }
+        if (h.kind == HitKind::SidebarDrive && h.param >= 0) {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            if (h.param < static_cast<int>(drives_.size()) && !drives_[static_cast<size_t>(h.param)].root.empty()) {
+                out_dir = drives_[static_cast<size_t>(h.param)].root;
+                out_rect = h.rect;
+                return true;
+            }
+        }
+        if (h.kind == HitKind::SidebarPlace && h.param >= 0) {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            if (h.param < static_cast<int>(places_.size())) {
+                const std::wstring& p = places_[static_cast<size_t>(h.param)].path;
+                if (!p.empty() && !core::IsRecycleBinPath(p)) {
+                    out_dir = p;
+                    out_rect = h.rect;
+                    return true;
+                }
+            }
+        }
+        if (h.kind == HitKind::SidebarRemoteItem &&
+            h.param >= 0 && h.param < static_cast<int>(remotes_.size())) {
+            const auto& rprof = remotes_[static_cast<size_t>(h.param)];
+            out_dir = L"__BLINK_REMOTE__:" + std::to_wstring(h.param) + L":" +
+                      remote::NormalizeRemotePath(rprof.remote_root.empty() ? L"/" : rprof.remote_root);
+            out_rect = h.rect;
+            return true;
         }
         if (h.kind == HitKind::PaneActivate && h.param >= 0 && h.param < 2) {
             const auto& pane = ws.panes[h.param];

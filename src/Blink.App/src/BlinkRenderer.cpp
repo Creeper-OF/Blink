@@ -491,12 +491,14 @@ void BlinkWindow::Render() {
     const float body_bottom = H - kStatusBarHeight - 2.0f;
     dc->DrawLine(D2D1::Point2F(0.0f, body_top - 2.0f), D2D1::Point2F(W, body_top - 2.0f), br_border.Get(), 1.0f);
 
-    // 4. Borderless Integrated Frosted Left Sidebar (Scrollable with mouse wheel!)
-    const ui::RectF side_r{0.0f, body_top - 1.0f, kSidebarWidth, body_bottom + 1.0f};
+    // 4. Borderless Integrated Frosted Left Sidebar (Resizable + Lazy Expandable Subdirectory Tree!)
+    const float max_side_w = std::max(180.0f, std::min(460.0f, W - 360.0f));
+    const float side_w = std::clamp(settings_.sidebar_width, 180.0f, max_side_w);
+    const ui::RectF side_r{0.0f, body_top - 1.0f, side_w, body_bottom + 1.0f};
     sidebar_rect_ = side_r;
     dc->FillRectangle(ToD2D(side_r), br_sidebar.Get());
-    dc->DrawLine(D2D1::Point2F(kSidebarWidth, body_top - 1.0f),
-                 D2D1::Point2F(kSidebarWidth, body_bottom + 1.0f), br_border.Get(), 1.0f);
+    dc->DrawLine(D2D1::Point2F(side_w, body_top - 1.0f),
+                 D2D1::Point2F(side_w, body_bottom + 1.0f), br_border.Get(), 1.0f);
 
     std::vector<core::KnownPlace> local_places;
     std::vector<core::DriveInfo> local_drives;
@@ -506,6 +508,56 @@ void BlinkWindow::Render() {
         local_drives = drives_;
     }
 
+    sidebar_toggle_targets_.clear();
+    sidebar_tree_rows_.clear();
+
+    auto br_tree_guide = host_.CreateBrush({palette_.border.r, palette_.border.g, palette_.border.b,
+                                            palette_.is_dark ? 0.50f : 0.62f});
+
+    auto lookup_folder_preset = [&](const std::wstring& local_dir) -> std::wstring {
+        if (local_dir.empty() || settings_.theme.folder_icons.empty()) return {};
+        const std::wstring key = core::ToLowerFast(core::NormalizeDirectoryPath(local_dir));
+        auto it = settings_.theme.folder_icons.find(key);
+        return (it != settings_.theme.folder_icons.end()) ? it->second : std::wstring{};
+    };
+
+    auto resolve_remote_idx_by_name = [&](const std::wstring& rname) -> int {
+        for (int k = 0; k < static_cast<int>(remotes_.size()); ++k) {
+            if (_wcsicmp(remotes_[static_cast<size_t>(k)].name.c_str(), rname.c_str()) == 0) {
+                return k;
+            }
+        }
+        return -1;
+    };
+
+    auto draw_tree_chevron = [&](const ui::RectF& cr, bool expanded, bool loading, bool hov_chev, bool sel_row) {
+        if (hov_chev) {
+            dc->FillRoundedRectangle(ToRounded(cr, 4.5f), br_active.Get());
+        }
+        const float cx = (cr.left + cr.right) * 0.5f;
+        const float cy = (cr.top + cr.bottom) * 0.5f;
+        ID2D1Brush* cbr = (hov_chev || loading || sel_row) ? br_accent.Get() : br_muted.Get();
+        if (loading) {
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.7f, 2.7f), br_accent.Get(), 1.35f);
+        } else if (expanded) {
+            dc->DrawLine(D2D1::Point2F(cx - 3.3f, cy - 1.3f), D2D1::Point2F(cx, cy + 2.1f), cbr, 1.45f);
+            dc->DrawLine(D2D1::Point2F(cx, cy + 2.1f), D2D1::Point2F(cx + 3.3f, cy - 1.3f), cbr, 1.45f);
+        } else {
+            dc->DrawLine(D2D1::Point2F(cx - 1.3f, cy - 3.3f), D2D1::Point2F(cx + 2.1f, cy), cbr, 1.45f);
+            dc->DrawLine(D2D1::Point2F(cx + 2.1f, cy), D2D1::Point2F(cx - 1.3f, cy + 3.3f), cbr, 1.45f);
+        }
+    };
+
+    auto push_root_tree_toggle = [&](const ui::RectF& cr, const std::wstring& scope_id,
+                                     const std::wstring& path, int remote_idx, bool sel_row) {
+        const std::wstring nkey = core::SidebarTreeState::MakeNodeKey(scope_id, path, remote_idx >= 0);
+        if (sidebar_tree_.IsKnownEmpty(nkey)) return;
+        const int tidx = static_cast<int>(sidebar_toggle_targets_.size());
+        sidebar_toggle_targets_.push_back({scope_id, nkey, path, remote_idx});
+        const bool hov_c = push_hit(cr, HitKind::SidebarTreeToggle, tidx);
+        draw_tree_chevron(cr, sidebar_tree_.IsExpanded(nkey), sidebar_tree_.IsLoading(nkey), hov_c, sel_row);
+    };
+
     dc->PushAxisAlignedClip(ToD2D(side_r), D2D1_ANTIALIAS_MODE_ALIASED);
     auto in_side = [&](float top, float bottom) {
         return bottom >= side_r.top && top <= side_r.bottom;
@@ -513,10 +565,90 @@ void BlinkWindow::Render() {
 
     float sy = side_r.top + 10.0f - sidebar_scroll_y_;
     const std::wstring cur_lower = core::ToLowerFast(active_pane.current_path);
+    const std::wstring cur_exp_lower = (!active_is_remote && !active_pane.current_path.empty())
+        ? core::ToLowerFast(core::ExpandLocalShortPath(active_pane.current_path))
+        : std::wstring{};
+
+    auto render_expanded_subtree = [&](const std::wstring& scope_id,
+                                       const std::wstring& root_path,
+                                       int remote_idx) {
+        const size_t start_idx = sidebar_tree_rows_.size();
+        sidebar_tree_.AppendFlattenedChildren(scope_id, root_path, remote_idx, sidebar_tree_rows_);
+        if (sidebar_tree_rows_.size() == start_idx) return;
+
+        bool active_ancestors[12]{};
+        for (size_t ri = start_idx; ri < sidebar_tree_rows_.size(); ++ri) {
+            const auto& row = sidebar_tree_rows_[ri];
+            const int d_clamped = std::clamp(row.depth, 1, 10);
+            const float indent = static_cast<float>(d_clamped) * 12.0f;
+            const ui::RectF tr{6.0f, sy, side_w - 8.0f, sy + 25.0f};
+            if (in_side(tr.top, tr.bottom)) {
+                bool sel = false;
+                if (row.remote_idx >= 0 && active_is_remote && active_pane.remote_idx == row.remote_idx) {
+                    sel = (remote::NormalizeRemotePath(active_pane.remote_dir) ==
+                           remote::NormalizeRemotePath(row.full_path));
+                } else if (row.remote_idx < 0 && !active_is_remote && !cur_exp_lower.empty()) {
+                    sel = (core::ToLowerFast(core::ExpandLocalShortPath(row.full_path)) == cur_exp_lower);
+                }
+
+                const bool hov_row = push_hit(tr, HitKind::SidebarTreeItem, static_cast<int>(ri));
+                bool hov_chev = false;
+                const ui::RectF chev_r{7.0f + indent, tr.top + 1.0f, 23.0f + indent, tr.bottom - 1.0f};
+                if (!row.known_empty) {
+                    const int tidx = static_cast<int>(sidebar_toggle_targets_.size());
+                    sidebar_toggle_targets_.push_back({row.scope_id, row.node_key, row.full_path, row.remote_idx});
+                    hov_chev = push_hit(chev_r, HitKind::SidebarTreeToggle, tidx);
+                }
+
+                if (sel) {
+                    dc->FillRoundedRectangle(ToRounded(tr, 6.5f), br_accent_sub.Get());
+                    dc->FillRoundedRectangle(
+                        ToRounded({tr.left + 2.0f, tr.top + 5.5f, tr.left + 5.0f, tr.bottom - 5.5f}, 1.5f),
+                        br_accent.Get());
+                } else if (hov_row || hov_chev) {
+                    dc->FillRoundedRectangle(ToRounded(tr, 6.5f), br_hover.Get());
+                }
+
+                // Crisp vertical & elbow hierarchy guide lines
+                for (int lv = 1; lv < d_clamped; ++lv) {
+                    if (!active_ancestors[lv]) continue;
+                    const float gx = 15.0f + static_cast<float>(lv - 1) * 12.0f;
+                    dc->DrawLine(D2D1::Point2F(gx, tr.top), D2D1::Point2F(gx, tr.bottom + 1.0f),
+                                 br_tree_guide.Get(), 1.0f);
+                }
+                const float cur_gx = 15.0f + static_cast<float>(d_clamped - 1) * 12.0f;
+                const float mid_y = tr.top + 12.5f;
+                dc->DrawLine(D2D1::Point2F(cur_gx, tr.top),
+                             D2D1::Point2F(cur_gx, row.is_last_sibling ? mid_y : (tr.bottom + 1.0f)),
+                             br_tree_guide.Get(), 1.0f);
+                dc->DrawLine(D2D1::Point2F(cur_gx, mid_y),
+                             D2D1::Point2F(cur_gx + (row.known_empty ? 7.0f : 3.5f), mid_y),
+                             br_tree_guide.Get(), 1.0f);
+
+                if (!row.known_empty) {
+                    draw_tree_chevron(chev_r, row.expanded, row.loading, hov_chev, sel);
+                }
+
+                const ui::RectF icon_r{24.0f + indent, tr.top + 4.5f, 39.0f + indent, tr.top + 19.5f};
+                ui::DrawFileIcon(dc, icon_r, core::FileCategory::Folder, row.is_reparse, false,
+                                 palette_.is_dark,
+                                 (row.remote_idx < 0) ? lookup_folder_preset(row.full_path) : std::wstring{});
+
+                draw_text(row.name, {43.0f + indent, tr.top, tr.right - 6.0f, tr.bottom},
+                          sel ? fmt_body_bold_.Get() : fmt_small_.Get(),
+                          row.is_hidden ? br_muted.Get() : br_text.Get());
+            }
+            active_ancestors[d_clamped] = !row.is_last_sibling;
+            sy += 26.0f;
+        }
+    };
+
     for (int i = 0; i < static_cast<int>(local_places.size()); ++i) {
         const auto& pl = local_places[static_cast<size_t>(i)];
         if (i > 0 && core::IsSidebarPlaceHidden(settings_, pl.name)) continue;
-        const ui::RectF nr{10.0f, sy, kSidebarWidth - 10.0f, sy + 30.0f};
+        const bool expandable_place = (!pl.path.empty() && !core::IsRecycleBinPath(pl.path));
+        const std::wstring q_scope = expandable_place ? (L"Q:" + core::ToLowerFast(pl.path)) : std::wstring{};
+        const ui::RectF nr{6.0f, sy, side_w - 8.0f, sy + 30.0f};
         if (in_side(nr.top, nr.bottom)) {
             const bool sel = (!active_is_remote && core::ToLowerFast(pl.path) == cur_lower);
             const bool hov = push_hit(nr, HitKind::SidebarPlace, i);
@@ -528,12 +660,18 @@ void BlinkWindow::Render() {
             } else if (hov) {
                 dc->FillRoundedRectangle(ToRounded(nr, 7.0f), br_hover.Get());
             }
-            ui::DrawFluentGlyph(dc, {nr.left + 12.0f, nr.top + 7.5f, nr.left + 27.0f, nr.top + 22.5f},
+            if (expandable_place) {
+                push_root_tree_toggle({7.0f, nr.top + 3.0f, 23.0f, nr.bottom - 3.0f}, q_scope, pl.path, -1, sel);
+            }
+            ui::DrawFluentGlyph(dc, {24.0f, nr.top + 7.5f, 39.0f, nr.top + 22.5f},
                                 GlyphForPlace(pl.name), sel ? palette_.accent : palette_.text_secondary, 1.35f);
-            draw_text(pl.name, {nr.left + 35.0f, nr.top, nr.right - 8.0f, nr.bottom},
+            draw_text(pl.name, {45.0f, nr.top, nr.right - 8.0f, nr.bottom},
                       sel ? fmt_body_bold_.Get() : fmt_body_.Get(), br_text.Get());
         }
         sy += 32.0f;
+        if (expandable_place) {
+            render_expanded_subtree(q_scope, pl.path, -1);
+        }
     }
 
     // Pinned Favorites section (supports both local folders and remote storage locations!)
@@ -541,11 +679,11 @@ void BlinkWindow::Render() {
     if (!settings_.pinned_folders.empty() || can_pin_cur) {
         sy += 6.0f;
         if (in_side(sy - 4.0f, sy + 22.0f)) {
-            dc->DrawLine(D2D1::Point2F(16.0f, sy - 3.0f), D2D1::Point2F(kSidebarWidth - 16.0f, sy - 3.0f), br_border.Get(), 1.0f);
-            draw_text(L"已固定收藏", {18.0f, sy + 2.0f, kSidebarWidth - 52.0f, sy + 20.0f},
+            dc->DrawLine(D2D1::Point2F(16.0f, sy - 3.0f), D2D1::Point2F(side_w - 16.0f, sy - 3.0f), br_border.Get(), 1.0f);
+            draw_text(L"已固定收藏", {18.0f, sy + 2.0f, side_w - 52.0f, sy + 20.0f},
                       fmt_small_.Get(), br_muted.Get());
             if (can_pin_cur) {
-                const ui::RectF pin_btn{kSidebarWidth - 54.0f, sy + 1.0f, kSidebarWidth - 12.0f, sy + 20.0f};
+                const ui::RectF pin_btn{side_w - 54.0f, sy + 1.0f, side_w - 12.0f, sy + 20.0f};
                 if (push_hit(pin_btn, HitKind::SidebarPinAdd)) {
                     dc->FillRoundedRectangle(ToRounded(pin_btn, 5.0f), br_hover.Get());
                 }
@@ -555,73 +693,89 @@ void BlinkWindow::Render() {
         sy += 23.0f;
         for (int i = 0; i < static_cast<int>(settings_.pinned_folders.size()); ++i) {
             const std::wstring& pf = settings_.pinned_folders[static_cast<size_t>(i)];
-            const ui::RectF pr{10.0f, sy, kSidebarWidth - 10.0f, sy + 27.0f};
+            std::wstring rname, rdir;
+            const bool is_rpin = DecodeRemotePin(pf, rname, rdir);
+            const int pin_ridx = is_rpin ? resolve_remote_idx_by_name(rname) : -1;
+            const bool pin_expandable = (!is_rpin && !pf.empty()) || (is_rpin && pin_ridx >= 0);
+            const std::wstring p_scope = (is_rpin ? L"PR:" : L"P:") + core::ToLowerFast(pf);
+            const std::wstring p_path = is_rpin ? rdir : pf;
+
+            const ui::RectF pr{6.0f, sy, side_w - 8.0f, sy + 27.0f};
             if (in_side(pr.top, pr.bottom)) {
                 const ui::RectF rm_r{pr.right - 22.0f, pr.top + 4.0f, pr.right - 4.0f, pr.bottom - 4.0f};
-                std::wstring rname, rdir;
-                const bool is_rpin = DecodeRemotePin(pf, rname, rdir);
                 bool sel = false;
                 if (is_rpin && active_is_remote && active_pane.remote_idx >= 0 &&
                     active_pane.remote_idx < static_cast<int>(remotes_.size())) {
-                    sel = (remotes_[static_cast<size_t>(active_pane.remote_idx)].name == rname &&
-                           remote::NormalizeRemotePath(active_pane.remote_dir) == rdir);
-                } else if (!is_rpin && !active_is_remote) {
-                    sel = (core::ToLowerFast(pf) == cur_lower);
+                    sel = (_wcsicmp(remotes_[static_cast<size_t>(active_pane.remote_idx)].name.c_str(), rname.c_str()) == 0 &&
+                           remote::NormalizeRemotePath(active_pane.remote_dir) == remote::NormalizeRemotePath(rdir));
+                } else if (!is_rpin && !active_is_remote && !cur_exp_lower.empty()) {
+                    sel = (core::ToLowerFast(core::ExpandLocalShortPath(pf)) == cur_exp_lower);
                 }
                 const bool hov = push_hit(pr, HitKind::SidebarPinnedItem, i);
                 const bool hov_rm = push_hit(rm_r, HitKind::SidebarPinnedRemove, i);
                 if (sel) dc->FillRoundedRectangle(ToRounded(pr, 7.0f), br_accent_sub.Get());
                 else if (hov || hov_rm) dc->FillRoundedRectangle(ToRounded(pr, 7.0f), br_hover.Get());
 
+                if (pin_expandable) {
+                    push_root_tree_toggle({7.0f, pr.top + 2.0f, 23.0f, pr.bottom - 2.0f}, p_scope, p_path, pin_ridx, sel);
+                }
+
                 std::wstring disp;
                 if (is_rpin) {
                     disp = (rdir == L"/") ? rname : (rname + L" · " + rdir);
-                    ui::DrawFluentGlyph(dc, {pr.left + 10.0f, pr.top + 6.0f, pr.left + 25.0f, pr.top + 21.0f},
+                    ui::DrawFluentGlyph(dc, {24.0f, pr.top + 6.0f, 39.0f, pr.top + 21.0f},
                                         ui::FluentGlyph::Cloud, palette_.accent);
                 } else {
                     const size_t sep = pf.find_last_of(L"\\/");
                     disp = (sep != std::wstring::npos && sep + 1 < pf.size()) ? pf.substr(sep + 1) : pf;
-                    ui::DrawFileIcon(dc, {pr.left + 10.0f, pr.top + 5.5f, pr.left + 26.0f, pr.top + 21.5f},
-                                     core::FileCategory::Folder, false, false, palette_.is_dark);
+                    ui::DrawFileIcon(dc, {24.0f, pr.top + 5.5f, 40.0f, pr.top + 21.5f},
+                                     core::FileCategory::Folder, false, false, palette_.is_dark,
+                                     lookup_folder_preset(pf));
                 }
-                draw_text(disp, {pr.left + 32.0f, pr.top, pr.right - 24.0f, pr.bottom},
+                draw_text(disp, {44.0f, pr.top, pr.right - 24.0f, pr.bottom},
                           sel ? fmt_body_bold_.Get() : fmt_small_.Get(), br_text.Get());
                 if (hov || hov_rm) {
                     draw_text(L"×", rm_r, fmt_center_.Get(), hov_rm ? br_danger.Get() : br_muted.Get());
                 }
             }
             sy += 28.0f;
+            if (pin_expandable) {
+                render_expanded_subtree(p_scope, p_path, pin_ridx);
+            }
         }
     }
 
     // Drives section
     sy += 8.0f;
     if (in_side(sy - 4.0f, sy + 22.0f)) {
-        dc->DrawLine(D2D1::Point2F(16.0f, sy - 4.0f), D2D1::Point2F(kSidebarWidth - 16.0f, sy - 4.0f), br_border.Get(), 1.0f);
-        draw_text(L"此电脑与磁盘", {18.0f, sy + 2.0f, kSidebarWidth - 12.0f, sy + 20.0f},
+        dc->DrawLine(D2D1::Point2F(16.0f, sy - 4.0f), D2D1::Point2F(side_w - 16.0f, sy - 4.0f), br_border.Get(), 1.0f);
+        draw_text(L"此电脑与磁盘", {18.0f, sy + 2.0f, side_w - 12.0f, sy + 20.0f},
                   fmt_small_.Get(), br_muted.Get());
     }
     sy += 24.0f;
     constexpr uint64_t kMaxSaneDrive = 100ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL;
     for (int i = 0; i < static_cast<int>(local_drives.size()); ++i) {
         const auto& d = local_drives[static_cast<size_t>(i)];
-        const ui::RectF dr{10.0f, sy, kSidebarWidth - 10.0f, sy + 33.0f};
+        const std::wstring d_scope = L"D:" + core::ToLowerFast(d.root);
+        const ui::RectF dr{6.0f, sy, side_w - 8.0f, sy + 33.0f};
         if (in_side(dr.top, dr.bottom)) {
             const bool sel = (!active_is_remote && core::ToLowerFast(d.root) == cur_lower);
             const bool hov = push_hit(dr, HitKind::SidebarDrive, i);
             if (sel) dc->FillRoundedRectangle(ToRounded(dr, 7.0f), br_accent_sub.Get());
             else if (hov) dc->FillRoundedRectangle(ToRounded(dr, 7.0f), br_hover.Get());
 
-            ui::DrawFluentGlyph(dc, {dr.left + 10.0f, dr.top + 5.0f, dr.left + 24.0f, dr.top + 19.0f},
+            push_root_tree_toggle({7.0f, dr.top + 3.0f, 23.0f, dr.bottom - 3.0f}, d_scope, d.root, -1, sel);
+
+            ui::DrawFluentGlyph(dc, {24.0f, dr.top + 5.0f, 38.0f, dr.top + 19.0f},
                                 ui::FluentGlyph::Drive, sel ? palette_.accent : palette_.text_secondary, 1.3f);
             draw_text(d.label + L" (" + d.root.substr(0, 2) + L")",
-                      {dr.left + 32.0f, dr.top + 2.0f, dr.right - 8.0f, dr.top + 20.0f},
+                      {44.0f, dr.top + 2.0f, dr.right - 8.0f, dr.top + 20.0f},
                       fmt_small_.Get(), br_text.Get());
             if (d.total_bytes > 0 && d.total_bytes < kMaxSaneDrive) {
                 const float ratio = std::clamp(
                     static_cast<float>(d.total_bytes - d.free_bytes) / static_cast<float>(d.total_bytes),
                     0.02f, 1.0f);
-                const ui::RectF bg{dr.left + 32.0f, dr.bottom - 7.0f, dr.right - 12.0f, dr.bottom - 4.0f};
+                const ui::RectF bg{44.0f, dr.bottom - 7.0f, dr.right - 12.0f, dr.bottom - 4.0f};
                 dc->FillRoundedRectangle(ToRounded(bg, 1.5f), br_active.Get());
                 dc->FillRoundedRectangle(
                     ToRounded({bg.left, bg.top, bg.left + bg.Width() * ratio, bg.bottom}, 1.5f),
@@ -629,39 +783,47 @@ void BlinkWindow::Render() {
             }
         }
         sy += 36.0f;
+        render_expanded_subtree(d_scope, d.root, -1);
     }
 
     // Remote Storage section
     sy += 8.0f;
     if (in_side(sy - 4.0f, sy + 22.0f)) {
-        dc->DrawLine(D2D1::Point2F(16.0f, sy - 4.0f), D2D1::Point2F(kSidebarWidth - 16.0f, sy - 4.0f), br_border.Get(), 1.0f);
-        draw_text(L"远端存储", {18.0f, sy + 2.0f, kSidebarWidth - 12.0f, sy + 20.0f},
+        dc->DrawLine(D2D1::Point2F(16.0f, sy - 4.0f), D2D1::Point2F(side_w - 16.0f, sy - 4.0f), br_border.Get(), 1.0f);
+        draw_text(L"远端存储", {18.0f, sy + 2.0f, side_w - 12.0f, sy + 20.0f},
                   fmt_small_.Get(), br_muted.Get());
     }
     sy += 24.0f;
 
-    const ui::RectF add_rem{10.0f, sy, kSidebarWidth - 10.0f, sy + 28.0f};
+    const ui::RectF add_rem{6.0f, sy, side_w - 8.0f, sy + 28.0f};
     if (in_side(add_rem.top, add_rem.bottom)) {
         if (push_hit(add_rem, HitKind::SidebarRemoteAdd)) {
             dc->FillRoundedRectangle(ToRounded(add_rem, 7.0f), br_hover.Get());
         }
-        ui::DrawFluentGlyph(dc, {add_rem.left + 10.0f, add_rem.top + 7.0f, add_rem.left + 24.0f, add_rem.top + 21.0f},
+        ui::DrawFluentGlyph(dc, {24.0f, add_rem.top + 7.0f, 38.0f, add_rem.top + 21.0f},
                             ui::FluentGlyph::Remote, palette_.accent, 1.3f);
-        draw_text(L"添加 SFTP / WebDAV / SMB", {add_rem.left + 32.0f, add_rem.top, add_rem.right - 6.0f, add_rem.bottom},
+        draw_text(L"添加 SFTP / WebDAV / SMB", {44.0f, add_rem.top, add_rem.right - 6.0f, add_rem.bottom},
                   fmt_small_.Get(), br_accent.Get());
     }
     sy += 30.0f;
 
     for (int i = 0; i < static_cast<int>(remotes_.size()); ++i) {
-        const ui::RectF rr{10.0f, sy, kSidebarWidth - 10.0f, sy + 26.0f};
+        const auto& rprof = remotes_[static_cast<size_t>(i)];
+        const std::wstring r_root = rprof.remote_root.empty() ? L"/" : remote::NormalizeRemotePath(rprof.remote_root);
+        const std::wstring r_scope = L"R:" + core::ToLowerFast(rprof.name);
+        const ui::RectF rr{6.0f, sy, side_w - 8.0f, sy + 26.0f};
         if (in_side(rr.top, rr.bottom)) {
             const ui::RectF rm_r{rr.right - 22.0f, rr.top + 3.0f, rr.right - 4.0f, rr.bottom - 3.0f};
-            const bool sel = (active_is_remote && i == active_pane.remote_idx);
+            const bool sel = (active_is_remote && i == active_pane.remote_idx &&
+                              remote::NormalizeRemotePath(active_pane.remote_dir) == r_root);
             const bool hov = push_hit(rr, HitKind::SidebarRemoteItem, i);
             const bool hov_rm = push_hit(rm_r, HitKind::SidebarRemoteRemove, i);
             if (sel) dc->FillRoundedRectangle(ToRounded(rr, 7.0f), br_accent_sub.Get());
             else if (hov || hov_rm) dc->FillRoundedRectangle(ToRounded(rr, 7.0f), br_hover.Get());
-            ui::DrawFluentGlyph(dc, {rr.left + 10.0f, rr.top + 6.0f, rr.left + 24.0f, rr.top + 20.0f},
+
+            push_root_tree_toggle({7.0f, rr.top + 2.0f, 23.0f, rr.bottom - 2.0f}, r_scope, r_root, i, sel);
+
+            ui::DrawFluentGlyph(dc, {24.0f, rr.top + 6.0f, 38.0f, rr.top + 20.0f},
                                 ui::FluentGlyph::Cloud, sel ? palette_.accent : palette_.text_secondary, 1.3f);
             // Connection status indicator dot (Connected / Syncing / OfflineCached / Error)
             auto st_it = remote_states_.find(i);
@@ -676,13 +838,13 @@ void BlinkWindow::Render() {
                     dot_col = {0.92f, 0.30f, 0.30f, 1.0f}; // Red error
                 }
                 auto br_dot = host_.CreateBrush(dot_col);
-                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rr.left + 22.5f, rr.bottom - 6.0f), 3.0f, 3.0f),
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(36.5f, rr.bottom - 6.0f), 3.0f, 3.0f),
                                 br_dot.Get());
             }
-            const std::wstring mdrv = remote::GetMountedRemoteDriveLetter(remotes_[static_cast<size_t>(i)].name);
+            const std::wstring mdrv = remote::GetMountedRemoteDriveLetter(rprof.name);
             const float badge_space = (!mdrv.empty() && !hov && !hov_rm) ? 34.0f : 24.0f;
-            draw_text(remotes_[static_cast<size_t>(i)].name,
-                      {rr.left + 32.0f, rr.top, rr.right - badge_space, rr.bottom},
+            draw_text(rprof.name,
+                      {44.0f, rr.top, rr.right - badge_space, rr.bottom},
                       fmt_small_.Get(), br_text.Get());
             if (!mdrv.empty() && !hov && !hov_rm) {
                 const ui::RectF mb{rr.right - 30.0f, rr.top + 4.0f, rr.right - 4.0f, rr.bottom - 4.0f};
@@ -694,41 +856,42 @@ void BlinkWindow::Render() {
             }
         }
         sy += 28.0f;
+        render_expanded_subtree(r_scope, r_root, i);
     }
 
     // LAN File Sharing & Discovery section
     sy += 8.0f;
     if (in_side(sy - 4.0f, sy + 22.0f)) {
-        dc->DrawLine(D2D1::Point2F(16.0f, sy - 4.0f), D2D1::Point2F(kSidebarWidth - 16.0f, sy - 4.0f), br_border.Get(), 1.0f);
-        draw_text(L"局域网共享与发现", {18.0f, sy + 2.0f, kSidebarWidth - 12.0f, sy + 20.0f},
+        dc->DrawLine(D2D1::Point2F(16.0f, sy - 4.0f), D2D1::Point2F(side_w - 16.0f, sy - 4.0f), br_border.Get(), 1.0f);
+        draw_text(L"局域网共享与发现", {18.0f, sy + 2.0f, side_w - 12.0f, sy + 20.0f},
                   fmt_small_.Get(), br_muted.Get());
     }
     sy += 24.0f;
 
-    const ui::RectF share_btn{10.0f, sy, kSidebarWidth - 10.0f, sy + 26.0f};
+    const ui::RectF share_btn{6.0f, sy, side_w - 8.0f, sy + 26.0f};
     if (in_side(share_btn.top, share_btn.bottom)) {
         if (push_hit(share_btn, HitKind::SidebarShareManager)) {
             dc->FillRoundedRectangle(ToRounded(share_btn, 7.0f), br_hover.Get());
         }
         const bool srv_on = remote::IsShareServerRunning();
         auto br_sdot = host_.CreateBrush(srv_on ? core::ColorRgba{0.25f, 0.78f, 0.45f, 1.0f} : palette_.text_secondary);
-        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(share_btn.left + 16.0f, share_btn.top + 13.0f), 3.8f, 3.8f),
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(30.0f, share_btn.top + 13.0f), 3.8f, 3.8f),
                         br_sdot.Get());
         draw_text(srv_on ? (L"共享中心 · :" + std::to_wstring(remote::ActiveShareServerPort())) : L"共享管理中心（未开启）",
-                  {share_btn.left + 30.0f, share_btn.top, share_btn.right - 6.0f, share_btn.bottom},
+                  {44.0f, share_btn.top, share_btn.right - 6.0f, share_btn.bottom},
                   fmt_small_.Get(), srv_on ? br_text.Get() : br_muted.Get());
     }
     sy += 28.0f;
 
-    const ui::RectF scan_btn{10.0f, sy, kSidebarWidth - 10.0f, sy + 26.0f};
+    const ui::RectF scan_btn{6.0f, sy, side_w - 8.0f, sy + 26.0f};
     if (in_side(scan_btn.top, scan_btn.bottom)) {
         if (push_hit(scan_btn, HitKind::SidebarLanScan)) {
             dc->FillRoundedRectangle(ToRounded(scan_btn, 7.0f), br_hover.Get());
         }
-        ui::DrawFluentGlyph(dc, {scan_btn.left + 10.0f, scan_btn.top + 6.0f, scan_btn.left + 24.0f, scan_btn.top + 20.0f},
+        ui::DrawFluentGlyph(dc, {24.0f, scan_btn.top + 6.0f, 38.0f, scan_btn.top + 20.0f},
                             ui::FluentGlyph::Search, palette_.accent, 1.3f);
         draw_text(lan_scanning_ ? L"正在搜索局域网设备…" : L"搜索局域网 Blink 设备",
-                  {scan_btn.left + 30.0f, scan_btn.top, scan_btn.right - 6.0f, scan_btn.bottom},
+                  {44.0f, scan_btn.top, scan_btn.right - 6.0f, scan_btn.bottom},
                   fmt_small_.Get(), br_accent.Get());
     }
     sy += 28.0f;
@@ -739,16 +902,16 @@ void BlinkWindow::Render() {
         local_peers = lan_peers_;
     }
     for (int i = 0; i < static_cast<int>(local_peers.size()); ++i) {
-        const ui::RectF pr{10.0f, sy, kSidebarWidth - 10.0f, sy + 26.0f};
+        const ui::RectF pr{6.0f, sy, side_w - 8.0f, sy + 26.0f};
         if (in_side(pr.top, pr.bottom)) {
             if (push_hit(pr, HitKind::SidebarLanPeer, i)) {
                 dc->FillRoundedRectangle(ToRounded(pr, 7.0f), br_hover.Get());
             }
-            ui::DrawFluentGlyph(dc, {pr.left + 10.0f, pr.top + 6.0f, pr.left + 24.0f, pr.top + 20.0f},
+            ui::DrawFluentGlyph(dc, {24.0f, pr.top + 6.0f, 38.0f, pr.top + 20.0f},
                                 ui::FluentGlyph::Remote, palette_.accent, 1.25f);
             const std::wstring lbl = local_peers[static_cast<size_t>(i)].device_name + L" (" +
                                      local_peers[static_cast<size_t>(i)].ip + L")";
-            draw_text(lbl, {pr.left + 30.0f, pr.top, pr.right - 6.0f, pr.bottom}, fmt_small_.Get(), br_text.Get());
+            draw_text(lbl, {44.0f, pr.top, pr.right - 6.0f, pr.bottom}, fmt_small_.Get(), br_text.Get());
         }
         sy += 28.0f;
     }
@@ -766,8 +929,17 @@ void BlinkWindow::Render() {
     }
     dc->PopAxisAlignedClip();
 
+    // Draggable sidebar width splitter (double-click resets to default 224 DIPs)
+    const ui::RectF side_grip{side_w - 4.0f, body_top - 1.0f, side_w + 5.0f, body_bottom + 1.0f};
+    const bool hov_side_grip = push_hit(side_grip, HitKind::SidebarResizeGrip);
+    if (resizing_sidebar_ || hov_side_grip) {
+        dc->DrawLine(D2D1::Point2F(side_w, body_top - 1.0f),
+                     D2D1::Point2F(side_w, body_bottom + 1.0f),
+                     br_accent.Get(), resizing_sidebar_ ? 2.2f : 1.6f);
+    }
+
     // 5. Main Workspace: Single Pane / Dual Split Pane + Spring-Animated Preview Pane
-    const float pane_left = kSidebarWidth + 10.0f;
+    const float pane_left = side_w + 10.0f;
     const float preview_t = std::clamp(preview_anim_.value, 0.0f, 1.0f);
     const float preview_w = (W > 960.0f && preview_t > 0.01f) ? (290.0f * preview_t) : 0.0f;
     const float pane_right = W - 10.0f - (preview_w > 0.0f ? (preview_w + 8.0f) : 0.0f);
