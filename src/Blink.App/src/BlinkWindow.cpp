@@ -895,6 +895,21 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         case kMsgFolderSizesReady:
             DrainFolderSizeResults();
             return 0;
+        case kMsgDeferredShellLaunch:
+            DrainDeferredShellLaunches();
+            return 0;
+        case kMsgShellLaunchToast: {
+            std::wstring msg_toast;
+            {
+                std::lock_guard<std::mutex> lk(data_mutex_);
+                msg_toast = std::move(pending_launch_toast_);
+            }
+            if (!msg_toast.empty()) {
+                status_toast_ = std::move(msg_toast);
+                Render();
+            }
+            return 0;
+        }
         case kMsgDirChanged: {
             const int p = static_cast<int>(wp);
             if (active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size()) && p >= 0 && p <= 1) {
@@ -2569,7 +2584,9 @@ void BlinkWindow::OnLButtonDblClk(float x, float y) {
             return;
         }
         if (h.kind == HitKind::FileItem) {
-            ActivateVisibleItem(h.param2, h.param);
+            const bool force_admin = ((GetKeyState(VK_CONTROL) & 0x8000) != 0) &&
+                                     ((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+            ActivateVisibleItem(h.param2, h.param, force_admin);
             return;
         }
     }
@@ -2770,8 +2787,10 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
                     }
                 }
                 const bool query_com_ext = !paths.empty() && !on_mounted_remote;
+                const bool can_admin = (e && !e->is_directory && paths.size() <= 1 &&
+                                        ops::CanRunAsAdminExtension(e->name));
                 ctx_menu_.OpenForItem(h.param2, x, y, W, H, is_dir, is_arch, std::move(static_ext), query_com_ext,
-                                      pane.is_search_view, clip_img, clip_txt, has_fclip);
+                                      pane.is_search_view, clip_img, clip_txt, has_fclip, can_admin);
                 if (query_com_ext) {
                     const uint64_t gen = ++next_shell_menu_gen_;
                     ctx_menu_.menu_gen = gen;
@@ -3091,6 +3110,10 @@ void BlinkWindow::OnKeyDown(WPARAM vk) {
         SyncPaneWatchers();
         KickAnimation();
         Render();
+        return;
+    }
+    if (ctrl && shift && !alt && vku == VK_RETURN) {
+        if (pane.focused_row >= 0) ActivateVisibleItem(active_p, pane.focused_row, true);
         return;
     }
     if (ctrl || alt) return;

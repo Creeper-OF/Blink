@@ -15,6 +15,7 @@ namespace blink::app {
 enum class CtxAction : uint8_t {
     None = 0,
     Open,
+    RunAsAdmin,
     OpenFileLocation,
     OpenInNewTab,
     OpenInNewWindow,
@@ -205,7 +206,8 @@ struct CtxMenuState {
                      bool is_search_view = false,
                      bool can_paste_image = false,
                      bool can_paste_text = false,
-                     bool has_file_clip = false);
+                     bool has_file_clip = false,
+                     bool can_run_as_admin = false);
     void OpenForEmpty(int pane_idx, float x, float y, float win_w, float win_h,
                       std::vector<StaticShellVerb> static_ext = {},
                       bool include_dynamic_ext_entry = true,

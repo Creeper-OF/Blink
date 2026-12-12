@@ -666,7 +666,10 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
 
     switch (action) {
         case CtxAction::Open:
-            if (pane.focused_row >= 0) ActivateVisibleItem(active_p, pane.focused_row);
+            if (pane.focused_row >= 0) ActivateVisibleItem(active_p, pane.focused_row, false);
+            break;
+        case CtxAction::RunAsAdmin:
+            if (pane.focused_row >= 0) ActivateVisibleItem(active_p, pane.focused_row, true);
             break;
         case CtxAction::OpenFileLocation:
             if (pane.focused_row >= 0) {

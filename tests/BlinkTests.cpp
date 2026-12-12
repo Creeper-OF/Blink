@@ -11,6 +11,7 @@
 #include "Blink/Core/ThreadPool.h"
 #include "Blink/FileOps/FileOps.h"
 #include "Blink/FileOps/ShellSelectBridge.h"
+#include "Blink/FileOps/ShellLauncher.h"
 #include "Blink/FileOps/RecycleBinOps.h"
 #include "Blink/FileOps/ShellNewTemplates.h"
 #include "Blink/Remote/RemoteClient.h"
@@ -1783,8 +1784,8 @@ int wmain(int argc, wchar_t** argv) {
 
     // 14. v2.9.7 Cross-Process SHOpenFolderAndSelectItems Protocol (SWC_BROWSER + get_Document + Alias PIDLs + Non-Blocking STA)
     {
-        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.8",
-              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.8 across build targets");
+        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.9",
+              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.9 across build targets");
 
         const std::wstring rev_dir = blink::core::JoinPath(root, L"v297_shell_select");
         CreateDirectoryW(rev_dir.c_str(), nullptr);
@@ -2180,6 +2181,111 @@ int wmain(int argc, wchar_t** argv) {
               s_reloaded.show_folder_sizes == false &&
               blink::core::MatchesShortcut(s_orig, "paste_as_text", 'V', true, true, false),
               "AppSettings persists group_by & show_folder_sizes and binds Ctrl+Shift+V to paste_as_text");
+    }
+
+    // 16. v2.9.9 STA ShellLauncher (UAC requireAdministrator PE Manifest Detection, SLDF_RUNAS_USER .lnk,
+    //     Admin Target Mapping, Single-Flight Anti-Duplicate-Click Guard, and Live Process Execution)
+    {
+        Check(blink::ops::CanRunAsAdminExtension(L"BaiduNetdisk_Setup.exe") &&
+              blink::ops::CanRunAsAdminExtension(L"installer.MSI") &&
+              blink::ops::CanRunAsAdminExtension(L"deploy.cmd") &&
+              blink::ops::CanRunAsAdminExtension(L"setup.ps1") &&
+              blink::ops::CanRunAsAdminExtension(L"services.msc") &&
+              blink::ops::CanRunAsAdminExtension(L"App.lnk") &&
+              !blink::ops::CanRunAsAdminExtension(L"photo.png") &&
+              !blink::ops::CanRunAsAdminExtension(L"readme.txt"),
+              "CanRunAsAdminExtension identifies executables, MSI packages, scripts, MMC snap-ins, and shortcuts");
+
+        // 16a. Embed real RT_MANIFEST (requireAdministrator vs asInvoker) into temporary PE copies and verify detection
+        wchar_t self_pe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, self_pe, MAX_PATH);
+        const std::wstring pe_admin = blink::core::JoinPath(root, L"SimulatedBaiduInstaller_Admin.exe");
+        const std::wstring pe_invoker = blink::core::JoinPath(root, L"NormalTool_Invoker.exe");
+        CopyFileW(self_pe, pe_admin.c_str(), FALSE);
+        CopyFileW(self_pe, pe_invoker.c_str(), FALSE);
+
+        auto stamp_manifest = [](const std::wstring& pe_path, const char* level) -> bool {
+            const std::string xml =
+                std::string("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                            "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+                            "<trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\"><security><requestedPrivileges>"
+                            "<requestedExecutionLevel level=\"") + level +
+                "\" uiAccess=\"false\"/></requestedPrivileges></security></trustInfo></assembly>";
+            HANDLE hup = BeginUpdateResourceW(pe_path.c_str(), TRUE);
+            if (!hup) return false;
+            const BOOL u1 = UpdateResourceW(
+                hup, RT_MANIFEST, MAKEINTRESOURCEW(1),
+                MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL),
+                const_cast<char*>(xml.data()), static_cast<DWORD>(xml.size()));
+            return EndUpdateResourceW(hup, !u1) != FALSE && u1 != FALSE;
+        };
+
+        const bool stamped_admin = stamp_manifest(pe_admin, "requireAdministrator");
+        const bool stamped_invoker = stamp_manifest(pe_invoker, "asInvoker");
+        Check(stamped_admin && stamped_invoker &&
+              blink::ops::DoesExecutableRequireElevation(pe_admin) &&
+              !blink::ops::DoesExecutableRequireElevation(pe_invoker) &&
+              blink::ops::DoesExecutableRequireElevation(L"C:\\Windows\\System32\\services.msc"),
+              "DoesExecutableRequireElevation detects PE RT_MANIFEST requireAdministrator vs asInvoker without full-file read");
+
+        // 16b. Verify .lnk ShellLinkHeader SLDF_RUNAS_USER (0x00002000 at offset 0x14) elevation detection
+        const std::wstring lnk_admin = blink::core::JoinPath(root, L"elevated_shortcut.lnk");
+        const std::wstring lnk_norm = blink::core::JoinPath(root, L"normal_shortcut.lnk");
+        {
+            std::vector<uint8_t> hdr(76, 0);
+            const uint32_t hsz = 0x0000004Cu;
+            const uint32_t flg_admin = 0x00002081u; // HasLinkTargetIDList | IsUnicode | HasRunAsUser
+            const uint32_t flg_norm  = 0x00000081u;
+            std::memcpy(hdr.data(), &hsz, 4);
+            std::memcpy(hdr.data() + 0x14, &flg_admin, 4);
+            TouchFile(lnk_admin, std::string(reinterpret_cast<const char*>(hdr.data()), hdr.size()));
+            std::memcpy(hdr.data() + 0x14, &flg_norm, 4);
+            TouchFile(lnk_norm, std::string(reinterpret_cast<const char*>(hdr.data()), hdr.size()));
+        }
+        Check(blink::ops::DoesExecutableRequireElevation(lnk_admin) &&
+              !blink::ops::DoesExecutableRequireElevation(lnk_norm),
+              "DoesExecutableRequireElevation detects SLDF_RUNAS_USER flag in 76-byte .lnk ShellLinkHeader");
+
+        // 16c. Verify BuildAdminLaunchTarget for .msi, .ps1, .reg, and .exe
+        std::wstring tf_msi, tp_msi, tf_ps1, tp_ps1, tf_exe, tp_exe;
+        blink::ops::BuildAdminLaunchTarget(L"D:\\Downloads\\pkg.msi", tf_msi, tp_msi);
+        blink::ops::BuildAdminLaunchTarget(L"D:\\Scripts\\init.ps1", tf_ps1, tp_ps1);
+        blink::ops::BuildAdminLaunchTarget(pe_admin, tf_exe, tp_exe);
+        Check(tf_msi == L"msiexec.exe" && tp_msi.find(L"/i \"D:\\Downloads\\pkg.msi\"") != std::wstring::npos &&
+              tf_ps1 == L"powershell.exe" && tp_ps1.find(L"-File \"D:\\Scripts\\init.ps1\"") != std::wstring::npos &&
+              tf_exe == pe_admin && tp_exe.empty(),
+              "BuildAdminLaunchTarget maps .msi -> msiexec /i and .ps1 -> powershell -File while keeping .exe direct");
+
+        // 16d. Single-flight anti-duplicate-click lock prevents concurrent Defender hash storms
+        Check(blink::ops::TryAcquireSingleFlightLaunch(pe_admin, 10000) &&
+              !blink::ops::TryAcquireSingleFlightLaunch(pe_admin, 10000),
+              "TryAcquireSingleFlightLaunch deduplicates rapid repeated double-clicks on in-flight installer");
+        blink::ops::ReleaseSingleFlightLaunch(pe_admin);
+        Check(blink::ops::TryAcquireSingleFlightLaunch(pe_admin, 10000),
+              "ReleaseSingleFlightLaunch immediately unlocks path once ShellExecuteExW completes");
+        blink::ops::ReleaseSingleFlightLaunch(pe_admin);
+
+        // 16e. Live STA ExecuteShellLaunchSync process launch & working directory verification
+        const std::wstring launch_box = blink::core::JoinPath(root, L"v299_launch_box");
+        CreateDirectoryW(launch_box.c_str(), nullptr);
+        const std::wstring cmd_script = blink::core::JoinPath(launch_box, L"run_probe.cmd");
+        const std::wstring marker_file = blink::core::JoinPath(launch_box, L"probe_done.txt");
+        TouchFile(cmd_script, "@echo off
+echo LAUNCHED_OK>"%~dp0probe_done.txt"
+exit /b 0
+");
+
+        const auto launch_out = blink::ops::ExecuteShellLaunchSync(nullptr, cmd_script, launch_box, false);
+        bool marker_appeared = false;
+        for (int wait_i = 0; wait_i < 40; ++wait_i) {
+            if (GetFileAttributesW(marker_file.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                marker_appeared = true;
+                break;
+            }
+            Sleep(50);
+        }
+        Check(launch_out.ok && marker_appeared && ReadAllBytes(marker_file).find("LAUNCHED_OK") != std::string::npos,
+              "ExecuteShellLaunchSync launches local executable/script cleanly under STA COM with SEE_MASK_NOASYNC");
     }
 
     // Clean up temp folder

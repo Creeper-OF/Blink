@@ -13,7 +13,9 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <ole2.h>
 #include <shobjidl.h>
+#include <thread>
 #include <wrl/client.h>
 
 namespace blink::app {
@@ -409,7 +411,96 @@ void BlinkWindow::RefreshActivePane() {
     }
 }
 
-void BlinkWindow::ActivateVisibleItem(int pane_idx, int vis_idx) {
+void BlinkWindow::RequestLaunchLocalFile(const std::wstring& raw_file_path,
+                                         const std::wstring& raw_work_dir,
+                                         bool force_runas) {
+    if (raw_file_path.empty()) return;
+
+    // Translate dual-mapped WinFsp drive letter (e.g. Z:\...) -> global NTFS mount dir
+    // (%LOCALAPPDATA%\BlinkV2\Mounts\...) so UAC-elevated Admin .exes see the real path.
+    const std::wstring launch_file = remote::ResolveMountedLaunchPath(raw_file_path);
+    const std::wstring launch_dir = raw_work_dir.empty()
+        ? core::ParentDirectoryPath(launch_file)
+        : remote::ResolveMountedLaunchPath(raw_work_dir);
+
+    const size_t sep = launch_file.find_last_of(L"\\/");
+    const std::wstring leaf = (sep != std::wstring::npos && sep + 1 < launch_file.size())
+        ? launch_file.substr(sep + 1)
+        : launch_file;
+
+    // Single-flight deduplication: prevent repeated double-clicks while Windows Defender / SmartScreen
+    // is hashing a huge 300+ MB installer from spawning concurrent 100% CPU full-file scans!
+    if (!ops::TryAcquireSingleFlightLaunch(launch_file, 12000)) {
+        status_toast_ = L"正在等待系统安全校验或管理员授权：" + leaf + L"…";
+        Render();
+        return;
+    }
+
+    status_toast_ = (force_runas ? L"正在请求管理员权限启动：" : L"正在启动：") + leaf + L"…";
+    Render();
+
+    const bool is_slow_or_mounted = core::IsPotentiallySlowOrVirtualPath(raw_file_path) ||
+                                    remote::IsPathOnMountedRemoteDrive(raw_file_path);
+    if (is_slow_or_mounted) {
+        // Slow UNC / WinFsp network mounts: run on a dedicated OleInitialize STA thread so a stalled
+        // network link never blocks the Blink UI window, while keeping full COM STA + runas fallback.
+        HWND notify_hwnd = hwnd_;
+        std::thread([this, notify_hwnd, launch_file, launch_dir, force_runas]() {
+            const HRESULT hr_ole = OleInitialize(nullptr);
+            const auto res = ops::ExecuteShellLaunchSync(nullptr, launch_file, launch_dir, force_runas);
+            ops::ReleaseSingleFlightLaunch(launch_file);
+            if (!res.ok && !res.message.empty()) {
+                {
+                    std::lock_guard<std::mutex> lk(data_mutex_);
+                    pending_launch_toast_ = res.message;
+                }
+                if (notify_hwnd && IsWindow(notify_hwnd)) {
+                    PostMessageW(notify_hwnd, kMsgShellLaunchToast, 0, 0);
+                }
+            }
+            if (SUCCEEDED(hr_ole)) OleUninitialize();
+        }).detach();
+        return;
+    }
+
+    // Standard local files & installers (including browser-downloaded UAC requireAdministrator packages
+    // like BaiduNetdisk_Setup.exe): dispatch onto the Main UI STA Thread that owns hwnd_ on the very
+    // next message-loop turn (after DComp has presented the "正在启动…" toast and WM_LBUTTONDBLCLK returned).
+    // Same-thread hwnd_ + OleInitialize guarantees 100% Explorer-identical compatibility with STA
+    // IAttachmentExecute (Zone.Identifier), Win11 SmartScreen XAML IInitializeWithWindow, and UAC consent.exe!
+    {
+        std::lock_guard<std::mutex> lk(data_mutex_);
+        pending_shell_launches_.push({launch_file, launch_dir, force_runas});
+    }
+    if (hwnd_ && IsWindow(hwnd_)) {
+        PostMessageW(hwnd_, kMsgDeferredShellLaunch, 0, 0);
+    } else {
+        ops::ReleaseSingleFlightLaunch(launch_file);
+    }
+}
+
+void BlinkWindow::DrainDeferredShellLaunches() {
+    std::queue<PendingShellLaunch> q;
+    {
+        std::lock_guard<std::mutex> lk(data_mutex_);
+        std::swap(q, pending_shell_launches_);
+    }
+    while (!q.empty()) {
+        const auto item = std::move(q.front());
+        q.pop();
+        const auto res = ops::ExecuteShellLaunchSync(hwnd_, item.file_path, item.working_dir, item.force_runas);
+        ops::ReleaseSingleFlightLaunch(item.file_path);
+
+        const size_t sep = item.file_path.find_last_of(L"\\/");
+        const std::wstring leaf = (sep != std::wstring::npos && sep + 1 < item.file_path.size())
+            ? item.file_path.substr(sep + 1)
+            : item.file_path;
+        status_toast_ = res.ok ? (L"已启动：" + leaf) : res.message;
+        Render();
+    }
+}
+
+void BlinkWindow::ActivateVisibleItem(int pane_idx, int vis_idx, bool force_runas) {
     if (active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return;
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     auto& pane = ws.panes[pane_idx];
@@ -441,7 +532,7 @@ void BlinkWindow::ActivateVisibleItem(int pane_idx, int vis_idx) {
                     remotes_[static_cast<size_t>(pane.remote_idx)].name, full);
                 if (!mpath.empty()) {
                     const std::wstring mdir = core::ParentDirectoryPath(mpath);
-                    ShellExecuteW(hwnd_, nullptr, mpath.c_str(), nullptr, mdir.c_str(), SW_SHOWNORMAL);
+                    RequestLaunchLocalFile(mpath, mdir, force_runas);
                     return;
                 }
             }
@@ -457,14 +548,7 @@ void BlinkWindow::ActivateVisibleItem(int pane_idx, int vis_idx) {
     if (entry->is_directory) {
         NavigatePane(active_tab_, pane_idx, full, true);
     } else {
-        // Translate dual-mapped WinFsp drive letter (e.g. Z:\...) -> global NTFS mount dir
-        // (%LOCALAPPDATA%\BlinkV2\Mounts\...) so UAC-elevated Admin .exes launch seamlessly!
-        const std::wstring launch_file = remote::ResolveMountedLaunchPath(full);
-        const std::wstring launch_dir = remote::ResolveMountedLaunchPath(pane.current_path);
-        HWND owner = hwnd_;
-        pool_.Post(core::TaskLane::BackgroundUi, [owner, launch_file, launch_dir]() {
-            ShellExecuteW(owner, nullptr, launch_file.c_str(), nullptr, launch_dir.c_str(), SW_SHOWNORMAL);
-        });
+        RequestLaunchLocalFile(full, pane.current_path, force_runas);
     }
 }
 
@@ -1280,9 +1364,7 @@ void BlinkWindow::DownloadRemoteItem(int remote_idx, const std::wstring& remote_
     if (remote::ResolveVerifiedSavedRemoteFile(prof, remote_path, known_size, known_modified_ft, verified_local)) {
         MarkRemoteFileSavedInOpenPanes(remote_idx, remote_path);
         const std::wstring work_dir = core::ParentDirectoryPath(verified_local);
-        ShellExecuteW(hwnd_, nullptr, verified_local.c_str(), nullptr, work_dir.c_str(), SW_SHOWNORMAL);
-        status_toast_ = L"已直接打开本地已保存文件：" + file_name;
-        Render();
+        RequestLaunchLocalFile(verified_local, work_dir, false);
         return;
     }
 
@@ -1343,9 +1425,7 @@ void BlinkWindow::DownloadRemoteItem(int remote_idx, const std::wstring& remote_
             (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
             const uint64_t disk_sz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
             if (known_size > 0 && disk_sz == known_size) {
-                ShellExecuteW(hwnd_, nullptr, local_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                status_toast_ = L"已从预览缓存打开：" + file_name;
-                Render();
+                RequestLaunchLocalFile(local_path, core::ParentDirectoryPath(local_path), false);
                 return;
             }
         }
@@ -1382,7 +1462,13 @@ void BlinkWindow::DownloadRemoteItem(int remote_idx, const std::wstring& remote_
                 remote::PruneRemotePreviewCache(256ULL * 1024ULL * 1024ULL);
             }
             const std::wstring work_dir = core::ParentDirectoryPath(local_path);
-            ShellExecuteW(nullptr, nullptr, local_path.c_str(), nullptr, work_dir.c_str(), SW_SHOWNORMAL);
+            if (target && IsWindow(target) && ops::TryAcquireSingleFlightLaunch(local_path, 8000)) {
+                {
+                    std::lock_guard<std::mutex> lk(data_mutex_);
+                    pending_shell_launches_.push({local_path, work_dir, false});
+                }
+                PostMessageW(target, kMsgDeferredShellLaunch, 0, 0);
+            }
             toast = should_auto_save ? (L"已保存并打开：" + file_name) : (L"已打开远端文件：" + file_name);
         } else {
             if (r.auth_failed) RequestRemoteAuthPrompt(remote_idx, active_tab_, -1, L"", r.message);
@@ -2338,9 +2424,11 @@ void BlinkWindow::SchedulePaneFolderSizes(int tab_idx, int pane_idx) {
                 e.size_bytes = bit->second;
                 pane.known_sized_folders_lower.insert(e.name_lower);
                 any_sync_applied = true;
+                folder_size_cache_.Put(child_full, e.modified_ft, bit->second);
+                continue; // Already resolved from BLK6 index -> zero background disk walk needed!
             }
         }
-        if (!is_slow_or_virtual && !e.is_reparse && !e.is_cloud_offline && bg_jobs.size() < 256) {
+        if (!is_slow_or_virtual && !e.is_reparse && !e.is_cloud_offline && bg_jobs.size() < 64) {
             bg_jobs.push_back({e.name_lower, child_full, e.modified_ft});
         }
     }
@@ -2360,7 +2448,7 @@ void BlinkWindow::SchedulePaneFolderSizes(int tab_idx, int pane_idx) {
     // while capping visited entries per subfolder so background I/O always completes smoothly.
     if (bg_jobs.empty() || !hwnd_) return;
     const bool is_drive_root = (pane.current_path.size() <= 3 && pane.current_path.size() >= 2 && pane.current_path[1] == L':');
-    const uint32_t per_dir_entry_cap = is_drive_root ? 120000u : 400000u;
+    const uint32_t per_dir_entry_cap = is_drive_root ? 50000u : 100000u;
 
     auto cancel_tok = std::make_shared<std::atomic<bool>>(false);
     folder_size_cancel_[pane_idx] = cancel_tok;
@@ -2371,6 +2459,39 @@ void BlinkWindow::SchedulePaneFolderSizes(int tab_idx, int pane_idx) {
     pool_.Post(core::TaskLane::HeavyIo,
                [this, target, tab_idx, pane_idx, gen, parent_dir, per_dir_entry_cap,
                 cancel_tok, jobs = std::move(bg_jobs)]() {
+                   // Engage Windows EcoQoS (ThreadPowerThrottling) + THREAD_PRIORITY_LOWEST while walking
+                   // background folder sizes so laptop CPUs stay on efficiency cores without boosting fans!
+                   struct ScopedEcoThread {
+                       struct PowerThrottlingState {
+                           ULONG Version;
+                           ULONG ControlMask;
+                           ULONG StateMask;
+                       };
+                       using SetThreadInfoFn = BOOL(WINAPI*)(HANDLE, int, PVOID, DWORD);
+                       HANDLE th = GetCurrentThread();
+                       int prev_prio = GetThreadPriority(th);
+                       SetThreadInfoFn set_info = nullptr;
+                       ScopedEcoThread() noexcept {
+                           SetThreadPriority(th, THREAD_PRIORITY_LOWEST);
+                           if (HMODULE k32 = GetModuleHandleW(L"kernel32.dll")) {
+                               set_info = reinterpret_cast<SetThreadInfoFn>(GetProcAddress(k32, "SetThreadInformation"));
+                           }
+                           if (set_info) {
+                               PowerThrottlingState eco{1u, 1u /* EXECUTION_SPEED */, 1u /* Enable EcoQoS */};
+                               set_info(th, 4 /* ThreadPowerThrottling */, &eco, sizeof(eco));
+                           }
+                       }
+                       ~ScopedEcoThread() noexcept {
+                           if (set_info) {
+                               PowerThrottlingState normal{1u, 1u, 0u /* Disable EcoQoS */};
+                               set_info(th, 4, &normal, sizeof(normal));
+                           }
+                           if (prev_prio != THREAD_PRIORITY_ERROR_RETURN) {
+                               SetThreadPriority(th, prev_prio);
+                           }
+                       }
+                   } eco_guard;
+
                    std::vector<std::pair<std::wstring, uint64_t>> batch;
                    batch.reserve(jobs.size());
                    uint64_t last_flush_ms = GetTickCount64();
@@ -2380,8 +2501,9 @@ void BlinkWindow::SchedulePaneFolderSizes(int tab_idx, int pane_idx) {
                            shutting_down_.load(std::memory_order_relaxed)) {
                            return;
                        }
-                       // Skip Windows\WinSxS style massive system roots on C:\ root browse
-                       if (_wcsicmp(j.name_lower.c_str(), L"windows") == 0 && parent_dir.size() <= 3) {
+                       // Skip Windows\WinSxS on drive roots and massive AppData cache trees on user profile root
+                       if ((_wcsicmp(j.name_lower.c_str(), L"windows") == 0 && parent_dir.size() <= 3) ||
+                           _wcsicmp(j.name_lower.c_str(), L"appdata") == 0) {
                            continue;
                        }
                        bool completed = false;

@@ -405,15 +405,35 @@ bool LaunchItemWithFreshEnv(const std::wstring& path, bool run_as_admin) {
         CloseHandle(token);
     }
 
+    const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    AllowSetForegroundWindow(ASFW_ANY);
     const std::wstring work_dir = core::ParentDirectoryPath(path);
-    SHELLEXECUTEINFOW sei{};
-    sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-    sei.lpVerb = run_as_admin ? L"runas" : L"open";
-    sei.lpFile = path.c_str();
-    sei.lpDirectory = work_dir.empty() ? nullptr : work_dir.c_str();
-    sei.nShow = SW_SHOWNORMAL;
-    return ShellExecuteExW(&sei) != FALSE;
+    const std::wstring low_p = ToLowerWide(path);
+    auto run_sei = [&](bool as_admin) -> bool {
+        std::wstring tf = path;
+        std::wstring tp;
+        if (as_admin && low_p.size() > 4 && low_p.substr(low_p.size() - 4) == L".msi") {
+            tf = L"msiexec.exe";
+            tp = L"/i \"" + path + L"\"";
+        }
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        // Never set SEE_MASK_FLAG_NO_UI: allow SmartScreen, Attachment Services, and UAC prompts to show!
+        sei.fMask = 0x00004000u /* SEE_MASK_UNICODE */ | 0x00000100u /* SEE_MASK_NOASYNC */;
+        sei.lpVerb = as_admin ? L"runas" : nullptr;
+        sei.lpFile = tf.c_str();
+        sei.lpParameters = tp.empty() ? nullptr : tp.c_str();
+        sei.lpDirectory = work_dir.empty() ? nullptr : work_dir.c_str();
+        sei.nShow = SW_SHOWNORMAL;
+        SetLastError(0);
+        return ShellExecuteExW(&sei) != FALSE;
+    };
+    bool ok = run_sei(run_as_admin);
+    if (!ok && !run_as_admin && GetLastError() == ERROR_ELEVATION_REQUIRED) {
+        ok = run_sei(true);
+    }
+    if (SUCCEEDED(hr_co)) CoUninitialize();
+    return ok;
 }
 
 bool IsBlinkSetAsDefaultFileManager() {

@@ -42,7 +42,8 @@ void CtxMenuState::OpenForItem(int pane_idx, float x, float y, float win_w, floa
                                bool is_search_view,
                                bool can_paste_image,
                                bool can_paste_text,
-                               bool has_file_clip) {
+                               bool has_file_clip,
+                               bool can_run_as_admin) {
     open = true;
     for_items = true;
     target_pane = pane_idx;
@@ -64,6 +65,9 @@ void CtxMenuState::OpenForItem(int pane_idx, float x, float y, float win_w, floa
 
     items.clear();
     items.push_back({L"▶", L"打开", L"Enter", CtxAction::Open});
+    if (can_run_as_admin) {
+        items.push_back({L"🛡", L"以管理员身份运行", L"Ctrl+Shift+Enter", CtxAction::RunAsAdmin});
+    }
     if (is_search_view) {
         items.push_back({L"⌖", L"打开文件所在位置", L"", CtxAction::OpenFileLocation});
     }
@@ -167,12 +171,6 @@ void CtxMenuState::OpenForEmpty(int pane_idx, float x, float y, float win_w, flo
     items.push_back({L"＋", L"新建文件夹", L"Ctrl+Shift+N", CtxAction::NewFolder});
     items.push_back(std::move(nf_root));
     items.push_back({L"📋", L"粘贴", L"Ctrl+V", CtxAction::Paste});
-    if (can_paste_image) {
-        items.push_back({L"🖼", L"粘贴截图为 PNG", has_file_clip ? L"" : L"Ctrl+V", CtxAction::PasteClipboardImage});
-    }
-    if (can_paste_text) {
-        items.push_back({L"📝", L"粘贴文本为 TXT", L"Ctrl+Shift+V", CtxAction::PasteClipboardText});
-    }
     if (can_paste_image) {
         items.push_back({L"🖼", L"粘贴截图为 PNG", has_file_clip ? L"" : L"Ctrl+V", CtxAction::PasteClipboardImage});
     }

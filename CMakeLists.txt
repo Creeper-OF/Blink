@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlinkV2 VERSION 2.9.8 LANGUAGES C CXX)
+project(BlinkV2 VERSION 2.9.9 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -120,6 +120,7 @@ add_library(Blink.FileOps STATIC
     src/Blink.FileOps/src/FileOps.cpp
     src/Blink.FileOps/src/BatchAndArchive.cpp
     src/Blink.FileOps/src/ShellSelectBridge.cpp
+    src/Blink.FileOps/src/ShellLauncher.cpp
     src/Blink.FileOps/src/RecycleBinOps.cpp
     src/Blink.FileOps/src/ShellNewTemplates.cpp
 )

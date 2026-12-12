@@ -53,6 +53,7 @@
 | `Ctrl+T` / `Ctrl+W` / `Ctrl+Tab` | 新建 / 关闭 / 切换标签页 |
 | `Ctrl+C` / `X` / `V` / `Z` / `Y` | 复制 / 剪切 / 粘贴（无文件时自动把截图存 PNG 或文本存 TXT）/ 撤销 / 重做 |
 | `Ctrl+Shift+V` | 强制将剪贴板里的文字直接落盘存成 `.txt` 文件 |
+| `Ctrl+Shift+Enter` | 以管理员身份运行选中的程序、安装包或脚本（也可 `Ctrl+Shift+双击` 或右键点选） |
 | `F2` / `Ctrl+Shift+N` | 重命名（多选会自动进批量重命名）/ 新建文件夹 |
 | `Delete` / `Shift+Delete` | 丢进回收站 / 确认后彻底删除 |
 | `Alt+Enter` | 看文件或文件夹属性 |

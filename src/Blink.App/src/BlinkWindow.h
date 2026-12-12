@@ -15,6 +15,7 @@
 #include "Blink/Core/ThreadPool.h"
 #include "Blink/FileOps/FileOps.h"
 #include "Blink/FileOps/ShellSelectBridge.h"
+#include "Blink/FileOps/ShellLauncher.h"
 #include "Blink/Remote/RemoteClient.h"
 #include "Blink/Remote/ShareServer.h"
 #include "Blink/Remote/ClipboardSync.h"
@@ -249,6 +250,12 @@ struct FolderSizeBatchResult {
     std::vector<std::pair<std::wstring, uint64_t>> sizes;
 };
 
+struct PendingShellLaunch {
+    std::wstring file_path;
+    std::wstring working_dir;
+    bool force_runas = false;
+};
+
 class BlinkWindow final {
 public:
     explicit BlinkWindow(StartupOptions opts);
@@ -286,7 +293,11 @@ private:
     void GoForward();
     void GoUp();
     void RefreshActivePane();
-    void ActivateVisibleItem(int pane_idx, int vis_idx);
+    void ActivateVisibleItem(int pane_idx, int vis_idx, bool force_runas = false);
+    void RequestLaunchLocalFile(const std::wstring& raw_file_path,
+                                const std::wstring& raw_work_dir,
+                                bool force_runas = false);
+    void DrainDeferredShellLaunches();
     void DrainListingResults();
     void SchedulePaneFolderSizes(int tab_idx, int pane_idx);
     void CancelAllFolderSizeJobs();
@@ -453,6 +464,8 @@ private:
     static constexpr UINT kMsgShellSelectItems = WM_APP + 22;
     static constexpr UINT kMsgSidebarTreeReady = WM_APP + 23;
     static constexpr UINT kMsgFolderSizesReady = WM_APP + 24;
+    static constexpr UINT kMsgDeferredShellLaunch = WM_APP + 25;
+    static constexpr UINT kMsgShellLaunchToast = WM_APP + 26;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr UINT_PTR kSpareWarmTimerId = 2;
     static constexpr UINT_PTR kClipDebounceTimerId = 3;
@@ -684,6 +697,8 @@ private:
     std::queue<RemotePaneMutation> remote_mutation_queue_;
     std::queue<SidebarTreeLoadResult> sidebar_tree_queue_;
     std::queue<FolderSizeBatchResult> folder_size_queue_;
+    std::queue<PendingShellLaunch> pending_shell_launches_;
+    std::wstring pending_launch_toast_;
 
     // Cached D2D text formats
     ui::ComPtr<IDWriteTextFormat> fmt_title_;
