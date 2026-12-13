@@ -2270,10 +2270,7 @@ int wmain(int argc, wchar_t** argv) {
         CreateDirectoryW(launch_box.c_str(), nullptr);
         const std::wstring cmd_script = blink::core::JoinPath(launch_box, L"run_probe.cmd");
         const std::wstring marker_file = blink::core::JoinPath(launch_box, L"probe_done.txt");
-        TouchFile(cmd_script, "@echo off
-echo LAUNCHED_OK>"%~dp0probe_done.txt"
-exit /b 0
-");
+        TouchFile(cmd_script, "@echo off\r\necho LAUNCHED_OK>\"%~dp0probe_done.txt\"\r\nexit /b 0\r\n");
 
         const auto launch_out = blink::ops::ExecuteShellLaunchSync(nullptr, cmd_script, launch_box, false);
         bool marker_appeared = false;
