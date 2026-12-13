@@ -3,9 +3,16 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <cwctype>
+#include <mutex>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <unordered_set>
+
+#ifndef FD_UNICODE
+#define FD_UNICODE 0x80000000
+#endif
 
 namespace blink::app {
 
@@ -70,20 +77,194 @@ UINT GetLogicalPerformedDropEffectFormat() {
     return cf;
 }
 
+std::wstring ToLowerAsciiWide(std::wstring s) {
+    for (auto& ch : s) {
+        ch = static_cast<wchar_t>(std::towlower(ch));
+    }
+    return s;
+}
+
+bool IsIllegalWinFilenameChar(wchar_t ch) {
+    if (ch < 32) return true;
+    switch (ch) {
+        case L':':
+        case L'*':
+        case L'?':
+        case L'"':
+        case L'<':
+        case L'>':
+        case L'|':
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Sanitizes a remote relative path into a safe Windows relative path (preserving subdirectory
+// backslashes while stripping illegal Win32 characters, leading/trailing dots/spaces, and `..` segments).
 std::wstring SanitizeExplorerRelPath(std::wstring s) {
     for (auto& ch : s) {
         if (ch == L'/') ch = L'\\';
     }
-    while (!s.empty() && s.front() == L'\\') s.erase(s.begin());
-    while (!s.empty() && s.back() == L'\\') s.pop_back();
-    return s;
+    std::vector<std::wstring> parts;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        while (pos < s.size() && s[pos] == L'\\') ++pos;
+        if (pos >= s.size()) break;
+        const size_t next = s.find(L'\\', pos);
+        std::wstring seg = (next == std::wstring::npos) ? s.substr(pos) : s.substr(pos, next - pos);
+        pos = (next == std::wstring::npos) ? s.size() : (next + 1);
+
+        if (seg == L"." || seg == L"..") continue;
+        for (auto& ch : seg) {
+            if (IsIllegalWinFilenameChar(ch)) ch = L'_';
+        }
+        while (!seg.empty() && (seg.back() == L' ' || seg.back() == L'.')) {
+            seg.pop_back();
+        }
+        if (!seg.empty()) {
+            parts.push_back(std::move(seg));
+        }
+    }
+    std::wstring out;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out.push_back(L'\\');
+        out += parts[i];
+    }
+    return out;
+}
+
+std::wstring DefaultRemoteStagingRoot() {
+    wchar_t temp_buf[MAX_PATH * 2]{};
+    const DWORD n = GetTempPathW(static_cast<DWORD>(std::size(temp_buf)), temp_buf);
+    std::wstring base = (n > 0) ? std::wstring(temp_buf, n) : L"C:\\Temp\\";
+    if (!base.empty() && base.back() != L'\\') base.push_back(L'\\');
+    return base + L"BlinkDragOut";
+}
+
+void EnsureParentDirectoriesExist(const std::wstring& full_file_path) {
+    const size_t last_sep = full_file_path.find_last_of(L'\\');
+    if (last_sep == std::wstring::npos) return;
+    size_t pos = 0;
+    if (full_file_path.size() >= 3 && full_file_path[1] == L':' && full_file_path[2] == L'\\') {
+        pos = 3;
+    }
+    while (pos < last_sep) {
+        const size_t next = full_file_path.find(L'\\', pos);
+        const size_t end = (next == std::wstring::npos || next > last_sep) ? last_sep : next;
+        const std::wstring sub = full_file_path.substr(0, end);
+        if (!sub.empty()) {
+            CreateDirectoryW(sub.c_str(), nullptr);
+        }
+        pos = end + 1;
+    }
+}
+
+bool DeleteDirectoryTreeBestEffort(const std::wstring& dir_path) {
+    if (dir_path.empty()) return false;
+    const std::wstring pattern = dir_path + L"\\*";
+    WIN32_FIND_DATAW fd{};
+    HANDLE hf = FindFirstFileW(pattern.c_str(), &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            const std::wstring child = dir_path + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                    DeleteDirectoryTreeBestEffort(child);
+                } else {
+                    RemoveDirectoryW(child.c_str());
+                }
+            } else {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) {
+                    SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
+                }
+                DeleteFileW(child.c_str());
+            }
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    return RemoveDirectoryW(dir_path.c_str()) != FALSE;
+}
+
+uint64_t FileTimeToUint64(const FILETIME& ft) {
+    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | static_cast<uint64_t>(ft.dwLowDateTime);
+}
+
+bool CanExposeDirectHdropForItems(const std::vector<RemoteDragItem>& items) {
+    if (items.empty() || items.size() > kMaxRemoteHdropFileCount) return false;
+    uint64_t total_bytes = 0;
+    for (const auto& it : items) {
+        if (it.is_directory) return false;
+        if (it.size_bytes > kMaxRemoteHdropTotalBytes) return false;
+        if (total_bytes > kMaxRemoteHdropTotalBytes - it.size_bytes) return false;
+        total_bytes += it.size_bytes;
+    }
+    return true;
+}
+
+bool ReadFileIntoHGlobal(const std::wstring& path, uint64_t max_bytes, HGLOBAL& out_hg) {
+    out_hg = nullptr;
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER li{};
+    if (!GetFileSizeEx(hf, &li) || li.QuadPart < 0 ||
+        static_cast<uint64_t>(li.QuadPart) > max_bytes) {
+        CloseHandle(hf);
+        return false;
+    }
+
+    const size_t byte_len = static_cast<size_t>(li.QuadPart);
+    // Avoid 0-byte GlobalAlloc(GMEM_MOVEABLE, 0) where GlobalLock returns nullptr on Win32;
+    // 0-byte files are handled cleanly via CreateStreamOnHGlobal / TYMED_ISTREAM when possible,
+    // or a 0-initialized block if caller strictly requested TYMED_HGLOBAL only.
+    if (byte_len == 0) {
+        CloseHandle(hf);
+        return false;
+    }
+
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+    if (!hg) {
+        CloseHandle(hf);
+        return false;
+    }
+    auto* dst = static_cast<uint8_t*>(GlobalLock(hg));
+    if (!dst) {
+        GlobalFree(hg);
+        CloseHandle(hf);
+        return false;
+    }
+
+    size_t offset = 0;
+    bool ok = true;
+    while (offset < byte_len) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(byte_len - offset, 16u * 1024u * 1024u));
+        DWORD got = 0;
+        if (!ReadFile(hf, dst + offset, chunk, &got, nullptr) || got == 0) {
+            ok = false;
+            break;
+        }
+        offset += got;
+    }
+    GlobalUnlock(hg);
+    CloseHandle(hf);
+
+    if (!ok || offset != byte_len) {
+        GlobalFree(hg);
+        return false;
+    }
+    out_hg = hg;
+    return true;
 }
 
 std::vector<std::wstring> ExtractPathsFromDataObject(IDataObject* obj) {
     std::vector<std::wstring> out;
     if (!obj) return out;
 
-    // Fast path: recognize internal Blink remote drag without triggering CFSTR_FILECONTENTS
+    // Fast path: recognize internal Blink remote drag FIRST without triggering CF_HDROP or CFSTR_FILECONTENTS!
     FORMATETC rfmt{};
     rfmt.cfFormat = static_cast<CLIPFORMAT>(GetBlinkRemoteDragFormat());
     rfmt.dwAspect = DVASPECT_CONTENT;
@@ -232,7 +413,9 @@ public:
 
     HRESULT STDMETHODCALLTYPE GetData(FORMATETC* fmt, STGMEDIUM* med) override {
         if (!fmt || !med) return E_POINTER;
-        if (QueryGetData(fmt) != S_OK) return DV_E_FORMATETC;
+        *med = {};
+        const HRESULT qhr = QueryGetData(fmt);
+        if (FAILED(qhr)) return qhr;
         HGLOBAL hg = BuildHdropGlobal(paths_);
         if (!hg) return E_OUTOFMEMORY;
         med->tymed = TYMED_HGLOBAL;
@@ -245,16 +428,18 @@ public:
 
     HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* fmt) override {
         if (!fmt) return E_POINTER;
-        if (fmt->cfFormat == CF_HDROP && (fmt->tymed & TYMED_HGLOBAL) &&
-            fmt->dwAspect == DVASPECT_CONTENT) {
-            return S_OK;
+        if (fmt->dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
+        if (fmt->lindex != -1 && fmt->lindex != 0) return DV_E_LINDEX;
+        if (fmt->cfFormat == CF_HDROP) {
+            return (fmt->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_TYMED;
         }
         return DV_E_FORMATETC;
     }
 
     HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC*, FORMATETC* out) override {
-        if (out) out->ptd = nullptr;
-        return E_NOTIMPL;
+        if (!out) return E_POINTER;
+        out->ptd = nullptr;
+        return DATA_S_SAMEFORMATETC;
     }
     HRESULT STDMETHODCALLTYPE SetData(FORMATETC*, STGMEDIUM*, BOOL) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD dir, IEnumFORMATETC** ppenum) override {
@@ -331,11 +516,14 @@ public:
     RemoteFileDataObject(std::vector<RemoteDragItem> items,
                          RemoteExpandItemsFn expand_fn,
                          RemoteFetchToTempFn fetch_fn,
-                         DWORD preferred_effect = DROPEFFECT_COPY)
+                         DWORD preferred_effect = DROPEFFECT_COPY,
+                         std::wstring custom_staging_root = {})
         : root_items_(std::move(items)),
           expand_fn_(std::move(expand_fn)),
           fetch_fn_(std::move(fetch_fn)),
-          preferred_effect_(preferred_effect) {
+          preferred_effect_(preferred_effect),
+          custom_staging_root_(std::move(custom_staging_root)),
+          can_expose_hdrop_(CanExposeDirectHdropForItems(root_items_)) {
         cf_internal_ = static_cast<CLIPFORMAT>(GetBlinkRemoteDragFormat());
         cf_desc_ = static_cast<CLIPFORMAT>(GetFileDescriptorFormat());
         cf_contents_ = static_cast<CLIPFORMAT>(GetFileContentsFormat());
@@ -344,9 +532,18 @@ public:
         cf_logical_perf_eff_ = static_cast<CLIPFORMAT>(GetLogicalPerformedDropEffectFormat());
     }
 
-    bool ExternalConsumed() const noexcept { return external_consumed_; }
-    bool AnyExternalFetchFailed() const noexcept { return any_fetch_failed_; }
-    DWORD PerformedDropEffect() const noexcept { return performed_effect_; }
+    bool ExternalConsumed() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return external_consumed_;
+    }
+    bool AnyExternalFetchFailed() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return any_fetch_failed_;
+    }
+    DWORD PerformedDropEffect() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return performed_effect_;
+    }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -368,22 +565,39 @@ public:
     HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* fmt) override {
         if (!fmt) return E_POINTER;
         if (fmt->dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
-        if (fmt->cfFormat == cf_internal_ && (fmt->tymed & TYMED_HGLOBAL)) return S_OK;
-        if (fmt->cfFormat == cf_desc_ && (fmt->tymed & TYMED_HGLOBAL)) return S_OK;
-        if (fmt->cfFormat == cf_pref_eff_ && (fmt->tymed & TYMED_HGLOBAL)) return S_OK;
-        if (fmt->cfFormat == cf_contents_ && (fmt->tymed & TYMED_ISTREAM)) {
+
+        if (fmt->cfFormat == cf_internal_) {
+            return (fmt->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_TYMED;
+        }
+        if (fmt->cfFormat == CF_HDROP && can_expose_hdrop_) {
+            if (fmt->lindex != -1 && fmt->lindex != 0) return DV_E_LINDEX;
+            return (fmt->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_TYMED;
+        }
+        if (fmt->cfFormat == cf_desc_ || fmt->cfFormat == cf_pref_eff_) {
+            if (fmt->lindex != -1 && fmt->lindex != 0) return DV_E_LINDEX;
+            return (fmt->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_TYMED;
+        }
+        if (fmt->cfFormat == cf_contents_) {
+            if ((fmt->tymed & (TYMED_ISTREAM | TYMED_HGLOBAL)) == 0) return DV_E_TYMED;
             if (fmt->lindex == -1) return S_OK;
-            EnsureExpanded();
-            if (fmt->lindex >= 0 && static_cast<size_t>(fmt->lindex) < expanded_items_.size()) {
-                return S_OK;
+            std::lock_guard<std::mutex> lk(mu_);
+            EnsureExpandedLocked();
+            if (fmt->lindex < 0 || static_cast<size_t>(fmt->lindex) >= expanded_items_.size()) {
+                return DV_E_LINDEX;
             }
-            return DV_E_LINDEX;
+            const auto& it = expanded_items_[static_cast<size_t>(fmt->lindex)];
+            if (it.is_directory) return DV_E_LINDEX;
+            if (!(fmt->tymed & TYMED_ISTREAM) && it.size_bytes > kMaxRemoteHglobalFileBytes) {
+                return DV_E_TYMED;
+            }
+            return S_OK;
         }
         return DV_E_FORMATETC;
     }
 
     HRESULT STDMETHODCALLTYPE GetData(FORMATETC* fmt, STGMEDIUM* med) override {
         if (!fmt || !med) return E_POINTER;
+        *med = {};
         const HRESULT qhr = QueryGetData(fmt);
         if (FAILED(qhr)) return qhr;
 
@@ -413,8 +627,33 @@ public:
             return S_OK;
         }
 
+        if (fmt->cfFormat == CF_HDROP && can_expose_hdrop_) {
+            std::vector<std::wstring> local_paths;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                EnsureExpandedLocked();
+                external_consumed_ = true;
+                local_paths.reserve(expanded_items_.size());
+                for (size_t i = 0; i < expanded_items_.size(); ++i) {
+                    if (expanded_items_[i].is_directory) continue;
+                    std::wstring staged;
+                    if (EnsureItemStagedLocked(i, staged) && !staged.empty()) {
+                        local_paths.push_back(std::move(staged));
+                    }
+                }
+            }
+            if (local_paths.empty()) return E_FAIL;
+            HGLOBAL hg = BuildHdropGlobal(local_paths);
+            if (!hg) return E_OUTOFMEMORY;
+            med->tymed = TYMED_HGLOBAL;
+            med->hGlobal = hg;
+            med->pUnkForRelease = nullptr;
+            return S_OK;
+        }
+
         if (fmt->cfFormat == cf_desc_) {
-            EnsureExpanded();
+            std::lock_guard<std::mutex> lk(mu_);
+            EnsureExpandedLocked();
             external_consumed_ = true;
             const size_t n = expanded_items_.size();
             const size_t bytes = sizeof(UINT) + n * sizeof(FILEDESCRIPTORW);
@@ -429,7 +668,7 @@ public:
             for (size_t i = 0; i < n; ++i) {
                 const auto& it = expanded_items_[i];
                 auto& fd = fgd->fgd[i];
-                fd.dwFlags = FD_ATTRIBUTES | FD_PROGRESSUI;
+                fd.dwFlags = FD_UNICODE | FD_ATTRIBUTES | FD_PROGRESSUI;
                 fd.dwFileAttributes = it.is_directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
                 if (!it.is_directory) {
                     fd.dwFlags |= FD_FILESIZE;
@@ -446,57 +685,85 @@ public:
         }
 
         if (fmt->cfFormat == cf_contents_) {
-            EnsureExpanded();
-            external_consumed_ = true;
-            const LONG idx = (fmt->lindex < 0) ? 0 : fmt->lindex;
-            if (idx < 0 || static_cast<size_t>(idx) >= expanded_items_.size()) return DV_E_LINDEX;
-            const auto& it = expanded_items_[static_cast<size_t>(idx)];
-            if (it.is_directory) return DV_E_LINDEX;
+            std::wstring staged_file;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                EnsureExpandedLocked();
+                external_consumed_ = true;
+                const LONG idx = (fmt->lindex < 0) ? 0 : fmt->lindex;
+                if (idx < 0 || static_cast<size_t>(idx) >= expanded_items_.size()) return DV_E_LINDEX;
+                if (expanded_items_[static_cast<size_t>(idx)].is_directory) return DV_E_LINDEX;
+                if (!EnsureItemStagedLocked(static_cast<size_t>(idx), staged_file) || staged_file.empty()) {
+                    return E_FAIL;
+                }
+            }
 
-            wchar_t temp_buf[MAX_PATH * 2]{};
-            GetTempPathW(static_cast<DWORD>(std::size(temp_buf)), temp_buf);
-            const std::wstring dir = std::wstring(temp_buf) + L"BlinkDragOut";
-            CreateDirectoryW(dir.c_str(), nullptr);
-            static std::atomic<uint64_t> seq{0};
-            const uint64_t id = ++seq;
-            const std::wstring temp_file = dir + L"\\d_" + std::to_wstring(GetTickCount64()) +
-                                           L"_" + std::to_wstring(id) + L"_" + std::to_wstring(idx) + L".tmp";
-            if (!fetch_fn_ || !fetch_fn_(it, temp_file)) {
-                DeleteFileW(temp_file.c_str());
-                any_fetch_failed_ = true;
-                return E_FAIL;
+            // Prefer atomic in-memory TYMED_HGLOBAL when accepted by the drop target and <= 64 MB:
+            // eliminates cross-apartment IStream COM RPC marshaling issues when Chromium marshals
+            // IDataObject to background MTA ThreadPool workers (GetVirtualFilesAsTempFiles) and
+            // avoids Chromium 0-byte virtual file drops on TYMED_ISTREAM-only data objects!
+            if (fmt->tymed & TYMED_HGLOBAL) {
+                HGLOBAL hg = nullptr;
+                if (ReadFileIntoHGlobal(staged_file, kMaxRemoteHglobalFileBytes, hg) && hg) {
+                    med->tymed = TYMED_HGLOBAL;
+                    med->hGlobal = hg;
+                    med->pUnkForRelease = nullptr;
+                    return S_OK;
+                }
+                // Handle empty (0-byte) file when caller strictly asked ONLY for TYMED_HGLOBAL
+                if (!(fmt->tymed & TYMED_ISTREAM)) {
+                    HANDLE hf = CreateFileW(staged_file.c_str(), GENERIC_READ,
+                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    LARGE_INTEGER li{};
+                    const bool is_empty = (hf != INVALID_HANDLE_VALUE && GetFileSizeEx(hf, &li) && li.QuadPart == 0);
+                    if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+                    if (is_empty) {
+                        HGLOBAL zero_hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 0);
+                        if (!zero_hg) return E_OUTOFMEMORY;
+                        med->tymed = TYMED_HGLOBAL;
+                        med->hGlobal = zero_hg;
+                        med->pUnkForRelease = nullptr;
+                        return S_OK;
+                    }
+                    return DV_E_TYMED;
+                }
             }
-            IStream* stm = nullptr;
-            const HRESULT shr = SHCreateStreamOnFileEx(
-                temp_file.c_str(),
-                STGM_READ | STGM_SHARE_DENY_WRITE | STGM_DELETEONRELEASE,
-                FILE_ATTRIBUTE_TEMPORARY,
-                FALSE,
-                nullptr,
-                &stm);
-            if (FAILED(shr) || !stm) {
-                DeleteFileW(temp_file.c_str());
-                any_fetch_failed_ = true;
-                return FAILED(shr) ? shr : E_FAIL;
+
+            if (fmt->tymed & TYMED_ISTREAM) {
+                IStream* stm = nullptr;
+                const HRESULT shr = SHCreateStreamOnFileEx(
+                    staged_file.c_str(),
+                    STGM_READ | STGM_SHARE_DENY_WRITE,
+                    FILE_ATTRIBUTE_NORMAL,
+                    FALSE,
+                    nullptr,
+                    &stm);
+                if (FAILED(shr) || !stm) {
+                    return FAILED(shr) ? shr : E_FAIL;
+                }
+                med->tymed = TYMED_ISTREAM;
+                med->pstm = stm;
+                med->pUnkForRelease = nullptr;
+                return S_OK;
             }
-            med->tymed = TYMED_ISTREAM;
-            med->pstm = stm;
-            med->pUnkForRelease = nullptr;
-            return S_OK;
+            return DV_E_TYMED;
         }
         return DV_E_FORMATETC;
     }
 
     HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC*, STGMEDIUM*) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC*, FORMATETC* out) override {
-        if (out) out->ptd = nullptr;
-        return E_NOTIMPL;
+        if (!out) return E_POINTER;
+        out->ptd = nullptr;
+        return DATA_S_SAMEFORMATETC;
     }
     HRESULT STDMETHODCALLTYPE SetData(FORMATETC* fmt, STGMEDIUM* med, BOOL release_med) override {
         if (!fmt || !med) return E_POINTER;
         if ((fmt->cfFormat == cf_perf_eff_ || fmt->cfFormat == cf_logical_perf_eff_) &&
             med->tymed == TYMED_HGLOBAL && med->hGlobal) {
             if (const auto* p = static_cast<const DWORD*>(GlobalLock(med->hGlobal))) {
+                std::lock_guard<std::mutex> lk(mu_);
                 performed_effect_ = *p;
                 GlobalUnlock(med->hGlobal);
             }
@@ -509,10 +776,14 @@ public:
         if (!ppenum) return E_POINTER;
         if (dir == DATADIR_GET) {
             std::vector<FORMATETC> fmts;
-            fmts.push_back({cf_desc_, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
-            fmts.push_back({cf_contents_, nullptr, DVASPECT_CONTENT, -1, TYMED_ISTREAM});
-            fmts.push_back({cf_pref_eff_, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
+            fmts.reserve(5);
             fmts.push_back({cf_internal_, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
+            if (can_expose_hdrop_) {
+                fmts.push_back({static_cast<CLIPFORMAT>(CF_HDROP), nullptr, DVASPECT_CONTENT, -1, static_cast<DWORD>(TYMED_HGLOBAL)});
+            }
+            fmts.push_back({cf_desc_, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
+            fmts.push_back({cf_contents_, nullptr, DVASPECT_CONTENT, -1, static_cast<DWORD>(TYMED_HGLOBAL | TYMED_ISTREAM)});
+            fmts.push_back({cf_pref_eff_, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
             *ppenum = new MultiFormatEnum(std::move(fmts));
             return S_OK;
         }
@@ -526,7 +797,7 @@ public:
     HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA**) override { return OLE_E_ADVISENOTSUPPORTED; }
 
 private:
-    void EnsureExpanded() {
+    void EnsureExpandedLocked() {
         if (expanded_) return;
         expanded_ = true;
         bool has_dir = false;
@@ -539,17 +810,119 @@ private:
         std::vector<RemoteDragItem> raw = (has_dir && expand_fn_) ? expand_fn_(root_items_) : root_items_;
         expanded_items_.clear();
         expanded_items_.reserve(raw.size());
+
+        std::unordered_set<std::wstring> used_rel_lower;
         for (auto& it : raw) {
-            it.name = SanitizeExplorerRelPath(std::move(it.name));
-            if (!it.name.empty()) {
-                expanded_items_.push_back(std::move(it));
+            std::wstring rel = SanitizeExplorerRelPath(std::move(it.name));
+            if (rel.empty()) continue;
+
+            if (!it.is_directory) {
+                std::wstring candidate = rel;
+                std::wstring low = ToLowerAsciiWide(candidate);
+                if (used_rel_lower.find(low) != used_rel_lower.end()) {
+                    const size_t sep = rel.find_last_of(L'\\');
+                    const std::wstring dir_prefix = (sep == std::wstring::npos) ? L"" : rel.substr(0, sep + 1);
+                    const std::wstring leaf = (sep == std::wstring::npos) ? rel : rel.substr(sep + 1);
+                    const size_t dot = leaf.find_last_of(L'.');
+                    const std::wstring stem = (dot != std::wstring::npos && dot > 0) ? leaf.substr(0, dot) : leaf;
+                    const std::wstring ext = (dot != std::wstring::npos && dot > 0) ? leaf.substr(dot) : L"";
+                    for (int n = 2; n < 10000; ++n) {
+                        candidate = dir_prefix + stem + L" (" + std::to_wstring(n) + L")" + ext;
+                        low = ToLowerAsciiWide(candidate);
+                        if (used_rel_lower.find(low) == used_rel_lower.end()) break;
+                    }
+                }
+                used_rel_lower.insert(std::move(low));
+                rel = std::move(candidate);
+            }
+
+            it.name = std::move(rel);
+            expanded_items_.push_back(std::move(it));
+        }
+
+        staged_paths_.assign(expanded_items_.size(), {});
+        stage_attempted_.assign(expanded_items_.size(), 0);
+        stage_ok_.assign(expanded_items_.size(), 0);
+    }
+
+    bool EnsureStagingSessionDirLocked() {
+        if (!staging_dir_.empty()) return true;
+        const std::wstring root = custom_staging_root_.empty() ? DefaultRemoteStagingRoot() : custom_staging_root_;
+        CreateDirectoryW(root.c_str(), nullptr);
+
+        // Best-effort sweep of expired (>2h) staging folders before creating a new session folder
+        PruneStaleRemoteDragStagingDirs(kRemoteStagingRetentionMs, root);
+
+        static std::atomic<uint64_t> seq{0};
+        const uint64_t id = ++seq;
+        const std::wstring session = root + L"\\s_" +
+                                     std::to_wstring(GetCurrentProcessId()) + L"_" +
+                                     std::to_wstring(GetTickCount64()) + L"_" +
+                                     std::to_wstring(id);
+        if (!CreateDirectoryW(session.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+            return false;
+        }
+        staging_dir_ = session;
+        return true;
+    }
+
+    bool EnsureItemStagedLocked(size_t idx, std::wstring& out_path) {
+        out_path.clear();
+        if (idx >= expanded_items_.size() || expanded_items_[idx].is_directory) return false;
+
+        if (stage_attempted_[idx]) {
+            if (stage_ok_[idx] && !staged_paths_[idx].empty() &&
+                GetFileAttributesW(staged_paths_[idx].c_str()) != INVALID_FILE_ATTRIBUTES) {
+                out_path = staged_paths_[idx];
+                return true;
+            }
+            if (!stage_ok_[idx]) {
+                return false;
             }
         }
+
+        stage_attempted_[idx] = 1;
+        if (!fetch_fn_ || !EnsureStagingSessionDirLocked()) {
+            any_fetch_failed_ = true;
+            stage_ok_[idx] = 0;
+            return false;
+        }
+
+        const std::wstring final_path = staging_dir_ + L"\\" + expanded_items_[idx].name;
+        EnsureParentDirectoriesExist(final_path);
+
+        const std::wstring part_path = final_path + L".blinkpart";
+        DeleteFileW(part_path.c_str());
+
+        if (!fetch_fn_(expanded_items_[idx], part_path)) {
+            DeleteFileW(part_path.c_str());
+            any_fetch_failed_ = true;
+            stage_ok_[idx] = 0;
+            return false;
+        }
+
+        if (!MoveFileExW(part_path.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileW(part_path.c_str());
+            any_fetch_failed_ = true;
+            stage_ok_[idx] = 0;
+            return false;
+        }
+
+        staged_paths_[idx] = final_path;
+        stage_ok_[idx] = 1;
+        out_path = final_path;
+        return true;
     }
 
     std::atomic<ULONG> refs_{1};
+    mutable std::mutex mu_;
     std::vector<RemoteDragItem> root_items_;
     std::vector<RemoteDragItem> expanded_items_;
+    std::vector<std::wstring> staged_paths_;
+    std::vector<uint8_t> stage_attempted_;
+    std::vector<uint8_t> stage_ok_;
+    std::wstring custom_staging_root_;
+    std::wstring staging_dir_;
     bool expanded_ = false;
     bool external_consumed_ = false;
     bool any_fetch_failed_ = false;
@@ -557,6 +930,7 @@ private:
     RemoteFetchToTempFn fetch_fn_;
     DWORD preferred_effect_ = DROPEFFECT_COPY;
     DWORD performed_effect_ = DROPEFFECT_NONE;
+    bool can_expose_hdrop_ = false;
     CLIPFORMAT cf_internal_ = 0;
     CLIPFORMAT cf_desc_ = 0;
     CLIPFORMAT cf_contents_ = 0;
@@ -707,6 +1081,54 @@ DWORD StartFileDragDrop(const std::vector<std::wstring>& paths) {
     drop_src->Release();
     data_obj->Release();
     return effect;
+}
+
+IDataObject* CreateRemoteFileDataObject(const std::vector<RemoteDragItem>& items,
+                                        RemoteExpandItemsFn expand_fn,
+                                        RemoteFetchToTempFn fetch_fn,
+                                        DWORD preferred_effect,
+                                        const std::wstring& custom_staging_root) {
+    return new RemoteFileDataObject(items, std::move(expand_fn), std::move(fetch_fn),
+                                    preferred_effect, custom_staging_root);
+}
+
+size_t PruneStaleRemoteDragStagingDirs(uint64_t max_age_ms,
+                                       const std::wstring& custom_staging_root) {
+    const std::wstring root = custom_staging_root.empty() ? DefaultRemoteStagingRoot() : custom_staging_root;
+    if (root.empty() || GetFileAttributesW(root.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return 0;
+    }
+
+    FILETIME now_ft{};
+    GetSystemTimeAsFileTime(&now_ft);
+    const uint64_t now_100ns = FileTimeToUint64(now_ft);
+    const uint64_t age_100ns = max_age_ms * 10000ULL;
+
+    size_t removed = 0;
+    const std::wstring pattern = root + L"\\*";
+    WIN32_FIND_DATAW fd{};
+    HANDLE hf = FindFirstFileW(pattern.c_str(), &fd);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        const std::wstring child = root + L"\\" + fd.cFileName;
+        const uint64_t created_100ns = FileTimeToUint64(fd.ftCreationTime);
+        const bool expired = (max_age_ms == 0) ||
+                             (now_100ns >= created_100ns && (now_100ns - created_100ns) >= age_100ns);
+        if (!expired) continue;
+
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (wcsncmp(fd.cFileName, L"s_", 2) == 0) {
+                if (DeleteDirectoryTreeBestEffort(child)) ++removed;
+            }
+        } else if (wcsncmp(fd.cFileName, L"d_", 2) == 0) {
+            if (DeleteFileW(child.c_str())) ++removed;
+        }
+    } while (FindNextFileW(hf, &fd));
+
+    FindClose(hf);
+    return removed;
 }
 
 RemoteDragResult StartRemoteFileDragDrop(const std::vector<RemoteDragItem>& items,

@@ -11,6 +11,15 @@ namespace blink::app {
 // Sentinel path emitted to DropTargetCallbacks when an internal Blink remote drag hovers/drops.
 inline constexpr const wchar_t* kInternalRemoteDragSentinel = L"__BLINK_INTERNAL_REMOTE_DRAG__";
 
+// Thresholds for advertising direct real-path CF_HDROP and in-memory TYMED_HGLOBAL alongside
+// virtual CFSTR_FILEDESCRIPTORW / CFSTR_FILECONTENTS streams so browsers (Chrome/Edge/Firefox
+// drag-drop AND Ctrl+V webpage upload) and IM apps (WeChat/QQ/Telegram) receive native files
+// without blocking hover on multi-gigabyte remote folders/videos.
+inline constexpr size_t kMaxRemoteHdropFileCount = 32;
+inline constexpr uint64_t kMaxRemoteHdropTotalBytes = 64ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kMaxRemoteHglobalFileBytes = 64ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kRemoteStagingRetentionMs = 2ULL * 60ULL * 60ULL * 1000ULL; // 2 hours
+
 struct RemoteDragItem {
     std::wstring name;          // Leaf or relative path (backslash-separated for Explorer)
     std::wstring remote_path;   // Full normalized remote path (e.g. L"/Movies/demo.mp4")
@@ -28,21 +37,36 @@ struct RemoteDragResult {
 };
 
 // Initiates a standard Windows OLE CF_HDROP drag operation (supports cross-process
-// drag to Explorer/Desktop/WeChat/other Blink windows, plus intra-window dual-pane drag).
+// drag to Explorer/Desktop/Browsers/WeChat/other Blink windows, plus intra-window dual-pane drag).
 // Returns the resulting DROPEFFECT (DROPEFFECT_NONE, DROPEFFECT_COPY, or DROPEFFECT_MOVE).
 DWORD StartFileDragDrop(const std::vector<std::wstring>& paths);
 
-// Initiates a driver-free OLE virtual file drag operation using CFSTR_FILEDESCRIPTORW +
-// CFSTR_FILECONTENTS (native Windows Explorer / Desktop support, including recursive folders
-// expanded lazily only when an external target requests CFSTR_FILEDESCRIPTORW) plus an
-// internal Blink format so intra-window dual-pane drops run asynchronously with Blink's progress bar.
+// Initiates a driver-free OLE remote file drag operation:
+// - Always exposes BlinkInternalRemoteDragV1 first so intra-Blink drops stay 100% async with 0ms hover.
+// - Automatically exposes real-filename CF_HDROP for web/IM-sized file selections (<= 32 files, <= 64 MB)
+//   with deduplicated per-session local staging so Chrome/Edge/Firefox/WeChat/QQ drops work natively.
+// - Exposes CFSTR_FILEDESCRIPTORW (FD_UNICODE) + CFSTR_FILECONTENTS (both TYMED_HGLOBAL and TYMED_ISTREAM)
+//   for Chromium background MTA virtual-file extraction and Explorer recursive folder / large-file streaming.
 RemoteDragResult StartRemoteFileDragDrop(const std::vector<RemoteDragItem>& items,
                                          RemoteExpandItemsFn expand_fn,
                                          RemoteFetchToTempFn fetch_fn);
 
-// Publishes remote files/folders to the Windows OLE clipboard (CFSTR_FILEDESCRIPTORW +
-// CFSTR_FILECONTENTS + CFSTR_PREFERREDDROPEFFECT) so Ctrl+C / Ctrl+X in Blink can be pasted
-// directly into Windows Explorer / Desktop, with lazy recursive folder expansion on paste.
+// Creates a standalone COM IDataObject backed by Blink's remote staging & virtual-stream engine.
+// Caller owns 1 reference and must call Release(). Exposed for deterministic COM/MTA unit tests.
+IDataObject* CreateRemoteFileDataObject(const std::vector<RemoteDragItem>& items,
+                                        RemoteExpandItemsFn expand_fn,
+                                        RemoteFetchToTempFn fetch_fn,
+                                        DWORD preferred_effect = DROPEFFECT_COPY,
+                                        const std::wstring& custom_staging_root = L"");
+
+// Sweeps stale `%TEMP%\BlinkDragOut\s_*` staging directories older than `max_age_ms`
+// (pass `max_age_ms = 0` to purge all staging subdirectories under `custom_staging_root` / default root).
+size_t PruneStaleRemoteDragStagingDirs(uint64_t max_age_ms = kRemoteStagingRetentionMs,
+                                       const std::wstring& custom_staging_root = L"");
+
+// Publishes remote files/folders to the Windows OLE clipboard (CF_HDROP for <=64MB file selections +
+// CFSTR_FILEDESCRIPTORW + CFSTR_FILECONTENTS + CFSTR_PREFERREDDROPEFFECT) so Ctrl+C / Ctrl+X in Blink
+// can be pasted directly into Browser web upload boxes (Gemini, GitHub, Notion, etc.), WeChat/QQ, and Explorer!
 bool SetRemoteClipboardFiles(const std::vector<RemoteDragItem>& items,
                              RemoteExpandItemsFn expand_fn,
                              RemoteFetchToTempFn fetch_fn,

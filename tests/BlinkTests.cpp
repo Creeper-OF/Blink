@@ -17,6 +17,7 @@
 #include "Blink/Remote/RemoteClient.h"
 #include "Blink/Remote/ShareServer.h"
 #include "Blink/Remote/ClipboardSync.h"
+#include "DragDrop.h"
 
 #include <libssh2.h>
 #include <libssh2_sftp.h>
@@ -39,6 +40,7 @@
 #include <wrl/client.h>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 #include <windows.h>
 
@@ -2283,6 +2285,181 @@ int wmain(int argc, wchar_t** argv) {
         }
         Check(launch_out.ok && marker_appeared && ReadAllBytes(marker_file).find("LAUNCHED_OK") != std::string::npos,
               "ExecuteShellLaunchSync launches local executable/script cleanly under STA COM with SEE_MASK_NOASYNC");
+    }
+
+    // 17. v2.9.10 Remote-to-Browser / IM Drag & Clipboard Interop (CF_HDROP + TYMED_HGLOBAL/ISTREAM + STA->MTA Marshal)
+    {
+        const std::wstring stage_box = blink::core::JoinPath(root, L"v2910_remote_stage");
+        CreateDirectoryW(stage_box.c_str(), nullptr);
+
+        const std::string fake_png_bytes =
+            std::string("\x89PNG\r\n\x1a\n", 8) + "BLINK_V2910_REMOTE_WEB_UPLOAD_PAYLOAD_1234567890";
+        std::atomic<int> fetch_calls{0};
+
+        std::vector<blink::app::RemoteDragItem> web_items = {
+            {L"飞牛截图_2026.png", L"/Screenshots/飞牛截图_2026.png", false, fake_png_bytes.size()}
+        };
+
+        IDataObject* dobj = blink::app::CreateRemoteFileDataObject(
+            web_items,
+            nullptr,
+            [&](const blink::app::RemoteDragItem& it, const std::wstring& dst_path) -> bool {
+                ++fetch_calls;
+                if (it.remote_path != L"/Screenshots/飞牛截图_2026.png") return false;
+                TouchFile(dst_path, fake_png_bytes);
+                return true;
+            },
+            DROPEFFECT_COPY,
+            stage_box);
+
+        // 17a. Intra-Blink drop target MUST recognize BlinkInternalRemoteDragV1 first without downloading!
+        std::vector<std::wstring> internal_seen;
+        blink::app::DropTargetCallbacks dt_cbs;
+        dt_cbs.on_over = [&](POINT, DWORD, DWORD, const std::vector<std::wstring>& paths) -> DWORD {
+            internal_seen = paths;
+            return DROPEFFECT_COPY;
+        };
+        IDropTarget* blink_dt = blink::app::CreateBlinkDropTarget(std::move(dt_cbs));
+        DWORD dt_eff = DROPEFFECT_COPY;
+        blink_dt->DragEnter(dobj, MK_LBUTTON, POINTL{10, 10}, &dt_eff);
+        blink_dt->DragLeave();
+        blink_dt->Release();
+
+        Check(fetch_calls.load() == 0 &&
+              internal_seen.size() == 1 &&
+              internal_seen[0] == blink::app::kInternalRemoteDragSentinel,
+              "Intra-Blink IDropTarget fast-paths BlinkInternalRemoteDragV1 with 0 network downloads even when CF_HDROP is advertised");
+
+        // 17b. Browser / IM / Ctrl+V CF_HDROP extraction preserves real Chinese .png filename and deduplicates repeated GetData
+        FORMATETC fmt_hdrop{static_cast<CLIPFORMAT>(CF_HDROP), nullptr, DVASPECT_CONTENT, -1, static_cast<DWORD>(TYMED_HGLOBAL)};
+        Check(dobj->QueryGetData(&fmt_hdrop) == S_OK,
+              "RemoteFileDataObject advertises CF_HDROP for web/IM-sized non-directory remote files (<= 64 MB)");
+
+        std::wstring staged_hdrop_path;
+        for (int pass = 0; pass < 2; ++pass) {
+            STGMEDIUM med{};
+            const HRESULT ghr = dobj->GetData(&fmt_hdrop, &med);
+            if (SUCCEEDED(ghr) && med.tymed == TYMED_HGLOBAL && med.hGlobal) {
+                HDROP hd = static_cast<HDROP>(med.hGlobal);
+                if (DragQueryFileW(hd, 0xFFFFFFFFu, nullptr, 0) == 1) {
+                    const UINT cch = DragQueryFileW(hd, 0, nullptr, 0);
+                    std::wstring p(cch, L'\0');
+                    DragQueryFileW(hd, 0, p.data(), cch + 1);
+                    staged_hdrop_path = p;
+                }
+                ReleaseStgMedium(&med);
+            }
+        }
+        Check(fetch_calls.load() == 1 &&
+              staged_hdrop_path.ends_with(L"\\飞牛截图_2026.png") &&
+              ReadAllBytes(staged_hdrop_path) == fake_png_bytes,
+              "RemoteFileDataObject CF_HDROP stages exact Chinese filename once and serves repeat DragEnter/Drop from cache");
+
+        // 17c. Live Chromium GetVirtualFilesAsTempFiles cross-apartment STA -> MTA marshaling test
+        IStream* marshal_stm = nullptr;
+        const HRESULT mhr = CoMarshalInterThreadInterfaceInStream(IID_IDataObject, dobj, &marshal_stm);
+        std::atomic<bool> mta_done{false};
+        bool mta_desc_ok = false;
+        bool mta_hglobal_ok = false;
+        std::string mta_extracted_bytes;
+
+        std::thread mta_worker([&]() {
+            const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            IDataObject* proxy = nullptr;
+            if (marshal_stm && SUCCEEDED(CoGetInterfaceAndReleaseStream(marshal_stm, IID_PPV_ARGS(&proxy))) && proxy) {
+                const CLIPFORMAT cf_desc = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW));
+                const CLIPFORMAT cf_cont = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_FILECONTENTS));
+
+                FORMATETC f_desc{cf_desc, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+                STGMEDIUM m_desc{};
+                if (SUCCEEDED(proxy->GetData(&f_desc, &m_desc)) && m_desc.tymed == TYMED_HGLOBAL && m_desc.hGlobal) {
+                    if (const auto* fgd = static_cast<const FILEGROUPDESCRIPTORW*>(GlobalLock(m_desc.hGlobal))) {
+                        mta_desc_ok = (fgd->cItems == 1) &&
+                                      ((fgd->fgd[0].dwFlags & 0x80000000u) != 0) && // FD_UNICODE
+                                      ((fgd->fgd[0].dwFlags & FD_FILESIZE) != 0) &&
+                                      (fgd->fgd[0].nFileSizeLow == static_cast<DWORD>(fake_png_bytes.size())) &&
+                                      (std::wstring(fgd->fgd[0].cFileName) == L"飞牛截图_2026.png");
+                        GlobalUnlock(m_desc.hGlobal);
+                    }
+                    ReleaseStgMedium(&m_desc);
+                }
+
+                // Exact format mask used by Chromium ClipboardFormatType::FileContentAtIndexType(0)
+                FORMATETC f_cont{cf_cont, nullptr, DVASPECT_CONTENT, 0, static_cast<DWORD>(TYMED_HGLOBAL | TYMED_ISTREAM | TYMED_ISTORAGE)};
+                STGMEDIUM m_cont{};
+                if (SUCCEEDED(proxy->GetData(&f_cont, &m_cont))) {
+                    if (m_cont.tymed == TYMED_HGLOBAL && m_cont.hGlobal) {
+                        const SIZE_T gsz = GlobalSize(m_cont.hGlobal);
+                        if (const auto* raw = static_cast<const char*>(GlobalLock(m_cont.hGlobal))) {
+                            if (gsz >= fake_png_bytes.size()) {
+                                mta_extracted_bytes.assign(raw, fake_png_bytes.size());
+                                mta_hglobal_ok = true;
+                            }
+                            GlobalUnlock(m_cont.hGlobal);
+                        }
+                    }
+                    ReleaseStgMedium(&m_cont);
+                }
+                proxy->Release();
+            }
+            if (SUCCEEDED(hr_co)) CoUninitialize();
+            mta_done.store(true, std::memory_order_release);
+        });
+
+        const ULONGLONG t_start = GetTickCount64();
+        while (!mta_done.load(std::memory_order_acquire) && (GetTickCount64() - t_start) < 8000) {
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            Sleep(5);
+        }
+        mta_worker.join();
+
+        Check(SUCCEEDED(mhr) && mta_desc_ok && mta_hglobal_ok &&
+              mta_extracted_bytes == fake_png_bytes && fetch_calls.load() == 1,
+              "Cross-apartment STA->MTA CoMarshalInterThreadInterfaceInStream extracts FD_UNICODE + TYMED_HGLOBAL payload identically to Chromium");
+
+        // 17d. Pure TYMED_ISTREAM fallback verification (Windows Explorer virtual stream consumer)
+        const CLIPFORMAT cf_cont = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_FILECONTENTS));
+        FORMATETC f_stm_only{cf_cont, nullptr, DVASPECT_CONTENT, 0, TYMED_ISTREAM};
+        STGMEDIUM m_stm{};
+        std::string stm_bytes;
+        if (SUCCEEDED(dobj->GetData(&f_stm_only, &m_stm)) && m_stm.tymed == TYMED_ISTREAM && m_stm.pstm) {
+            char buf[256]{};
+            ULONG got = 0;
+            if (SUCCEEDED(m_stm.pstm->Read(buf, sizeof(buf), &got)) && got > 0) {
+                stm_bytes.assign(buf, got);
+            }
+            ReleaseStgMedium(&m_stm);
+        }
+        Check(stm_bytes == fake_png_bytes && fetch_calls.load() == 1,
+              "CFSTR_FILECONTENTS pure TYMED_ISTREAM fallback streams exact bytes without re-downloading");
+
+        dobj->Release();
+
+        // 17e. Large file (>64 MB) / folder guard suppresses CF_HDROP so DragEnter never stalls on huge movies
+        std::vector<blink::app::RemoteDragItem> huge_items = {
+            {L"4K_Movie.mkv", L"/Movies/4K_Movie.mkv", false, 512ULL * 1024ULL * 1024ULL}
+        };
+        IDataObject* huge_obj = blink::app::CreateRemoteFileDataObject(huge_items, nullptr, nullptr, DROPEFFECT_COPY, stage_box);
+        const CLIPFORMAT cf_desc = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW));
+        FORMATETC f_desc_q{cf_desc, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        Check(huge_obj->QueryGetData(&fmt_hdrop) != S_OK &&
+              huge_obj->QueryGetData(&f_desc_q) == S_OK,
+              "Files > 64 MB suppress CF_HDROP to prevent DragEnter stalls while preserving CFSTR_FILEDESCRIPTORW streaming");
+        huge_obj->Release();
+
+        // 17f. Staging TTL retention & cleanup
+        const size_t pruned_fresh = blink::app::PruneStaleRemoteDragStagingDirs(3600000ULL, stage_box);
+        const bool still_exists_after_fresh_sweep =
+            (GetFileAttributesW(staged_hdrop_path.c_str()) != INVALID_FILE_ATTRIBUTES);
+        const size_t pruned_all = blink::app::PruneStaleRemoteDragStagingDirs(0ULL, stage_box);
+        const bool gone_after_zero_ttl =
+            (GetFileAttributesW(staged_hdrop_path.c_str()) == INVALID_FILE_ATTRIBUTES);
+        Check(pruned_fresh == 0 && still_exists_after_fresh_sweep && pruned_all >= 1 && gone_after_zero_ttl,
+              "PruneStaleRemoteDragStagingDirs retains active session files for delayed web upload and purges expired sessions cleanly");
     }
 
     // Clean up temp folder

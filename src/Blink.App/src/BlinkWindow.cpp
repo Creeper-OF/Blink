@@ -1552,6 +1552,7 @@ void BlinkWindow::OnMouseMove(float x, float y) {
                     internal_remote_drag_src_idx_ = pane.remote_idx;
                     internal_remote_drag_profile_ = prof;
                     internal_remote_drag_items_ = items;
+                    drop_hover_active_ = false;
 
                     const RemoteDragResult drag_res = StartRemoteFileDragDrop(
                         drag_items,
@@ -1610,6 +1611,7 @@ void BlinkWindow::OnMouseMove(float x, float y) {
                     if (!full.empty()) paths.push_back(std::move(full));
                 }
                 if (!paths.empty()) {
+                    drop_hover_active_ = false;
                     const DWORD eff = StartFileDragDrop(paths);
                     drop_hover_active_ = false;
                     if (eff == DROPEFFECT_MOVE || eff == DROPEFFECT_COPY) {
@@ -3726,7 +3728,31 @@ void BlinkWindow::RegisterOleDropTarget() {
             eff = shift ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
             label = (eff == DROPEFFECT_MOVE ? L"移动到 " : L"上传到 ") + dst_rdir;
         } else {
+            const std::wstring norm_dst = core::ToLowerFast(core::NormalizeDirectoryPath(dest));
+            bool invalid_self = norm_dst.empty();
+            bool all_same_parent = !paths.empty();
+            for (const auto& sp : paths) {
+                const std::wstring norm_src = core::ToLowerFast(core::NormalizeDirectoryPath(sp));
+                if (!norm_src.empty()) {
+                    const std::wstring src_prefix = (norm_src.back() == L'\\') ? norm_src : (norm_src + L"\\");
+                    if (norm_dst == norm_src || norm_dst.starts_with(src_prefix)) {
+                        invalid_self = true;
+                        break;
+                    }
+                }
+                const std::wstring norm_par = core::ToLowerFast(core::NormalizeDirectoryPath(core::ParentDirectoryPath(sp)));
+                if (norm_par != norm_dst) {
+                    all_same_parent = false;
+                }
+            }
             eff = pick_effect(ks, allowed, paths, dest);
+            if (invalid_self || (all_same_parent && eff == DROPEFFECT_MOVE)) {
+                if (drop_hover_active_) {
+                    drop_hover_active_ = false;
+                    Render();
+                }
+                return DROPEFFECT_NONE;
+            }
             const size_t sep = dest.find_last_of(L"\\/");
             const std::wstring leaf = (sep != std::wstring::npos && sep + 1 < dest.size()) ? dest.substr(sep + 1) : dest;
             label = (eff == DROPEFFECT_MOVE ? L"移动到 " : L"复制到 ") + leaf;
@@ -3818,6 +3844,29 @@ void BlinkWindow::RegisterOleDropTarget() {
             return DROPEFFECT_NONE;
         }
         const bool is_move = (eff == DROPEFFECT_MOVE);
+        {
+            const std::wstring norm_dst = core::ToLowerFast(core::NormalizeDirectoryPath(dest));
+            bool invalid_self = norm_dst.empty();
+            bool all_same_parent = !paths.empty();
+            for (const auto& sp : paths) {
+                const std::wstring norm_src = core::ToLowerFast(core::NormalizeDirectoryPath(sp));
+                if (!norm_src.empty()) {
+                    const std::wstring src_prefix = (norm_src.back() == L'\\') ? norm_src : (norm_src + L"\\");
+                    if (norm_dst == norm_src || norm_dst.starts_with(src_prefix)) {
+                        invalid_self = true;
+                        break;
+                    }
+                }
+                const std::wstring norm_par = core::ToLowerFast(core::NormalizeDirectoryPath(core::ParentDirectoryPath(sp)));
+                if (norm_par != norm_dst) {
+                    all_same_parent = false;
+                }
+            }
+            if (invalid_self || (all_same_parent && is_move)) {
+                Render();
+                return DROPEFFECT_NONE;
+            }
+        }
         StartAsyncTransfer(paths, dest, is_move);
         return eff;
     };
@@ -5012,6 +5061,7 @@ void BlinkWindow::RunPostFirstFrameInit() {
     const std::wstring rcache_dir = core::ResolveRemoteFileCacheDir(settings_);
     const int rcache_days = std::clamp(settings_.remote_cache_days, 1, 7);
     pool_.Post(core::TaskLane::BackgroundUi, [rcache_dir, rcache_days]() {
+        PruneStaleRemoteDragStagingDirs();
         WIN32_FIND_DATAW fd{};
         HANDLE h = FindFirstFileW((rcache_dir + L"\\*").c_str(), &fd);
         if (h == INVALID_HANDLE_VALUE) return;

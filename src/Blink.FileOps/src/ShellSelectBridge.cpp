@@ -894,6 +894,7 @@ private:
 
 struct RegisteredCookieSlot {
     LONG cookie = 0;
+    LONG pending_cookie = 0;
     bool registered = false;
     BlinkShellView* view = nullptr;
     BlinkShellBrowser* browser = nullptr;
@@ -971,9 +972,15 @@ struct ShellSelectBridge::Impl {
 
         auto revoke_all_slots = [&]() {
             for (auto& sl : active_slots) {
-                if (sl.registered && shell_windows) {
-                    shell_windows->Revoke(sl.cookie);
+                if (shell_windows) {
+                    if (sl.registered) {
+                        shell_windows->Revoke(sl.cookie);
+                    }
+                    if (sl.pending_cookie != 0 && sl.pending_cookie != sl.cookie) {
+                        shell_windows->Revoke(sl.pending_cookie);
+                    }
                 }
+                sl.pending_cookie = 0;
                 sl.registered = false;
                 sl.ReleaseObjects();
             }
@@ -1046,7 +1053,8 @@ struct ShellSelectBridge::Impl {
                         auto try_register_all = [&]() -> bool {
                             if (!shell_windows || !reg_hwnd) return false;
                             bool any_ok = false;
-                            for (const auto* p : pidls) {
+                            for (size_t pidl_idx = 0; pidl_idx < pidls.size(); ++pidl_idx) {
+                                const auto* p = pidls[pidl_idx];
                                 VARIANT var_loc{};
                                 if (!InitVariantFromPidlBytes(p, &var_loc)) continue;
                                 VARIANT var_empty{};
@@ -1059,9 +1067,12 @@ struct ShellSelectBridge::Impl {
                                 sl.web_app = new BlinkWebBrowserApp(state, msg_hwnd, sl.browser, sl.view, sl.doc);
 
                                 LONG pending_cookie = 0;
-                                const HRESULT hr_pend = shell_windows->RegisterPending(
-                                    static_cast<LONG>(reg_tid), &var_loc, &var_empty,
-                                    SWC_BROWSER, &pending_cookie);
+                                HRESULT hr_pend = E_FAIL;
+                                if (pidl_idx == 0) {
+                                    hr_pend = shell_windows->RegisterPending(
+                                        static_cast<LONG>(reg_tid), &var_loc, &var_empty,
+                                        SWC_BROWSER, &pending_cookie);
+                                }
 
                                 LONG reg_cookie = 0;
 #pragma warning(push)
@@ -1073,7 +1084,12 @@ struct ShellSelectBridge::Impl {
                                     &reg_cookie);
 #pragma warning(pop)
                                 if (SUCCEEDED(hr_reg)) {
+                                    if (SUCCEEDED(hr_pend) && pending_cookie != 0 && pending_cookie != reg_cookie) {
+                                        shell_windows->Revoke(pending_cookie);
+                                        pending_cookie = 0;
+                                    }
                                     sl.cookie = reg_cookie;
+                                    sl.pending_cookie = pending_cookie;
                                     sl.registered = true;
                                     shell_windows->OnNavigate(reg_cookie, &var_loc);
                                     active_slots.push_back(sl);
