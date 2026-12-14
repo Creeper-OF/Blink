@@ -2773,13 +2773,13 @@ int wmain(int argc, wchar_t** argv) {
         vs.default_sort_asc = true;
         vs.group_by = blink::core::GroupByMode::None;
 
-        const std::wstring k_pics = blink::core::MakeLocalViewScopeKey(L"C:\Users\Creeper\OneDrive\Pictures\");
+        const std::wstring k_pics = blink::core::MakeLocalViewScopeKey(LR"(C:\Users\Creeper\OneDrive\Pictures\)");
         const std::wstring k_shots = blink::core::MakeLocalViewScopeKey(L"C:\Users\Creeper\OneDrive\Pictures\Screenshots");
         const std::wstring k_wall = blink::core::MakeLocalViewScopeKey(L"C:\Users\Creeper\OneDrive\Pictures\Wallpapers");
-        const std::wstring k_pics2 = blink::core::MakeLocalViewScopeKey(L"C:\Users\Creeper\OneDrive\Pictures2");
+        const std::wstring k_pics2 = blink::core::MakeLocalViewScopeKey(LR"(C:\Users\Creeper\OneDrive\Pictures2)");
         const std::wstring k_rem_work = blink::core::MakeRemoteViewScopeKey(L"sftp|nas.local:22|root", L"/Work/Project/Blink");
         const std::wstring k_rem_win = blink::core::MakeRemoteViewScopeKey(L"sftp|nas.local:22|root", L"/Work/Project/Blink/Windows版本");
-        const std::wstring k_eq_dir = blink::core::MakeLocalViewScopeKey(L"C:\Work\ttl=63d\output");
+        const std::wstring k_eq_dir = blink::core::MakeLocalViewScopeKey(LR"(C:\Work\ttl=63d\output)");
 
         const blink::core::FolderViewPrefs subtree_prefs{
             blink::core::ViewMode::PhotoWall,
