@@ -56,6 +56,7 @@ enum class HitKind : uint8_t {
     GlobalSearchToggle,
     IndexRebuildClick,
     ViewModeToggle,
+    SortModeToggle,
     SplitToggle,
     CompareToggle,
     CommandPaletteItem,
@@ -361,6 +362,12 @@ private:
     void CopySelected(bool is_cut);
     void PasteIntoActivePane();
     bool PasteClipboardDirectToActivePane(int mode); // 0=auto (PNG or TXT), 1=image PNG, 2=text TXT
+    std::wstring ScopeKeyForPane(const FilePane& pane) const;
+    void PersistPaneViewPrefs(const FilePane& pane, core::ViewApplyScope scope = core::ViewApplyScope::CurrentOnly);
+    void ApplySortFieldToActivePane(core::SortField field);
+    void ApplySortDirectionToActivePane(bool ascending);
+    void ApplyViewScopeToActivePane(core::ViewApplyScope scope);
+    void ResetViewOverrideForActivePane();
     void ApplyGroupByModeToActivePane(core::GroupByMode mode);
     void StartAsyncTransfer(std::vector<std::wstring> sources, std::wstring dest_dir, bool is_move);
     void DeleteSelected(bool permanent);

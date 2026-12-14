@@ -462,6 +462,9 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     } else if (!opts_.initial_path.empty()) {
         NavigatePane(0, 0, opts_.initial_path, true);
     }
+    if (opts_.has_initial_view_mode && !tabs_.empty()) {
+        tabs_[0].panes[0].view_mode = opts_.initial_view_mode;
+    }
 
     if (opts_.start_minimized) {
         ShowWindow(hwnd_, SW_HIDE);
@@ -1803,6 +1806,7 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
             auto& ws = tabs_[static_cast<size_t>(active_tab_)];
             ws.active_pane = h.param2;
             ws.panes[h.param2].ToggleSort(static_cast<core::SortField>(h.param));
+            PersistPaneViewPrefs(ws.panes[h.param2], core::ViewApplyScope::CurrentOnly);
             if (core::IsFullLogEnabled()) {
                 core::LogLine(L"UI", L"SortHeader click field=" + std::to_wstring(h.param) +
                     L" asc=" + (ws.panes[h.param2].sort_asc ? L"1" : L"0"));
@@ -2156,11 +2160,26 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                 return;
             }
             case HitKind::ViewModeToggle: {
+                const auto& ap = ws.Active();
+                const bool has_ov = core::HasCustomFolderViewOverride(settings_, ScopeKeyForPane(ap));
                 ctx_menu_.OpenForViewDropdown(
                     h.rect.left, h.rect.bottom + 4.0f, host_.WidthDip(), host_.HeightDip(),
-                    static_cast<int>(ws.Active().view_mode), settings_.show_hidden,
-                    static_cast<int>(ws.Active().group_by), settings_.show_folder_sizes,
-                    ws.Active().AnyGroupCollapsed());
+                    static_cast<int>(ap.view_mode), settings_.show_hidden,
+                    static_cast<int>(ap.group_by), settings_.show_folder_sizes,
+                    ap.AnyGroupCollapsed(),
+                    static_cast<int>(ap.sort_field), ap.sort_asc, ap.IsRecycleBin(), has_ov);
+                ctx_anim_.Snap(0.0f);
+                ctx_anim_.target = 1.0f;
+                KickAnimation();
+                Render();
+                return;
+            }
+            case HitKind::SortModeToggle: {
+                const auto& ap = ws.Active();
+                const bool has_ov = core::HasCustomFolderViewOverride(settings_, ScopeKeyForPane(ap));
+                ctx_menu_.OpenForSortDropdown(
+                    h.rect.left, h.rect.bottom + 4.0f, host_.WidthDip(), host_.HeightDip(),
+                    static_cast<int>(ap.sort_field), ap.sort_asc, ap.IsRecycleBin(), has_ov);
                 ctx_anim_.Snap(0.0f);
                 ctx_anim_.target = 1.0f;
                 KickAnimation();
@@ -2495,6 +2514,7 @@ void BlinkWindow::OnLButtonDblClk(float x, float y) {
             auto& ws = tabs_[static_cast<size_t>(active_tab_)];
             ws.active_pane = h.param2;
             ws.panes[h.param2].ToggleSort(static_cast<core::SortField>(h.param));
+            PersistPaneViewPrefs(ws.panes[h.param2], core::ViewApplyScope::CurrentOnly);
             Render();
             return;
         }
@@ -2831,9 +2851,11 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
             bool clip_hdrop = false, clip_img = false, clip_txt = false;
             remote::QueryWindowsClipboardDirectPasteFormats(clip_hdrop, clip_img, clip_txt);
             const bool has_fclip = clip_hdrop || (remote_clipboard_.active && !remote_clipboard_.items.empty());
+            const bool has_view_ov = core::HasCustomFolderViewOverride(settings_, ScopeKeyForPane(pane));
             if (IsPaneRemote(pane)) {
                 ctx_menu_.OpenForRemoteEmpty(h.param, x, y, W, H, clip_img, clip_txt, has_fclip,
-                                             static_cast<int>(pane.group_by), pane.AnyGroupCollapsed());
+                                             static_cast<int>(pane.group_by), pane.AnyGroupCollapsed(),
+                                             static_cast<int>(pane.sort_field), pane.sort_asc, has_view_ov);
                 ctx_anim_.Snap(0.0f);
                 ctx_anim_.target = 1.0f;
                 KickAnimation();
@@ -2841,7 +2863,8 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
                 return;
             }
             if (pane.IsRecycleBin()) {
-                ctx_menu_.OpenForRecycleBinEmpty(h.param, x, y, W, H, !pane.entries.empty());
+                ctx_menu_.OpenForRecycleBinEmpty(h.param, x, y, W, H, !pane.entries.empty(),
+                                                 static_cast<int>(pane.sort_field), pane.sort_asc, has_view_ov);
                 ctx_anim_.Snap(0.0f);
                 ctx_anim_.target = 1.0f;
                 KickAnimation();
@@ -2863,7 +2886,8 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
                     : GetCachedStaticShellVerbs(StaticVerbScope::DirectoryBackground, ext_verbs);
                 ctx_menu_.OpenForEmpty(h.param, x, y, W, H, std::move(static_ext), !pane.is_search_view,
                                        !pane.is_search_view && clip_img, !pane.is_search_view && clip_txt, has_fclip,
-                                       static_cast<int>(pane.group_by), pane.AnyGroupCollapsed());
+                                       static_cast<int>(pane.group_by), pane.AnyGroupCollapsed(),
+                                       static_cast<int>(pane.sort_field), pane.sort_asc, has_view_ov);
                 if (!pane.is_search_view) {
                     const uint64_t gen = ++next_shell_menu_gen_;
                     ctx_menu_.menu_gen = gen;
@@ -3014,8 +3038,7 @@ void BlinkWindow::OnMouseWheel(int delta, float x, float y) {
         const int cur = static_cast<int>(pane.view_mode);
         const int next = (delta > 0) ? ((cur + 2) % 3) : ((cur + 1) % 3);
         pane.view_mode = static_cast<core::ViewMode>(next);
-        settings_.default_view = pane.view_mode;
-        core::SaveSettings(settings_);
+        PersistPaneViewPrefs(pane, core::ViewApplyScope::CurrentOnly);
         const wchar_t* vnames[] = {L"详细信息", L"网格 / 缩略图", L"紧凑列表"};
         status_toast_ = std::wstring(L"已切换查看方式：") + vnames[next];
         Render();
@@ -4459,6 +4482,12 @@ void BlinkWindow::ExecuteCommandPaletteIndex(int filtered_idx) {
         {L"开关计算并显示文件夹大小",          L"folder size 文件夹大小 目录体积 占比"},
         {L"将剪贴板截图粘贴为 PNG 文件",       L"paste image png 截图 粘贴图片"},
         {L"将剪贴板文本粘贴为 TXT 文件",       L"paste text txt 剪贴板文本 落盘"},
+        {L"排序方式：按名称（自然版本号/拼音）",L"sort name 排序 名称 版本 拼音"},
+        {L"排序方式：按修改时间",              L"sort time date 排序 修改时间 日期"},
+        {L"排序方式：按文件大小",              L"sort size 排序 大小 体积"},
+        {L"排序方式：按文件类型",              L"sort type ext 排序 类型 扩展名"},
+        {L"视图与排序：套用到当前及子文件夹",  L"view scope subtree 子文件夹 视图作用域"},
+        {L"视图与排序：设为全局默认",          L"view scope global 全局默认 视图作用域"},
     };
     wchar_t qbuf[256]{};
     if (edit_hwnd_) GetWindowTextW(edit_hwnd_, qbuf, static_cast<int>(std::size(qbuf)));
@@ -4481,10 +4510,10 @@ void BlinkWindow::ExecuteCommandPaletteIndex(int filtered_idx) {
     const int cmd_id = matched[static_cast<size_t>(filtered_idx)];
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     switch (cmd_id) {
-        case 0: ws.Active().view_mode = core::ViewMode::PhotoWall; settings_.default_view = core::ViewMode::PhotoWall; core::SaveSettings(settings_); break;
-        case 1: ws.Active().view_mode = core::ViewMode::Grid;      settings_.default_view = core::ViewMode::Grid;      core::SaveSettings(settings_); break;
-        case 2: ws.Active().view_mode = core::ViewMode::Details;   settings_.default_view = core::ViewMode::Details;   core::SaveSettings(settings_); break;
-        case 3: ws.Active().view_mode = core::ViewMode::Compact;   settings_.default_view = core::ViewMode::Compact;   core::SaveSettings(settings_); break;
+        case 0: ws.Active().view_mode = core::ViewMode::PhotoWall; PersistPaneViewPrefs(ws.Active()); break;
+        case 1: ws.Active().view_mode = core::ViewMode::Grid;      PersistPaneViewPrefs(ws.Active()); break;
+        case 2: ws.Active().view_mode = core::ViewMode::Details;   PersistPaneViewPrefs(ws.Active()); break;
+        case 3: ws.Active().view_mode = core::ViewMode::Compact;   PersistPaneViewPrefs(ws.Active()); break;
         case 4:
             ws.split_mode = !ws.split_mode;
             if (!ws.split_mode) compare_mode_ = false;
@@ -4523,6 +4552,12 @@ void BlinkWindow::ExecuteCommandPaletteIndex(int filtered_idx) {
         case 22: ExecuteContextAction(CtxAction::ToggleFolderSizes); return;
         case 23: PasteClipboardDirectToActivePane(1); return;
         case 24: PasteClipboardDirectToActivePane(2); return;
+        case 25: ApplySortFieldToActivePane(core::SortField::Name); return;
+        case 26: ApplySortFieldToActivePane(core::SortField::Modified); return;
+        case 27: ApplySortFieldToActivePane(core::SortField::Size); return;
+        case 28: ApplySortFieldToActivePane(core::SortField::Type); return;
+        case 29: ApplyViewScopeToActivePane(core::ViewApplyScope::CurrentAndSubfolders); return;
+        case 30: ApplyViewScopeToActivePane(core::ViewApplyScope::GlobalDefault); return;
         default: break;
     }
     Render();
@@ -4883,6 +4918,9 @@ void BlinkWindow::ActivateFromSpare(StartupOptions child_opts) {
         BrowseRemoteProfileInPane(0, 0, child_opts.initial_remote_idx, child_opts.initial_remote_dir, true);
     } else if (!child_opts.initial_path.empty()) {
         NavigatePane(0, 0, child_opts.initial_path, true);
+    }
+    if (child_opts.has_initial_view_mode && !tabs_.empty()) {
+        tabs_[0].panes[0].view_mode = child_opts.initial_view_mode;
     }
     Render();
     ShowWindow(hwnd_, SW_SHOWNORMAL);

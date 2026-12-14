@@ -338,7 +338,7 @@ void BlinkWindow::Render() {
     bx += 8.0f;
 
     // Right-anchored quiet action cluster (exact layout from W - 12 going left -> zero clipping!)
-    const float right_cluster_w = ws.split_mode ? 436.0f : 380.0f;
+    const float right_cluster_w = ws.split_mode ? 500.0f : 444.0f;
     const float filter_w = std::clamp((W - bx - right_cluster_w) * 0.30f, 160.0f, 240.0f);
     const float addr_right = std::max(bx + 110.0f, W - right_cluster_w - filter_w - 22.0f);
 
@@ -478,6 +478,11 @@ void BlinkWindow::Render() {
     rx += 7.0f;
     const std::wstring view_lbl = std::wstring(ViewModeName(active_pane.view_mode)) + L" ▾";
     quiet_tool(GlyphForViewMode(active_pane.view_mode), view_lbl.c_str(), 66.0f, HitKind::ViewModeToggle, false);
+    const std::wstring sort_lbl = std::wstring(core::SortFieldShortLabel(active_pane.sort_field)) +
+                                  (active_pane.sort_asc ? L" ▲" : L" ▼");
+    const bool has_pane_view_ov = (!active_pane.is_search_view) &&
+                                  core::HasCustomFolderViewOverride(settings_, ScopeKeyForPane(active_pane));
+    quiet_tool(ui::FluentGlyph::Sort, sort_lbl.c_str(), 60.0f, HitKind::SortModeToggle, has_pane_view_ov);
     quiet_tool(ui::FluentGlyph::SplitPane, L"分屏", 54.0f, HitKind::SplitToggle, ws.split_mode);
     if (ws.split_mode) {
         quiet_tool(ui::FluentGlyph::Refresh, L"对比", 52.0f, HitKind::CompareToggle, compare_mode_);
@@ -1592,6 +1597,12 @@ void BlinkWindow::RenderCommandPalette(ID2D1DeviceContext* dc, float W, float H)
         {L"开关计算并显示文件夹大小",          L"Folder Size",L"folder size 文件夹大小 目录体积 占比"},
         {L"将剪贴板截图粘贴为 PNG 文件",       L"Ctrl+V",     L"paste image png 截图 粘贴图片"},
         {L"将剪贴板文本粘贴为 TXT 文件",       L"Ctrl+Shift+V",L"paste text txt 剪贴板文本 落盘"},
+        {L"排序方式：按名称（自然版本号/拼音）",L"Sort Name",  L"sort name 排序 名称 版本 拼音"},
+        {L"排序方式：按修改时间",              L"Sort Time",  L"sort time date 排序 修改时间 日期"},
+        {L"排序方式：按文件大小",              L"Sort Size",  L"sort size 排序 大小 体积"},
+        {L"排序方式：按文件类型",              L"Sort Type",  L"sort type ext 排序 类型 扩展名"},
+        {L"视图与排序：套用到当前及子文件夹",  L"Subtree",    L"view scope subtree 子文件夹 视图作用域"},
+        {L"视图与排序：设为全局默认",          L"Global",     L"view scope global 全局默认 视图作用域"},
     };
 
     wchar_t qbuf[256]{};

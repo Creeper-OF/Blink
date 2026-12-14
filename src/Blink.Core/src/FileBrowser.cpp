@@ -1,12 +1,12 @@
 #include "Blink/Core/FileBrowser.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cwchar>
 #include <cwctype>
-#include <shlobj.h>
-#include <atomic>
 #include <memory>
 #include <mutex>
+#include <shlobj.h>
 #include <thread>
 #include <windows.h>
 
@@ -53,6 +53,60 @@ std::wstring FormatWin32Error(DWORD err) {
         msg = L"Windows 错误码 " + std::to_wstring(err);
     }
     return msg;
+}
+
+constexpr wchar_t kCjkFirst = 0x4E00;
+constexpr wchar_t kCjkLast  = 0x9FFF;
+constexpr size_t  kCjkCount = static_cast<size_t>(kCjkLast - kCjkFirst + 1);
+
+const uint16_t* GetCjkCollationTable() noexcept {
+    static uint16_t s_table[kCjkCount]{};
+    static std::once_flag s_once;
+    std::call_once(s_once, []() {
+        for (size_t i = 0; i < kCjkCount; ++i) {
+            const wchar_t wc = static_cast<wchar_t>(kCjkFirst + i);
+            char gbk[4]{};
+            BOOL used_def = FALSE;
+            const int n = WideCharToMultiByte(936, WC_NO_BEST_FIT_CHARS, &wc, 1,
+                                              gbk, sizeof(gbk), nullptr, &used_def);
+            if (n == 2 && !used_def) {
+                s_table[i] = static_cast<uint16_t>(
+                    (static_cast<uint16_t>(static_cast<uint8_t>(gbk[0])) << 8) |
+                    static_cast<uint16_t>(static_cast<uint8_t>(gbk[1])));
+            } else {
+                s_table[i] = 0;
+            }
+        }
+    });
+    return s_table;
+}
+
+inline bool IsAsciiDigit(wchar_t c) noexcept {
+    return c >= L'0' && c <= L'9';
+}
+
+// Deterministic per-character collation weight outside ASCII digit runs.
+// Note: Digit runs occupy weight 0x30; no non-digit character ever maps into [0x30..0x39],
+// guaranteeing 100% mathematical transitivity (strict total order) across all Unicode strings.
+inline uint32_t NonDigitCollationWeight(wchar_t c, const uint16_t* cjk_tbl) noexcept {
+    if (c < 0x80) {
+        if (c >= L'A' && c <= L'Z') {
+            return static_cast<uint32_t>(c - L'A' + L'a');
+        }
+        return static_cast<uint32_t>(c);
+    }
+    if (c >= kCjkFirst && c <= kCjkLast) {
+        const uint16_t gbk = cjk_tbl[static_cast<size_t>(c - kCjkFirst)];
+        if (gbk != 0) {
+            // GB2312 Level-1 (0xB0A1..0xD7F9) is already ordered strictly by Pinyin A-Z;
+            // Level-2 GBK characters sort deterministically right after Level-1.
+            const uint32_t tier = (gbk >= 0xB0A1u && gbk <= 0xD7F9u) ? 0u : 0x10000u;
+            return (2u << 24) | tier | static_cast<uint32_t>(gbk);
+        }
+        return (2u << 24) | 0x20000u | static_cast<uint32_t>(c);
+    }
+    const uint32_t folded = static_cast<uint32_t>(std::towlower(c));
+    return ((c < kCjkFirst) ? (1u << 24) : (3u << 24)) | (folded & 0x00FFFFFFu);
 }
 
 } // namespace
@@ -530,28 +584,122 @@ std::wstring FormatFileTimeShort(uint64_t ft64) {
     return buf;
 }
 
-void SortEntries(std::vector<FileEntry>& entries, SortField field, bool ascending) {
+int CompareNaturalNames(std::wstring_view a, std::wstring_view b) noexcept {
+    if (a == b) return 0;
+    const uint16_t* const cjk_tbl = GetCjkCollationTable();
+
+    size_t ia = 0;
+    size_t ib = 0;
+    int first_zero_diff = 0;
+
+    while (ia < a.size() && ib < b.size()) {
+        const bool da = IsAsciiDigit(a[ia]);
+        const bool db = IsAsciiDigit(b[ib]);
+
+        if (da && db) {
+            size_t ea = ia + 1;
+            while (ea < a.size() && IsAsciiDigit(a[ea])) ++ea;
+            size_t eb = ib + 1;
+            while (eb < b.size() && IsAsciiDigit(b[eb])) ++eb;
+
+            size_t sa = ia;
+            while (sa < ea && a[sa] == L'0') ++sa;
+            size_t sb = ib;
+            while (sb < eb && b[sb] == L'0') ++sb;
+
+            const size_t sig_len_a = ea - sa;
+            const size_t sig_len_b = eb - sb;
+            if (sig_len_a != sig_len_b) {
+                return (sig_len_a < sig_len_b) ? -1 : 1;
+            }
+            for (size_t k = 0; k < sig_len_a; ++k) {
+                if (a[sa + k] != b[sb + k]) {
+                    return (a[sa + k] < b[sb + k]) ? -1 : 1;
+                }
+            }
+            if (first_zero_diff == 0) {
+                const size_t run_a = ea - ia;
+                const size_t run_b = eb - ib;
+                if (run_a != run_b) {
+                    // Explorer StrCmpLogicalW convention: more leading zeros sorts first ("001" < "01" < "1")
+                    first_zero_diff = (run_a > run_b) ? -1 : 1;
+                }
+            }
+            ia = ea;
+            ib = eb;
+            continue;
+        }
+
+        const uint32_t wa = da ? static_cast<uint32_t>(L'0') : NonDigitCollationWeight(a[ia], cjk_tbl);
+        const uint32_t wb = db ? static_cast<uint32_t>(L'0') : NonDigitCollationWeight(b[ib], cjk_tbl);
+        if (wa != wb) {
+            return (wa < wb) ? -1 : 1;
+        }
+        ++ia;
+        ++ib;
+    }
+
+    if (ia != a.size() || ib != b.size()) {
+        return (ia == a.size()) ? -1 : 1;
+    }
+    if (first_zero_diff != 0) {
+        return first_zero_diff;
+    }
+    const int raw = a.compare(b);
+    return (raw < 0) ? -1 : (raw > 0 ? 1 : 0);
+}
+
+const wchar_t* SortFieldLabel(SortField field, bool is_recycle_bin) noexcept {
+    switch (field) {
+        case SortField::Name:     return L"名称";
+        case SortField::Modified: return is_recycle_bin ? L"删除时间" : L"修改时间";
+        case SortField::Type:     return is_recycle_bin ? L"原位置" : L"文件类型";
+        case SortField::Size:     return L"文件大小";
+    }
+    return L"名称";
+}
+
+const wchar_t* SortFieldShortLabel(SortField field) noexcept {
+    switch (field) {
+        case SortField::Name:     return L"名称";
+        case SortField::Modified: return L"时间";
+        case SortField::Type:     return L"类型";
+        case SortField::Size:     return L"大小";
+    }
+    return L"名称";
+}
+
+void SortEntries(std::vector<FileEntry>& entries,
+                 SortField field,
+                 bool ascending,
+                 const std::unordered_set<std::wstring>* known_sized_folders_lower) {
     std::sort(entries.begin(), entries.end(), [&](const FileEntry& a, const FileEntry& b) {
         if (a.is_directory != b.is_directory) {
             return a.is_directory > b.is_directory; // Always folders first
         }
+        if (field == SortField::Size && a.is_directory && known_sized_folders_lower != nullptr) {
+            const bool a_known = (a.size_bytes > 0) || (known_sized_folders_lower->find(a.name_lower) != known_sized_folders_lower->end());
+            const bool b_known = (b.size_bytes > 0) || (known_sized_folders_lower->find(b.name_lower) != known_sized_folders_lower->end());
+            if (a_known != b_known) {
+                return a_known > b_known; // Keep known-size folders ahead of uncalculated cloud/pending folders
+            }
+        }
         int cmp = 0;
         switch (field) {
             case SortField::Name:
-                cmp = a.name_lower.compare(b.name_lower);
+                cmp = CompareNaturalNames(a.name, b.name);
                 break;
             case SortField::Modified:
                 cmp = (a.modified_ft < b.modified_ft) ? -1 : (a.modified_ft > b.modified_ft ? 1 : 0);
                 break;
             case SortField::Type:
-                cmp = a.extension.compare(b.extension);
-                if (cmp == 0) cmp = a.name_lower.compare(b.name_lower);
+                cmp = CompareNaturalNames(a.extension, b.extension);
                 break;
             case SortField::Size:
                 cmp = (a.size_bytes < b.size_bytes) ? -1 : (a.size_bytes > b.size_bytes ? 1 : 0);
                 break;
         }
-        if (cmp == 0) cmp = a.name_lower.compare(b.name_lower);
+        if (cmp == 0) cmp = CompareNaturalNames(a.name, b.name);
         return ascending ? (cmp < 0) : (cmp > 0);
     });
 }

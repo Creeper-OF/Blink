@@ -51,7 +51,8 @@ enum class FluentGlyph : uint8_t {
     ViewDetails,
     ViewGrid,
     ViewCompact,
-    Trash
+    Trash,
+    Sort
 };
 
 // Draws a razor-sharp, uniform-stroke Fluent line-art vector icon at any DPI.

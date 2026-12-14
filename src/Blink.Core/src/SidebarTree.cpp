@@ -73,8 +73,7 @@ std::vector<SubdirEntry> EnumerateSubdirectories(const std::wstring& dir_path, b
     FindClose(h);
 
     std::sort(result.begin(), result.end(), [](const SubdirEntry& a, const SubdirEntry& b) {
-        const int c = a.name_lower.compare(b.name_lower);
-        return (c != 0) ? (c < 0) : (a.name < b.name);
+        return CompareNaturalNames(a.name, b.name) < 0;
     });
     return result;
 }

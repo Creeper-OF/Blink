@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cwctype>
 #include <fstream>
 #include <shlobj.h>
 #include <sstream>
@@ -31,6 +32,29 @@ std::wstring Utf8ToWide(const std::string& s) {
     MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()),
                         out.data(), len);
     return out;
+}
+
+std::wstring LowerScopeStr(std::wstring s) {
+    for (auto& ch : s) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        } else if (ch >= 0x80) {
+            ch = static_cast<wchar_t>(std::towlower(ch));
+        }
+    }
+    return s;
+}
+
+bool ParseFolderViewPrefsValue(const std::string& raw, FolderViewPrefs& out) {
+    int vm = 0, sf = 0, asc = 1, gb = 0;
+    if (sscanf_s(raw.c_str(), "%d,%d,%d,%d", &vm, &sf, &asc, &gb) != 4) {
+        return false;
+    }
+    out.view_mode = static_cast<ViewMode>(std::clamp(vm, 0, 3));
+    out.sort_field = static_cast<SortField>(std::clamp(sf, 0, 3));
+    out.sort_asc = (asc != 0);
+    out.group_by = static_cast<GroupByMode>(std::clamp(gb, 0, 4));
+    return true;
 }
 
 std::wstring VkToDisplayName(uint32_t vk) {
@@ -136,6 +160,162 @@ void SetSidebarPlaceHidden(AppSettings& s, const std::wstring& label, bool hidde
     if (hidden) s.hidden_places.push_back(label);
 }
 
+std::wstring MakeLocalViewScopeKey(const std::wstring& local_dir_path) {
+    std::wstring p = local_dir_path;
+    while (!p.empty() && (p.front() == L' ' || p.front() == L'"')) p.erase(p.begin());
+    while (!p.empty() && (p.back() == L' ' || p.back() == L'"')) p.pop_back();
+    if (p.empty()) return {};
+
+    const std::wstring low_raw = LowerScopeStr(p);
+    if (low_raw == L"shell:recyclebinfolder" || low_raw == L"blink://recycle-bin" ||
+        low_raw == L"回收站" || low_raw == L"recyclebin" ||
+        low_raw == L"::{645ff040-5081-101b-9f08-00aa002f954e}") {
+        return L"special:recycle_bin";
+    }
+
+    std::wstring norm;
+    norm.reserve(low_raw.size() + 2);
+    for (size_t i = 0; i < low_raw.size(); ++i) {
+        wchar_t ch = (low_raw[i] == L'\\') ? L'/' : low_raw[i];
+        // Collapse consecutive slashes except leading UNC "//"
+        if (ch == L'/' && !norm.empty() && norm.back() == L'/' && norm.size() > 1) {
+            continue;
+        }
+        norm.push_back(ch);
+    }
+    if (norm.size() == 2 && norm[1] == L':') {
+        norm.push_back(L'/');
+    }
+    while (norm.size() > 3 && norm.back() == L'/') {
+        norm.pop_back();
+    }
+    return L"local:" + norm;
+}
+
+std::wstring MakeRemoteViewScopeKey(const std::wstring& peer_key, const std::wstring& remote_dir) {
+    if (peer_key.empty()) return {};
+    const std::wstring low_peer = LowerScopeStr(peer_key);
+
+    std::wstring r = remote_dir.empty() ? L"/" : remote_dir;
+    std::wstring norm;
+    norm.reserve(r.size() + 2);
+    for (wchar_t ch : r) {
+        if (ch == L'\\') ch = L'/';
+        if (ch == L'/' && !norm.empty() && norm.back() == L'/') continue;
+        norm.push_back(ch);
+    }
+    if (norm.empty() || norm.front() != L'/') {
+        norm.insert(norm.begin(), L'/');
+    }
+    while (norm.size() > 1 && norm.back() == L'/') {
+        norm.pop_back();
+    }
+    return L"remote:" + low_peer + L"|" + LowerScopeStr(norm);
+}
+
+bool IsViewScopeUnderPrefix(const std::wstring& key, const std::wstring& prefix) noexcept {
+    if (key.empty() || prefix.empty()) return false;
+    if (key == prefix) return true;
+    if (prefix.back() == L'/') {
+        return key.size() > prefix.size() && key.starts_with(prefix);
+    }
+    return key.size() > prefix.size() &&
+           key.starts_with(prefix) &&
+           (key[prefix.size()] == L'/' || key[prefix.size()] == L'|');
+}
+
+FolderViewPrefs GlobalFolderViewPrefs(const AppSettings& s) noexcept {
+    return FolderViewPrefs{
+        s.default_view,
+        s.default_sort_field,
+        s.default_sort_asc,
+        s.group_by
+    };
+}
+
+FolderViewPrefs ResolveFolderViewPrefs(const AppSettings& s, const std::wstring& scope_key, bool is_recycle_bin) {
+    if (!scope_key.empty()) {
+        const auto exact_it = s.exact_view_overrides.find(scope_key);
+        if (exact_it != s.exact_view_overrides.end()) {
+            return exact_it->second;
+        }
+        size_t best_len = 0;
+        const FolderViewPrefs* best_prefs = nullptr;
+        for (const auto& [prefix, prefs] : s.subtree_view_overrides) {
+            if (IsViewScopeUnderPrefix(scope_key, prefix) && prefix.size() >= best_len) {
+                best_len = prefix.size();
+                best_prefs = &prefs;
+            }
+        }
+        if (best_prefs) {
+            return *best_prefs;
+        }
+    }
+    if (is_recycle_bin || scope_key == L"special:recycle_bin") {
+        return FolderViewPrefs{
+            s.default_view,
+            SortField::Modified,
+            false,
+            GroupByMode::None
+        };
+    }
+    return GlobalFolderViewPrefs(s);
+}
+
+bool HasCustomFolderViewOverride(const AppSettings& s, const std::wstring& scope_key) {
+    if (scope_key.empty()) return false;
+    if (s.exact_view_overrides.find(scope_key) != s.exact_view_overrides.end()) return true;
+    for (const auto& [prefix, _] : s.subtree_view_overrides) {
+        if (IsViewScopeUnderPrefix(scope_key, prefix)) return true;
+    }
+    return false;
+}
+
+void ApplyFolderViewPrefs(AppSettings& s, const std::wstring& scope_key,
+                          const FolderViewPrefs& prefs, ViewApplyScope scope) {
+    constexpr size_t kMaxOverrides = 256;
+    if (scope == ViewApplyScope::GlobalDefault || scope_key.empty()) {
+        s.default_view = prefs.view_mode;
+        s.default_sort_field = prefs.sort_field;
+        s.default_sort_asc = prefs.sort_asc;
+        s.group_by = prefs.group_by;
+        if (scope == ViewApplyScope::GlobalDefault) {
+            s.exact_view_overrides.clear();
+            s.subtree_view_overrides.clear();
+        }
+        return;
+    }
+
+    if (scope == ViewApplyScope::CurrentAndSubfolders) {
+        for (auto it = s.exact_view_overrides.begin(); it != s.exact_view_overrides.end(); ) {
+            if (IsViewScopeUnderPrefix(it->first, scope_key)) it = s.exact_view_overrides.erase(it);
+            else ++it;
+        }
+        for (auto it = s.subtree_view_overrides.begin(); it != s.subtree_view_overrides.end(); ) {
+            if (IsViewScopeUnderPrefix(it->first, scope_key)) it = s.subtree_view_overrides.erase(it);
+            else ++it;
+        }
+        if (s.subtree_view_overrides.size() >= kMaxOverrides) {
+            s.subtree_view_overrides.erase(s.subtree_view_overrides.begin());
+        }
+        s.subtree_view_overrides[scope_key] = prefs;
+        return;
+    }
+
+    // ViewApplyScope::CurrentOnly
+    if (s.exact_view_overrides.find(scope_key) == s.exact_view_overrides.end() &&
+        s.exact_view_overrides.size() >= kMaxOverrides) {
+        s.exact_view_overrides.erase(s.exact_view_overrides.begin());
+    }
+    s.exact_view_overrides[scope_key] = prefs;
+}
+
+void ResetFolderViewOverride(AppSettings& s, const std::wstring& scope_key) {
+    if (scope_key.empty()) return;
+    s.exact_view_overrides.erase(scope_key);
+    s.subtree_view_overrides.erase(scope_key);
+}
+
 std::wstring DefaultRemoteFileCacheDir() {
     PWSTR local_app_data = nullptr;
     std::wstring dir;
@@ -180,6 +360,24 @@ AppSettings LoadSettings() {
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty() || line[0] == '#') continue;
+
+        // Scoped folder view override keys can contain '=' in directory names (e.g. "ttl=63d"),
+        // whereas their serialized value "<view>,<sort>,<asc>,<group>" never contains '='.
+        if (line.rfind("view_exact:", 0) == 0 || line.rfind("view_subtree:", 0) == 0) {
+            const bool is_sub = (line.rfind("view_subtree:", 0) == 0);
+            const size_t prefix_len = is_sub ? 13 : 11;
+            const size_t req = line.rfind('=');
+            if (req != std::string::npos && req > prefix_len) {
+                const std::wstring skey = Utf8ToWide(line.substr(prefix_len, req - prefix_len));
+                FolderViewPrefs fp{};
+                if (!skey.empty() && ParseFolderViewPrefsValue(line.substr(req + 1), fp)) {
+                    auto& dst = is_sub ? s.subtree_view_overrides : s.exact_view_overrides;
+                    if (dst.size() < 256) dst[skey] = fp;
+                }
+            }
+            continue;
+        }
+
         const size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
         const std::string k = line.substr(0, eq);
@@ -238,6 +436,11 @@ AppSettings LoadSettings() {
             } else if (k == "default_view") {
                 const int val = std::clamp(std::stoi(v), 0, 3);
                 s.default_view = static_cast<ViewMode>(val);
+            } else if (k == "default_sort_field") {
+                const int val = std::clamp(std::stoi(v), 0, 3);
+                s.default_sort_field = static_cast<SortField>(val);
+            } else if (k == "default_sort_asc") {
+                s.default_sort_asc = (v != "0");
             } else if (k == "group_by") {
                 const int val = std::clamp(std::stoi(v), 0, 4);
                 s.group_by = static_cast<GroupByMode>(val);
@@ -367,6 +570,8 @@ bool SaveSettings(const AppSettings& s) {
     out << "folder_content_preview=" << (s.theme.folder_content_preview ? 1 : 0) << "\n";
     out << "global_icon_override_custom=" << (s.theme.global_icon_override_custom ? 1 : 0) << "\n";
     out << "default_view=" << static_cast<int>(s.default_view) << "\n";
+    out << "default_sort_field=" << static_cast<int>(s.default_sort_field) << "\n";
+    out << "default_sort_asc=" << (s.default_sort_asc ? 1 : 0) << "\n";
     out << "group_by=" << static_cast<int>(s.group_by) << "\n";
     out << "show_folder_sizes=" << (s.show_folder_sizes ? 1 : 0) << "\n";
     out << "show_hidden=" << (s.show_hidden ? 1 : 0) << "\n";
@@ -415,6 +620,20 @@ bool SaveSettings(const AppSettings& s) {
     }
     for (const auto& [fpath, icon_val] : s.theme.folder_icons) {
         out << "folder_icon:" << WideToUtf8(fpath) << "=" << WideToUtf8(icon_val) << "\n";
+    }
+    for (const auto& [skey, fp] : s.exact_view_overrides) {
+        out << "view_exact:" << WideToUtf8(skey) << "="
+            << static_cast<int>(fp.view_mode) << ","
+            << static_cast<int>(fp.sort_field) << ","
+            << (fp.sort_asc ? 1 : 0) << ","
+            << static_cast<int>(fp.group_by) << "\n";
+    }
+    for (const auto& [skey, fp] : s.subtree_view_overrides) {
+        out << "view_subtree:" << WideToUtf8(skey) << "="
+            << static_cast<int>(fp.view_mode) << ","
+            << static_cast<int>(fp.sort_field) << ","
+            << (fp.sort_asc ? 1 : 0) << ","
+            << static_cast<int>(fp.group_by) << "\n";
     }
     return out.good();
 }

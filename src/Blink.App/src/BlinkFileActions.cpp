@@ -293,12 +293,93 @@ bool BlinkWindow::PasteClipboardDirectToActivePane(int mode) {
     return true;
 }
 
+std::wstring BlinkWindow::ScopeKeyForPane(const FilePane& pane) const {
+    if (IsPaneRemote(pane)) {
+        const auto& prof = remotes_[static_cast<size_t>(pane.remote_idx)];
+        return core::MakeRemoteViewScopeKey(remote::RemotePeerKey(prof), pane.remote_dir);
+    }
+    if (pane.IsRecycleBin()) {
+        return L"special:recycle_bin";
+    }
+    if (!pane.current_path.empty() && !pane.is_search_view) {
+        return core::MakeLocalViewScopeKey(pane.current_path);
+    }
+    return {};
+}
+
+void BlinkWindow::PersistPaneViewPrefs(const FilePane& pane, core::ViewApplyScope scope) {
+    const core::FolderViewPrefs fp{
+        pane.view_mode,
+        pane.sort_field,
+        pane.sort_asc,
+        pane.group_by
+    };
+    const std::wstring skey = ScopeKeyForPane(pane);
+    core::ApplyFolderViewPrefs(settings_, skey, fp, scope);
+    core::SaveSettings(settings_);
+}
+
+void BlinkWindow::ApplySortFieldToActivePane(core::SortField field) {
+    if (active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return;
+    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    const int active_p = ws.split_mode ? ws.active_pane : 0;
+    auto& pane = ws.panes[active_p];
+    pane.ToggleSort(field);
+    if (field == core::SortField::Size && settings_.show_folder_sizes &&
+        !pane.IsRemote() && !pane.IsRecycleBin() && !pane.is_search_view && !pane.current_path.empty()) {
+        SchedulePaneFolderSizes(active_tab_, active_p);
+    }
+    PersistPaneViewPrefs(pane, core::ViewApplyScope::CurrentOnly);
+    status_toast_ = std::wstring(L"已按「") + core::SortFieldLabel(pane.sort_field, pane.IsRecycleBin()) +
+                    (pane.sort_asc ? L"」递增排序" : L"」递减排序");
+    Render();
+}
+
+void BlinkWindow::ApplySortDirectionToActivePane(bool ascending) {
+    if (active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return;
+    auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    pane.SetSort(pane.sort_field, ascending);
+    PersistPaneViewPrefs(pane, core::ViewApplyScope::CurrentOnly);
+    status_toast_ = std::wstring(L"已切换为") + (ascending ? L"递增（升序 ▲）：" : L"递减（降序 ▼）：") +
+                    core::SortFieldLabel(pane.sort_field, pane.IsRecycleBin());
+    Render();
+}
+
+void BlinkWindow::ApplyViewScopeToActivePane(core::ViewApplyScope scope) {
+    if (active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return;
+    const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    PersistPaneViewPrefs(pane, scope);
+    if (scope == core::ViewApplyScope::CurrentAndSubfolders) {
+        status_toast_ = L"已将当前视图、排序与分组套用到本目录及所有子文件夹";
+    } else if (scope == core::ViewApplyScope::GlobalDefault) {
+        status_toast_ = L"已将当前视图、排序与分组设为全局默认";
+    }
+    Render();
+}
+
+void BlinkWindow::ResetViewOverrideForActivePane() {
+    if (active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return;
+    auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    const std::wstring skey = ScopeKeyForPane(pane);
+    if (skey.empty()) return;
+    core::ResetFolderViewOverride(settings_, skey);
+    core::SaveSettings(settings_);
+    const auto vprefs = core::ResolveFolderViewPrefs(settings_, skey, pane.IsRecycleBin());
+    pane.view_mode = vprefs.view_mode;
+    pane.sort_field = vprefs.sort_field;
+    pane.sort_asc = vprefs.sort_asc;
+    pane.group_by = vprefs.group_by;
+    pane.collapsed_groups.clear();
+    pane.ResortPreservingSelection();
+    status_toast_ = L"已恢复当前目录为默认视图与排序设置";
+    Render();
+}
+
 void BlinkWindow::ApplyGroupByModeToActivePane(core::GroupByMode mode) {
     if (active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return;
     auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
     pane.SetGroupBy(mode);
-    settings_.group_by = mode;
-    core::SaveSettings(settings_);
+    PersistPaneViewPrefs(pane, core::ViewApplyScope::CurrentOnly);
     status_toast_ = (mode == core::GroupByMode::None)
         ? L"已关闭文件分组"
         : (std::wstring(L"已按「") + core::GroupByModeLabel(mode) + L"」分组");
@@ -799,8 +880,7 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
         case CtxAction::Undo: UndoLastOp(); break;
         case CtxAction::ToggleView:
             pane.view_mode = static_cast<core::ViewMode>((static_cast<int>(pane.view_mode) + 1) % 3);
-            settings_.default_view = pane.view_mode;
-            core::SaveSettings(settings_);
+            PersistPaneViewPrefs(pane, core::ViewApplyScope::CurrentOnly);
             Render();
             break;
         case CtxAction::ToggleSplit:
@@ -1116,12 +1196,21 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
                             : (action == CtxAction::ViewGrid)      ? core::ViewMode::Grid
                             : (action == CtxAction::ViewPhotoWall) ? core::ViewMode::PhotoWall
                                                                    : core::ViewMode::Compact;
-            tabs_[static_cast<size_t>(active_tab_)].Active().view_mode = mode;
-            settings_.default_view = mode;
-            core::SaveSettings(settings_);
+            auto& ap = tabs_[static_cast<size_t>(active_tab_)].Active();
+            ap.view_mode = mode;
+            PersistPaneViewPrefs(ap, core::ViewApplyScope::CurrentOnly);
             Render();
             break;
         }
+        case CtxAction::SortByName:          ApplySortFieldToActivePane(core::SortField::Name); break;
+        case CtxAction::SortByModified:      ApplySortFieldToActivePane(core::SortField::Modified); break;
+        case CtxAction::SortBySize:          ApplySortFieldToActivePane(core::SortField::Size); break;
+        case CtxAction::SortByType:          ApplySortFieldToActivePane(core::SortField::Type); break;
+        case CtxAction::SortAscending:       ApplySortDirectionToActivePane(true); break;
+        case CtxAction::SortDescending:      ApplySortDirectionToActivePane(false); break;
+        case CtxAction::ViewScopeSubtree:    ApplyViewScopeToActivePane(core::ViewApplyScope::CurrentAndSubfolders); break;
+        case CtxAction::ViewScopeGlobal:     ApplyViewScopeToActivePane(core::ViewApplyScope::GlobalDefault); break;
+        case CtxAction::ViewScopeResetCurrent: ResetViewOverrideForActivePane(); break;
         case CtxAction::ToggleDetailColumn: {
             if (shell_cmd_id < 6u) {
                 settings_.detail_columns_mask ^= (1u << shell_cmd_id);

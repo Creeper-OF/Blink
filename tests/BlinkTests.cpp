@@ -1789,8 +1789,8 @@ int wmain(int argc, wchar_t** argv) {
 
     // 14. v2.9.7 Cross-Process SHOpenFolderAndSelectItems Protocol (SWC_BROWSER + get_Document + Alias PIDLs + Non-Blocking STA)
     {
-        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.11",
-              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.11 across build targets");
+        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.12",
+              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.12 across build targets");
 
         const std::wstring rev_dir = blink::core::JoinPath(root, L"v297_shell_select");
         CreateDirectoryW(rev_dir.c_str(), nullptr);
@@ -2650,6 +2650,177 @@ int wmain(int argc, wchar_t** argv) {
         Check(child_qpc_freq > 1000 && child_start_qpc > 0 &&
               healed_frame_ms > 0.001 && healed_frame_ms < 100.0,
               "EnsureValidQpcTiming & ComputeElapsedMillisFromQpc prevent qpc_freq=1 52734000.0 ms frame-time bug in child windows");
+    }
+
+    // 19. v2.9.12 Natural Numeric/Version & CJK Pinyin Sorting + 3-Tier Scoped Folder View/Sort Preferences
+    {
+        auto make_file_entry = [](const wchar_t* name, bool is_dir = false, uint64_t sz = 0, uint64_t mod_ft = 0) {
+            blink::core::FileEntry e;
+            e.name = name;
+            e.name_lower = blink::core::ToLowerFast(e.name);
+            e.is_directory = is_dir;
+            e.size_bytes = sz;
+            e.modified_ft = mod_ft;
+            if (!is_dir) {
+                const size_t dot = e.name_lower.find_last_of(L'.');
+                if (dot != std::wstring::npos && dot > 0 && dot + 1 < e.name_lower.size()) {
+                    e.extension = e.name_lower.substr(dot + 1);
+                }
+            }
+            e.category = blink::core::ClassifyExtension(e.extension, is_dir);
+            return e;
+        };
+
+        // 19a. Exact semantic version & arbitrary-precision numeric natural sorting (fixes "2.9.1 -> 2.9.11 -> ... -> 2.9.8")
+        std::vector<blink::core::FileEntry> ver_entries = {
+            make_file_entry(L"Blink-2.9.11-202612141935.exe"),
+            make_file_entry(L"Blink-2.9.1-202612011200.exe"),
+            make_file_entry(L"Blink-2.9.10-202612132215.exe"),
+            make_file_entry(L"Blink-2.9.8-202612112250.exe"),
+            make_file_entry(L"Blink-2.9.2-202612021000.exe"),
+            make_file_entry(L"Blink-2.9.12-202612142125.exe"),
+            make_file_entry(L"Blink-2.9.9-202612130400.exe"),
+        };
+        blink::core::SortEntries(ver_entries, blink::core::SortField::Name, true);
+        const bool ver_order_ok =
+            ver_entries.size() == 7 &&
+            ver_entries[0].name == L"Blink-2.9.1-202612011200.exe" &&
+            ver_entries[1].name == L"Blink-2.9.2-202612021000.exe" &&
+            ver_entries[2].name == L"Blink-2.9.8-202612112250.exe" &&
+            ver_entries[3].name == L"Blink-2.9.9-202612130400.exe" &&
+            ver_entries[4].name == L"Blink-2.9.10-202612132215.exe" &&
+            ver_entries[5].name == L"Blink-2.9.11-202612141935.exe" &&
+            ver_entries[6].name == L"Blink-2.9.12-202612142125.exe";
+        Check(ver_order_ok,
+              "Natural version sorting orders Blink-2.9.1 .. 2.9.8 < 2.9.9 < 2.9.10 < 2.9.11 < 2.9.12 chronologically");
+
+        const bool big_num_and_zeros_ok =
+            blink::core::CompareNaturalNames(L"1.jpg", L"2.jpg") < 0 &&
+            blink::core::CompareNaturalNames(L"2.jpg", L"10.jpg") < 0 &&
+            blink::core::CompareNaturalNames(L"10.jpg", L"103120071_p0.jpg") < 0 &&
+            blink::core::CompareNaturalNames(L"img_001.png", L"img_01.png") < 0 &&
+            blink::core::CompareNaturalNames(L"img_01.png", L"img_1.png") < 0 &&
+            blink::core::CompareNaturalNames(L"img_1.png", L"img_2.png") < 0 &&
+            blink::core::CompareNaturalNames(L"chunk_99999999999999999999999999999.bin",
+                                             L"chunk_100000000000000000000000000000.bin") < 0;
+        Check(big_num_and_zeros_ok,
+              "CompareNaturalNames handles leading zeros (001 < 01 < 1 < 2), image IDs, and >64-bit numbers without overflow");
+
+        // 19b. CJK GB2312/GBK Pinyin collation + exhaustive strict weak ordering transitivity check
+        std::vector<blink::core::FileEntry> cjk_dirs = {
+            make_file_entry(L"自定义文件夹", true),
+            make_file_entry(L"人设", true),
+            make_file_entry(L"初音壁纸", true),
+            make_file_entry(L"壁纸", true),
+            make_file_entry(L"阿库露", true),
+            make_file_entry(L"Screenshots", true),
+            make_file_entry(L"Camera Roll", true),
+        };
+        blink::core::SortEntries(cjk_dirs, blink::core::SortField::Name, true);
+        const bool cjk_order_ok =
+            cjk_dirs[0].name == L"Camera Roll" &&
+            cjk_dirs[1].name == L"Screenshots" &&
+            cjk_dirs[2].name == L"阿库露" &&
+            cjk_dirs[3].name == L"壁纸" &&
+            cjk_dirs[4].name == L"初音壁纸" &&
+            cjk_dirs[5].name == L"人设" &&
+            cjk_dirs[6].name == L"自定义文件夹";
+        Check(cjk_order_ok,
+              "CJK folders sort in native GB2312/GBK Pinyin order (阿库露 A < 壁纸 B < 初音壁纸 C < 人设 R < 自定义文件夹 Z)");
+
+        const std::vector<std::wstring> swo_corpus = {
+            L"", L"0", L"00", L"1", L"01", L"2", L"10", L"a", L"A", L"-1", L".1",
+            L"Blink-2.9.8.exe", L"Blink-2.9.10.exe", L"阿库露", L"人设", L"１２", L"9"
+        };
+        bool swo_valid = true;
+        for (size_t i = 0; i < swo_corpus.size() && swo_valid; ++i) {
+            if (blink::core::CompareNaturalNames(swo_corpus[i], swo_corpus[i]) != 0) swo_valid = false;
+            for (size_t j = 0; j < swo_corpus.size() && swo_valid; ++j) {
+                const int cij = blink::core::CompareNaturalNames(swo_corpus[i], swo_corpus[j]);
+                const int cji = blink::core::CompareNaturalNames(swo_corpus[j], swo_corpus[i]);
+                if ((cij < 0 && cji < 0) || ((cij == 0) != (cji == 0))) swo_valid = false;
+                for (size_t k = 0; k < swo_corpus.size() && swo_valid; ++k) {
+                    const int cjk = blink::core::CompareNaturalNames(swo_corpus[j], swo_corpus[k]);
+                    const int cik = blink::core::CompareNaturalNames(swo_corpus[i], swo_corpus[k]);
+                    if (cij < 0 && cjk < 0 && !(cik < 0)) swo_valid = false;
+                }
+            }
+        }
+        Check(swo_valid,
+              "CompareNaturalNames satisfies strict weak ordering (irreflexivity, asymmetry, transitivity) across mixed Unicode");
+
+        // 19c. Known-size vs uncalculated folder size sorting parity with Blink-Android
+        std::vector<blink::core::FileEntry> sz_entries = {
+            make_file_entry(L"PendingCloudDir", true, 0),
+            make_file_entry(L"EmptyKnownDir", true, 0),
+            make_file_entry(L"LargeAssetsDir", true, 50ULL * 1024ULL * 1024ULL),
+            make_file_entry(L"small.txt", false, 128),
+            make_file_entry(L"huge.iso", false, 800ULL * 1024ULL * 1024ULL),
+        };
+        std::unordered_set<std::wstring> known_folders = {L"emptyknowndir", L"largeassetsdir"};
+        blink::core::SortEntries(sz_entries, blink::core::SortField::Size, false, &known_folders);
+        Check(sz_entries[0].name == L"LargeAssetsDir" &&
+              sz_entries[1].name == L"EmptyKnownDir" &&
+              sz_entries[2].name == L"PendingCloudDir" &&
+              sz_entries[3].name == L"huge.iso" &&
+              sz_entries[4].name == L"small.txt",
+              "Size sorting keeps known-size folders ahead of uncalculated folders while preserving folders-first ordering");
+
+        // 19d. 3-Tier Scoped Folder View & Sort Preferences (Exact > Longest Subtree > Global Default)
+        blink::core::AppSettings vs;
+        vs.default_view = blink::core::ViewMode::Details;
+        vs.default_sort_field = blink::core::SortField::Name;
+        vs.default_sort_asc = true;
+        vs.group_by = blink::core::GroupByMode::None;
+
+        const std::wstring k_pics = blink::core::MakeLocalViewScopeKey(L"C:\Users\Creeper\OneDrive\Pictures\");
+        const std::wstring k_shots = blink::core::MakeLocalViewScopeKey(L"C:\Users\Creeper\OneDrive\Pictures\Screenshots");
+        const std::wstring k_wall = blink::core::MakeLocalViewScopeKey(L"C:\Users\Creeper\OneDrive\Pictures\Wallpapers");
+        const std::wstring k_pics2 = blink::core::MakeLocalViewScopeKey(L"C:\Users\Creeper\OneDrive\Pictures2");
+        const std::wstring k_rem_work = blink::core::MakeRemoteViewScopeKey(L"sftp|nas.local:22|root", L"/Work/Project/Blink");
+        const std::wstring k_rem_win = blink::core::MakeRemoteViewScopeKey(L"sftp|nas.local:22|root", L"/Work/Project/Blink/Windows版本");
+        const std::wstring k_eq_dir = blink::core::MakeLocalViewScopeKey(L"C:\Work\ttl=63d\output");
+
+        const blink::core::FolderViewPrefs subtree_prefs{
+            blink::core::ViewMode::PhotoWall,
+            blink::core::SortField::Modified,
+            false,
+            blink::core::GroupByMode::ModifiedDate
+        };
+        const blink::core::FolderViewPrefs exact_prefs{
+            blink::core::ViewMode::Grid,
+            blink::core::SortField::Size,
+            false,
+            blink::core::GroupByMode::None
+        };
+        const blink::core::FolderViewPrefs rem_prefs{
+            blink::core::ViewMode::Details,
+            blink::core::SortField::Modified,
+            false,
+            blink::core::GroupByMode::None
+        };
+
+        blink::core::ApplyFolderViewPrefs(vs, k_pics, subtree_prefs, blink::core::ViewApplyScope::CurrentAndSubfolders);
+        blink::core::ApplyFolderViewPrefs(vs, k_shots, exact_prefs, blink::core::ViewApplyScope::CurrentOnly);
+        blink::core::ApplyFolderViewPrefs(vs, k_rem_work, rem_prefs, blink::core::ViewApplyScope::CurrentAndSubfolders);
+        blink::core::ApplyFolderViewPrefs(vs, k_eq_dir, exact_prefs, blink::core::ViewApplyScope::CurrentOnly);
+
+        Check(blink::core::ResolveFolderViewPrefs(vs, k_shots) == exact_prefs &&
+              blink::core::ResolveFolderViewPrefs(vs, k_wall) == subtree_prefs &&
+              blink::core::ResolveFolderViewPrefs(vs, k_pics2) == blink::core::GlobalFolderViewPrefs(vs) &&
+              blink::core::ResolveFolderViewPrefs(vs, k_rem_win) == rem_prefs &&
+              blink::core::ResolveFolderViewPrefs(vs, k_eq_dir) == exact_prefs,
+              "3-tier ResolveFolderViewPrefs resolves Exact > Longest Subtree > Global Default across Local, SFTP/WebDAV, and '=' paths");
+
+        // Subtree re-application prunes child exact override; Global promotion updates defaults & clears overrides
+        blink::core::ApplyFolderViewPrefs(vs, k_pics, subtree_prefs, blink::core::ViewApplyScope::CurrentAndSubfolders);
+        const bool pruned_child = (blink::core::ResolveFolderViewPrefs(vs, k_shots) == subtree_prefs);
+        blink::core::ApplyFolderViewPrefs(vs, k_pics, exact_prefs, blink::core::ViewApplyScope::GlobalDefault);
+        Check(pruned_child &&
+              vs.exact_view_overrides.empty() &&
+              vs.subtree_view_overrides.empty() &&
+              blink::core::GlobalFolderViewPrefs(vs) == exact_prefs,
+              "ApplyFolderViewPrefs(CurrentAndSubfolders / GlobalDefault) prunes nested overrides and promotes global defaults cleanly");
     }
 
     // Clean up temp folder

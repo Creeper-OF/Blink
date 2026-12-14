@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace blink::core {
@@ -49,12 +51,15 @@ struct KnownPlace {
     std::wstring icon_glyph;
 };
 
+#ifndef BLINK_CORE_SORT_FIELD_DEFINED
+#define BLINK_CORE_SORT_FIELD_DEFINED
 enum class SortField : uint8_t {
     Name = 0,
     Modified = 1,
     Type = 2,
     Size = 3
 };
+#endif
 
 struct DirectoryListing {
     std::wstring path;
@@ -103,7 +108,19 @@ std::wstring FormatFileSize(uint64_t bytes);
 std::wstring FormatFileTimeShort(uint64_t ft64);
 FileCategory ClassifyExtension(const std::wstring& ext_lower, bool is_dir);
 
-void SortEntries(std::vector<FileEntry>& entries, SortField field, bool ascending);
+// Explorer-style natural numeric / semantic version & CJK Pinyin name comparator:
+// - Arbitrary-length numeric runs: "Blink-2.9.8" < "Blink-2.9.9" < "Blink-2.9.10" < "Blink-2.9.11", "1.jpg" < "2.jpg" < "10.jpg"
+// - Leading-zero tie-break: "001" < "01" < "1"
+// - Cached GB2312/GBK Pinyin collation for CJK characters ("阿库露" < "壁纸" < "初音壁纸" < "人设")
+// - Deterministic strict total order guaranteed safe for std::sort
+int CompareNaturalNames(std::wstring_view a, std::wstring_view b) noexcept;
+const wchar_t* SortFieldLabel(SortField field, bool is_recycle_bin = false) noexcept;
+const wchar_t* SortFieldShortLabel(SortField field) noexcept;
+
+void SortEntries(std::vector<FileEntry>& entries,
+                 SortField field,
+                 bool ascending,
+                 const std::unordered_set<std::wstring>* known_sized_folders_lower = nullptr);
 bool ContainsCaseInsensitive(const std::wstring& haystack_lower, const std::wstring& needle_lower);
 std::wstring ToLowerFast(const std::wstring& s);
 

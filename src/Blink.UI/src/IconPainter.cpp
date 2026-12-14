@@ -444,6 +444,14 @@ void DrawFluentGlyph(ID2D1DeviceContext* dc, const RectF& b, FluentGlyph g,
             line(0.16f, 0.60f, 0.84f, 0.60f);
             line(0.16f, 0.78f, 0.84f, 0.78f);
             break;
+        case FluentGlyph::Sort:
+            line(0.28f, 0.18f, 0.28f, 0.82f);
+            line(0.16f, 0.30f, 0.28f, 0.18f);
+            line(0.40f, 0.30f, 0.28f, 0.18f);
+            line(0.50f, 0.26f, 0.84f, 0.26f);
+            line(0.50f, 0.50f, 0.74f, 0.50f);
+            line(0.50f, 0.74f, 0.64f, 0.74f);
+            break;
     }
 }
 

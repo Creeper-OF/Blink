@@ -1,4 +1,5 @@
 #include "ContextMenu.h"
+#include "Blink/Core/FileBrowser.h"
 #include "Blink/FileOps/ShellNewTemplates.h"
 
 #include <algorithm>
@@ -14,6 +15,69 @@ D2D1_RECT_F ToD2D(const ui::RectF& r) {
 
 D2D1_ROUNDED_RECT ToRounded(const ui::RectF& r, float radius) {
     return D2D1::RoundedRect(ToD2D(r), radius, radius);
+}
+
+std::wstring BuildSortRootLabel(int sort_field, bool sort_asc, bool is_recycle_bin) {
+    const auto sf = static_cast<core::SortField>(std::clamp(sort_field, 0, 3));
+    return std::wstring(L"排序方式（") + core::SortFieldLabel(sf, is_recycle_bin) +
+           (sort_asc ? L" ▲）" : L" ▼）");
+}
+
+CtxMenuItem MakeSortByRootItem(int sort_field, bool sort_asc, bool is_recycle_bin) {
+    CtxMenuItem srt;
+    srt.icon = L"⇅";
+    srt.label = BuildSortRootLabel(sort_field, sort_asc, is_recycle_bin);
+    srt.action = CtxAction::None;
+    srt.has_submenu = true;
+    srt.is_sort_by_root = true;
+    return srt;
+}
+
+void AppendSortAndScopeOptions(std::vector<CtxMenuItem>& dst,
+                               int current_sort_field,
+                               bool current_sort_asc,
+                               bool is_recycle_bin,
+                               bool has_view_override) {
+    auto add_field = [&](int sf_val, const wchar_t* lbl, CtxAction act) {
+        const bool sel = (current_sort_field == sf_val);
+        CtxMenuItem mi;
+        mi.icon = sel ? L"✓" : L" ";
+        mi.label = lbl;
+        mi.shortcut = sel ? (current_sort_asc ? L"▲" : L"▼") : L"";
+        mi.action = act;
+        mi.highlighted = sel;
+        dst.push_back(std::move(mi));
+    };
+    add_field(static_cast<int>(core::SortField::Name),     L"按名称（自然版本号/拼音）", CtxAction::SortByName);
+    add_field(static_cast<int>(core::SortField::Modified), is_recycle_bin ? L"按删除时间" : L"按修改时间", CtxAction::SortByModified);
+    add_field(static_cast<int>(core::SortField::Size),     L"按文件大小", CtxAction::SortBySize);
+    add_field(static_cast<int>(core::SortField::Type),     is_recycle_bin ? L"按原所在位置" : L"按文件类型", CtxAction::SortByType);
+
+    dst.push_back({L"", L"", L"", CtxAction::None, true});
+    {
+        CtxMenuItem asc_it;
+        asc_it.icon = current_sort_asc ? L"✓" : L" ";
+        asc_it.label = L"递增（升序 ▲）";
+        asc_it.action = CtxAction::SortAscending;
+        asc_it.highlighted = current_sort_asc;
+        dst.push_back(std::move(asc_it));
+
+        CtxMenuItem desc_it;
+        desc_it.icon = !current_sort_asc ? L"✓" : L" ";
+        desc_it.label = L"递减（降序 ▼）";
+        desc_it.action = CtxAction::SortDescending;
+        desc_it.highlighted = !current_sort_asc;
+        dst.push_back(std::move(desc_it));
+    }
+
+    if (!is_recycle_bin) {
+        dst.push_back({L"", L"", L"", CtxAction::None, true});
+        dst.push_back({L"↳", L"套用到当前及子文件夹", L"", CtxAction::ViewScopeSubtree});
+        dst.push_back({L"★", L"设为全局默认视图与排序", L"", CtxAction::ViewScopeGlobal});
+        if (has_view_override) {
+            dst.push_back({L"↺", L"恢复当前目录默认设置", L"", CtxAction::ViewScopeResetCurrent});
+        }
+    }
 }
 
 bool DrawExtIconBitmap(ID2D1DeviceContext* dc, const ShellExtIcon& icon, float left, float top, float bottom) {
@@ -136,7 +200,10 @@ void CtxMenuState::OpenForEmpty(int pane_idx, float x, float y, float win_w, flo
                                 bool can_paste_text,
                                 bool has_file_clip,
                                 int group_by_mode,
-                                bool has_collapsed_groups) {
+                                bool has_collapsed_groups,
+                                int sort_field,
+                                bool sort_asc,
+                                bool has_view_override) {
     open = true;
     for_items = false;
     target_pane = pane_idx;
@@ -159,6 +226,12 @@ void CtxMenuState::OpenForEmpty(int pane_idx, float x, float y, float win_w, flo
 
     current_group_by = group_by_mode;
     any_group_collapsed = has_collapsed_groups;
+    current_sort_field = sort_field;
+    current_sort_asc = sort_asc;
+    current_is_recycle_bin = false;
+    current_has_view_override = has_view_override;
+
+    CtxMenuItem sort_root = MakeSortByRootItem(sort_field, sort_asc, false);
 
     CtxMenuItem grp_root;
     grp_root.icon = L"▤";
@@ -181,6 +254,7 @@ void CtxMenuState::OpenForEmpty(int pane_idx, float x, float y, float win_w, flo
     items.push_back({L"↻", L"刷新", L"F5", CtxAction::Refresh});
     items.push_back({L"↩", L"撤销", L"Ctrl+Z", CtxAction::Undo});
     items.push_back({L"☰", L"切换视图模式", L"", CtxAction::ToggleView});
+    items.push_back(std::move(sort_root));
     items.push_back(std::move(grp_root));
     items.push_back({L"◫", L"切换左右分屏", L"F3", CtxAction::ToggleSplit});
 
@@ -298,7 +372,8 @@ void CtxMenuState::OpenForRecycleBinItem(int pane_idx, float x, float y, float w
     LayoutPopup(x, y, win_w, win_h);
 }
 
-void CtxMenuState::OpenForRecycleBinEmpty(int pane_idx, float x, float y, float win_w, float win_h, bool has_items) {
+void CtxMenuState::OpenForRecycleBinEmpty(int pane_idx, float x, float y, float win_w, float win_h, bool has_items,
+                                          int sort_field, bool sort_asc, bool has_view_override) {
     open = true;
     for_items = false;
     target_pane = pane_idx;
@@ -306,6 +381,10 @@ void CtxMenuState::OpenForRecycleBinEmpty(int pane_idx, float x, float y, float 
     anchor_y = y;
     hovered_quick = -1;
     hovered_item = -1;
+    current_sort_field = sort_field;
+    current_sort_asc = sort_asc;
+    current_is_recycle_bin = true;
+    current_has_view_override = has_view_override;
     ResetSubmenu();
     static_verbs.clear();
     shell_ext_loaded = false;
@@ -320,6 +399,7 @@ void CtxMenuState::OpenForRecycleBinEmpty(int pane_idx, float x, float y, float 
     }
     items.push_back({L"↻", L"刷新", L"F5", CtxAction::Refresh});
     items.push_back({L"☰", L"切换视图模式", L"", CtxAction::ToggleView});
+    items.push_back(MakeSortByRootItem(sort_field, sort_asc, true));
     items.push_back({L"◫", L"切换左右分屏", L"F3", CtxAction::ToggleSplit});
     LayoutPopup(x, y, win_w, win_h);
 }
@@ -489,7 +569,8 @@ void CtxMenuState::OpenForRemoteItem(int pane_idx, float x, float y, float win_w
 
 void CtxMenuState::OpenForRemoteEmpty(int pane_idx, float x, float y, float win_w, float win_h,
                                       bool can_paste_image, bool can_paste_text, bool has_file_clip,
-                                      int group_by_mode, bool has_collapsed_groups) {
+                                      int group_by_mode, bool has_collapsed_groups,
+                                      int sort_field, bool sort_asc, bool has_view_override) {
     open = true;
     for_items = false;
     target_pane = pane_idx;
@@ -499,11 +580,17 @@ void CtxMenuState::OpenForRemoteEmpty(int pane_idx, float x, float y, float win_
     hovered_item = -1;
     current_group_by = group_by_mode;
     any_group_collapsed = has_collapsed_groups;
+    current_sort_field = sort_field;
+    current_sort_asc = sort_asc;
+    current_is_recycle_bin = false;
+    current_has_view_override = has_view_override;
     ResetSubmenu();
     static_verbs.clear();
     shell_ext_loaded = false;
     shell_ext_items.clear();
     quick_bar.clear();
+
+    CtxMenuItem sort_root = MakeSortByRootItem(sort_field, sort_asc, false);
 
     CtxMenuItem grp_root;
     grp_root.icon = L"▤";
@@ -526,6 +613,7 @@ void CtxMenuState::OpenForRemoteEmpty(int pane_idx, float x, float y, float win_
     items.push_back({L"", L"", L"", CtxAction::None, true});
     items.push_back({L"↻", L"刷新", L"F5", CtxAction::Refresh});
     items.push_back({L"☰", L"切换视图模式", L"", CtxAction::ToggleView});
+    items.push_back(std::move(sort_root));
     items.push_back(std::move(grp_root));
     items.push_back({L"◫", L"切换左右分屏", L"F3", CtxAction::ToggleSplit});
 
@@ -570,7 +658,8 @@ void CtxMenuState::OpenForColumnHeader(int pane_idx, float x, float y, float win
 }
 
 void CtxMenuState::OpenForViewDropdown(float x, float y, float win_w, float win_h, int view_mode, bool show_hidden,
-                                       int group_by_mode, bool show_folder_sizes, bool has_collapsed_groups) {
+                                       int group_by_mode, bool show_folder_sizes, bool has_collapsed_groups,
+                                       int sort_field, bool sort_asc, bool is_recycle_bin, bool has_view_override) {
     open = true;
     for_items = false;
     target_pane = 0;
@@ -580,11 +669,17 @@ void CtxMenuState::OpenForViewDropdown(float x, float y, float win_w, float win_
     hovered_item = -1;
     current_group_by = group_by_mode;
     any_group_collapsed = has_collapsed_groups;
+    current_sort_field = sort_field;
+    current_sort_asc = sort_asc;
+    current_is_recycle_bin = is_recycle_bin;
+    current_has_view_override = has_view_override;
     ResetSubmenu();
     static_verbs.clear();
     shell_ext_loaded = false;
     shell_ext_items.clear();
     quick_bar.clear();
+
+    CtxMenuItem sort_root = MakeSortByRootItem(sort_field, sort_asc, is_recycle_bin);
 
     CtxMenuItem grp_root;
     grp_root.icon = (group_by_mode != 0) ? L"✓" : L"▤";
@@ -600,11 +695,45 @@ void CtxMenuState::OpenForViewDropdown(float x, float y, float win_w, float win_
     items.push_back({view_mode == 2 ? L"✓" : L" ", L"紧凑列表", L"", CtxAction::ViewCompact});
     items.push_back({view_mode == 3 ? L"✓" : L" ", L"照片墙（原比例瀑布流）", L"", CtxAction::ViewPhotoWall});
     items.push_back({L"", L"", L"", CtxAction::None, true});
+    items.push_back(std::move(sort_root));
     items.push_back(std::move(grp_root));
+    if (!is_recycle_bin) {
+        items.push_back({L"", L"", L"", CtxAction::None, true});
+        items.push_back({L"↳", L"套用到当前及子文件夹", L"", CtxAction::ViewScopeSubtree});
+        items.push_back({L"★", L"设为全局默认视图与排序", L"", CtxAction::ViewScopeGlobal});
+        if (has_view_override) {
+            items.push_back({L"↺", L"恢复当前目录默认设置", L"", CtxAction::ViewScopeResetCurrent});
+        }
+    }
     items.push_back({L"", L"", L"", CtxAction::None, true});
     items.push_back({show_folder_sizes ? L"✓" : L" ", L"计算并显示文件夹大小", L"", CtxAction::ToggleFolderSizes});
     items.push_back({show_hidden ? L"✓" : L" ", L"显示隐藏文件", L"", CtxAction::ToggleHiddenFiles});
 
+    LayoutPopup(x, y, win_w, win_h);
+}
+
+void CtxMenuState::OpenForSortDropdown(float x, float y, float win_w, float win_h,
+                                       int sort_field, bool sort_asc, bool is_recycle_bin,
+                                       bool has_view_override) {
+    open = true;
+    for_items = false;
+    target_pane = 0;
+    anchor_x = x;
+    anchor_y = y;
+    hovered_quick = -1;
+    hovered_item = -1;
+    current_sort_field = sort_field;
+    current_sort_asc = sort_asc;
+    current_is_recycle_bin = is_recycle_bin;
+    current_has_view_override = has_view_override;
+    ResetSubmenu();
+    static_verbs.clear();
+    shell_ext_loaded = false;
+    shell_ext_items.clear();
+    quick_bar.clear();
+
+    items.clear();
+    AppendSortAndScopeOptions(items, sort_field, sort_asc, is_recycle_bin, has_view_override);
     LayoutPopup(x, y, win_w, win_h);
 }
 
@@ -817,6 +946,23 @@ void CtxMenuState::OpenNewFileSubmenu(int item_idx) {
         }
         sub_items.push_back(std::move(mi));
     }
+    LayoutSubmenu(item_idx);
+}
+
+void CtxMenuState::OpenSortBySubmenu(int item_idx) {
+    if (item_idx < 0 || item_idx >= static_cast<int>(items.size())) {
+        ResetSubmenu();
+        return;
+    }
+    if (sub_open && sub_parent_idx == item_idx) return;
+
+    ResetSub2();
+    sub_open = true;
+    sub_parent_idx = item_idx;
+    sub_hovered_item = -1;
+    sub_items.clear();
+    AppendSortAndScopeOptions(sub_items, current_sort_field, current_sort_asc,
+                              current_is_recycle_bin, current_has_view_override);
     LayoutSubmenu(item_idx);
 }
 
@@ -1112,6 +1258,8 @@ bool CtxMenuState::UpdateHover(float x, float y) {
             OpenSidebarPlacesSubmenu(hi);
         } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_new_file_root) {
             OpenNewFileSubmenu(hi);
+        } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_sort_by_root) {
+            OpenSortBySubmenu(hi);
         } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_group_by_root) {
             OpenGroupBySubmenu(hi);
         } else if (popup_rect.Contains(x, y)) {
@@ -1125,6 +1273,8 @@ bool CtxMenuState::UpdateHover(float x, float y) {
         OpenSidebarPlacesSubmenu(hi);
     } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_new_file_root) {
         OpenNewFileSubmenu(hi);
+    } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_sort_by_root) {
+        OpenSortBySubmenu(hi);
     } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_group_by_root) {
         OpenGroupBySubmenu(hi);
     }
@@ -1181,6 +1331,10 @@ CtxAction CtxMenuState::HitTestClick(float x, float y, uint32_t* out_shell_cmd_i
             }
             if (items[i].is_new_file_root) {
                 OpenNewFileSubmenu(static_cast<int>(i));
+                return CtxAction::None;
+            }
+            if (items[i].is_sort_by_root) {
+                OpenSortBySubmenu(static_cast<int>(i));
                 return CtxAction::None;
             }
             if (items[i].is_group_by_root) {

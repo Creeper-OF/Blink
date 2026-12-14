@@ -24,6 +24,37 @@ enum class GroupByMode : uint8_t {
     NameInitial = 4
 };
 
+#ifndef BLINK_CORE_SORT_FIELD_DEFINED
+#define BLINK_CORE_SORT_FIELD_DEFINED
+enum class SortField : uint8_t {
+    Name = 0,
+    Modified = 1,
+    Type = 2,
+    Size = 3
+};
+#endif
+
+// 3-tier folder view & sort preference scope (mirrors Blink-Android ViewApplyScope)
+enum class ViewApplyScope : uint8_t {
+    CurrentOnly = 0,          // Default: remember only for this exact folder
+    CurrentAndSubfolders = 1, // Apply to this folder and all child subfolders
+    GlobalDefault = 2         // Promote to global default and clear overrides
+};
+
+struct FolderViewPrefs {
+    ViewMode view_mode = ViewMode::Details;
+    SortField sort_field = SortField::Name;
+    bool sort_asc = true;
+    GroupByMode group_by = GroupByMode::None;
+
+    bool operator==(const FolderViewPrefs& o) const noexcept {
+        return view_mode == o.view_mode &&
+               sort_field == o.sort_field &&
+               sort_asc == o.sort_asc &&
+               group_by == o.group_by;
+    }
+};
+
 enum class WallpaperPauseMode : uint8_t {
     NeverPlay = 0,
     AlwaysPlay = 1,
@@ -51,7 +82,11 @@ struct ShortcutActionMeta {
 struct AppSettings {
     ThemeConfig theme;
     ViewMode default_view = ViewMode::Details;
+    SortField default_sort_field = SortField::Name;
+    bool default_sort_asc = true;
     GroupByMode group_by = GroupByMode::None;
+    std::unordered_map<std::wstring, FolderViewPrefs> exact_view_overrides;
+    std::unordered_map<std::wstring, FolderViewPrefs> subtree_view_overrides;
     bool show_folder_sizes = true;
     bool show_hidden = true;
     bool split_pane = false;
@@ -98,6 +133,16 @@ std::wstring FormatShortcutText(const ShortcutBinding& b);
 
 bool IsSidebarPlaceHidden(const AppSettings& s, const std::wstring& label);
 void SetSidebarPlaceHidden(AppSettings& s, const std::wstring& label, bool hidden);
+
+// 3-tier folder view & sort preference resolution (exact folder > longest parent subtree > global default)
+std::wstring MakeLocalViewScopeKey(const std::wstring& local_dir_path);
+std::wstring MakeRemoteViewScopeKey(const std::wstring& peer_key, const std::wstring& remote_dir);
+bool IsViewScopeUnderPrefix(const std::wstring& key, const std::wstring& prefix) noexcept;
+FolderViewPrefs GlobalFolderViewPrefs(const AppSettings& s) noexcept;
+FolderViewPrefs ResolveFolderViewPrefs(const AppSettings& s, const std::wstring& scope_key, bool is_recycle_bin = false);
+bool HasCustomFolderViewOverride(const AppSettings& s, const std::wstring& scope_key);
+void ApplyFolderViewPrefs(AppSettings& s, const std::wstring& scope_key, const FolderViewPrefs& prefs, ViewApplyScope scope);
+void ResetFolderViewOverride(AppSettings& s, const std::wstring& scope_key);
 
 std::wstring DefaultRemoteFileCacheDir();
 std::wstring ResolveRemoteFileCacheDir(const AppSettings& s);

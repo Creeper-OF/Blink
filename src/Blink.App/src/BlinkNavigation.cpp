@@ -221,12 +221,15 @@ void BlinkWindow::NavigatePane(int tab_idx, int pane_idx, const std::wstring& ra
         }
     }
     const bool entering_rb = core::IsRecycleBinPath(norm);
-    if (entering_rb && !same_dir) {
-        pane.sort_field = core::SortField::Modified;
-        pane.sort_asc = false;
-    } else if (!entering_rb && pane.IsRecycleBin()) {
-        pane.sort_field = core::SortField::Name;
-        pane.sort_asc = true;
+    if (!same_dir && !norm.empty()) {
+        const std::wstring skey = entering_rb
+            ? std::wstring(L"special:recycle_bin")
+            : core::MakeLocalViewScopeKey(norm);
+        const auto vprefs = core::ResolveFolderViewPrefs(settings_, skey, entering_rb);
+        pane.view_mode = vprefs.view_mode;
+        pane.sort_field = vprefs.sort_field;
+        pane.sort_asc = vprefs.sort_asc;
+        pane.group_by = vprefs.group_by;
     }
     pane.current_path = norm;
     pane.filter_text.clear();
@@ -1134,6 +1137,12 @@ void BlinkWindow::BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remot
         pane.saved_focused_row = pane.focused_row;
     } else {
         pane.preserve_scroll_next_load = false;
+        const std::wstring skey = core::MakeRemoteViewScopeKey(remote::RemotePeerKey(prof), norm_rdir);
+        const auto vprefs = core::ResolveFolderViewPrefs(settings_, skey, false);
+        pane.view_mode = vprefs.view_mode;
+        pane.sort_field = vprefs.sort_field;
+        pane.sort_asc = vprefs.sort_asc;
+        pane.group_by = vprefs.group_by;
     }
     pane.remote_idx = remote_idx;
     pane.remote_dir = norm_rdir;
@@ -2290,8 +2299,7 @@ void BlinkWindow::DispatchSidebarTreeLoad(const std::wstring& node_key,
                    }
                    std::sort(subdirs.begin(), subdirs.end(),
                              [](const core::SubdirEntry& a, const core::SubdirEntry& b) {
-                                 const int c = a.name_lower.compare(b.name_lower);
-                                 return (c != 0) ? (c < 0) : (a.name < b.name);
+                                 return core::CompareNaturalNames(a.name, b.name) < 0;
                              });
                    {
                        std::lock_guard<std::mutex> lock(data_mutex_);

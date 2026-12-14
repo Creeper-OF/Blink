@@ -107,7 +107,7 @@ void FilePane::ApplyListing(core::DirectoryListing listing, uint64_t generation)
     known_sized_folders_lower.clear();
     entries = std::move(listing.entries);
     RecomputeMaxEntrySize();
-    core::SortEntries(entries, sort_field, sort_asc);
+    core::SortEntries(entries, sort_field, sort_asc, IsRemote() ? nullptr : &known_sized_folders_lower);
     RebuildVisible();
 
     if (preserve_scroll_next_load) {
@@ -136,21 +136,21 @@ void FilePane::SortRecycleEntries() {
         int cmp = 0;
         switch (sort_field) {
             case core::SortField::Name:
-                cmp = a.name_lower.compare(b.name_lower);
+                cmp = core::CompareNaturalNames(a.name, b.name);
                 break;
             case core::SortField::Modified:
                 cmp = (a.modified_ft < b.modified_ft) ? -1 : (a.modified_ft > b.modified_ft ? 1 : 0);
                 break;
             case core::SortField::Type:
-                cmp = recycle_items[ia].original_parent.compare(recycle_items[ib].original_parent);
-                if (cmp == 0) cmp = a.extension.compare(b.extension);
-                if (cmp == 0) cmp = a.name_lower.compare(b.name_lower);
+                cmp = core::CompareNaturalNames(recycle_items[ia].original_parent, recycle_items[ib].original_parent);
+                if (cmp == 0) cmp = core::CompareNaturalNames(a.extension, b.extension);
                 break;
             case core::SortField::Size:
                 cmp = (a.size_bytes < b.size_bytes) ? -1 : (a.size_bytes > b.size_bytes ? 1 : 0);
-                if (cmp == 0) cmp = a.name_lower.compare(b.name_lower);
                 break;
         }
+        if (cmp == 0) cmp = core::CompareNaturalNames(a.name, b.name);
+        if (cmp == 0) return ia < ib;
         return sort_asc ? (cmp < 0) : (cmp > 0);
     });
     std::vector<core::FileEntry> sorted_e;
@@ -319,7 +319,7 @@ void FilePane::ResortPreservingSelection() {
     if (IsRecycleBin()) {
         SortRecycleEntries();
     } else if (!is_search_view) {
-        core::SortEntries(entries, sort_field, sort_asc);
+        core::SortEntries(entries, sort_field, sort_asc, IsRemote() ? nullptr : &known_sized_folders_lower);
         if (IsRemote()) {
             entry_full_paths.clear();
             entry_full_paths.reserve(entries.size());
@@ -356,6 +356,13 @@ void FilePane::ToggleSort(core::SortField field) {
         sort_field = field;
         sort_asc = (field != core::SortField::Size && field != core::SortField::Modified);
     }
+    ResortPreservingSelection();
+}
+
+void FilePane::SetSort(core::SortField field, bool ascending) {
+    if (sort_field == field && sort_asc == ascending) return;
+    sort_field = field;
+    sort_asc = ascending;
     ResortPreservingSelection();
 }
 

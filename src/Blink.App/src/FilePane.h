@@ -113,6 +113,7 @@ struct FilePane {
     void RecomputeMaxEntrySize() noexcept;
     void ResortPreservingSelection();
     void ToggleSort(core::SortField field);
+    void SetSort(core::SortField field, bool ascending);
 
     void SetGroupBy(core::GroupByMode mode);
     void ToggleGroupCollapsed(const std::wstring& group_key);
