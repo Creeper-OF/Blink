@@ -19,6 +19,9 @@ namespace blink::ui {
 
 namespace {
 
+constexpr DWORD kCloudDehydratedAttrs =
+    FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN;
+
 uint64_t Fnv1a64(const std::wstring& s) {
     uint64_t h = 14695981039346656037ULL;
     for (wchar_t ch : s) {
@@ -120,6 +123,49 @@ void DownscaleRgb32ToBgra(const uint8_t* src, int src_stride, uint32_t sw, uint3
     }
 }
 
+WICBitmapTransformOptions QueryExifTransformOptions(IWICBitmapFrameDecode* frame) {
+    if (!frame) return WICBitmapTransformRotate0;
+    ComPtr<IWICMetadataQueryReader> meta;
+    if (FAILED(frame->GetMetadataQueryReader(&meta)) || !meta) {
+        return WICBitmapTransformRotate0;
+    }
+    PROPVARIANT pv{};
+    PropVariantInit(&pv);
+    uint16_t orient = 1;
+    if (SUCCEEDED(meta->GetMetadataByName(L"/app1/ifd/{ushort=274}", &pv)) ||
+        SUCCEEDED(meta->GetMetadataByName(L"/ifd/{ushort=274}", &pv))) {
+        if (pv.vt == VT_UI2) orient = pv.uiVal;
+        else if (pv.vt == VT_UI4) orient = static_cast<uint16_t>(pv.ulVal);
+        else if (pv.vt == VT_I2) orient = static_cast<uint16_t>(pv.iVal);
+    }
+    PropVariantClear(&pv);
+
+    switch (orient) {
+        case 2: return WICBitmapTransformFlipHorizontal;
+        case 3: return WICBitmapTransformRotate180;
+        case 4: return WICBitmapTransformFlipVertical;
+        case 5: return static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate270 | WICBitmapTransformFlipVertical);
+        case 6: return WICBitmapTransformRotate90;
+        case 7: return static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate90 | WICBitmapTransformFlipVertical);
+        case 8: return WICBitmapTransformRotate270;
+        default: return WICBitmapTransformRotate0;
+    }
+}
+
+ComPtr<IWICImagingFactory> CreateWicFactorySafe() {
+    ComPtr<IWICImagingFactory> fac;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac)))) {
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac));
+    }
+    return fac;
+}
+
+std::wstring ToLongWin32PathIfNeeded(const std::wstring& p) {
+    if (p.size() < MAX_PATH || p.starts_with(L"\\\\?\\")) return p;
+    if (p.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + p.substr(2);
+    return L"\\\\?\\" + p;
+}
+
 bool DecodeWicDecoderToThumb(IWICImagingFactory* fac,
                              IWICBitmapDecoder* dec,
                              uint32_t& out_w,
@@ -134,8 +180,8 @@ bool DecodeWicDecoderToThumb(IWICImagingFactory* fac,
 
     constexpr uint32_t kMaxDim = 320;
     const float sc = std::min(1.0f, static_cast<float>(kMaxDim) / static_cast<float>(std::max(sw, sh)));
-    const UINT dw = std::max<UINT>(1, static_cast<UINT>(std::round(sw * sc)));
-    const UINT dh = std::max<UINT>(1, static_cast<UINT>(std::round(sh * sc)));
+    UINT dw = std::max<UINT>(1, static_cast<UINT>(std::round(sw * sc)));
+    UINT dh = std::max<UINT>(1, static_cast<UINT>(std::round(sh * sc)));
 
     ComPtr<IWICBitmapSource> src = frame;
     if (dw != sw || dh != sh) {
@@ -143,6 +189,20 @@ bool DecodeWicDecoderToThumb(IWICImagingFactory* fac,
         if (SUCCEEDED(fac->CreateBitmapScaler(&scaler)) && scaler &&
             SUCCEEDED(scaler->Initialize(frame.Get(), dw, dh, WICBitmapInterpolationModeFant))) {
             src = scaler;
+        }
+    }
+
+    const WICBitmapTransformOptions xform = QueryExifTransformOptions(frame.Get());
+    if (xform != WICBitmapTransformRotate0) {
+        ComPtr<IWICBitmapFlipRotator> rot;
+        if (SUCCEEDED(fac->CreateBitmapFlipRotator(&rot)) && rot &&
+            SUCCEEDED(rot->Initialize(src.Get(), xform))) {
+            UINT rw = 0, rh = 0;
+            if (SUCCEEDED(rot->GetSize(&rw, &rh)) && rw > 0 && rh > 0) {
+                src = rot;
+                dw = rw;
+                dh = rh;
+            }
         }
     }
 
@@ -214,6 +274,15 @@ bool ExtractVideoThumbnailFromUrl(
     uint32_t& out_h,
     std::vector<uint8_t>& out_bgra) {
     if (url.empty() || max_dim == 0) return false;
+
+    // Hard safety guard: if `url` is a local dehydrated cloud placeholder path, refuse to open it!
+    if (url.find(L"://") == std::wstring::npos) {
+        const std::wstring lp = ToLongWin32PathIfNeeded(url);
+        const DWORD attrs = GetFileAttributesW(lp.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & kCloudDehydratedAttrs) != 0) {
+            return false;
+        }
+    }
 
     ComPtr<IMFAttributes> attrs;
     if (FAILED(MFCreateAttributes(&attrs, 2))) return false;
@@ -307,17 +376,46 @@ bool ExtractImageThumbnailFromFile(
     uint32_t& out_h,
     std::vector<uint8_t>& out_bgra) {
     if (file_path.empty()) return false;
-    ComPtr<IWICImagingFactory> fac;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(&fac))) || !fac) {
+    const std::wstring open_path = ToLongWin32PathIfNeeded(file_path);
+
+    // Hard safety guardrail: NEVER open a dehydrated Cloud Files / OneDrive placeholder directly!
+    const DWORD attrs = GetFileAttributesW(open_path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (attrs & kCloudDehydratedAttrs) != 0) {
         return false;
     }
-    ComPtr<IWICBitmapDecoder> dec;
-    if (FAILED(fac->CreateDecoderFromFilename(file_path.c_str(), nullptr, GENERIC_READ,
-                                              WICDecodeMetadataCacheOnDemand, &dec)) || !dec) {
+
+    auto fac = CreateWicFactorySafe();
+    if (!fac) return false;
+
+    // Open with permissive FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE so images
+    // actively held open by OneDrive.exe / Dropbox sync engines NEVER fail with ERROR_SHARING_VIOLATION!
+    HANDLE hf = CreateFileW(
+        open_path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+        nullptr);
+    if (hf == INVALID_HANDLE_VALUE) {
         return false;
     }
-    return DecodeWicDecoderToThumb(fac.Get(), dec.Get(), out_w, out_h, out_bgra);
+
+    bool ok = false;
+    {
+        ComPtr<IWICBitmapDecoder> dec;
+        if (SUCCEEDED(fac->CreateDecoderFromFileHandle(
+                reinterpret_cast<ULONG_PTR>(hf),
+                nullptr,
+                WICDecodeMetadataCacheOnDemand,
+                &dec)) && dec) {
+            ok = DecodeWicDecoderToThumb(fac.Get(), dec.Get(), out_w, out_h, out_bgra);
+        }
+    }
+    CloseHandle(hf);
+    return ok;
 }
 
 bool ExtractImageThumbnailFromMemory(
@@ -327,11 +425,9 @@ bool ExtractImageThumbnailFromMemory(
     uint32_t& out_h,
     std::vector<uint8_t>& out_bgra) {
     if (!data || len == 0 || len > 64ULL * 1024ULL * 1024ULL) return false;
-    ComPtr<IWICImagingFactory> fac;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(&fac))) || !fac) {
-        return false;
-    }
+    auto fac = CreateWicFactorySafe();
+    if (!fac) return false;
+
     ComPtr<IWICStream> stream;
     if (FAILED(fac->CreateStream(&stream)) || !stream) return false;
     if (FAILED(stream->InitializeFromMemory(

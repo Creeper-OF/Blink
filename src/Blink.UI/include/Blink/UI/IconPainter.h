@@ -115,15 +115,31 @@ float GetCachedMediaAspectRatio(const std::wstring& full_path);
 bool TryGetFolderCoverBitmap(ID2D1DeviceContext* dc, const std::wstring& folder_path,
                              ComPtr<ID2D1Bitmap1>& out_bmp);
 
-// Initializes and shuts down the background STA worker thread for native Windows Shell
-// video/image thumbnails (IShellItemImageFactory + Explorer thumbcache).
+// Classification of Windows Shell IShellItemImageFactory::GetImage / thumbcache.dll HRESULTs
+// (specifically handling OneDrive / Cloud Files API WTS_E_EXTRACTIONPENDING 0x8004B205 and
+// WTS_E_NOSTORAGEPROVIDERTHUMBNAILHANDLER 0x8004B207).
+enum class ShellThumbExtractStatus : uint8_t {
+    Success = 0,
+    PendingAsync,   // WTS_E_EXTRACTIONPENDING (0x8004B205): OneDrive async cloud thumbnail fetch in flight
+    NoCloudHandler, // WTS_E_NOSTORAGEPROVIDERTHUMBNAILHANDLER (0x8004B207)
+    Failed
+};
+
+inline constexpr uint8_t kMaxCloudThumbnailRetries = 12;
+ShellThumbExtractStatus ClassifyShellThumbnailHResult(HRESULT hr) noexcept;
+uint32_t ComputeCloudThumbnailRetryDelayMs(uint8_t retry_attempt) noexcept;
+
+// Initializes, registers/unregisters multi-window notification targets, and shuts down the
+// background STA worker pool for native Windows Shell & WIC/MF thumbnails.
 void InitThumbnailCache(HWND notify_hwnd, UINT notify_msg);
+void UnregisterThumbnailNotifyWindow(HWND notify_hwnd);
 void ShutdownThumbnailCache();
 void ClearThumbnailCache();
 
-// Attempts to draw a native Windows video/image thumbnail (cached asynchronously on a
-// background STA thread). Returns true if the thumbnail was drawn, or false if pending /
-// unavailable (caller should fall back to DrawSystemFileIcon). Never hydrates cloud-offline files.
+// Attempts to draw a native Windows video/image thumbnail (cached asynchronously on background
+// STA threads). Returns true if drawn, or false if pending / unavailable.
+// Never hydrates cloud-offline files: invokes OneDrive's non-hydrating StorageProvider cloud
+// thumbnail handler with non-blocking WTS_E_EXTRACTIONPENDING retry + SSD cache persistence.
 bool TryDrawMediaThumbnail(
     ID2D1DeviceContext* dc,
     const RectF& bounds,
@@ -131,7 +147,8 @@ bool TryDrawMediaThumbnail(
     core::FileCategory category,
     bool is_cloud_offline,
     bool is_remote,
-    float corner_radius = 6.0f);
+    float corner_radius = 6.0f,
+    uint64_t modified_ft = 0);
 
 using RemoteThumbJobFn = std::function<bool(uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_bgra)>;
 
@@ -145,7 +162,7 @@ bool TryDrawRemoteThumbnail(
     float corner_radius,
     RemoteThumbJobFn fetch_fn);
 
-// Decodes a single video keyframe via Windows Media Foundation from an HTTP Range URL
+// Decodes a single video keyframe via Windows Media Foundation from a local path or HTTP Range URL
 // (e.g. Blink's local RemoteStreamProxy) and downscales to max_dim BGRA.
 bool ExtractVideoThumbnailFromUrl(
     const std::wstring& url,
@@ -154,7 +171,9 @@ bool ExtractVideoThumbnailFromUrl(
     uint32_t& out_h,
     std::vector<uint8_t>& out_bgra);
 
-// Extracts a thumbnail from a local image file or in-memory encoded image bytes (up to 320px) into premultiplied BGRA.
+// Extracts a thumbnail from a local hydrated image file (using FILE_SHARE_READ | WRITE | DELETE +
+// long-path support + EXIF orientation, and strictly refusing offline/recall cloud placeholders)
+// or from in-memory encoded image bytes (up to 320px) into premultiplied BGRA.
 bool ExtractImageThumbnailFromFile(
     const std::wstring& file_path,
     uint32_t& out_w,

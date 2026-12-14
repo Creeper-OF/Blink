@@ -2208,8 +2208,7 @@ void BlinkWindow::RecordMetricsAndMaybeExit() {
 
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
-    startup_ms_ = static_cast<double>(now.QuadPart - opts_.start_qpc) * 1000.0 /
-                  static_cast<double>(opts_.qpc_freq);
+    startup_ms_ = core::ComputeElapsedMillisFromQpc(opts_.start_qpc, now.QuadPart, opts_.qpc_freq);
     working_set_mb_ = CurrentWorkingSetMb();
 
     if (opts_.measure_startup && opts_.bench_dir.empty()) {

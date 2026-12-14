@@ -2002,6 +2002,15 @@ void BlinkWindow::RenderPreviewPane(ID2D1DeviceContext* dc, const ui::RectF& b) 
             dc->DrawBitmap(preview_data_.image_bmp.Get(), D2D1::RectF(dx, dy, dx + dw, dy + dh),
                            1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         }
+    } else if (preview_data_.kind == PreviewKind::CloudOffline &&
+               (preview_data_.category == core::FileCategory::Image ||
+                preview_data_.category == core::FileCategory::Video) &&
+               TryDrawEntryThumbnail(dc, {pbox.left + 8.0f, pbox.top + 8.0f, pbox.right - 8.0f, pbox.bottom - 26.0f},
+                                     preview_data_.full_path, preview_data_.name, preview_data_.category,
+                                     preview_data_.size_bytes, true, 6.0f, -1, preview_data_.modified_ft)) {
+        draw_text(L"☁ 仅保存在云端（已展示云端缩略图，双击按需下载打开）",
+                  {pbox.left + 8.0f, pbox.bottom - 22.0f, pbox.right - 8.0f, pbox.bottom - 4.0f},
+                  fmt_center_.Get(), br_muted.Get());
     } else if (preview_data_.kind == PreviewKind::Text || preview_data_.kind == PreviewKind::CloudOffline) {
         ui::ComPtr<IDWriteTextFormat> wrap_fmt;
         if (host_.DWrite() && SUCCEEDED(host_.DWrite()->CreateTextFormat(
@@ -2097,7 +2106,7 @@ bool BlinkWindow::TryDrawEntryThumbnail(ID2D1DeviceContext* dc, const ui::RectF&
                                         int pane_remote_idx, uint64_t modified_ft) {
     if (category != core::FileCategory::Video && category != core::FileCategory::Image) return false;
     if (pane_remote_idx < 0 || pane_remote_idx >= static_cast<int>(remotes_.size())) {
-        return ui::TryDrawMediaThumbnail(dc, bounds, full_path, category, is_cloud_offline, false, corner_radius);
+        return ui::TryDrawMediaThumbnail(dc, bounds, full_path, category, is_cloud_offline, false, corner_radius, modified_ft);
     }
 
     const remote::RemoteProfile prof = remotes_[static_cast<size_t>(pane_remote_idx)];

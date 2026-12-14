@@ -8,6 +8,9 @@
 #include "Blink/Core/FileGrouping.h"
 #include "Blink/Core/FolderSizeScanner.h"
 #include "../src/Blink.UI/include/Blink/UI/Animation.h"
+#include "Blink/UI/IconPainter.h"
+#include <d3d11.h>
+#include <d2d1_1.h>
 #include "Blink/Core/ThreadPool.h"
 #include "Blink/FileOps/FileOps.h"
 #include "Blink/FileOps/ShellSelectBridge.h"
@@ -1786,8 +1789,8 @@ int wmain(int argc, wchar_t** argv) {
 
     // 14. v2.9.7 Cross-Process SHOpenFolderAndSelectItems Protocol (SWC_BROWSER + get_Document + Alias PIDLs + Non-Blocking STA)
     {
-        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.10",
-              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.10 across build targets");
+        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.11",
+              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.11 across build targets");
 
         const std::wstring rev_dir = blink::core::JoinPath(root, L"v297_shell_select");
         CreateDirectoryW(rev_dir.c_str(), nullptr);
@@ -2460,6 +2463,193 @@ int wmain(int argc, wchar_t** argv) {
             (GetFileAttributesW(staged_hdrop_path.c_str()) == INVALID_FILE_ATTRIBUTES);
         Check(pruned_fresh == 0 && still_exists_after_fresh_sweep && pruned_all >= 1 && gone_after_zero_ttl,
               "PruneStaleRemoteDragStagingDirs retains active session files for delayed web upload and purges expired sessions cleanly");
+    }
+
+    // 18. v2.9.11 OneDrive Cloud Thumbnail Pipeline, Write-Share & Long-Path WIC Decoding,
+    //     Multi-Window Shared D2D1Device Cache + Broadcast, and Child/Spare QPC Frequency Guard
+    {
+        // 18a. Verify OneDrive / Cloud Files API HRESULT classification & non-blocking retry schedule
+        Check(blink::ui::ClassifyShellThumbnailHResult(S_OK) == blink::ui::ShellThumbExtractStatus::Success &&
+              blink::ui::ClassifyShellThumbnailHResult(static_cast<HRESULT>(0x8004B205L)) ==
+                  blink::ui::ShellThumbExtractStatus::PendingAsync &&
+              blink::ui::ClassifyShellThumbnailHResult(static_cast<HRESULT>(0x8004B207L)) ==
+                  blink::ui::ShellThumbExtractStatus::NoCloudHandler &&
+              blink::ui::ClassifyShellThumbnailHResult(E_FAIL) == blink::ui::ShellThumbExtractStatus::Failed &&
+              blink::ui::ComputeCloudThumbnailRetryDelayMs(0) == 160 &&
+              blink::ui::ComputeCloudThumbnailRetryDelayMs(3) >= 300 &&
+              blink::ui::ComputeCloudThumbnailRetryDelayMs(20) == 800,
+              "ClassifyShellThumbnailHResult maps OneDrive WTS_E_EXTRACTIONPENDING (0x8004B205) to non-blocking async retry");
+
+        // 18b. Build a real 64x48 PNG and write it under a >265-char nested path while holding an active GENERIC_WRITE handle
+        std::vector<uint8_t> raw_bgra(64 * 48 * 4, 0);
+        for (size_t i = 0; i < 64 * 48; ++i) {
+            raw_bgra[i * 4 + 0] = static_cast<uint8_t>((i * 5) & 0xFF);
+            raw_bgra[i * 4 + 1] = static_cast<uint8_t>((i * 3 + 40) & 0xFF);
+            raw_bgra[i * 4 + 2] = static_cast<uint8_t>((i * 7 + 90) & 0xFF);
+            raw_bgra[i * 4 + 3] = 255;
+        }
+        blink::remote::ClipboardImagePayload png_pay;
+        const bool encoded_ok = blink::remote::EncodeBgraToWireImage(raw_bgra.data(), 64, 48, png_pay, false);
+
+        std::wstring deep_dir = blink::core::JoinPath(root, L"v2911_onedrive_sync_root");
+        CreateDirectoryW(deep_dir.c_str(), nullptr);
+        while (deep_dir.size() < 245) {
+            deep_dir = blink::core::JoinPath(deep_dir, L"OneDrive_Pictures_Subfolder_Sync_Segment_2026");
+            const std::wstring ext_mkdir = (deep_dir.size() >= MAX_PATH && !deep_dir.starts_with(L"\\\\?\\"))
+                ? (L"\\\\?\\" + deep_dir)
+                : deep_dir;
+            CreateDirectoryW(ext_mkdir.c_str(), nullptr);
+        }
+        const std::wstring long_png = blink::core::JoinPath(deep_dir, L"104090137_p0.png");
+        const std::wstring ext_long_png = L"\\\\?\\" + long_png;
+        {
+            HANDLE h_init = CreateFileW(ext_long_png.c_str(), GENERIC_WRITE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            DWORD wr = 0;
+            if (h_init != INVALID_HANDLE_VALUE) {
+                WriteFile(h_init, png_pay.encoded_bytes.data(),
+                          static_cast<DWORD>(png_pay.encoded_bytes.size()), &wr, nullptr);
+                CloseHandle(h_init);
+            }
+        }
+
+        // Simulate OneDrive.exe actively holding the hydrated image open with GENERIC_READ | GENERIC_WRITE
+        HANDLE h_sync_writer = CreateFileW(ext_long_png.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        uint32_t dec_w = 0, dec_h = 0;
+        std::vector<uint8_t> dec_bgra;
+        const bool shared_decode_ok = blink::ui::ExtractImageThumbnailFromFile(long_png, dec_w, dec_h, dec_bgra);
+        if (h_sync_writer != INVALID_HANDLE_VALUE) CloseHandle(h_sync_writer);
+
+        Check(encoded_ok && long_png.size() >= 260 &&
+              shared_decode_ok && dec_w == 64 && dec_h == 48 && dec_bgra.size() == 64 * 48 * 4,
+              "ExtractImageThumbnailFromFile decodes >260-char image while concurrently locked for writing by sync engine");
+
+        DeleteFileW(ext_long_png.c_str());
+        while (deep_dir.size() > root.size()) {
+            const std::wstring ext_rm = (deep_dir.size() >= MAX_PATH && !deep_dir.starts_with(L"\\\\?\\"))
+                ? (L"\\\\?\\" + deep_dir)
+                : deep_dir;
+            RemoveDirectoryW(ext_rm.c_str());
+            deep_dir = blink::core::ParentDirectoryPath(deep_dir);
+        }
+
+        // 18c. Hard non-hydration safety check: dehydrated cloud placeholder (FILE_ATTRIBUTE_OFFLINE) MUST NOT be opened by WIC
+        const std::wstring offline_png = blink::core::JoinPath(root, L"v2911_cloud_placeholder.png");
+        TouchFile(offline_png, png_pay.encoded_bytes);
+        SetFileAttributesW(offline_png.c_str(), FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_OFFLINE);
+        uint32_t off_w = 0, off_h = 0;
+        std::vector<uint8_t> off_bgra;
+        const bool refused_offline = !blink::ui::ExtractImageThumbnailFromFile(offline_png, off_w, off_h, off_bgra);
+        SetFileAttributesW(offline_png.c_str(), FILE_ATTRIBUTE_NORMAL);
+        Check(refused_offline && off_bgra.empty(),
+              "ExtractImageThumbnailFromFile strictly refuses FILE_ATTRIBUTE_OFFLINE cloud placeholders (0 hydration)");
+
+        // 18d. Multi-window shared ID2D1Device + dual ID2D1DeviceContext* rendering & multi-HWND kMsgThumbReady broadcast
+        {
+            using Microsoft::WRL::ComPtr;
+            const std::wstring local_img = blink::core::JoinPath(root, L"v2911_multiwin_thumb.png");
+            TouchFile(local_img, png_pay.encoded_bytes);
+
+            constexpr UINT kTestThumbMsg = WM_APP + 10;
+            HWND hw1 = CreateWindowExW(0, L"STATIC", L"BlinkThumbWin1", 0, 0, 0, 0, 0,
+                                       HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+            HWND hw2 = CreateWindowExW(0, L"STATIC", L"BlinkThumbWin2", 0, 0, 0, 0, 0,
+                                       HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+
+            ComPtr<ID3D11Device> d3d;
+            D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+            const HRESULT hr_d3d = D3D11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                nullptr, 0, D3D11_SDK_VERSION, &d3d, &fl, nullptr);
+            ComPtr<IDXGIDevice> dxgi;
+            ComPtr<ID2D1Factory1> d2d_fac;
+            ComPtr<ID2D1Device> d2d_dev;
+            ComPtr<ID2D1DeviceContext> dc1, dc2;
+            ComPtr<ID2D1Bitmap1> rt1, rt2;
+
+            D2D1_FACTORY_OPTIONS d2d_fopts{};
+            bool d2d_ready = false;
+            if (SUCCEEDED(hr_d3d) && d3d && SUCCEEDED(d3d.As(&dxgi)) &&
+                SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1),
+                                            &d2d_fopts, reinterpret_cast<void**>(d2d_fac.GetAddressOf()))) &&
+                SUCCEEDED(d2d_fac->CreateDevice(dxgi.Get(), &d2d_dev)) &&
+                SUCCEEDED(d2d_dev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc1)) &&
+                SUCCEEDED(d2d_dev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc2))) {
+                D2D1_BITMAP_PROPERTIES1 rt_props = D2D1::BitmapProperties1(
+                    D2D1_BITMAP_OPTIONS_TARGET,
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                if (SUCCEEDED(dc1->CreateBitmap(D2D1::SizeU(128, 128), nullptr, 0, &rt_props, &rt1)) &&
+                    SUCCEEDED(dc2->CreateBitmap(D2D1::SizeU(128, 128), nullptr, 0, &rt_props, &rt2))) {
+                    dc1->SetTarget(rt1.Get());
+                    dc2->SetTarget(rt2.Get());
+                    d2d_ready = true;
+                }
+            }
+
+            blink::ui::ClearThumbnailCache();
+            blink::ui::InitThumbnailCache(hw1, kTestThumbMsg);
+            blink::ui::InitThumbnailCache(hw2, kTestThumbMsg); // Register second (child/spare) window!
+
+            bool got_msg_hw1 = false;
+            bool got_msg_hw2 = false;
+            bool drew_on_dc1 = false;
+            bool drew_on_dc2 = false;
+
+            if (d2d_ready) {
+                dc1->BeginDraw();
+                blink::ui::TryDrawMediaThumbnail(
+                    dc1.Get(), {4.0f, 4.0f, 96.0f, 96.0f}, local_img,
+                    blink::core::FileCategory::Image, false, false, 6.0f, 123456ULL);
+                dc1->EndDraw();
+
+                const ULONGLONG wait_t0 = GetTickCount64();
+                while ((!got_msg_hw1 || !got_msg_hw2) && (GetTickCount64() - wait_t0) < 5000) {
+                    MSG m{};
+                    while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+                        if (m.message == kTestThumbMsg && m.hwnd == hw1) got_msg_hw1 = true;
+                        if (m.message == kTestThumbMsg && m.hwnd == hw2) got_msg_hw2 = true;
+                        TranslateMessage(&m);
+                        DispatchMessageW(&m);
+                    }
+                    Sleep(10);
+                }
+
+                // Draw first on Window 1's DeviceContext (creates ID2D1Bitmap1 & clears CPU bgra buffer),
+                // then draw on Window 2's distinct DeviceContext (MUST reuse shared ID2D1Device bitmap instead of failing!)
+                dc1->BeginDraw();
+                drew_on_dc1 = blink::ui::TryDrawMediaThumbnail(
+                    dc1.Get(), {4.0f, 4.0f, 96.0f, 96.0f}, local_img,
+                    blink::core::FileCategory::Image, false, false, 6.0f, 123456ULL);
+                dc1->EndDraw();
+
+                dc2->BeginDraw();
+                drew_on_dc2 = blink::ui::TryDrawMediaThumbnail(
+                    dc2.Get(), {4.0f, 4.0f, 96.0f, 96.0f}, local_img,
+                    blink::core::FileCategory::Image, false, false, 6.0f, 123456ULL);
+                dc2->EndDraw();
+            }
+
+            blink::ui::UnregisterThumbnailNotifyWindow(hw2);
+            blink::ui::UnregisterThumbnailNotifyWindow(hw1);
+            blink::ui::ShutdownThumbnailCache();
+            if (hw2) DestroyWindow(hw2);
+            if (hw1) DestroyWindow(hw1);
+
+            Check(d2d_ready && got_msg_hw1 && got_msg_hw2 && drew_on_dc1 && drew_on_dc2,
+                  "Multi-window ThumbnailCache broadcasts kMsgThumbReady to all windows and shares ID2D1Bitmap1 across DeviceContexts");
+        }
+
+        // 18e. Child / Spare window QPC frequency self-healing regression test (prevents 52734000.0 ms status bar bug)
+        int64_t child_start_qpc = 0;
+        int64_t child_qpc_freq = 1; // Default uninitialized StartupOptions value in spare/child windows
+        blink::core::EnsureValidQpcTiming(child_start_qpc, child_qpc_freq);
+        const double healed_frame_ms = blink::core::ComputeElapsedMillisFromQpc(100000LL, 152734LL, 1LL);
+        Check(child_qpc_freq > 1000 && child_start_qpc > 0 &&
+              healed_frame_ms > 0.001 && healed_frame_ms < 100.0,
+              "EnsureValidQpcTiming & ComputeElapsedMillisFromQpc prevent qpc_freq=1 52734000.0 ms frame-time bug in child windows");
     }
 
     // Clean up temp folder

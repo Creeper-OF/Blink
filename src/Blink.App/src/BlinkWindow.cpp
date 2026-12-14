@@ -68,6 +68,8 @@ void ForceWindowToForeground(HWND hw) {
 
 BlinkWindow::BlinkWindow(StartupOptions opts)
     : opts_(std::move(opts)) {
+    core::EnsureValidQpcTiming(opts_.start_qpc, opts_.qpc_freq);
+    last_tick_qpc_ = opts_.start_qpc;
     is_spare_ = opts_.start_as_spare;
     if (opts_.is_primary_instance) g_primary_window = this;
     if (opts_.has_shared_state) {
@@ -136,7 +138,10 @@ BlinkWindow::~BlinkWindow() {
     HideTabGhost();
     if (g_spare_window == this) g_spare_window = nullptr;
     if (g_primary_window == this) g_primary_window = nullptr;
-    if (hwnd_) ui::UnregisterIconNotifyWindow(hwnd_);
+    if (hwnd_) {
+        ui::UnregisterIconNotifyWindow(hwnd_);
+        ui::UnregisterThumbnailNotifyWindow(hwnd_);
+    }
     RevokeOleDropTarget();
     if (!opts_.is_inprocess_child) {
         ui::ShutdownThumbnailCache();
@@ -222,6 +227,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
 
     if (!host_.Initialize(hwnd_, w, h, dpi)) return false;
     ui::RegisterIconNotifyWindow(hwnd_, kMsgThumbReady);
+    ui::InitThumbnailCache(hwnd_, kMsgThumbReady);
     if (settings_.full_debug_log || core::IsFullLogEnabled()) {
         core::SetFullLogEnabled(true);
         if (!opts_.is_inprocess_child) {
@@ -230,7 +236,6 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
         }
     }
     if (!opts_.is_inprocess_child) {
-        ui::InitThumbnailCache(hwnd_, kMsgThumbReady);
         ui::RegisterRemoteIconFetcher([this](const std::wstring& key, bool large) -> HICON {
             if (key.rfind(L"remote://", 0) != 0) return nullptr;
             const size_t bar = key.find(L'|', 9);
@@ -513,6 +518,7 @@ LRESULT CALLBACK BlinkWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
         case WM_COPYDATA: scope_name = L"WM_COPYDATA"; break;
         case kMsgListingReady: scope_name = L"kMsgListingReady"; break;
         case kMsgThumbReady: scope_name = L"kMsgThumbReady"; break;
+        case kMsgDeferredShellLaunch: scope_name = L"kMsgDeferredShellLaunch"; break;
         case kMsgWallpaperFrame: scope_name = L"kMsgWallpaperFrame"; break;
         case kMsgTransferDone: scope_name = L"kMsgTransferDone"; break;
         case kMsgRemoteClipboard: scope_name = L"kMsgRemoteClipboard"; break;
@@ -1339,6 +1345,10 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             shell_menu_bridge_.Shutdown();
             pane_watchers_[0].Stop();
             pane_watchers_[1].Stop();
+            if (hwnd_) {
+                ui::UnregisterIconNotifyWindow(hwnd_);
+                ui::UnregisterThumbnailNotifyWindow(hwnd_);
+            }
             RevokeOleDropTarget();
             if (!opts_.is_inprocess_child) {
                 if (g_spare_window && g_spare_window != this && g_spare_window->hwnd_) {
@@ -4811,6 +4821,10 @@ void BlinkWindow::ActivateFromSpare(StartupOptions child_opts) {
     is_spare_ = false;
     opts_.start_minimized = false;
     opts_.start_as_spare = false;
+    opts_.start_qpc = 0;
+    core::EnsureValidQpcTiming(opts_.start_qpc, opts_.qpc_freq);
+    last_tick_qpc_ = opts_.start_qpc;
+    first_frame_recorded_ = false;
     settings_ = child_opts.shared_settings;
     remotes_ = child_opts.shared_remotes;
     share_cfg_ = child_opts.shared_share_cfg;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlinkV2 VERSION 2.9.10 LANGUAGES C CXX)
+project(BlinkV2 VERSION 2.9.11 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -299,7 +299,7 @@ add_executable(BlinkTests
 target_include_directories(BlinkTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.App/src
 )
-target_link_libraries(BlinkTests PRIVATE Blink.Core Blink.FileOps Blink.Remote ole32 shell32 shlwapi dwmapi advapi32)
+target_link_libraries(BlinkTests PRIVATE Blink.UI Blink.Core Blink.FileOps Blink.Remote ole32 shell32 shlwapi dwmapi advapi32)
 set_target_properties(BlinkTests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )

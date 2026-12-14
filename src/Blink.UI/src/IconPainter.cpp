@@ -56,31 +56,55 @@ ComPtr<ID2D1Bitmap1> LoadBitmapFromFile(ID2D1DeviceContext* dc, const std::wstri
         }
     }
 
-    ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                              WICDecodeMetadataCacheOnDemand, &decoder))) {
+    std::wstring open_path = path;
+    if (open_path.size() >= MAX_PATH && !open_path.starts_with(L"\\\\?\\")) {
+        open_path = open_path.starts_with(L"\\\\")
+            ? (L"\\\\?\\UNC\\" + open_path.substr(2))
+            : (L"\\\\?\\" + open_path);
+    }
+    const DWORD attrs = GetFileAttributesW(open_path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE |
+                  FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0) {
         return nullptr;
     }
 
-    ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(decoder->GetFrame(0, &frame))) return nullptr;
-
-    ComPtr<IWICFormatConverter> converter;
-    if (FAILED(wic->CreateFormatConverter(&converter))) return nullptr;
-    if (FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA,
-                                     WICBitmapDitherTypeNone, nullptr, 0.0,
-                                     WICBitmapPaletteTypeMedianCut))) {
+    HANDLE hf = CreateFileW(
+        open_path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+        nullptr);
+    if (hf == INVALID_HANDLE_VALUE) {
         return nullptr;
     }
 
     ComPtr<ID2D1Bitmap1> bmp;
-    D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
-        D2D1_BITMAP_OPTIONS_NONE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        96.0f, 96.0f);
-    if (FAILED(dc->CreateBitmapFromWicBitmap(converter.Get(), &props, &bmp))) {
-        return nullptr;
+    {
+        ComPtr<IWICBitmapDecoder> decoder;
+        if (SUCCEEDED(wic->CreateDecoderFromFileHandle(
+                reinterpret_cast<ULONG_PTR>(hf),
+                nullptr,
+                WICDecodeMetadataCacheOnDemand,
+                &decoder)) && decoder) {
+            ComPtr<IWICBitmapFrameDecode> frame;
+            ComPtr<IWICFormatConverter> converter;
+            if (SUCCEEDED(decoder->GetFrame(0, &frame)) && frame &&
+                SUCCEEDED(wic->CreateFormatConverter(&converter)) && converter &&
+                SUCCEEDED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                                WICBitmapDitherTypeNone, nullptr, 0.0,
+                                                WICBitmapPaletteTypeMedianCut))) {
+                D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+                    D2D1_BITMAP_OPTIONS_NONE,
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                    96.0f, 96.0f);
+                dc->CreateBitmapFromWicBitmap(converter.Get(), &props, &bmp);
+            }
+        }
     }
+    CloseHandle(hf);
     return bmp;
 }
 
@@ -1107,6 +1131,18 @@ void DrawSystemFileIcon(
         const float dy = bounds.top + (bounds.Height() - s) * 0.5f;
         dc->DrawBitmap(bmp, D2D1::RectF(dx, dy, dx + s, dy + s), 1.0f,
                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        if (is_cloud_offline && s >= 16.0f) {
+            ComPtr<ID2D1SolidColorBrush> br_bg, br_fg;
+            dc->CreateSolidColorBrush(D2D1::ColorF(0.06f, 0.09f, 0.14f, 0.78f), &br_bg);
+            dc->CreateSolidColorBrush(D2D1::ColorF(0.45f, 0.82f, 1.0f, 0.98f), &br_fg);
+            if (br_bg && br_fg) {
+                const float r = std::clamp(s * 0.14f, 2.4f, 6.2f);
+                const float cx = dx + s * 0.82f;
+                const float cy = dy + s * 0.82f;
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), br_bg.Get());
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r * 0.58f, r * 0.58f), br_fg.Get());
+            }
+        }
     } else {
         DrawFileIcon(dc, bounds, category, is_reparse, is_cloud_offline, is_dark, custom_folder_preset);
     }

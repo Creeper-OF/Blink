@@ -107,4 +107,9 @@ void SortEntries(std::vector<FileEntry>& entries, SortField field, bool ascendin
 bool ContainsCaseInsensitive(const std::wstring& haystack_lower, const std::wstring& needle_lower);
 std::wstring ToLowerFast(const std::wstring& s);
 
+// Guarantees valid QPC frequency (> 1 Hz) and start timestamp across primary, child, and
+// pre-warmed spare windows so frame/startup metrics never divide by a default qpc_freq=1.
+void EnsureValidQpcTiming(int64_t& io_start_qpc, int64_t& io_qpc_freq) noexcept;
+double ComputeElapsedMillisFromQpc(int64_t start_qpc, int64_t end_qpc, int64_t qpc_freq) noexcept;
+
 } // namespace blink::core

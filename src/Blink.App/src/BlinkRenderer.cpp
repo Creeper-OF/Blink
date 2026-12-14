@@ -1163,8 +1163,7 @@ void BlinkWindow::Render() {
 
     LARGE_INTEGER frame_end{};
     QueryPerformanceCounter(&frame_end);
-    last_frame_ms_ = static_cast<double>(frame_end.QuadPart - frame_start.QuadPart) * 1000.0 /
-                     static_cast<double>(opts_.qpc_freq);
+    last_frame_ms_ = core::ComputeElapsedMillisFromQpc(frame_start.QuadPart, frame_end.QuadPart, opts_.qpc_freq);
     RecordMetricsAndMaybeExit();
 }
 

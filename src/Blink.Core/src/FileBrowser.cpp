@@ -556,4 +556,32 @@ void SortEntries(std::vector<FileEntry>& entries, SortField field, bool ascendin
     });
 }
 
+void EnsureValidQpcTiming(int64_t& io_start_qpc, int64_t& io_qpc_freq) noexcept {
+    if (io_qpc_freq <= 1) {
+        LARGE_INTEGER freq{};
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            io_qpc_freq = freq.QuadPart;
+        }
+    }
+    if (io_start_qpc <= 0) {
+        LARGE_INTEGER now{};
+        if (QueryPerformanceCounter(&now)) {
+            io_start_qpc = now.QuadPart;
+        }
+    }
+}
+
+double ComputeElapsedMillisFromQpc(int64_t start_qpc, int64_t end_qpc, int64_t qpc_freq) noexcept {
+    if (qpc_freq <= 1) {
+        LARGE_INTEGER freq{};
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            qpc_freq = freq.QuadPart;
+        } else {
+            qpc_freq = 10000000LL;
+        }
+    }
+    const int64_t delta = std::max<int64_t>(0, end_qpc - start_qpc);
+    return static_cast<double>(delta) * 1000.0 / static_cast<double>(qpc_freq);
+}
+
 } // namespace blink::core
