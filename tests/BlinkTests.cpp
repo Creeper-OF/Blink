@@ -2774,8 +2774,8 @@ int wmain(int argc, wchar_t** argv) {
         vs.group_by = blink::core::GroupByMode::None;
 
         const std::wstring k_pics = blink::core::MakeLocalViewScopeKey(LR"(C:\Users\Creeper\OneDrive\Pictures\)");
-        const std::wstring k_shots = blink::core::MakeLocalViewScopeKey(L"C:\Users\Creeper\OneDrive\Pictures\Screenshots");
-        const std::wstring k_wall = blink::core::MakeLocalViewScopeKey(L"C:\Users\Creeper\OneDrive\Pictures\Wallpapers");
+        const std::wstring k_shots = blink::core::MakeLocalViewScopeKey(LR"(C:\Users\Creeper\OneDrive\Pictures\Screenshots)");
+        const std::wstring k_wall = blink::core::MakeLocalViewScopeKey(LR"(C:\Users\Creeper\OneDrive\Pictures\Wallpapers)");
         const std::wstring k_pics2 = blink::core::MakeLocalViewScopeKey(LR"(C:\Users\Creeper\OneDrive\Pictures2)");
         const std::wstring k_rem_work = blink::core::MakeRemoteViewScopeKey(L"sftp|nas.local:22|root", L"/Work/Project/Blink");
         const std::wstring k_rem_win = blink::core::MakeRemoteViewScopeKey(L"sftp|nas.local:22|root", L"/Work/Project/Blink/Windows版本");
