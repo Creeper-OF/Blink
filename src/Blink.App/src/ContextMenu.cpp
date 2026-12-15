@@ -141,8 +141,9 @@ bool IsPointInSubmenuAimCone(const ui::RectF& parent_card,
 
     const float span = std::max(16.0f, child_on_right ? (near_x - ax) : (ax - near_x));
     const float t = std::clamp(std::max(0.0f, fwd) / span, 0.0f, 1.0f);
-    const float target_top = child_card.top - 16.0f;
-    const float target_bot = child_card.bottom + 16.0f;
+    const float min_diag_spread = span * 0.85f;
+    const float target_top = std::min(child_card.top - 16.0f, ay - min_diag_spread);
+    const float target_bot = std::max(child_card.bottom + 16.0f, ay + min_diag_spread);
     const float cone_top = std::min(ay, ay + t * (target_top - ay)) - 12.0f;
     const float cone_bot = std::max(ay, ay + t * (target_bot - ay)) + 12.0f;
     return (y >= cone_top && y <= cone_bot);

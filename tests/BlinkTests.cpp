@@ -54,9 +54,9 @@ int g_failed = 0;
 
 void Check(bool cond, const char* name) {
     if (cond) {
-        std::cout << "[PASS] " << name << "\n";
+        std::cout << "[PASS] " << name << std::endl;
     } else {
-        std::cerr << "[FAIL] " << name << "\n";
+        std::cerr << "[FAIL] " << name << std::endl;
         ++g_failed;
     }
 }
@@ -3077,24 +3077,29 @@ int wmain(int argc, wchar_t** argv) {
             const bool refreshed = cm.SetDynamicShellExtItems(77, {bandizip, seven_zip});
 
             // Continue glide into Level-1 submenu onto 'Bandizip ▸'
-            const float sub_x0 = cm.sub_popup_rect.left + 80.0f;
-            const float bandi_cy = (cm.sub_item_rects[0].top + cm.sub_item_rects[0].bottom) * 0.5f;
-            cm.UpdateHover(sub_x0, bandi_cy, t_ms + 40);
-            bool sub2_alive = refreshed && cm.sub_open && cm.sub2_open && (cm.sub2_parent_idx == 0);
-
-            // Slow diagonal glide from 'Bandizip ▸' across sibling '使用 7-Zip 打开' & Level-1 right border into Level-2 item 3
-            const float s2_end_x = cm.sub2_popup_rect.left + 40.0f;
-            const float s2_end_y = (cm.sub2_item_rects[3].top + cm.sub2_item_rects[3].bottom) * 0.5f;
-            for (int s = 1; s <= 220 && sub2_alive; ++s) {
-                const float u = static_cast<float>(s) / 220.0f;
-                t_ms += 4;
-                cm.UpdateHover(sub_x0 + u * (s2_end_x - sub_x0),
-                               bandi_cy + u * (s2_end_y - bandi_cy),
-                               t_ms + 40);
-                if (!cm.sub_open || !cm.sub2_open || cm.sub2_parent_idx != 0) sub2_alive = false;
-            }
+            bool sub2_alive = refreshed && cm.sub_open && cm.sub_item_rects.size() >= 2;
             uint32_t out_cmd = 0;
-            const auto s2_act = cm.HitTestClick(cm.sub2_popup_rect.left + 3.0f, s2_end_y, &out_cmd);
+            auto s2_act = blink::app::CtxAction::None;
+            if (sub2_alive) {
+                const float sub_x0 = cm.sub_popup_rect.left + 80.0f;
+                const float bandi_cy = (cm.sub_item_rects[0].top + cm.sub_item_rects[0].bottom) * 0.5f;
+                cm.UpdateHover(sub_x0, bandi_cy, t_ms + 40);
+                sub2_alive = cm.sub2_open && (cm.sub2_parent_idx == 0) && cm.sub2_item_rects.size() >= 4;
+                if (sub2_alive) {
+                    // Slow diagonal glide from 'Bandizip ▸' across sibling '使用 7-Zip 打开' & Level-1 right border into Level-2 item 3
+                    const float s2_end_x = cm.sub2_popup_rect.left + 40.0f;
+                    const float s2_end_y = (cm.sub2_item_rects[3].top + cm.sub2_item_rects[3].bottom) * 0.5f;
+                    for (int s = 1; s <= 220 && sub2_alive; ++s) {
+                        const float u = static_cast<float>(s) / 220.0f;
+                        t_ms += 4;
+                        cm.UpdateHover(sub_x0 + u * (s2_end_x - sub_x0),
+                                       bandi_cy + u * (s2_end_y - bandi_cy),
+                                       t_ms + 40);
+                        if (!cm.sub_open || !cm.sub2_open || cm.sub2_parent_idx != 0) sub2_alive = false;
+                    }
+                    s2_act = cm.HitTestClick(cm.sub2_popup_rect.left + 3.0f, s2_end_y, &out_cmd);
+                }
+            }
             Check(sub2_alive &&
                   cm.sub2_hovered_item == 3 &&
                   s2_act == blink::app::CtxAction::ShellExtCommand &&
