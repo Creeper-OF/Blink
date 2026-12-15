@@ -831,6 +831,17 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 HandleDebouncedLocalClipboard();
                 return 0;
             }
+            if (wp == kCtxMenuAimTimerId) {
+                if (!ctx_menu_.open) {
+                    SyncCtxMenuAimTimer();
+                    return 0;
+                }
+                if (ctx_menu_.FlushExpiredAimSwitch()) {
+                    Render();
+                }
+                SyncCtxMenuAimTimer();
+                return 0;
+            }
             OnTimer(wp);
             return 0;
         case kMsgDrivesReady:
@@ -1342,6 +1353,10 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 KillTimer(hwnd_, kAnimTimerId);
                 animating_ = false;
             }
+            if (ctx_aim_timer_active_ && hwnd_) {
+                KillTimer(hwnd_, kCtxMenuAimTimerId);
+                ctx_aim_timer_active_ = false;
+            }
             animated_wallpaper_.Stop();
             host_.ClearVideoLayer();
             shell_select_bridge_.Shutdown();
@@ -1648,6 +1663,7 @@ void BlinkWindow::OnMouseMove(float x, float y) {
 
     if (ctx_menu_.open) {
         if (ctx_menu_.UpdateHover(x, y)) Render();
+        SyncCtxMenuAimTimer();
         return;
     }
 
@@ -1751,12 +1767,25 @@ void BlinkWindow::OnMouseLeave() {
     }
 }
 
+void BlinkWindow::SyncCtxMenuAimTimer() noexcept {
+    if (!hwnd_) return;
+    const bool need = ctx_menu_.HasPendingAimSwitch();
+    if (need && !ctx_aim_timer_active_) {
+        SetTimer(hwnd_, kCtxMenuAimTimerId, 60, nullptr);
+        ctx_aim_timer_active_ = true;
+    } else if (!need && ctx_aim_timer_active_) {
+        KillTimer(hwnd_, kCtxMenuAimTimerId);
+        ctx_aim_timer_active_ = false;
+    }
+}
+
 void BlinkWindow::OnLButtonDown(float x, float y) {
     if (ctx_menu_.open) {
         if (ctx_menu_.ContainsPoint(x, y)) {
             return; // Handled on LButtonUp
         }
         ctx_menu_.Close();
+        SyncCtxMenuAimTimer();
         shell_menu_bridge_.CancelActive();
         Render();
     }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlinkV2 VERSION 2.9.12 LANGUAGES C CXX)
+project(BlinkV2 VERSION 2.9.13 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -295,6 +295,7 @@ set_target_properties(BlinkRay PROPERTIES
 add_executable(BlinkTests
     tests/BlinkTests.cpp
     src/Blink.App/src/DragDrop.cpp
+    src/Blink.App/src/ContextMenu.cpp
 )
 target_include_directories(BlinkTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.App/src

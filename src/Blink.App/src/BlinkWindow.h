@@ -435,6 +435,7 @@ private:
     void RefreshTheme(bool persist = false);
     void UpdateFocusBackdropState(bool window_active, HWND other_hwnd = nullptr);
     void KickAnimation();
+    void SyncCtxMenuAimTimer() noexcept;
 
     // Rendering (BlinkRenderer.cpp + BlinkPaneRenderer.cpp)
     void InitTextFormats();
@@ -476,6 +477,7 @@ private:
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr UINT_PTR kSpareWarmTimerId = 2;
     static constexpr UINT_PTR kClipDebounceTimerId = 3;
+    static constexpr UINT_PTR kCtxMenuAimTimerId = 4;
     static constexpr int kGlobalSummonHotkeyId = 0x424C;
     static constexpr int kQuickSearchHotkeyId = 0x424D;
     static constexpr float kTitleBarHeight = 40.0f;
@@ -696,6 +698,7 @@ private:
     bool tab_ind_initialized_ = false;
     int64_t last_tick_qpc_ = 0;
     bool animating_ = false;
+    bool ctx_aim_timer_active_ = false;
 
     mutable std::mutex data_mutex_;
     std::vector<core::DriveInfo> drives_;

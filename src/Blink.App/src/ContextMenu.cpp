@@ -97,6 +97,94 @@ bool DrawExtIconBitmap(ID2D1DeviceContext* dc, const ShellExtIcon& icon, float l
     return false;
 }
 
+constexpr float kAimProgressEpsDip = 0.15f;
+constexpr float kAimRetreatLimitDip = 10.0f;
+
+// Full-card-width, gapless vertical row hit-test: visual highlight pills remain inset by 6 DIPs
+// in item_rects/sub_item_rects/sub2_item_rects, while mouse hover and clicks span the entire
+// card width [card_rect.left, card_rect.right] with zero horizontal or inter-row dead zones.
+int FindMenuRowAtPoint(const ui::RectF& card_rect,
+                       const std::vector<CtxMenuItem>& list,
+                       const std::vector<ui::RectF>& rects,
+                       float x, float y) noexcept {
+    if (x < card_rect.left || x > card_rect.right ||
+        y < card_rect.top || y > card_rect.bottom) {
+        return -1;
+    }
+    const size_t n = std::min(list.size(), rects.size());
+    for (size_t i = 0; i < n; ++i) {
+        if (list[i].separator) continue;
+        const auto& r = rects[i];
+        if (y >= r.top - 0.6f && y <= r.bottom + 0.6f) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+// Position-based geometric aiming cone from the last cursor anchor on the parent row to the
+// near vertical edge of the open cascading submenu (works symmetrically for right & left-flipped
+// submenus, independent of per-tick mouse polling rate or DPI step size).
+bool IsPointInSubmenuAimCone(const ui::RectF& parent_card,
+                             const ui::RectF& child_card,
+                             const SubmenuAimTracker& tracker,
+                             float x, float y) noexcept {
+    if (!tracker.anchor_valid) return false;
+    const bool child_on_right =
+        ((child_card.left + child_card.right) >= (parent_card.left + parent_card.right));
+    const float near_x = child_on_right ? child_card.left : child_card.right;
+    const float ax = child_on_right ? std::min(tracker.anchor_x, near_x - 36.0f)
+                                    : std::max(tracker.anchor_x, near_x + 36.0f);
+    const float ay = tracker.anchor_y;
+    const float fwd = child_on_right ? (x - ax) : (ax - x);
+    if (fwd < -8.0f) return false;
+
+    const float span = std::max(16.0f, child_on_right ? (near_x - ax) : (ax - near_x));
+    const float t = std::clamp(std::max(0.0f, fwd) / span, 0.0f, 1.0f);
+    const float target_top = child_card.top - 16.0f;
+    const float target_bot = child_card.bottom + 16.0f;
+    const float cone_top = std::min(ay, ay + t * (target_top - ay)) - 12.0f;
+    const float cone_bot = std::max(ay, ay + t * (target_bot - ay)) + 12.0f;
+    return (y >= cone_top && y <= cone_bot);
+}
+
+bool EvaluateSubmenuAimHold(const ui::RectF& parent_card,
+                            const ui::RectF& child_card,
+                            SubmenuAimTracker& tracker,
+                            float x, float y, uint64_t now_ms) noexcept {
+    if (!tracker.anchor_valid) return false;
+    if (!IsPointInSubmenuAimCone(parent_card, child_card, tracker, x, y)) {
+        tracker.ClearHold();
+        return false;
+    }
+    const bool child_on_right =
+        ((child_card.left + child_card.right) >= (parent_card.left + parent_card.right));
+    const float near_x = child_on_right ? child_card.left : child_card.right;
+    const float dist = child_on_right ? std::max(0.0f, near_x - x)
+                                      : std::max(0.0f, x - near_x);
+    if (!tracker.holding) {
+        tracker.holding = true;
+        tracker.best_dist = dist;
+        tracker.last_progress_ms = now_ms;
+        return true;
+    }
+    if (dist > tracker.best_dist + kAimRetreatLimitDip) {
+        tracker.ClearHold();
+        return false;
+    }
+    if (dist + kAimProgressEpsDip < tracker.best_dist) {
+        tracker.best_dist = dist;
+        tracker.last_progress_ms = now_ms;
+        return true;
+    }
+    if (now_ms >= tracker.last_progress_ms &&
+        (now_ms - tracker.last_progress_ms) >= CtxMenuState::kSubmenuAimHoldMs) {
+        tracker.ClearHold();
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 void CtxMenuState::OpenForItem(int pane_idx, float x, float y, float win_w, float win_h,
@@ -806,6 +894,7 @@ void CtxMenuState::ResetSub2() noexcept {
     sub2_items.clear();
     sub2_item_rects.clear();
     sub2_hovered_item = -1;
+    sub2_aim_.Reset();
 }
 
 void CtxMenuState::ResetSubmenu() noexcept {
@@ -815,6 +904,61 @@ void CtxMenuState::ResetSubmenu() noexcept {
     sub_items.clear();
     sub_item_rects.clear();
     sub_hovered_item = -1;
+    sub_aim_.Reset();
+}
+
+bool CtxMenuState::ItemHasMainSubmenu(int item_idx) const noexcept {
+    if (item_idx < 0 || item_idx >= static_cast<int>(items.size())) return false;
+    const auto& it = items[static_cast<size_t>(item_idx)];
+    return it.is_dynamic_ext_root || it.is_sidebar_places_root ||
+           it.is_new_file_root || it.is_sort_by_root || it.is_group_by_root;
+}
+
+void CtxMenuState::OpenMainSubmenuForItem(int item_idx) {
+    if (item_idx < 0 || item_idx >= static_cast<int>(items.size())) {
+        ResetSubmenu();
+        return;
+    }
+    const auto& it = items[static_cast<size_t>(item_idx)];
+    if (it.is_dynamic_ext_root) {
+        OpenDynamicRootSubmenu(item_idx);
+    } else if (it.is_sidebar_places_root) {
+        OpenSidebarPlacesSubmenu(item_idx);
+    } else if (it.is_new_file_root) {
+        OpenNewFileSubmenu(item_idx);
+    } else if (it.is_sort_by_root) {
+        OpenSortBySubmenu(item_idx);
+    } else if (it.is_group_by_root) {
+        OpenGroupBySubmenu(item_idx);
+    }
+}
+
+void CtxMenuState::SeedSubmenuAimAnchor(int parent_idx) noexcept {
+    if (parent_idx < 0 || parent_idx >= static_cast<int>(item_rects.size())) {
+        sub_aim_.Reset();
+        return;
+    }
+    const auto& pr = item_rects[static_cast<size_t>(parent_idx)];
+    if (last_hover_x >= popup_rect.left && last_hover_x <= popup_rect.right &&
+        last_hover_y >= pr.top - 1.5f && last_hover_y <= pr.bottom + 1.5f) {
+        sub_aim_.SetAnchor(last_hover_x, last_hover_y);
+    } else {
+        sub_aim_.SetAnchor((pr.left + pr.right) * 0.5f, (pr.top + pr.bottom) * 0.5f);
+    }
+}
+
+void CtxMenuState::SeedSub2AimAnchor(int parent_sub_idx) noexcept {
+    if (parent_sub_idx < 0 || parent_sub_idx >= static_cast<int>(sub_item_rects.size())) {
+        sub2_aim_.Reset();
+        return;
+    }
+    const auto& pr = sub_item_rects[static_cast<size_t>(parent_sub_idx)];
+    if (last_hover_x >= sub_popup_rect.left && last_hover_x <= sub_popup_rect.right &&
+        last_hover_y >= pr.top - 1.5f && last_hover_y <= pr.bottom + 1.5f) {
+        sub2_aim_.SetAnchor(last_hover_x, last_hover_y);
+    } else {
+        sub2_aim_.SetAnchor((pr.left + pr.right) * 0.5f, (pr.top + pr.bottom) * 0.5f);
+    }
 }
 
 bool CtxMenuState::SetDynamicShellExtItems(uint64_t gen, std::vector<ShellExtItem> ext_items) {
@@ -835,11 +979,16 @@ bool CtxMenuState::SetDynamicShellExtItems(uint64_t gen, std::vector<ShellExtIte
     shell_ext_items = std::move(filtered);
     shell_ext_loaded = true;
 
-    // Never resize or jump the main menu! Only refresh the submenu if it is already open.
+    // Never resize or jump the main menu! Only refresh the submenu if it is already open,
+    // preserving any active mid-flight aiming cone state.
     if (sub_open && sub_parent_idx >= 0) {
         const int p = sub_parent_idx;
+        const SubmenuAimTracker saved_aim = sub_aim_;
         sub_open = false;
         OpenDynamicRootSubmenu(p);
+        if (saved_aim.anchor_valid) {
+            sub_aim_ = saved_aim;
+        }
         return true;
     }
     return false;
@@ -1076,6 +1225,7 @@ void CtxMenuState::LayoutSubmenu(int parent_idx) {
             cy += 31.0f;
         }
     }
+    SeedSubmenuAimAnchor(parent_idx);
 }
 
 void CtxMenuState::LayoutSub2(int parent_sub_idx) {
@@ -1106,11 +1256,14 @@ void CtxMenuState::LayoutSub2(int parent_sub_idx) {
             cy += 31.0f;
         }
     }
+    SeedSub2AimAnchor(parent_sub_idx);
 }
 
 void CtxMenuState::LayoutPopup(float x, float y, float win_w, float win_h) {
     last_win_w = win_w;
     last_win_h = win_h;
+    last_hover_x = x;
+    last_hover_y = y;
     const float w = 266.0f;
     const float pad = 8.0f;
     const float quick_h = quick_bar.empty() ? 0.0f : 44.0f;
@@ -1148,24 +1301,39 @@ void CtxMenuState::LayoutPopup(float x, float y, float win_w, float win_h) {
     }
 }
 
-bool CtxMenuState::UpdateHover(float x, float y) {
+bool CtxMenuState::HasPendingAimSwitch() const noexcept {
+    return open && ((sub_open && sub_aim_.holding) || (sub2_open && sub2_aim_.holding));
+}
+
+bool CtxMenuState::FlushExpiredAimSwitch(uint64_t now_ms) {
+    if (!HasPendingAimSwitch()) return false;
+    if (now_ms == 0) now_ms = GetTickCount64();
+    if (now_ms == 0) now_ms = 1;
+
+    const bool sub_expired = sub_open && sub_aim_.holding &&
+        now_ms >= sub_aim_.last_progress_ms &&
+        (now_ms - sub_aim_.last_progress_ms) >= kSubmenuAimHoldMs;
+    const bool sub2_expired = sub2_open && sub2_aim_.holding &&
+        now_ms >= sub2_aim_.last_progress_ms &&
+        (now_ms - sub2_aim_.last_progress_ms) >= kSubmenuAimHoldMs;
+    if (!sub_expired && !sub2_expired) return false;
+    return UpdateHover(last_hover_x, last_hover_y, now_ms);
+}
+
+bool CtxMenuState::UpdateHover(float x, float y, uint64_t now_ms) {
     if (!open) return false;
-    const float dx = x - last_hover_x;
-    const float dy = y - last_hover_y;
+    if (now_ms == 0) now_ms = GetTickCount64();
+    if (now_ms == 0) now_ms = 1;
     last_hover_x = x;
     last_hover_y = y;
 
     // Level-2 submenu hit
     if (sub2_open && sub2_popup_rect.Contains(x, y)) {
-        int s2 = -1;
-        for (int i = 0; i < static_cast<int>(sub2_item_rects.size()); ++i) {
-            if (!sub2_items[static_cast<size_t>(i)].separator &&
-                sub2_item_rects[static_cast<size_t>(i)].Contains(x, y)) {
-                s2 = i;
-                break;
-            }
-        }
-        if (s2 != sub2_hovered_item || sub_hovered_item != sub2_parent_idx || hovered_item != sub_parent_idx) {
+        sub_aim_.ClearHold();
+        sub2_aim_.ClearHold();
+        const int s2 = FindMenuRowAtPoint(sub2_popup_rect, sub2_items, sub2_item_rects, x, y);
+        if (s2 != sub2_hovered_item || sub_hovered_item != sub2_parent_idx ||
+            hovered_item != sub_parent_idx || hovered_quick != -1) {
             hovered_quick = -1;
             hovered_item = sub_parent_idx;
             sub_hovered_item = sub2_parent_idx;
@@ -1177,29 +1345,27 @@ bool CtxMenuState::UpdateHover(float x, float y) {
 
     // Level-1 submenu hit
     if (sub_open && sub_popup_rect.Contains(x, y)) {
-        int shi = -1;
-        for (int i = 0; i < static_cast<int>(sub_item_rects.size()); ++i) {
-            if (!sub_items[static_cast<size_t>(i)].separator &&
-                sub_item_rects[static_cast<size_t>(i)].Contains(x, y)) {
-                shi = i;
-                break;
-            }
-        }
+        sub_aim_.ClearHold();
+        int shi = FindMenuRowAtPoint(sub_popup_rect, sub_items, sub_item_rects, x, y);
         const bool old_s2_open = sub2_open;
         const int old_s2_parent = sub2_parent_idx;
         const int old_s2_hov = sub2_hovered_item;
 
         if (sub2_open) {
-            const bool s2_on_right = (sub2_popup_rect.left >= sub_popup_rect.left);
-            const bool moving_toward_s2 = s2_on_right
-                ? (dx > 1.0f && dx > std::abs(dy) * 0.75f)
-                : (dx < -1.0f && -dx > std::abs(dy) * 0.75f);
-            const bool in_s2_y = (y >= sub2_popup_rect.top - 4.0f && y <= sub2_popup_rect.bottom + 4.0f);
             if (shi == sub2_parent_idx) {
-                // Keep sub2 open
-            } else if (moving_toward_s2 && in_s2_y) {
-                if (shi >= 0) shi = sub2_parent_idx;
-            } else if (shi >= 0 && sub_items[static_cast<size_t>(shi)].has_submenu) {
+                sub2_aim_.SetAnchor(x, y);
+                sub2_hovered_item = -1;
+            } else if (shi == -1) {
+                // Non-interactive separator or card padding inside Level-1 submenu: never slam sub2 shut.
+                sub2_aim_.ClearHold();
+                sub2_hovered_item = -1;
+                if (IsPointInSubmenuAimCone(sub_popup_rect, sub2_popup_rect, sub2_aim_, x, y)) {
+                    shi = sub2_parent_idx;
+                }
+            } else if (EvaluateSubmenuAimHold(sub_popup_rect, sub2_popup_rect, sub2_aim_, x, y, now_ms)) {
+                shi = sub2_parent_idx;
+                sub2_hovered_item = -1;
+            } else if (sub_items[static_cast<size_t>(shi)].has_submenu) {
                 OpenSub2ForItem(shi);
             } else {
                 ResetSub2();
@@ -1218,69 +1384,54 @@ bool CtxMenuState::UpdateHover(float x, float y) {
         return false;
     }
 
-    // Main popup hit
+    // Main popup / outside hit
     int hq = -1;
-    int hi = -1;
-    for (int i = 0; i < static_cast<int>(quick_rects.size()); ++i) {
-        if (quick_rects[static_cast<size_t>(i)].Contains(x, y)) {
-            hq = i;
-            break;
-        }
-    }
-    if (hq == -1) {
-        for (int i = 0; i < static_cast<int>(item_rects.size()); ++i) {
-            if (!items[static_cast<size_t>(i)].separator &&
-                item_rects[static_cast<size_t>(i)].Contains(x, y)) {
-                hi = i;
+    if (popup_rect.Contains(x, y)) {
+        for (int i = 0; i < static_cast<int>(quick_rects.size()); ++i) {
+            if (quick_rects[static_cast<size_t>(i)].Contains(x, y)) {
+                hq = i;
                 break;
             }
         }
     }
+    int hi = (hq == -1) ? FindMenuRowAtPoint(popup_rect, items, item_rects, x, y) : -1;
 
     const bool old_sub_open = sub_open;
     const int old_sub_parent = sub_parent_idx;
     const int old_sub_hov = sub_hovered_item;
+    const bool old_s2_open = sub2_open;
+    const int old_s2_hov = sub2_hovered_item;
 
     if (sub_open) {
-        const bool sub_on_right = (sub_popup_rect.left >= popup_rect.left);
-        const bool moving_toward_sub = sub_on_right
-            ? (dx > 1.0f && dx > std::abs(dy) * 0.75f)
-            : (dx < -1.0f && -dx > std::abs(dy) * 0.75f);
-        const bool in_sub_y = (y >= sub_popup_rect.top - 4.0f && y <= sub_popup_rect.bottom + 4.0f);
-
         if (hi == sub_parent_idx) {
-            // Stay open
-        } else if (moving_toward_sub && in_sub_y) {
-            if (hi >= 0) hi = sub_parent_idx;
-        } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_dynamic_ext_root) {
-            OpenDynamicRootSubmenu(hi);
-        } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_sidebar_places_root) {
-            OpenSidebarPlacesSubmenu(hi);
-        } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_new_file_root) {
-            OpenNewFileSubmenu(hi);
-        } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_sort_by_root) {
-            OpenSortBySubmenu(hi);
-        } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_group_by_root) {
-            OpenGroupBySubmenu(hi);
-        } else if (popup_rect.Contains(x, y)) {
-            ResetSubmenu();
-        } else if (sub_hovered_item != -1) {
+            sub_aim_.SetAnchor(x, y);
             sub_hovered_item = -1;
+            sub2_hovered_item = -1;
+        } else if (hi == -1 && hq == -1) {
+            // Separator, card border margin, or diagonal outside air: keep open submenu alive.
+            sub_aim_.ClearHold();
+            sub_hovered_item = -1;
+            sub2_hovered_item = -1;
+            if (IsPointInSubmenuAimCone(popup_rect, sub_popup_rect, sub_aim_, x, y)) {
+                hi = sub_parent_idx;
+            }
+        } else if (EvaluateSubmenuAimHold(popup_rect, sub_popup_rect, sub_aim_, x, y, now_ms)) {
+            hq = -1;
+            hi = sub_parent_idx;
+            sub_hovered_item = -1;
+            sub2_hovered_item = -1;
+        } else if (hi >= 0 && ItemHasMainSubmenu(hi)) {
+            OpenMainSubmenuForItem(hi);
+        } else {
+            ResetSubmenu();
         }
-    } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_dynamic_ext_root) {
-        OpenDynamicRootSubmenu(hi);
-    } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_sidebar_places_root) {
-        OpenSidebarPlacesSubmenu(hi);
-    } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_new_file_root) {
-        OpenNewFileSubmenu(hi);
-    } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_sort_by_root) {
-        OpenSortBySubmenu(hi);
-    } else if (hi >= 0 && items[static_cast<size_t>(hi)].is_group_by_root) {
-        OpenGroupBySubmenu(hi);
+    } else if (hi >= 0 && ItemHasMainSubmenu(hi)) {
+        OpenMainSubmenuForItem(hi);
     }
 
     if (hq != hovered_quick || hi != hovered_item ||
-        sub_open != old_sub_open || sub_parent_idx != old_sub_parent || sub_hovered_item != old_sub_hov) {
+        sub_open != old_sub_open || sub_parent_idx != old_sub_parent || sub_hovered_item != old_sub_hov ||
+        sub2_open != old_s2_open || sub2_hovered_item != old_s2_hov) {
         hovered_quick = hq;
         hovered_item = hi;
         return true;
@@ -1293,25 +1444,25 @@ CtxAction CtxMenuState::HitTestClick(float x, float y, uint32_t* out_shell_cmd_i
     if (!open) return CtxAction::None;
 
     if (sub2_open && sub2_popup_rect.Contains(x, y)) {
-        for (size_t i = 0; i < sub2_item_rects.size(); ++i) {
-            if (!sub2_items[i].separator && sub2_item_rects[i].Contains(x, y)) {
-                if (out_shell_cmd_id) *out_shell_cmd_id = sub2_items[i].shell_cmd_id;
-                return sub2_items[i].action;
-            }
+        const int s2 = FindMenuRowAtPoint(sub2_popup_rect, sub2_items, sub2_item_rects, x, y);
+        if (s2 >= 0) {
+            const auto& it = sub2_items[static_cast<size_t>(s2)];
+            if (out_shell_cmd_id) *out_shell_cmd_id = it.shell_cmd_id;
+            return it.action;
         }
         return CtxAction::None;
     }
 
     if (sub_open && sub_popup_rect.Contains(x, y)) {
-        for (size_t i = 0; i < sub_item_rects.size(); ++i) {
-            if (!sub_items[i].separator && sub_item_rects[i].Contains(x, y)) {
-                if (sub_items[i].has_submenu) {
-                    OpenSub2ForItem(static_cast<int>(i));
-                    return CtxAction::None;
-                }
-                if (out_shell_cmd_id) *out_shell_cmd_id = sub_items[i].shell_cmd_id;
-                return sub_items[i].action;
+        const int si = FindMenuRowAtPoint(sub_popup_rect, sub_items, sub_item_rects, x, y);
+        if (si >= 0) {
+            const auto& it = sub_items[static_cast<size_t>(si)];
+            if (it.has_submenu) {
+                OpenSub2ForItem(si);
+                return CtxAction::None;
             }
+            if (out_shell_cmd_id) *out_shell_cmd_id = it.shell_cmd_id;
+            return it.action;
         }
         return CtxAction::None;
     }
@@ -1319,31 +1470,15 @@ CtxAction CtxMenuState::HitTestClick(float x, float y, uint32_t* out_shell_cmd_i
     for (size_t i = 0; i < quick_rects.size(); ++i) {
         if (quick_rects[i].Contains(x, y)) return quick_bar[i].action;
     }
-    for (size_t i = 0; i < item_rects.size(); ++i) {
-        if (!items[i].separator && item_rects[i].Contains(x, y)) {
-            if (items[i].is_dynamic_ext_root) {
-                OpenDynamicRootSubmenu(static_cast<int>(i));
-                return CtxAction::None;
-            }
-            if (items[i].is_sidebar_places_root) {
-                OpenSidebarPlacesSubmenu(static_cast<int>(i));
-                return CtxAction::None;
-            }
-            if (items[i].is_new_file_root) {
-                OpenNewFileSubmenu(static_cast<int>(i));
-                return CtxAction::None;
-            }
-            if (items[i].is_sort_by_root) {
-                OpenSortBySubmenu(static_cast<int>(i));
-                return CtxAction::None;
-            }
-            if (items[i].is_group_by_root) {
-                OpenGroupBySubmenu(static_cast<int>(i));
-                return CtxAction::None;
-            }
-            if (out_shell_cmd_id) *out_shell_cmd_id = items[i].shell_cmd_id;
-            return items[i].action;
+    const int mi = FindMenuRowAtPoint(popup_rect, items, item_rects, x, y);
+    if (mi >= 0) {
+        if (ItemHasMainSubmenu(mi)) {
+            OpenMainSubmenuForItem(mi);
+            return CtxAction::None;
         }
+        const auto& it = items[static_cast<size_t>(mi)];
+        if (out_shell_cmd_id) *out_shell_cmd_id = it.shell_cmd_id;
+        return it.action;
     }
     return CtxAction::None;
 }

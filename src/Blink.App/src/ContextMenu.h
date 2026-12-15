@@ -139,7 +139,42 @@ struct CtxMenuItem {
     ShellExtIcon ext_icon;
 };
 
+struct SubmenuAimTracker {
+    bool anchor_valid = false;
+    float anchor_x = 0.0f;
+    float anchor_y = 0.0f;
+    bool holding = false;
+    float best_dist = 1e9f;
+    uint64_t last_progress_ms = 0;
+
+    void Reset() noexcept {
+        anchor_valid = false;
+        anchor_x = 0.0f;
+        anchor_y = 0.0f;
+        holding = false;
+        best_dist = 1e9f;
+        last_progress_ms = 0;
+    }
+
+    void SetAnchor(float x, float y) noexcept {
+        anchor_valid = true;
+        anchor_x = x;
+        anchor_y = y;
+        holding = false;
+        best_dist = 1e9f;
+        last_progress_ms = 0;
+    }
+
+    void ClearHold() noexcept {
+        holding = false;
+        best_dist = 1e9f;
+        last_progress_ms = 0;
+    }
+};
+
 struct CtxMenuState {
+    static constexpr uint64_t kSubmenuAimHoldMs = 300;
+
     bool open = false;
     bool for_items = false; // true = file/folder menu (with Win11 top icon bar), false = empty area menu
     int target_pane = 0;
@@ -266,15 +301,24 @@ struct CtxMenuState {
     // Stores background COM shell extensions WITHOUT mutating or jumping the main menu!
     bool SetDynamicShellExtItems(uint64_t gen, std::vector<ShellExtItem> ext_items);
 
-    bool UpdateHover(float x, float y);
+    bool UpdateHover(float x, float y, uint64_t now_ms = 0);
+    bool HasPendingAimSwitch() const noexcept;
+    bool FlushExpiredAimSwitch(uint64_t now_ms = 0);
     CtxAction HitTestClick(float x, float y, uint32_t* out_shell_cmd_id = nullptr);
     void Render(ID2D1DeviceContext* dc, ui::DCompHost& host, const core::ThemePalette& pal,
                 IDWriteTextFormat* fmt_body, IDWriteTextFormat* fmt_small,
                 IDWriteTextFormat* fmt_center) const;
 
 private:
+    SubmenuAimTracker sub_aim_{};
+    SubmenuAimTracker sub2_aim_{};
+
     void ResetSubmenu() noexcept;
     void ResetSub2() noexcept;
+    bool ItemHasMainSubmenu(int item_idx) const noexcept;
+    void OpenMainSubmenuForItem(int item_idx);
+    void SeedSubmenuAimAnchor(int parent_idx) noexcept;
+    void SeedSub2AimAnchor(int parent_sub_idx) noexcept;
     void OpenDynamicRootSubmenu(int item_idx);
     void OpenSidebarPlacesSubmenu(int item_idx);
     void OpenNewFileSubmenu(int item_idx);

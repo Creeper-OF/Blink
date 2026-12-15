@@ -21,6 +21,7 @@
 #include "Blink/Remote/ShareServer.h"
 #include "Blink/Remote/ClipboardSync.h"
 #include "DragDrop.h"
+#include "ContextMenu.h"
 
 #include <libssh2.h>
 #include <libssh2_sftp.h>
@@ -1789,8 +1790,8 @@ int wmain(int argc, wchar_t** argv) {
 
     // 14. v2.9.7 Cross-Process SHOpenFolderAndSelectItems Protocol (SWC_BROWSER + get_Document + Alias PIDLs + Non-Blocking STA)
     {
-        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.12",
-              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.12 across build targets");
+        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.13",
+              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.13 across build targets");
 
         const std::wstring rev_dir = blink::core::JoinPath(root, L"v297_shell_select");
         CreateDirectoryW(rev_dir.c_str(), nullptr);
@@ -2821,6 +2822,285 @@ int wmain(int argc, wchar_t** argv) {
               vs.subtree_view_overrides.empty() &&
               blink::core::GlobalFolderViewPrefs(vs) == exact_prefs,
               "ApplyFolderViewPrefs(CurrentAndSubfolders / GlobalDefault) prunes nested overrides and promotes global defaults cleanly");
+    }
+
+    // 20. v2.9.13 Cascading Context Menu Gapless Border Hit-Testing & Geometric Submenu Aiming Cone
+    {
+        auto find_item_idx = [](const std::vector<blink::app::CtxMenuItem>& list, auto pred) -> int {
+            for (size_t i = 0; i < list.size(); ++i) {
+                if (pred(list[i])) return static_cast<int>(i);
+            }
+            return -1;
+        };
+
+        // 20a. Full-card-width gapless row hit-testing across 6-DIP border padding & 1-DIP inter-row seam
+        {
+            blink::app::CtxMenuState cm;
+            cm.OpenForViewDropdown(120.0f, 90.0f, 1280.0f, 800.0f,
+                                   0, false, 0, true, false, 0, true, false, true);
+            const int sort_idx = find_item_idx(cm.items, [](const auto& it) { return it.is_sort_by_root; });
+            const float right_pill_pad = cm.popup_rect.right - cm.item_rects[static_cast<size_t>(sort_idx)].right;
+            const float seam_y = cm.item_rects[0].bottom + 0.45f; // Inside the 1-DIP gap between row 0 and row 1
+            cm.UpdateHover(cm.popup_rect.left + 2.0f, seam_y, 1000);
+            const bool seam_hover_ok = (cm.hovered_item == 0);
+            const auto left_pad_click = cm.HitTestClick(cm.popup_rect.left + 2.5f, seam_y);
+            const float sort_cy = (cm.item_rects[static_cast<size_t>(sort_idx)].top +
+                                   cm.item_rects[static_cast<size_t>(sort_idx)].bottom) * 0.5f;
+            cm.UpdateHover(cm.popup_rect.right - 3.0f, sort_cy, 1010);
+            Check(sort_idx >= 0 &&
+                  std::abs(right_pill_pad - 6.0f) < 0.05f &&
+                  seam_hover_ok &&
+                  left_pad_click == blink::app::CtxAction::ViewDetails &&
+                  cm.sub_open && cm.sub_parent_idx == sort_idx,
+                  "Full-card-width menu hit-testing eliminates 6-DIP border & 1-DIP inter-row dead zones while keeping 6-DIP visual pill inset");
+        }
+
+        // 20b. Ultra-slow 0.25 DIP/tick (2000Hz / 200% DPI) horizontal crossing through [px+w-6, px+w-2] into submenu
+        {
+            blink::app::CtxMenuState cm;
+            cm.OpenForViewDropdown(120.0f, 90.0f, 1280.0f, 800.0f,
+                                   0, false, 0, true, false, 0, true, false, true);
+            const int sort_idx = find_item_idx(cm.items, [](const auto& it) { return it.is_sort_by_root; });
+            const float sort_cy = (cm.item_rects[static_cast<size_t>(sort_idx)].top +
+                                   cm.item_rects[static_cast<size_t>(sort_idx)].bottom) * 0.5f;
+            uint64_t t_ms = 2000;
+            cm.UpdateHover(210.0f, sort_cy, t_ms);
+            bool never_dropped = cm.sub_open && (cm.sub_parent_idx == sort_idx);
+            const float target_x = cm.sub_popup_rect.left + 36.0f;
+            for (float x = 210.25f; x <= target_x; x += 0.25f) {
+                t_ms += 2;
+                cm.UpdateHover(x, sort_cy, t_ms);
+                if (!cm.sub_open || cm.sub_parent_idx != sort_idx) {
+                    never_dropped = false;
+                    break;
+                }
+            }
+            const int mod_sub_idx = find_item_idx(cm.sub_items, [](const auto& it) {
+                return it.action == blink::app::CtxAction::SortByModified;
+            });
+            const float mod_cy = (cm.sub_item_rects[static_cast<size_t>(mod_sub_idx)].top +
+                                  cm.sub_item_rects[static_cast<size_t>(mod_sub_idx)].bottom) * 0.5f;
+            cm.UpdateHover(target_x, mod_cy, t_ms + 10);
+            const auto act = cm.HitTestClick(cm.sub_popup_rect.left + 3.0f, mod_cy);
+            Check(never_dropped &&
+                  cm.sub_hovered_item == mod_sub_idx &&
+                  act == blink::app::CtxAction::SortByModified,
+                  "Ultra-slow 0.25 DIP/step horizontal glide crosses main-to-submenu border seam with zero premature closure");
+        }
+
+        // 20c. Multi-second (1400ms, 350 micro-steps) steep diagonal glide across 5 sibling rows & 2 separators to submenu bottom
+        {
+            blink::app::CtxMenuState cm;
+            cm.OpenForViewDropdown(120.0f, 90.0f, 1280.0f, 800.0f,
+                                   0, false, 0, true, false, 0, true, false, true);
+            const int sort_idx = find_item_idx(cm.items, [](const auto& it) { return it.is_sort_by_root; });
+            const float start_x = 195.0f;
+            const float start_y = (cm.item_rects[static_cast<size_t>(sort_idx)].top +
+                                   cm.item_rects[static_cast<size_t>(sort_idx)].bottom) * 0.5f;
+            uint64_t t_ms = 5000;
+            cm.UpdateHover(start_x, start_y, t_ms);
+            const int last_sub_idx = static_cast<int>(cm.sub_items.size()) - 1;
+            const float end_x = cm.sub_popup_rect.left + 28.0f;
+            const float end_y = (cm.sub_item_rects[static_cast<size_t>(last_sub_idx)].top +
+                                 cm.sub_item_rects[static_cast<size_t>(last_sub_idx)].bottom) * 0.5f;
+
+            bool alive_all_350_steps = cm.sub_open && (cm.sub_parent_idx == sort_idx);
+            constexpr int kSteps = 350;
+            for (int s = 1; s <= kSteps; ++s) {
+                const float u = static_cast<float>(s) / static_cast<float>(kSteps);
+                const float cx = start_x + u * (end_x - start_x);
+                const float cy = start_y + u * (end_y - start_y);
+                t_ms += 4; // 350 * 4ms = 1400ms total glide (> 4.5x kSubmenuAimHoldMs!)
+                cm.UpdateHover(cx, cy, t_ms);
+                if (!cm.sub_open || cm.sub_parent_idx != sort_idx) {
+                    alive_all_350_steps = false;
+                    break;
+                }
+            }
+            Check(alive_all_350_steps &&
+                  cm.sub_hovered_item == last_sub_idx &&
+                  !cm.HasPendingAimSwitch(),
+                  "1400ms slow steep diagonal glide across 5 sibling rows and 2 separators keeps target submenu open via progress refresh");
+        }
+
+        // 20d. Mid-flight 180ms pause on sibling row + separator immunity
+        {
+            blink::app::CtxMenuState cm;
+            cm.OpenForViewDropdown(120.0f, 90.0f, 1280.0f, 800.0f,
+                                   0, false, 0, true, false, 0, true, false, true);
+            const int sort_idx = find_item_idx(cm.items, [](const auto& it) { return it.is_sort_by_root; });
+            const int group_idx = find_item_idx(cm.items, [](const auto& it) { return it.is_group_by_root; });
+            const int sep_idx = find_item_idx(cm.items, [&](const auto& it) {
+                return it.separator && (&it - cm.items.data()) > group_idx;
+            });
+            const float sort_cy = (cm.item_rects[static_cast<size_t>(sort_idx)].top +
+                                   cm.item_rects[static_cast<size_t>(sort_idx)].bottom) * 0.5f;
+            const float group_cy = (cm.item_rects[static_cast<size_t>(group_idx)].top +
+                                    cm.item_rects[static_cast<size_t>(group_idx)].bottom) * 0.5f;
+            uint64_t t_ms = 10000;
+            cm.UpdateHover(220.0f, sort_cy, t_ms);
+            // Move diagonally onto sibling '分组依据 ▸' and pause for 180ms (< 300ms hold threshold)
+            t_ms += 20;
+            cm.UpdateHover(260.0f, group_cy, t_ms);
+            const bool pending_during_pause = cm.HasPendingAimSwitch();
+            const bool flushed_60 = cm.FlushExpiredAimSwitch(t_ms + 60);
+            const bool flushed_180 = cm.FlushExpiredAimSwitch(t_ms + 180);
+            const bool still_sort_at_180 = cm.sub_open && (cm.sub_parent_idx == sort_idx);
+
+            // Resume forward diagonal movement -> refreshes hold budget so +220ms more (400ms total!) stays alive
+            t_ms += 180;
+            cm.UpdateHover(305.0f, group_cy + 14.0f, t_ms);
+            const bool flushed_after_resume = cm.FlushExpiredAimSwitch(t_ms + 220);
+            const bool still_sort_after_400 = cm.sub_open && (cm.sub_parent_idx == sort_idx);
+
+            // Resting on a separator inside the menu never arms expiry or closes the open submenu
+            const float sep_y = cm.item_rects[static_cast<size_t>(sep_idx)].top;
+            cm.UpdateHover(320.0f, sep_y, t_ms + 240);
+            const bool sep_no_pending = !cm.HasPendingAimSwitch();
+            const bool sep_no_flush = !cm.FlushExpiredAimSwitch(t_ms + 1200);
+            Check(pending_during_pause && !flushed_60 && !flushed_180 && still_sort_at_180 &&
+                  !flushed_after_resume && still_sort_after_400 &&
+                  sep_no_pending && sep_no_flush && cm.sub_open && cm.sub_parent_idx == sort_idx,
+                  "Mid-flight <300ms pause preserves open submenu, resumed forward motion refreshes timer, and separators never close submenus");
+        }
+
+        // 20e. Deliberate >=300ms stationary hover on sibling inside cone switches cleanly via FlushExpiredAimSwitch
+        {
+            blink::app::CtxMenuState cm;
+            cm.OpenForViewDropdown(120.0f, 90.0f, 1280.0f, 800.0f,
+                                   0, false, 0, true, false, 0, true, false, true);
+            const int sort_idx = find_item_idx(cm.items, [](const auto& it) { return it.is_sort_by_root; });
+            const int group_idx = find_item_idx(cm.items, [](const auto& it) { return it.is_group_by_root; });
+            const float sort_cy = (cm.item_rects[static_cast<size_t>(sort_idx)].top +
+                                   cm.item_rects[static_cast<size_t>(sort_idx)].bottom) * 0.5f;
+            const float group_cy = (cm.item_rects[static_cast<size_t>(group_idx)].top +
+                                    cm.item_rects[static_cast<size_t>(group_idx)].bottom) * 0.5f;
+            cm.UpdateHover(230.0f, sort_cy, 20000);
+            cm.UpdateHover(270.0f, group_cy, 20020); // Diagonal move onto '分组依据 ▸', then stop
+            const bool early_ok = !cm.FlushExpiredAimSwitch(20200) && (cm.sub_parent_idx == sort_idx);
+            const bool switched = cm.FlushExpiredAimSwitch(20340);
+            const bool group_opened = cm.sub_open && (cm.sub_parent_idx == group_idx) &&
+                                      (cm.hovered_item == group_idx) && !cm.HasPendingAimSwitch() &&
+                                      find_item_idx(cm.sub_items, [](const auto& it) {
+                                          return it.action == blink::app::CtxAction::GroupByDate;
+                                      }) >= 0;
+            Check(early_ok && switched && group_opened,
+                  "Stationary >=300ms stop on a sibling row inside the aiming cone switches cleanly via timer flush");
+        }
+
+        // 20f. Instant 0ms switch on straight-vertical sibling selection or backward retreat
+        {
+            blink::app::CtxMenuState cm;
+            cm.OpenForViewDropdown(120.0f, 90.0f, 1280.0f, 800.0f,
+                                   0, false, 0, true, false, 0, true, false, true);
+            const int sort_idx = find_item_idx(cm.items, [](const auto& it) { return it.is_sort_by_root; });
+            const int group_idx = find_item_idx(cm.items, [](const auto& it) { return it.is_group_by_root; });
+            const float sort_cy = (cm.item_rects[static_cast<size_t>(sort_idx)].top +
+                                   cm.item_rects[static_cast<size_t>(sort_idx)].bottom) * 0.5f;
+            const float group_cy = (cm.item_rects[static_cast<size_t>(group_idx)].top +
+                                    cm.item_rects[static_cast<size_t>(group_idx)].bottom) * 0.5f;
+            cm.UpdateHover(190.0f, sort_cy, 30000);
+            // Straight vertical move down (dx = 0) from center of '排序方式 ▸' to center of '分组依据 ▸'
+            cm.UpdateHover(190.0f, group_cy, 30016);
+            const bool instant_vertical_switch = cm.sub_open && (cm.sub_parent_idx == group_idx) && !cm.HasPendingAimSwitch();
+
+            // Diagonal entry onto plain row below, followed by >10 DIP backward retreat away from submenu -> instant close
+            const int scope_idx = find_item_idx(cm.items, [](const auto& it) {
+                return it.action == blink::app::CtxAction::ViewScopeSubtree;
+            });
+            const float scope_cy = (cm.item_rects[static_cast<size_t>(scope_idx)].top +
+                                    cm.item_rects[static_cast<size_t>(scope_idx)].bottom) * 0.5f;
+            cm.UpdateHover(240.0f, group_cy, 30030);
+            cm.UpdateHover(285.0f, scope_cy, 30045); // Inside cone -> held open
+            const bool held_before_retreat = cm.sub_open && (cm.sub_parent_idx == group_idx);
+            cm.UpdateHover(268.0f, scope_cy, 30060); // Retreated 17 DIPs away from submenu -> immediate release
+            Check(instant_vertical_switch && held_before_retreat &&
+                  !cm.sub_open && cm.hovered_item == scope_idx && !cm.HasPendingAimSwitch(),
+                  "Straight-vertical sibling moves and backward retreats switch/close in 0ms without sluggish lag");
+        }
+
+        // 20g. Right-edge window boundary flip (left-opening submenu) slow diagonal traversal
+        {
+            blink::app::CtxMenuState cm;
+            cm.OpenForViewDropdown(1060.0f, 90.0f, 1280.0f, 800.0f,
+                                   0, false, 0, true, false, 0, true, false, true);
+            const int sort_idx = find_item_idx(cm.items, [](const auto& it) { return it.is_sort_by_root; });
+            const float start_x = cm.popup_rect.left + 150.0f;
+            const float start_y = (cm.item_rects[static_cast<size_t>(sort_idx)].top +
+                                   cm.item_rects[static_cast<size_t>(sort_idx)].bottom) * 0.5f;
+            uint64_t t_ms = 40000;
+            cm.UpdateHover(start_x, start_y, t_ms);
+            const bool flipped_left = (cm.sub_popup_rect.right <= cm.popup_rect.left + 2.5f);
+            const int last_sub = static_cast<int>(cm.sub_items.size()) - 1;
+            const float end_x = cm.sub_popup_rect.right - 28.0f;
+            const float end_y = (cm.sub_item_rects[static_cast<size_t>(last_sub)].top +
+                                 cm.sub_item_rects[static_cast<size_t>(last_sub)].bottom) * 0.5f;
+            bool left_glide_ok = flipped_left && cm.sub_open;
+            for (int s = 1; s <= 260 && left_glide_ok; ++s) {
+                const float u = static_cast<float>(s) / 260.0f;
+                t_ms += 4;
+                cm.UpdateHover(start_x + u * (end_x - start_x), start_y + u * (end_y - start_y), t_ms);
+                if (!cm.sub_open || cm.sub_parent_idx != sort_idx) left_glide_ok = false;
+            }
+            Check(left_glide_ok && cm.sub_hovered_item == last_sub,
+                  "Left-flipped submenu near right screen edge stays open across slow leftward diagonal traversal");
+        }
+
+        // 20h. Level-1 -> Level-2 cascading submenu ("第三方扩展 ▸ Bandizip ▸ 子项") + mid-flight async extension load
+        {
+            blink::app::CtxMenuState cm;
+            cm.menu_gen = 77;
+            cm.OpenForItem(0, 140.0f, 80.0f, 1280.0f, 800.0f, false, true);
+            const int dyn_idx = find_item_idx(cm.items, [](const auto& it) { return it.is_dynamic_ext_root; });
+            const float dyn_cy = (cm.item_rects[static_cast<size_t>(dyn_idx)].top +
+                                  cm.item_rects[static_cast<size_t>(dyn_idx)].bottom) * 0.5f;
+            uint64_t t_ms = 50000;
+            cm.UpdateHover(230.0f, dyn_cy, t_ms);
+            // Begin diagonal glide onto sibling '生成临时下载直链' while dynamic extensions finish loading asynchronously
+            cm.UpdateHover(275.0f, dyn_cy + 28.0f, t_ms + 16);
+
+            blink::app::ShellExtItem bandizip;
+            bandizip.label = L"Bandizip";
+            bandizip.cmd_id = 9001;
+            bandizip.has_submenu = true;
+            bandizip.submenu_loaded = true;
+            bandizip.children = {
+                {L"解压到当前文件夹", 9101, false, {}},
+                {L"", 0, true, {}},
+                {L"智能解压", 9102, false, {}},
+                {L"测试压缩包完整性", 9103, false, {}},
+            };
+            blink::app::ShellExtItem seven_zip;
+            seven_zip.label = L"使用 7-Zip 打开";
+            seven_zip.cmd_id = 9002;
+            seven_zip.has_submenu = false;
+            const bool refreshed = cm.SetDynamicShellExtItems(77, {bandizip, seven_zip});
+
+            // Continue glide into Level-1 submenu onto 'Bandizip ▸'
+            const float sub_x0 = cm.sub_popup_rect.left + 80.0f;
+            const float bandi_cy = (cm.sub_item_rects[0].top + cm.sub_item_rects[0].bottom) * 0.5f;
+            cm.UpdateHover(sub_x0, bandi_cy, t_ms + 40);
+            bool sub2_alive = refreshed && cm.sub_open && cm.sub2_open && (cm.sub2_parent_idx == 0);
+
+            // Slow diagonal glide from 'Bandizip ▸' across sibling '使用 7-Zip 打开' & Level-1 right border into Level-2 item 3
+            const float s2_end_x = cm.sub2_popup_rect.left + 40.0f;
+            const float s2_end_y = (cm.sub2_item_rects[3].top + cm.sub2_item_rects[3].bottom) * 0.5f;
+            for (int s = 1; s <= 220 && sub2_alive; ++s) {
+                const float u = static_cast<float>(s) / 220.0f;
+                t_ms += 4;
+                cm.UpdateHover(sub_x0 + u * (s2_end_x - sub_x0),
+                               bandi_cy + u * (s2_end_y - bandi_cy),
+                               t_ms + 40);
+                if (!cm.sub_open || !cm.sub2_open || cm.sub2_parent_idx != 0) sub2_alive = false;
+            }
+            uint32_t out_cmd = 0;
+            const auto s2_act = cm.HitTestClick(cm.sub2_popup_rect.left + 3.0f, s2_end_y, &out_cmd);
+            Check(sub2_alive &&
+                  cm.sub2_hovered_item == 3 &&
+                  s2_act == blink::app::CtxAction::ShellExtCommand &&
+                  out_cmd == 9103,
+                  "Level-1 to Level-2 cascading submenu preserves mid-flight aim across async COM load and slow diagonal sibling crossings");
+        }
     }
 
     // Clean up temp folder
