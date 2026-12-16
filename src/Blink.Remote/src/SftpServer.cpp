@@ -986,7 +986,9 @@ private:
         if (pad_len < 4) pad_len += blk;
         const uint32_t pkt_len = static_cast<uint32_t>(1 + payload.size() + pad_len);
 
-        std::vector<uint8_t> pkt(4 + pkt_len);
+        const bool do_mac = !tx_mac_key_.empty();
+        const size_t body_wire_len = 4 + static_cast<size_t>(pkt_len);
+        std::vector<uint8_t> pkt(body_wire_len + (do_mac ? 32 : 0));
         pkt[0] = static_cast<uint8_t>((pkt_len >> 24) & 0xFFu);
         pkt[1] = static_cast<uint8_t>((pkt_len >> 16) & 0xFFu);
         pkt[2] = static_cast<uint8_t>((pkt_len >> 8) & 0xFFu);
@@ -996,25 +998,25 @@ private:
         GenRandomBytes(pkt.data() + 5 + payload.size(), pad_len);
 
         uint8_t mac[32]{};
-        const bool do_mac = !tx_mac_key_.empty();
         if (do_mac) {
-            std::vector<uint8_t> mac_in(4 + pkt.size());
+            std::vector<uint8_t> mac_in(4 + body_wire_len);
             mac_in[0] = static_cast<uint8_t>((tx_seq_ >> 24) & 0xFFu);
             mac_in[1] = static_cast<uint8_t>((tx_seq_ >> 16) & 0xFFu);
             mac_in[2] = static_cast<uint8_t>((tx_seq_ >> 8) & 0xFFu);
             mac_in[3] = static_cast<uint8_t>(tx_seq_ & 0xFFu);
-            std::memcpy(mac_in.data() + 4, pkt.data(), pkt.size());
+            std::memcpy(mac_in.data() + 4, pkt.data(), body_wire_len);
             if (!HmacSha256(tx_mac_key_.data(), tx_mac_key_.size(), mac_in.data(), mac_in.size(), mac)) return false;
         }
 
         if (tx_cipher_.IsActive()) {
-            if (!tx_cipher_.Process(pkt.data(), pkt.size())) return false;
+            if (!tx_cipher_.Process(pkt.data(), body_wire_len)) return false;
+        }
+        if (do_mac) {
+            std::memcpy(pkt.data() + body_wire_len, mac, 32);
         }
         ++tx_seq_;
 
-        if (!SendAll(pkt.data(), pkt.size())) return false;
-        if (do_mac && !SendAll(mac, 32)) return false;
-        return true;
+        return SendAll(pkt.data(), pkt.size());
     }
 
     bool RecvPacket(std::vector<uint8_t>& out_payload) {

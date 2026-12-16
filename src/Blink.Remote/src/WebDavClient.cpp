@@ -219,6 +219,7 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
         stream_buf.resize(65536);
     }
 
+    bool retried_stale_conn = false;
     for (int hop = 0; hop < 5; ++hop) {
         ParsedUrl u = ParseEndpointUrl(cur_url);
         if (!u.ok) { res.error = L"重定向地址无效"; break; }
@@ -368,6 +369,12 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
         if (!sent || !stream_write_ok || !WinHttpReceiveResponse(hReq, nullptr)) {
             const DWORD err = GetLastError();
             WinHttpCloseHandle(hReq);
+            if (!retried_stale_conn && upload_source == nullptr &&
+                (err == ERROR_WINHTTP_CONNECTION_ERROR || err == ERROR_WINHTTP_RESEND_REQUEST)) {
+                retried_stale_conn = true;
+                --hop;
+                continue;
+            }
             res.error = (err == ERROR_WINHTTP_SECURE_FAILURE)
                 ? L"HTTPS 证书校验未通过（如为自签证书，请勾选「信任自签证书」）"
                 : (L"网络请求失败 (WinHTTP " + std::to_wstring(err) + L")");

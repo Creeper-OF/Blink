@@ -928,6 +928,8 @@ int wmain(int argc, wchar_t** argv) {
                     LIBSSH2_SESSION* ksess = libssh2_session_init();
                     if (ksess) {
                         libssh2_session_set_blocking(ksess, 1);
+                        libssh2_session_set_read_timeout(ksess, 15);
+                        libssh2_session_set_timeout(ksess, 15000);
                         if (libssh2_session_handshake(ksess, static_cast<libssh2_socket_t>(ks)) == 0) {
                             libssh2_userauth_list(ksess, "blink", 5);
                             if (libssh2_userauth_authenticated(ksess) != 0) {

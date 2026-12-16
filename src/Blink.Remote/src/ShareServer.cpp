@@ -131,6 +131,18 @@ void SendUnauthorized(SOCKET s) {
                  "WWW-Authenticate: Basic realm=\"Blink File Share\", charset=\"UTF-8\"\r\n");
 }
 
+void GracefulCloseHttpSocket(SOCKET s) {
+    if (s == INVALID_SOCKET) return;
+    shutdown(s, SD_SEND);
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    char discard[4096];
+    for (int i = 0; i < 8; ++i) {
+        if (recv(s, discard, sizeof(discard), 0) <= 0) break;
+    }
+    closesocket(s);
+}
+
 bool CheckBasicAuth(const ShareConfig& cfg, const std::string& auth_header) {
     if (!cfg.require_auth) return true;
     const std::string prefix = "Basic ";
@@ -713,6 +725,18 @@ void HandleClientConnection(SOCKET s) {
         else if (_stricmp(k.c_str(), "Expect") == 0) expect_hdr = v;
     }
 
+    // Drain small non-PUT request bodies (e.g., PROPFIND/PROPPATCH/LOCK XML) before responding
+    // so closing the socket never triggers a Winsock TCP RST on unread SO_RCVBUF bytes.
+    const size_t hdr_body_off = hdr_end + 4;
+    if (method != "PUT" && has_content_len && content_len > 0 && content_len <= 1048576) {
+        while ((req.size() - hdr_body_off) < content_len) {
+            const size_t need = static_cast<size_t>(content_len - (req.size() - hdr_body_off));
+            const int n = recv(s, chunk, static_cast<int>(std::min(need, sizeof(chunk))), 0);
+            if (n <= 0) break;
+            req.append(chunk, static_cast<size_t>(n));
+        }
+    }
+
     ShareConfig cfg;
     {
         std::lock_guard<std::mutex> lock(g_srv_mu);
@@ -733,14 +757,14 @@ void HandleClientConnection(SOCKET s) {
         } else {
             SendFileWithRange(s, match->local_path, match->file_name, range_hdr, method == "HEAD", true);
         }
-        closesocket(s);
+        GracefulCloseHttpSocket(s);
         return;
     }
 
     // 2. All folder/drive endpoints require independent Blink Basic Auth when require_auth == true
     if (!CheckBasicAuth(cfg, auth_hdr)) {
         SendUnauthorized(s);
-        closesocket(s);
+        GracefulCloseHttpSocket(s);
         return;
     }
 
@@ -757,7 +781,7 @@ void HandleClientConnection(SOCKET s) {
     if (explicit_dav_uri || (cfg.enable_webdav && is_dav_method) || is_root_dav_get) {
         if (!cfg.enable_webdav) {
             SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "WebDAV 文件共享未启用（当前为仅浏览器下载模式）");
-            closesocket(s);
+            GracefulCloseHttpSocket(s);
             return;
         }
         const std::wstring dav_prefix = explicit_dav_uri ? L"/dav" : L"";
@@ -902,7 +926,7 @@ void HandleClientConnection(SOCKET s) {
         } else {
             SendHttpText(s, 405, "Method Not Allowed", "text/plain", "");
         }
-        closesocket(s);
+        GracefulCloseHttpSocket(s);
         return;
     }
 
@@ -914,7 +938,7 @@ void HandleClientConnection(SOCKET s) {
     } else {
         SendHttpText(s, 405, "Method Not Allowed", "text/plain", "");
     }
-    closesocket(s);
+    GracefulCloseHttpSocket(s);
 }
 
 void AcceptThreadProc() {
