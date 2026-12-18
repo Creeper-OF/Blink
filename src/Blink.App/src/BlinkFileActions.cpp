@@ -198,17 +198,51 @@ void BlinkWindow::StartRecycleToRemoteTransfer(std::vector<ops::RecycleBinItem> 
     pool_.Post(core::TaskLane::HeavyIo,
                [this, target, prof, base_rdir, consume_from_recycle_bin,
                 session = std::move(stage)]() mutable {
+                   std::function<bool(const std::wstring&, const std::wstring&, std::wstring&)> upload_node =
+                       [&](const std::wstring& local_p, const std::wstring& dst_r, std::wstring& err_out) -> bool {
+                           const DWORD attr = GetFileAttributesW(local_p.c_str());
+                           if (attr == INVALID_FILE_ATTRIBUTES) {
+                               err_out = L"待上传暂存文件不存在";
+                               return false;
+                           }
+                           if ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                               remote::RemoteMakeDir(prof, dst_r);
+                               WIN32_FIND_DATAW fd{};
+                               HANDLE hf = FindFirstFileW((local_p + L"\\*").c_str(), &fd);
+                               if (hf != INVALID_HANDLE_VALUE) {
+                                   do {
+                                       if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                                       if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
+                                       const std::wstring child_l = core::JoinPath(local_p, fd.cFileName);
+                                       const std::wstring child_r = (dst_r == L"/")
+                                           ? (L"/" + std::wstring(fd.cFileName))
+                                           : (dst_r + L"/" + std::wstring(fd.cFileName));
+                                       if (!upload_node(child_l, child_r, err_out)) {
+                                           FindClose(hf);
+                                           return false;
+                                       }
+                                   } while (FindNextFileW(hf, &fd));
+                                   FindClose(hf);
+                               }
+                               return true;
+                           }
+                           const auto ur = remote::RemoteUpload(prof, local_p, dst_r);
+                           if (!ur.ok) {
+                               err_out = ur.message;
+                               return false;
+                           }
+                           return true;
+                       };
+
                    size_t ok_cnt = 0;
                    std::wstring last_err;
                    for (const auto& e : session.entries) {
                        const size_t sl = e.staged_path.find_last_of(L"\\/");
                        const std::wstring leaf = (sl != std::wstring::npos) ? e.staged_path.substr(sl + 1) : e.staged_path;
                        const std::wstring dst_r = (base_rdir == L"/") ? (L"/" + leaf) : (base_rdir + L"/" + leaf);
-                       const auto r = remote::RemoteUploadRecursive(prof, e.staged_path, dst_r, e.item.is_directory);
-                       if (r.ok) {
+                       if (upload_node(e.staged_path, dst_r, last_err)) {
                            ++ok_cnt;
                        } else {
-                           last_err = r.message;
                            break;
                        }
                    }
