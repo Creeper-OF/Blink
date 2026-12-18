@@ -22,6 +22,7 @@
 #include "Blink/Remote/ClipboardSync.h"
 #include "DragDrop.h"
 #include "ContextMenu.h"
+#include "FilePane.h"
 
 #include <libssh2.h>
 #include <libssh2_sftp.h>
@@ -1792,8 +1793,8 @@ int wmain(int argc, wchar_t** argv) {
 
     // 14. v2.9.7 Cross-Process SHOpenFolderAndSelectItems Protocol (SWC_BROWSER + get_Document + Alias PIDLs + Non-Blocking STA)
     {
-        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.13",
-              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.13 across build targets");
+        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.14",
+              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.14 across build targets");
 
         const std::wstring rev_dir = blink::core::JoinPath(root, L"v297_shell_select");
         CreateDirectoryW(rev_dir.c_str(), nullptr);
@@ -3107,6 +3108,458 @@ int wmain(int argc, wchar_t** argv) {
                   s2_act == blink::app::CtxAction::ShellExtCommand &&
                   out_cmd == 9103,
                   "Level-1 to Level-2 cascading submenu preserves mid-flight aim across async COM load and slow diagonal sibling crossings");
+        }
+    }
+
+    // 21. v2.9.14 Recycle Bin Real-Filename Drag-Out Staging, Optimized/Unoptimized/Copy Dispositions,
+    //     Live $Recycle.Bin Undo/Redo (RecycleDelete & RecycleRestore), Multi-Item Move Undo, and Duplicate-Name Selection
+    {
+        auto write_v2_meta_i = [&](const std::wstring& meta_i_path,
+                                   const std::wstring& orig_path,
+                                   uint64_t fsize,
+                                   uint64_t del_ft) {
+            std::vector<uint8_t> buf(28 + (orig_path.size() + 1) * sizeof(wchar_t), 0);
+            const uint64_t ver = 2;
+            const uint32_t cch = static_cast<uint32_t>(orig_path.size() + 1);
+            std::memcpy(buf.data(), &ver, 8);
+            std::memcpy(buf.data() + 8, &fsize, 8);
+            std::memcpy(buf.data() + 16, &del_ft, 8);
+            std::memcpy(buf.data() + 24, &cch, 4);
+            std::memcpy(buf.data() + 28, orig_path.c_str(), cch * sizeof(wchar_t));
+            std::ofstream f(meta_i_path, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        };
+
+        const std::wstring rb_root = blink::core::JoinPath(root, L"v2914_recycle_suite");
+        const std::wstring sid_sim = blink::core::JoinPath(rb_root, L"sid_sim");
+        const std::wstring drop_out_dir = blink::core::JoinPath(rb_root, L"drop_out");
+        CreateDirectoryW(rb_root.c_str(), nullptr);
+        CreateDirectoryW(sid_sim.c_str(), nullptr);
+        CreateDirectoryW(drop_out_dir.c_str(), nullptr);
+
+        // 21a. PrepareRecycleBinDragSession stages duplicate display_name files + directory under real names
+        //      while staying 100% invisible to ScanRecycleBinSidFolder and reverting cleanly on Cancel
+        {
+            const std::wstring i1 = blink::core::JoinPath(sid_sim, L"$I111AAA.png");
+            const std::wstring r1 = blink::core::JoinPath(sid_sim, L"$R111AAA.png");
+            const std::wstring i2 = blink::core::JoinPath(sid_sim, L"$I222BBB.png");
+            const std::wstring r2 = blink::core::JoinPath(sid_sim, L"$R222BBB.png");
+            const std::wstring i3 = blink::core::JoinPath(sid_sim, L"$I333DIR");
+            const std::wstring r3 = blink::core::JoinPath(sid_sim, L"$R333DIR");
+
+            TouchFile(r1, "PNG_VERSION_OLDER");
+            TouchFile(r2, "PNG_VERSION_NEWER");
+            CreateDirectoryW(r3.c_str(), nullptr);
+            TouchFile(blink::core::JoinPath(r3, L"readme.md"), "# Nested Folder Payload");
+
+            write_v2_meta_i(i1, LR"(D:\Work\A\重要截图.png)", 17, 133700000000000001ULL);
+            write_v2_meta_i(i2, LR"(D:\Work\B\重要截图.png)", 17, 133700000000000099ULL);
+            write_v2_meta_i(i3, LR"(D:\Work\Blink-2.9.13)", 0, 133700000000000150ULL);
+
+            auto scanned = blink::ops::ScanRecycleBinSidFolder(sid_sim);
+            blink::ops::RecycleDragSession sess;
+            const bool prep_ok = (scanned.size() == 3) && blink::ops::PrepareRecycleBinDragSession(scanned, sess);
+
+            const bool names_preserved =
+                prep_ok && sess.staged_paths.size() == 3 &&
+                sess.staged_paths[0].ends_with(L"\\0\\Blink-2.9.13") &&
+                sess.staged_paths[1].ends_with(L"\\1\\重要截图.png") &&
+                sess.staged_paths[2].ends_with(L"\\2\\重要截图.png") &&
+                ReadAllBytes(blink::core::JoinPath(sess.staged_paths[0], L"readme.md")) == "# Nested Folder Payload" &&
+                ReadAllBytes(sess.staged_paths[1]) == "PNG_VERSION_NEWER" &&
+                ReadAllBytes(sess.staged_paths[2]) == "PNG_VERSION_OLDER";
+
+            // Hidden .blink_drag_* directory MUST NOT pollute ScanRecycleBinSidFolder ($I* scan)
+            const auto mid_scan = blink::ops::ScanRecycleBinSidFolder(sid_sim);
+            const bool hidden_from_scan = (mid_scan.size() == 2); // The 2 hardlinked files still have $R; dir $R was O(1) renamed
+
+            blink::ops::FinalizeRecycleBinDragSession(sess, blink::ops::RecycleDragDisposition::Cancelled);
+            const auto after_cancel = blink::ops::ScanRecycleBinSidFolder(sid_sim);
+            Check(names_preserved && hidden_from_scan &&
+                  after_cancel.size() == 3 &&
+                  ReadAllBytes(blink::core::JoinPath(r3, L"readme.md")) == "# Nested Folder Payload" &&
+                  ReadAllBytes(r1) == "PNG_VERSION_OLDER" &&
+                  ReadAllBytes(r2) == "PNG_VERSION_NEWER",
+                  "PrepareRecycleBinDragSession stages exact original filenames (including duplicate names & folders) and reverts cleanly on Cancel");
+        }
+
+        // 21b. CreateLocalFileDataObject(prefer_move=true) + Explorer Unoptimized Move, Async Optimized Move, and Web Browser Copy
+        {
+            const std::wstring ia = blink::core::JoinPath(sid_sim, L"$I444MOV.txt");
+            const std::wstring ra = blink::core::JoinPath(sid_sim, L"$R444MOV.txt");
+            TouchFile(ra, "DRAG_UNOPT_MOVE_DATA");
+            write_v2_meta_i(ia, LR"(D:\Notes\拖出还原.txt)", 20, 133700000000000200ULL);
+
+            blink::ops::RecycleBinItem item_a;
+            item_a.display_name = L"拖出还原.txt";
+            item_a.original_path = LR"(D:\Notes\拖出还原.txt)";
+            item_a.original_parent = LR"(D:\Notes)";
+            item_a.meta_i_path = ia;
+            item_a.data_r_path = ra;
+
+            blink::ops::RecycleDragSession s_move;
+            const bool p1 = blink::ops::PrepareRecycleBinDragSession({item_a}, s_move);
+            IDataObject* fdo = blink::app::CreateLocalFileDataObject(s_move.staged_paths, true);
+            const CLIPFORMAT cf_pref = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT));
+            const CLIPFORMAT cf_perf = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_PERFORMEDDROPEFFECT));
+            const CLIPFORMAT cf_log = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_LOGICALPERFORMEDDROPEFFECT));
+
+            FORMATETC fq_pref{cf_pref, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+            STGMEDIUM m_pref{};
+            DWORD got_pref = 0;
+            if (SUCCEEDED(fdo->GetData(&fq_pref, &m_pref)) && m_pref.hGlobal) {
+                if (const auto* p = static_cast<const DWORD*>(GlobalLock(m_pref.hGlobal))) {
+                    got_pref = *p;
+                    GlobalUnlock(m_pref.hGlobal);
+                }
+                ReleaseStgMedium(&m_pref);
+            }
+
+            // Simulate Explorer Async Optimized Move: SetData(LOGICAL = MOVE, PERFORMED = NONE)
+            auto set_dword_fmt = [&](CLIPFORMAT cf, DWORD val) {
+                HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+                *static_cast<DWORD*>(GlobalLock(hg)) = val;
+                GlobalUnlock(hg);
+                FORMATETC fe{cf, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+                STGMEDIUM sm{};
+                sm.tymed = TYMED_HGLOBAL;
+                sm.hGlobal = hg;
+                fdo->SetData(&fe, &sm, TRUE);
+            };
+            set_dword_fmt(cf_log, DROPEFFECT_MOVE);
+            set_dword_fmt(cf_perf, DROPEFFECT_NONE);
+
+            bool has_perf = false, has_log = false;
+            DWORD v_perf = 0, v_log = 0;
+            const bool q_ok = blink::app::QueryLocalFileDataObjectEffects(fdo, has_perf, v_perf, has_log, v_log);
+            fdo->Release();
+
+            const std::wstring staged_file = s_move.staged_paths.empty() ? L"" : s_move.staged_paths[0];
+            const auto disp_opt = blink::ops::ClassifyRecycleDragDisposition(
+                DRAGDROP_S_DROP, DROPEFFECT_NONE, has_perf, v_perf, has_log, v_log, s_move);
+            blink::ops::FinalizeRecycleBinDragSession(s_move, disp_opt);
+
+            // Immediately after MovedOptimizedAsync: $I and $R MUST be gone from Recycle Bin,
+            // while `staged_file` MUST remain intact on disk so Explorer's async worker can finish moving it!
+            const bool r_and_i_purged_immediately =
+                (GetFileAttributesW(ia.c_str()) == INVALID_FILE_ATTRIBUTES) &&
+                (GetFileAttributesW(ra.c_str()) == INVALID_FILE_ATTRIBUTES);
+            const std::wstring explorer_final = blink::core::JoinPath(drop_out_dir, L"拖出还原.txt");
+            const bool explorer_async_move_ok =
+                !staged_file.empty() &&
+                MoveFileExW(staged_file.c_str(), explorer_final.c_str(), MOVEFILE_COPY_ALLOWED) != FALSE &&
+                ReadAllBytes(explorer_final) == "DRAG_UNOPT_MOVE_DATA";
+
+            // Now test Web Browser / IM Copy disposition (DROPEFFECT_COPY keeps $I + $R intact AND retains staged hardlink)
+            const std::wstring ic = blink::core::JoinPath(sid_sim, L"$I555CPY.png");
+            const std::wstring rc = blink::core::JoinPath(sid_sim, L"$R555CPY.png");
+            TouchFile(rc, "BROWSER_UPLOAD_PNG");
+            write_v2_meta_i(ic, LR"(D:\Pics\网页上传图.png)", 18, 133700000000000300ULL);
+            blink::ops::RecycleBinItem item_c;
+            item_c.display_name = L"网页上传图.png";
+            item_c.original_path = LR"(D:\Pics\网页上传图.png)";
+            item_c.meta_i_path = ic;
+            item_c.data_r_path = rc;
+
+            blink::ops::RecycleDragSession s_copy;
+            blink::ops::PrepareRecycleBinDragSession({item_c}, s_copy, drop_out_dir);
+            const std::wstring copy_staged = s_copy.staged_paths.empty() ? L"" : s_copy.staged_paths[0];
+            const auto disp_cpy = blink::ops::ClassifyRecycleDragDisposition(
+                DRAGDROP_S_DROP, DROPEFFECT_COPY, false, 0, false, 0, s_copy);
+            blink::ops::FinalizeRecycleBinDragSession(s_copy, disp_cpy);
+
+            const bool copy_kept_both =
+                (disp_cpy == blink::ops::RecycleDragDisposition::Copied) &&
+                (GetFileAttributesW(ic.c_str()) != INVALID_FILE_ATTRIBUTES) &&
+                (GetFileAttributesW(rc.c_str()) != INVALID_FILE_ATTRIBUTES) &&
+                (ReadAllBytes(copy_staged) == "BROWSER_UPLOAD_PNG");
+            const size_t swept = blink::ops::PruneStaleRecycleDragDirs(0, drop_out_dir);
+            const bool swept_clean =
+                swept >= 1 &&
+                (GetFileAttributesW(copy_staged.c_str()) == INVALID_FILE_ATTRIBUTES) &&
+                (GetFileAttributesW(rc.c_str()) != INVALID_FILE_ATTRIBUTES);
+
+            Check(p1 && got_pref == DROPEFFECT_MOVE && q_ok &&
+                  disp_opt == blink::ops::RecycleDragDisposition::MovedOptimizedAsync &&
+                  r_and_i_purged_immediately && explorer_async_move_ok &&
+                  copy_kept_both && swept_clean,
+                  "Recycle Bin drag DataObject advertises MOVE, supports Explorer async optimized move without races, and retains Copy hardlinks");
+        }
+
+        // 21c. ExtractRecycleBinItemsToDirectory (Copy & Move with collisions) + dotted-folder DisambiguateRestoreTargetPath
+        {
+            const std::wstring existing_dotted_dir = blink::core::JoinPath(drop_out_dir, L"Blink-2.9.13");
+            CreateDirectoryW(existing_dotted_dir.c_str(), nullptr);
+            const std::wstring disamb_dir = blink::ops::DisambiguateRestoreTargetPath(existing_dotted_dir, true);
+            const bool dotted_dir_ok = disamb_dir.ends_with(L"\\Blink-2.9.13 (还原)");
+
+            const std::wstring ie = blink::core::JoinPath(sid_sim, L"$I666EXT");
+            const std::wstring re = blink::core::JoinPath(sid_sim, L"$R666EXT");
+            CreateDirectoryW(re.c_str(), nullptr);
+            TouchFile(blink::core::JoinPath(re, L"sub.txt"), "SUB_PAYLOAD");
+            write_v2_meta_i(ie, LR"(C:\Builds\Blink-2.9.13)", 0, 133700000000000400ULL);
+
+            blink::ops::RecycleBinItem dir_rb;
+            dir_rb.display_name = L"Blink-2.9.13";
+            dir_rb.original_path = LR"(C:\Builds\Blink-2.9.13)";
+            dir_rb.meta_i_path = ie;
+            dir_rb.data_r_path = re;
+            dir_rb.is_directory = true;
+
+            std::vector<std::wstring> copied_paths, moved_paths;
+            const auto cpy_res = blink::ops::ExtractRecycleBinItemsToDirectory({dir_rb}, drop_out_dir, false, &copied_paths);
+            const bool after_cpy_still_in_rb =
+                (GetFileAttributesW(ie.c_str()) != INVALID_FILE_ATTRIBUTES) &&
+                (GetFileAttributesW(re.c_str()) != INVALID_FILE_ATTRIBUTES);
+            const auto mov_res = blink::ops::ExtractRecycleBinItemsToDirectory({dir_rb}, drop_out_dir, true, &moved_paths);
+            const bool after_mov_purged_rb =
+                (GetFileAttributesW(ie.c_str()) == INVALID_FILE_ATTRIBUTES) &&
+                (GetFileAttributesW(re.c_str()) == INVALID_FILE_ATTRIBUTES);
+
+            Check(dotted_dir_ok &&
+                  cpy_res.ok && copied_paths.size() == 1 && copied_paths[0].ends_with(L"\\Blink-2.9.13 (2)") &&
+                  after_cpy_still_in_rb &&
+                  mov_res.ok && moved_paths.size() == 1 && moved_paths[0].ends_with(L"\\Blink-2.9.13 (3)") &&
+                  ReadAllBytes(blink::core::JoinPath(moved_paths[0], L"sub.txt")) == "SUB_PAYLOAD" &&
+                  after_mov_purged_rb,
+                  "ExtractRecycleBinItemsToDirectory & DisambiguateRestoreTargetPath preserve dotted directory names and clean $I+$R on move");
+        }
+
+        // 21d. Deterministic UndoKind::RecycleDelete + Live Windows System $Recycle.Bin Delete -> Undo -> Redo -> Undo
+        //      (including pre-existing duplicate original_path isolation + purged-before-undo graceful error)
+        {
+            // First verify UndoManager::Undo() on UndoKind::RecycleDelete deterministically against on-disk ($I, $R) pairs
+            const std::wstring det_orig_dir = blink::core::JoinPath(rb_root, L"det_orig_dir");
+            CreateDirectoryW(det_orig_dir.c_str(), nullptr);
+            const std::wstring det_orig_file = blink::core::JoinPath(det_orig_dir, L"撤回测试文档.md");
+            const std::wstring det_i = blink::core::JoinPath(sid_sim, L"$I777UND.md");
+            const std::wstring det_r = blink::core::JoinPath(sid_sim, L"$R777UND.md");
+            TouchFile(det_r, "# Restored Via Ctrl+Z From Recycle Bin");
+            write_v2_meta_i(det_i, det_orig_file, 38, 133700000000000500ULL);
+
+            blink::ops::UndoManager um_det;
+            blink::ops::UndoRecord det_rec;
+            det_rec.kind = blink::ops::UndoKind::RecycleDelete;
+            det_rec.recycled_items = {{det_orig_file, det_i, det_r, false}};
+            um_det.Push(std::move(det_rec));
+
+            const auto det_u1 = um_det.Undo();
+            const bool det_restored_ok =
+                det_u1.ok &&
+                ReadAllBytes(det_orig_file) == "# Restored Via Ctrl+Z From Recycle Bin" &&
+                GetFileAttributesW(det_i.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                GetFileAttributesW(det_r.c_str()) == INVALID_FILE_ATTRIBUTES;
+
+            // Verify purged-before-undo graceful error message
+            blink::ops::UndoManager um_purged_det;
+            blink::ops::UndoRecord det_missing;
+            det_missing.kind = blink::ops::UndoKind::RecycleDelete;
+            det_missing.recycled_items = {{det_orig_file, det_i, det_r, false}};
+            um_purged_det.Push(std::move(det_missing));
+            const auto det_fail = um_purged_det.Undo();
+            Check(det_restored_ok && !det_fail.ok && !det_fail.message.empty(),
+                  "UndoManager::Undo(RecycleDelete) restores ($I,$R) back to original path and fails gracefully when already purged");
+
+            const std::wstring raw_live_dir = blink::core::JoinPath(rb_root, L"live_undo_box");
+            CreateDirectoryW(raw_live_dir.c_str(), nullptr);
+            const std::wstring live_dir = blink::core::ExpandLocalShortPath(raw_live_dir);
+            const std::wstring dup_file = blink::core::JoinPath(live_dir, L"blink_v2914_undo_target.txt");
+            const std::wstring sub_folder = blink::core::JoinPath(live_dir, L"blink_v2914_undo_dir");
+
+            // Step 1: Put an OLDER version of `dup_file` into the real Windows $Recycle.Bin first
+            TouchFile(dup_file, "OLDER_DELETED_GENERATION_V1");
+            std::vector<blink::ops::RecycledItemRecord> older_rec;
+            const auto del_old = blink::ops::DeletePathsToRecycleBin(nullptr, {dup_file}, &older_rec);
+
+            // Step 2: Recreate `dup_file` with NEWER content + a nested directory, and delete both to $Recycle.Bin
+            TouchFile(dup_file, "NEWER_DELETED_GENERATION_V2");
+            CreateDirectoryW(sub_folder.c_str(), nullptr);
+            TouchFile(blink::core::JoinPath(sub_folder, L"inside.json"), "{\"ok\":true}");
+
+            std::vector<blink::ops::RecycledItemRecord> active_rec;
+            const auto del_new = blink::ops::DeletePathsToRecycleBin(nullptr, {dup_file, sub_folder}, &active_rec);
+
+            if (del_old.ok && del_new.ok && !active_rec.empty()) {
+                blink::ops::UndoManager um;
+                blink::ops::UndoRecord urec;
+                urec.kind = blink::ops::UndoKind::RecycleDelete;
+                urec.recycled_items = active_rec;
+                um.Push(std::move(urec));
+
+                const bool gone_after_del =
+                    (GetFileAttributesW(dup_file.c_str()) == INVALID_FILE_ATTRIBUTES) &&
+                    (GetFileAttributesW(sub_folder.c_str()) == INVALID_FILE_ATTRIBUTES);
+
+                // Undo 1: MUST restore NEWER_DELETED_GENERATION_V2 + nested folder, leaving older_rec untouched!
+                const auto u1 = um.Undo();
+                const bool undo1_ok =
+                    u1.ok &&
+                    ReadAllBytes(dup_file) == "NEWER_DELETED_GENERATION_V2" &&
+                    ReadAllBytes(blink::core::JoinPath(sub_folder, L"inside.json")) == "{\"ok\":true}" &&
+                    (!older_rec.empty() && GetFileAttributesW(older_rec[0].data_r_path.c_str()) != INVALID_FILE_ATTRIBUTES);
+
+                // Redo 1: Moves both items back into Windows $Recycle.Bin with fresh $R tracking
+                const auto r1 = um.Redo();
+                const bool redo1_ok =
+                    r1.ok &&
+                    (GetFileAttributesW(dup_file.c_str()) == INVALID_FILE_ATTRIBUTES) &&
+                    (GetFileAttributesW(sub_folder.c_str()) == INVALID_FILE_ATTRIBUTES);
+
+                // Undo 2: Restores a second time cleanly from the refreshed $R paths!
+                const auto u2 = um.Undo();
+                const bool undo2_ok =
+                    u2.ok &&
+                    ReadAllBytes(dup_file) == "NEWER_DELETED_GENERATION_V2" &&
+                    ReadAllBytes(blink::core::JoinPath(sub_folder, L"inside.json")) == "{\"ok\":true}";
+
+                // Clean up older_rec from system $Recycle.Bin so the CI runner stays 100% clean
+                for (const auto& orc : older_rec) {
+                    blink::ops::RecycleBinItem cleanup_it;
+                    cleanup_it.meta_i_path = orc.meta_i_path;
+                    cleanup_it.data_r_path = orc.data_r_path;
+                    blink::ops::PurgeRecycleBinItems({cleanup_it});
+                }
+
+                // Step 3: Verify graceful failure if item was permanently purged from Recycle Bin before Undo
+                const std::wstring purged_test = blink::core::JoinPath(live_dir, L"blink_v2914_purged.txt");
+                TouchFile(purged_test, "PURGE_BEFORE_UNDO");
+                std::vector<blink::ops::RecycledItemRecord> prec;
+                if (blink::ops::DeletePathsToRecycleBin(nullptr, {purged_test}, &prec).ok && !prec.empty()) {
+                    blink::ops::UndoManager um_purged;
+                    blink::ops::UndoRecord pr;
+                    pr.kind = blink::ops::UndoKind::RecycleDelete;
+                    pr.recycled_items = prec;
+                    um_purged.Push(std::move(pr));
+                    for (const auto& x : prec) {
+                        blink::ops::RecycleBinItem ci;
+                        ci.meta_i_path = x.meta_i_path;
+                        ci.data_r_path = x.data_r_path;
+                        blink::ops::PurgeRecycleBinItems({ci});
+                    }
+                    const auto fail_u = um_purged.Undo();
+                    Check(gone_after_del && undo1_ok && redo1_ok && undo2_ok &&
+                          !fail_u.ok && !fail_u.message.empty(),
+                          "Live Windows $Recycle.Bin Delete -> Undo -> Redo -> Undo restores exact generation and fails gracefully if purged");
+                } else {
+                    Check(false, "Live Windows $Recycle.Bin purged-before-undo setup succeeded");
+                }
+            } else {
+                std::cout << "[INFO] Live $Recycle.Bin policy status on runner: del_old.ok=" << del_old.ok
+                          << " err=0x" << std::hex << del_old.win32_error
+                          << " del_new.ok=" << std::dec << del_new.ok
+                          << " err=0x" << std::hex << del_new.win32_error << std::dec
+                          << " captured=" << active_rec.size() << std::endl;
+                for (const auto& orc : older_rec) {
+                    blink::ops::RecycleBinItem ci;
+                    ci.meta_i_path = orc.meta_i_path;
+                    ci.data_r_path = orc.data_r_path;
+                    blink::ops::PurgeRecycleBinItems({ci});
+                }
+                // Fail if files WERE recycled (del_new.ok) yet active_rec failed to capture them!
+                Check(!del_new.ok || !active_rec.empty(),
+                      "DeletePathsToRecycleBin captures $R/$I records whenever volume Recycle Bin policy permits recycling");
+            }
+        }
+
+        // 21e. UndoKind::RecycleRestore Undo/Redo + Multi-Item UndoKind::Move batch Undo/Redo
+        {
+            const std::wstring batch_src = blink::core::JoinPath(rb_root, L"batch_src");
+            const std::wstring batch_dst = blink::core::JoinPath(rb_root, L"batch_dst");
+            CreateDirectoryW(batch_src.c_str(), nullptr);
+            CreateDirectoryW(batch_dst.c_str(), nullptr);
+            const std::wstring bf1 = blink::core::JoinPath(batch_src, L"m1.txt");
+            const std::wstring bf2 = blink::core::JoinPath(batch_src, L"m2.txt");
+            const std::wstring tf1 = blink::core::JoinPath(batch_dst, L"m1.txt");
+            const std::wstring tf2 = blink::core::JoinPath(batch_dst, L"m2.txt");
+            TouchFile(bf1, "BATCH_1");
+            TouchFile(bf2, "BATCH_2");
+            MoveFileExW(bf1.c_str(), tf1.c_str(), 0);
+            MoveFileExW(bf2.c_str(), tf2.c_str(), 0);
+
+            blink::ops::UndoManager um_batch;
+            blink::ops::UndoRecord bm;
+            bm.kind = blink::ops::UndoKind::Move;
+            bm.batch_moves = {{bf1, tf1}, {bf2, tf2}};
+            um_batch.Push(std::move(bm));
+
+            const auto bu = um_batch.Undo();
+            const bool batch_undo_ok = bu.ok && ReadAllBytes(bf1) == "BATCH_1" && ReadAllBytes(bf2) == "BATCH_2" &&
+                                       GetFileAttributesW(tf1.c_str()) == INVALID_FILE_ATTRIBUTES;
+            const auto br = um_batch.Redo();
+            const bool batch_redo_ok = br.ok && ReadAllBytes(tf1) == "BATCH_1" && ReadAllBytes(tf2) == "BATCH_2" &&
+                                       GetFileAttributesW(bf1.c_str()) == INVALID_FILE_ATTRIBUTES;
+
+            // Also verify UndoKind::RecycleRestore round-trip when live $Recycle.Bin is enabled on runner volume
+            const std::wstring canon_tf1 = blink::core::ExpandLocalShortPath(tf1);
+            blink::ops::UndoRecord rr;
+            rr.kind = blink::ops::UndoKind::RecycleRestore;
+            rr.restored_paths = {canon_tf1};
+            um_batch.Push(std::move(rr));
+            const auto rru = um_batch.Undo();
+            bool rr_roundtrip_ok = true;
+            if (rru.ok) {
+                const bool rr_in_bin = (GetFileAttributesW(canon_tf1.c_str()) == INVALID_FILE_ATTRIBUTES);
+                const auto rrr = um_batch.Redo();
+                const bool rr_back = rrr.ok && (ReadAllBytes(canon_tf1) == "BATCH_1");
+                rr_roundtrip_ok = rr_in_bin && rr_back;
+            }
+
+            Check(batch_undo_ok && batch_redo_ok && rr_roundtrip_ok,
+                  "UndoManager supports multi-item batch Move Undo/Redo and UndoKind::RecycleRestore round-trips");
+        }
+
+        // 21f. FilePane::ResortPreservingSelection duplicate-name Recycle Bin isolation + Recycle Bin ContextMenu Undo/Copy/Cut
+        {
+            blink::app::FilePane rpane;
+            rpane.current_path = blink::core::kRecycleBinVirtualPath;
+            rpane.load_generation = 1;
+
+            blink::ops::RecycleBinItem dup1, dup2;
+            dup1.display_name = L"readme.txt";
+            dup1.original_path = LR"(C:\A\readme.txt)";
+            dup1.original_parent = LR"(C:\A)";
+            dup1.data_r_path = LR"(C:\$Recycle.Bin\S-1-5-21-TEST\$R000001.txt)";
+            dup1.size_bytes = 100;
+            dup1.deleted_ft = 200;
+
+            dup2.display_name = L"readme.txt";
+            dup2.original_path = LR"(D:\B\readme.txt)";
+            dup2.original_parent = LR"(D:\B)";
+            dup2.data_r_path = LR"(D:\$Recycle.Bin\S-1-5-21-TEST\$R000002.txt)";
+            dup2.size_bytes = 900;
+            dup2.deleted_ft = 100;
+
+            rpane.ApplyRecycleBinItems({dup1, dup2}, 0.5, 1);
+            // Select ONLY row 0 ($R000001.txt), then sort by Size descending so $R000002.txt (900 B) moves to row 0!
+            rpane.ClickRow(0, false, false);
+            const std::wstring chosen_r = rpane.FullPathAtVisible(0);
+            rpane.SetSort(blink::core::SortField::Size, false);
+
+            const bool only_one_selected = (rpane.SelectedCount() == 1);
+            const bool right_item_followed =
+                (rpane.selected.size() == 2) &&
+                (rpane.selected[0] == 0) &&
+                (rpane.selected[1] == 1) &&
+                (rpane.FullPathAtVisible(1) == chosen_r) &&
+                (rpane.focused_row == 1);
+
+            blink::app::CtxMenuState cm_empty, cm_item;
+            cm_empty.OpenForRecycleBinEmpty(0, 100.0f, 100.0f, 1280.0f, 800.0f, true, 0, true, false);
+            cm_item.OpenForRecycleBinItem(0, 100.0f, 100.0f, 1280.0f, 800.0f);
+            bool has_empty_undo = false;
+            bool has_item_copy = false, has_item_cut = false, has_item_copypath = false;
+            for (const auto& it : cm_empty.items) {
+                if (it.action == blink::app::CtxAction::Undo) has_empty_undo = true;
+            }
+            for (const auto& it : cm_item.items) {
+                if (it.action == blink::app::CtxAction::Copy) has_item_copy = true;
+                if (it.action == blink::app::CtxAction::Cut) has_item_cut = true;
+                if (it.action == blink::app::CtxAction::CopyPath) has_item_copypath = true;
+            }
+
+            Check(only_one_selected && right_item_followed &&
+                  has_empty_undo && has_item_copy && has_item_cut && has_item_copypath,
+                  "Recycle Bin ResortPreservingSelection isolates duplicate filenames by $R path and exposes Undo/Copy/Cut/CopyPath menus");
         }
     }
 

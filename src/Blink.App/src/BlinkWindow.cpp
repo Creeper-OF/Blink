@@ -773,13 +773,28 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == VK_RIGHT) { GoForward(); return 0; }
             if (wp == VK_UP) { GoUp(); return 0; }
             if (wp == VK_RETURN) {
+                const auto& ap = tabs_[static_cast<size_t>(active_tab_)].Active();
+                if (ap.IsRecycleBin()) {
+                    const auto rb_sel = SelectedRecycleBinItemsOfPane(ap, true);
+                    if (rb_sel.size() == 1) {
+                        OpenBlinkPropertiesForPath(rb_sel[0].data_r_path,
+                                                   rb_sel[0].display_name,
+                                                   L"回收站（原位置：" + rb_sel[0].original_path + L"）");
+                    } else if (rb_sel.size() > 1) {
+                        std::vector<std::wstring> r_paths;
+                        for (const auto& it : rb_sel) r_paths.push_back(it.data_r_path);
+                        POINT pt{};
+                        GetCursorPos(&pt);
+                        LaunchShellHost(r_paths, true, pt);
+                    }
+                    return 0;
+                }
                 auto paths = SelectedPathsOfActivePane();
                 if (paths.size() > 1) {
                     POINT pt{};
                     GetCursorPos(&pt);
                     LaunchShellHost(paths, true, pt);
                 } else {
-                    const auto& ap = tabs_[static_cast<size_t>(active_tab_)].Active();
                     const std::wstring target = !paths.empty() ? paths[0] : ap.current_path;
                     if (!target.empty()) OpenBlinkPropertiesForPath(target);
                 }
@@ -968,14 +983,12 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 RefreshExpandedSidebarNodesForLocalDir(core::ParentDirectoryPath(reveal_after));
                 RevealTargetInBlink(reveal_after);
             } else if (wp == 0 && active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
+                RefreshAllLocalAndRecyclePanes();
                 auto& ws = tabs_[static_cast<size_t>(active_tab_)];
                 for (int p = 0; p < (ws.split_mode ? 2 : 1); ++p) {
                     if (IsPaneRemote(ws.panes[p])) {
                         RefreshExpandedSidebarNodesForRemoteDir(ws.panes[p].remote_idx, ws.panes[p].remote_dir);
                         BrowseRemoteProfileInPane(active_tab_, p, ws.panes[p].remote_idx, ws.panes[p].remote_dir, false);
-                    } else if (!ws.panes[p].current_path.empty() && !ws.panes[p].is_search_view) {
-                        RefreshExpandedSidebarNodesForLocalDir(ws.panes[p].current_path);
-                        NavigatePane(active_tab_, p, ws.panes[p].current_path, false);
                     }
                 }
             }
@@ -1627,6 +1640,94 @@ void BlinkWindow::OnMouseMove(float x, float y) {
                     }
                     Render();
                 }
+            } else if (pane.IsRecycleBin()) {
+                auto rb_items = SelectedRecycleBinItemsOfPane(pane, false);
+                if (!rb_items.empty()) {
+                    ops::RecycleDragSession drag_session;
+                    if (ops::PrepareRecycleBinDragSession(rb_items, drag_session)) {
+                        internal_recycle_drag_active_ = true;
+                        internal_recycle_drag_dropped_ = false;
+                        internal_recycle_drop_is_remote_ = false;
+                        internal_recycle_drop_ridx_ = -1;
+                        internal_recycle_drop_dest_.clear();
+                        internal_recycle_drop_consume_ = true;
+                        internal_recycle_drag_items_ = rb_items;
+                        drop_hover_active_ = false;
+
+                        const FileDragOutcome out = StartFileDragDropEx(drag_session.staged_paths, true);
+
+                        const bool handled_internally = internal_recycle_drag_dropped_;
+                        const bool drop_is_remote = internal_recycle_drop_is_remote_;
+                        const int drop_ridx = internal_recycle_drop_ridx_;
+                        const std::wstring drop_dest = internal_recycle_drop_dest_;
+                        const bool drop_consume = internal_recycle_drop_consume_;
+                        internal_recycle_drag_active_ = false;
+                        internal_recycle_drag_dropped_ = false;
+                        internal_recycle_drop_dest_.clear();
+                        internal_recycle_drag_items_.clear();
+                        drop_hover_active_ = false;
+
+                        if (handled_internally) {
+                            // Synchronously revert staging first so 100% of $R files & directories are back in place
+                            ops::FinalizeRecycleBinDragSession(drag_session, ops::RecycleDragDisposition::Cancelled);
+                            if (drop_is_remote) {
+                                StartRecycleToRemoteTransfer(std::move(rb_items), drop_ridx, drop_dest, drop_consume);
+                            } else {
+                                StartRecycleToLocalTransfer(std::move(rb_items), drop_dest, drop_consume);
+                            }
+                        } else {
+                            const auto disp = ops::ClassifyRecycleDragDisposition(
+                                out.hr, out.drop_effect,
+                                out.has_performed_effect, out.performed_effect,
+                                out.has_logical_effect, out.logical_effect,
+                                drag_session);
+                            const auto async_session_dirs = drag_session.session_dirs;
+                            ops::FinalizeRecycleBinDragSession(drag_session, disp);
+
+                            if (disp == ops::RecycleDragDisposition::MovedUnoptimized ||
+                                disp == ops::RecycleDragDisposition::MovedOptimizedAsync) {
+                                status_toast_ = L"已从回收站拖出并还原 " + std::to_wstring(rb_items.size()) + L" 项";
+                                RefreshAllLocalAndRecyclePanes();
+                                if (disp == ops::RecycleDragDisposition::MovedOptimizedAsync &&
+                                    !async_session_dirs.empty()) {
+                                    pool_.Post(core::TaskLane::BackgroundUi, [async_session_dirs]() {
+                                        for (int attempt = 0; attempt < 20; ++attempt) {
+                                            Sleep(150);
+                                            bool all_gone = true;
+                                            for (const auto& sdir : async_session_dirs) {
+                                                WIN32_FIND_DATAW fd{};
+                                                HANDLE hf = FindFirstFileW((sdir + L"\\*").c_str(), &fd);
+                                                if (hf != INVALID_HANDLE_VALUE) {
+                                                    do {
+                                                        if (wcscmp(fd.cFileName, L".") == 0 ||
+                                                            wcscmp(fd.cFileName, L"..") == 0) continue;
+                                                        const std::wstring sub = sdir + L"\\" + fd.cFileName;
+                                                        if (!RemoveDirectoryW(sub.c_str())) all_gone = false;
+                                                    } while (FindNextFileW(hf, &fd));
+                                                    FindClose(hf);
+                                                }
+                                                SetFileAttributesW(sdir.c_str(), FILE_ATTRIBUTE_NORMAL);
+                                                if (!RemoveDirectoryW(sdir.c_str()) &&
+                                                    GetFileAttributesW(sdir.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                                                    all_gone = false;
+                                                }
+                                            }
+                                            if (all_gone) break;
+                                        }
+                                    });
+                                }
+                            } else if (disp == ops::RecycleDragDisposition::Copied) {
+                                status_toast_ = L"已从回收站复制 " + std::to_wstring(rb_items.size()) + L" 项到外部应用";
+                                Render();
+                            } else {
+                                Render();
+                            }
+                        }
+                    } else {
+                        status_toast_ = L"准备回收站拖出文件失败，请尝试刷新回收站";
+                        Render();
+                    }
+                }
             } else {
                 std::vector<std::wstring> paths;
                 for (size_t v = 0; v < pane.visible_indices.size() && v < pane.selected.size(); ++v) {
@@ -1643,13 +1744,11 @@ void BlinkWindow::OnMouseMove(float x, float y) {
                     const DWORD eff = StartFileDragDrop(paths);
                     drop_hover_active_ = false;
                     if (eff == DROPEFFECT_MOVE || eff == DROPEFFECT_COPY) {
-                        RefreshActivePane();
+                        RefreshAllLocalAndRecyclePanes();
                         if (ws.split_mode) {
                             const int other = (ws.active_pane == 0) ? 1 : 0;
                             if (IsPaneRemote(ws.panes[other])) {
                                 BrowseRemoteProfileInPane(active_tab_, other, ws.panes[other].remote_idx, ws.panes[other].remote_dir, false);
-                            } else if (!ws.panes[other].current_path.empty()) {
-                                NavigatePane(active_tab_, other, ws.panes[other].current_path, false);
                             }
                         }
                     } else {
@@ -2817,14 +2916,20 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
             auto& ws = tabs_[static_cast<size_t>(active_tab_)];
             ws.active_pane = h.param2;
             auto& pane = ws.panes[h.param2];
-            if (h.param >= 0 && h.param < static_cast<int>(pane.selected.size()) &&
-                pane.selected[static_cast<size_t>(h.param)] == 0) {
-                pane.ClickRow(h.param, false, false);
-                RefreshPreviewForSelection();
+            if (h.param >= 0 && h.param < static_cast<int>(pane.selected.size())) {
+                if (pane.selected[static_cast<size_t>(h.param)] == 0) {
+                    pane.ClickRow(h.param, false, false);
+                    RefreshPreviewForSelection();
+                } else if (pane.focused_row != h.param) {
+                    pane.focused_row = h.param;
+                    RefreshPreviewForSelection();
+                }
             }
             bool clip_hdrop = false, clip_img = false, clip_txt = false;
             remote::QueryWindowsClipboardDirectPasteFormats(clip_hdrop, clip_img, clip_txt);
-            const bool has_fclip = clip_hdrop || (remote_clipboard_.active && !remote_clipboard_.items.empty());
+            const bool has_fclip = clip_hdrop ||
+                                   (remote_clipboard_.active && !remote_clipboard_.items.empty()) ||
+                                   (recycle_clipboard_.active && !recycle_clipboard_.items.empty());
             const auto* e = pane.EntryAtVisible(h.param);
             const bool is_dir = e ? e->is_directory : false;
             if (IsPaneRemote(pane)) {
@@ -2879,7 +2984,9 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
             auto& pane = ws.panes[h.param];
             bool clip_hdrop = false, clip_img = false, clip_txt = false;
             remote::QueryWindowsClipboardDirectPasteFormats(clip_hdrop, clip_img, clip_txt);
-            const bool has_fclip = clip_hdrop || (remote_clipboard_.active && !remote_clipboard_.items.empty());
+            const bool has_fclip = clip_hdrop ||
+                                   (remote_clipboard_.active && !remote_clipboard_.items.empty()) ||
+                                   (recycle_clipboard_.active && !recycle_clipboard_.items.empty());
             const bool has_view_ov = core::HasCustomFolderViewOverride(settings_, ScopeKeyForPane(pane));
             if (IsPaneRemote(pane)) {
                 ctx_menu_.OpenForRemoteEmpty(h.param, x, y, W, H, clip_img, clip_txt, has_fclip,
@@ -3643,7 +3750,7 @@ bool BlinkWindow::ResolveDropTarget(float x_dip, float y_dip, std::wstring& out_
                 return true;
             }
         }
-        if (h.kind == HitKind::SidebarDrive && h.param >= 0) {
+        if ((h.kind == HitKind::SidebarDrive || h.kind == HitKind::HomeDriveCard) && h.param >= 0) {
             std::lock_guard<std::mutex> lock(data_mutex_);
             if (h.param < static_cast<int>(drives_.size()) && !drives_[static_cast<size_t>(h.param)].root.empty()) {
                 out_dir = drives_[static_cast<size_t>(h.param)].root;
@@ -3651,18 +3758,19 @@ bool BlinkWindow::ResolveDropTarget(float x_dip, float y_dip, std::wstring& out_
                 return true;
             }
         }
-        if (h.kind == HitKind::SidebarPlace && h.param >= 0) {
+        if ((h.kind == HitKind::SidebarPlace || h.kind == HitKind::HomePlaceCard) && h.param >= 0) {
             std::lock_guard<std::mutex> lock(data_mutex_);
             if (h.param < static_cast<int>(places_.size())) {
                 const std::wstring& p = places_[static_cast<size_t>(h.param)].path;
-                if (!p.empty() && !core::IsRecycleBinPath(p)) {
+                const bool allow_rb = !internal_remote_drag_active_ && !internal_recycle_drag_active_;
+                if (!p.empty() && (!core::IsRecycleBinPath(p) || allow_rb)) {
                     out_dir = p;
                     out_rect = h.rect;
                     return true;
                 }
             }
         }
-        if (h.kind == HitKind::SidebarRemoteItem &&
+        if ((h.kind == HitKind::SidebarRemoteItem || h.kind == HitKind::HomeRemoteCard) &&
             h.param >= 0 && h.param < static_cast<int>(remotes_.size())) {
             const auto& rprof = remotes_[static_cast<size_t>(h.param)];
             out_dir = L"__BLINK_REMOTE__:" + std::to_wstring(h.param) + L":" +
@@ -3678,7 +3786,8 @@ bool BlinkWindow::ResolveDropTarget(float x_dip, float y_dip, std::wstring& out_
                 out_rect = h.rect;
                 return true;
             }
-            if (!pane.is_search_view && !pane.IsRecycleBin() && !pane.current_path.empty()) {
+            const bool allow_rb = !internal_remote_drag_active_ && !internal_recycle_drag_active_;
+            if (!pane.is_search_view && !pane.current_path.empty() && (!pane.IsRecycleBin() || allow_rb)) {
                 out_dir = pane.current_path;
                 out_rect = h.rect;
                 return true;
@@ -3743,6 +3852,8 @@ void BlinkWindow::RegisterOleDropTarget() {
         }
         const bool is_internal_remote =
             (!paths.empty() && paths[0] == kInternalRemoteDragSentinel && internal_remote_drag_active_);
+        const bool is_internal_recycle = (!paths.empty() && internal_recycle_drag_active_);
+        const bool is_recycle_dest = core::IsRecycleBinPath(dest);
         int dst_ridx = -1;
         std::wstring dst_rdir;
         const bool is_remote_drop = parse_remote_dest(dest, dst_ridx, dst_rdir);
@@ -3751,7 +3862,33 @@ void BlinkWindow::RegisterOleDropTarget() {
 
         DWORD eff = DROPEFFECT_COPY;
         std::wstring label;
-        if (is_internal_remote) {
+        if (is_recycle_dest) {
+            if (is_internal_remote || is_internal_recycle || paths.empty()) {
+                if (drop_hover_active_) {
+                    drop_hover_active_ = false;
+                    Render();
+                }
+                return DROPEFFECT_NONE;
+            }
+            eff = (allowed & DROPEFFECT_MOVE) ? DROPEFFECT_MOVE
+                : ((allowed & DROPEFFECT_COPY) ? DROPEFFECT_COPY : DROPEFFECT_NONE);
+            if (eff == DROPEFFECT_NONE) return DROPEFFECT_NONE;
+            label = L"移入回收站";
+        } else if (is_internal_recycle) {
+            // Dragging items OUT of Recycle Bin into Blink local or remote destination:
+            // default to Move/Restore out of Recycle Bin (hold Ctrl to Copy while keeping in Recycle Bin).
+            const bool want_copy = ctrl && !shift;
+            eff = want_copy
+                ? ((allowed & DROPEFFECT_COPY) ? DROPEFFECT_COPY : DROPEFFECT_MOVE)
+                : ((allowed & DROPEFFECT_MOVE) ? DROPEFFECT_MOVE : DROPEFFECT_COPY);
+            if (is_remote_drop) {
+                label = (eff == DROPEFFECT_MOVE ? L"从回收站还原并上传到 " : L"从回收站上传到 ") + dst_rdir;
+            } else {
+                const size_t sep = dest.find_last_of(L"\\/");
+                const std::wstring leaf = (sep != std::wstring::npos && sep + 1 < dest.size()) ? dest.substr(sep + 1) : dest;
+                label = (eff == DROPEFFECT_MOVE ? L"从回收站还原到 " : L"从回收站复制到 ") + leaf;
+            }
+        } else if (is_internal_remote) {
             if (is_remote_drop) {
                 const bool same_remote = (dst_ridx == internal_remote_drag_src_idx_);
                 if (same_remote) {
@@ -3849,11 +3986,55 @@ void BlinkWindow::RegisterOleDropTarget() {
         }
         const bool is_internal_remote =
             (!paths.empty() && paths[0] == kInternalRemoteDragSentinel && internal_remote_drag_active_);
+        const bool is_internal_recycle = (!paths.empty() && internal_recycle_drag_active_);
+        const bool is_recycle_dest = core::IsRecycleBinPath(dest);
         int dst_ridx = -1;
         std::wstring dst_rdir;
         const bool is_remote_drop = parse_remote_dest(dest, dst_ridx, dst_rdir);
         const bool ctrl = (ks & MK_CONTROL) != 0;
         const bool shift = (ks & MK_SHIFT) != 0;
+
+        if (is_recycle_dest) {
+            if (is_internal_remote || is_internal_recycle || paths.empty()) {
+                Render();
+                return DROPEFFECT_NONE;
+            }
+            std::vector<ops::RecycledItemRecord> recycled;
+            const auto dres = ops::DeletePathsToRecycleBin(hwnd_, paths, &recycled);
+            if (dres.ok) {
+                for (const auto& sp : paths) {
+                    folder_size_cache_.InvalidatePathAndAncestors(core::ParentDirectoryPath(sp));
+                }
+                if (!recycled.empty()) {
+                    ops::UndoRecord urec;
+                    urec.kind = ops::UndoKind::RecycleDelete;
+                    urec.recycled_items = std::move(recycled);
+                    undo_mgr_.Push(std::move(urec));
+                }
+                status_toast_ = L"已移入回收站 (" + std::to_wstring(paths.size()) + L" 项，Ctrl+Z 可撤销)";
+            } else {
+                status_toast_ = dres.message.empty() ? L"移入回收站失败" : dres.message;
+            }
+            RefreshAllLocalAndRecyclePanes();
+            return (allowed & DROPEFFECT_MOVE) ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+        }
+
+        if (is_internal_recycle) {
+            if (is_remote_drop && (dst_ridx < 0 || dst_ridx >= static_cast<int>(remotes_.size()))) {
+                Render();
+                return DROPEFFECT_NONE;
+            }
+            const bool want_copy = ctrl && !shift;
+            const DWORD eff = want_copy
+                ? ((allowed & DROPEFFECT_COPY) ? DROPEFFECT_COPY : DROPEFFECT_MOVE)
+                : ((allowed & DROPEFFECT_MOVE) ? DROPEFFECT_MOVE : DROPEFFECT_COPY);
+            internal_recycle_drag_dropped_ = true;
+            internal_recycle_drop_is_remote_ = is_remote_drop;
+            internal_recycle_drop_ridx_ = dst_ridx;
+            internal_recycle_drop_dest_ = is_remote_drop ? dst_rdir : dest;
+            internal_recycle_drop_consume_ = (eff == DROPEFFECT_MOVE);
+            return eff;
+        }
 
         if (is_internal_remote) {
             auto items = internal_remote_drag_items_;
@@ -5143,6 +5324,7 @@ void BlinkWindow::RunPostFirstFrameInit() {
     const int rcache_days = std::clamp(settings_.remote_cache_days, 1, 7);
     pool_.Post(core::TaskLane::BackgroundUi, [rcache_dir, rcache_days]() {
         PruneStaleRemoteDragStagingDirs();
+        ops::PruneStaleRecycleDragDirs();
         WIN32_FIND_DATAW fd{};
         HANDLE h = FindFirstFileW((rcache_dir + L"\\*").c_str(), &fd);
         if (h == INVALID_HANDLE_VALUE) return;

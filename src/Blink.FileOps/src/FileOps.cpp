@@ -1,7 +1,9 @@
 #include "Blink/FileOps/FileOps.h"
+#include "Blink/FileOps/RecycleBinOps.h"
 #include "Blink/Core/FileBrowser.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <shellapi.h>
@@ -71,6 +73,108 @@ bool WriteAllToHandle(HANDLE hf, const void* data, size_t len) {
     return true;
 }
 
+std::wstring DeriveMetaIPathFromDataR(const std::wstring& data_r_path) {
+    if (data_r_path.empty()) return {};
+    const size_t sl = data_r_path.find_last_of(L"\\/");
+    const size_t leaf_pos = (sl == std::wstring::npos) ? 0 : (sl + 1);
+    if (leaf_pos + 2 < data_r_path.size() &&
+        data_r_path[leaf_pos] == L'$' &&
+        (data_r_path[leaf_pos + 1] == L'R' || data_r_path[leaf_pos + 1] == L'r')) {
+        std::wstring meta = data_r_path;
+        meta[leaf_pos + 1] = L'I';
+        return meta;
+    }
+    return {};
+}
+
+class RecycleDeleteProgressSink final : public IFileOperationProgressSink {
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IFileOperationProgressSink) {
+            *ppv = static_cast<IFileOperationProgressSink*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = --refs_;
+        if (n == 0) delete this;
+        return n;
+    }
+
+    HRESULT STDMETHODCALLTYPE StartOperations() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE FinishOperations(HRESULT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreRenameItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostRenameItem(DWORD, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD, IShellItem*) override { return S_OK; }
+
+    HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD,
+                                             IShellItem* psiItem,
+                                             HRESULT hrDelete,
+                                             IShellItem* psiNewlyCreated) override {
+        if (FAILED(hrDelete) || !psiItem || !psiNewlyCreated) return S_OK;
+        PWSTR orig_raw = nullptr;
+        PWSTR new_raw = nullptr;
+        std::wstring orig_p;
+        std::wstring new_r;
+        if (SUCCEEDED(psiItem->GetDisplayName(SIGDN_FILESYSPATH, &orig_raw)) && orig_raw) {
+            orig_p = core::ExpandLocalShortPath(core::NormalizeDirectoryPath(orig_raw));
+            CoTaskMemFree(orig_raw);
+        }
+        if (SUCCEEDED(psiNewlyCreated->GetDisplayName(SIGDN_FILESYSPATH, &new_raw)) && new_raw) {
+            new_r = core::NormalizeDirectoryPath(new_raw);
+            CoTaskMemFree(new_raw);
+        }
+        if (!orig_p.empty() && !new_r.empty()) {
+            RecycledItemRecord rec;
+            rec.original_path = std::move(orig_p);
+            rec.data_r_path = std::move(new_r);
+            rec.meta_i_path = DeriveMetaIPathFromDataR(rec.data_r_path);
+            const DWORD attr = GetFileAttributesW(rec.data_r_path.c_str());
+            rec.is_directory = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+            captured.push_back(std::move(rec));
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE PreNewItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE UpdateProgress(UINT, UINT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ResetTimer() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PauseTimer() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ResumeTimer() override { return S_OK; }
+
+    std::vector<RecycledItemRecord> captured;
+
+private:
+    std::atomic<ULONG> refs_{1};
+};
+
+RecycleBinItem BuildRecycleItemFromRecord(const RecycledItemRecord& rec) {
+    RecycleBinItem it;
+    it.original_path = rec.original_path;
+    it.original_parent = core::ParentDirectoryPath(rec.original_path);
+    const size_t sl = rec.original_path.find_last_of(L'\\');
+    it.display_name = (sl != std::wstring::npos && sl + 1 < rec.original_path.size())
+        ? rec.original_path.substr(sl + 1)
+        : rec.original_path;
+    it.meta_i_path = rec.meta_i_path.empty() ? DeriveMetaIPathFromDataR(rec.data_r_path) : rec.meta_i_path;
+    it.data_r_path = rec.data_r_path;
+    const DWORD attr = GetFileAttributesW(rec.data_r_path.c_str());
+    it.is_directory = (attr != INVALID_FILE_ATTRIBUTES)
+        ? ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0)
+        : rec.is_directory;
+    return it;
+}
+
 } // namespace
 
 OpResult CopyOrMovePaths(HWND owner, const std::vector<std::wstring>& sources,
@@ -137,9 +241,31 @@ OpResult CopyOrMovePaths(HWND owner, const std::vector<std::wstring>& sources,
     return res;
 }
 
-OpResult DeletePathsToRecycleBin(HWND owner, const std::vector<std::wstring>& paths) {
+OpResult DeletePathsToRecycleBin(HWND owner,
+                                 const std::vector<std::wstring>& paths,
+                                 std::vector<RecycledItemRecord>* out_recycled) {
     OpResult res;
+    if (out_recycled) out_recycled->clear();
     if (paths.empty()) return res;
+
+    std::vector<std::pair<std::wstring, bool>> pre_info;
+    std::unordered_set<std::wstring> target_orig_lower;
+    std::unordered_set<std::wstring> preexisting_r_lower;
+    if (out_recycled) {
+        pre_info.reserve(paths.size());
+        for (const auto& p : paths) {
+            const std::wstring norm_p = core::ExpandLocalShortPath(core::NormalizeDirectoryPath(p));
+            const DWORD attr = GetFileAttributesW(norm_p.c_str());
+            const bool is_dir = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+            pre_info.emplace_back(norm_p, is_dir);
+            if (!norm_p.empty()) target_orig_lower.insert(core::ToLowerFast(norm_p));
+        }
+        for (const auto& existing : EnumerateSystemRecycleBin()) {
+            if (target_orig_lower.contains(core::ToLowerFast(existing.original_path))) {
+                preexisting_r_lower.insert(core::ToLowerFast(existing.data_r_path));
+            }
+        }
+    }
 
     ComPtr<IFileOperation> op;
     if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op)))) {
@@ -159,8 +285,27 @@ OpResult DeletePathsToRecycleBin(HWND owner, const std::vector<std::wstring>& pa
         return res;
     }
 
+    DWORD sink_cookie = 0;
+    RecycleDeleteProgressSink* sink = nullptr;
+    if (out_recycled) {
+        sink = new RecycleDeleteProgressSink();
+        if (FAILED(op->Advise(sink, &sink_cookie))) {
+            sink->Release();
+            sink = nullptr;
+            sink_cookie = 0;
+        }
+    }
+
     HRESULT hr = op->DeleteItems(items.Get());
     if (SUCCEEDED(hr)) hr = op->PerformOperations();
+
+    std::vector<RecycledItemRecord> sink_records;
+    if (sink) {
+        if (sink_cookie != 0) op->Unadvise(sink_cookie);
+        sink_records = std::move(sink->captured);
+        sink->Release();
+        sink = nullptr;
+    }
 
     BOOL aborted = FALSE;
     op->GetAnyOperationsAborted(&aborted);
@@ -168,6 +313,46 @@ OpResult DeletePathsToRecycleBin(HWND owner, const std::vector<std::wstring>& pa
     if (!res.ok) {
         res.win32_error = static_cast<uint32_t>(hr);
         res.message = aborted ? L"已取消移入回收站" : L"移入回收站失败";
+    }
+
+    if (out_recycled && (res.ok || !sink_records.empty())) {
+        std::unordered_set<std::wstring> captured_orig_lower;
+        std::unordered_set<std::wstring> claimed_r_lower = preexisting_r_lower;
+        for (auto& rec : sink_records) {
+            captured_orig_lower.insert(core::ToLowerFast(rec.original_path));
+            claimed_r_lower.insert(core::ToLowerFast(rec.data_r_path));
+            out_recycled->push_back(std::move(rec));
+        }
+
+        // Fallback scan for any deleted item where shell namespace did not report `psiNewlyCreated`
+        bool need_fallback_scan = false;
+        for (const auto& [norm_p, _] : pre_info) {
+            if (!norm_p.empty() &&
+                !captured_orig_lower.contains(core::ToLowerFast(norm_p)) &&
+                GetFileAttributesW(norm_p.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                need_fallback_scan = true;
+                break;
+            }
+        }
+        if (need_fallback_scan) {
+            const auto after_bin = EnumerateSystemRecycleBin();
+            for (const auto& [norm_p, was_dir] : pre_info) {
+                const std::wstring low_p = core::ToLowerFast(norm_p);
+                if (low_p.empty() || captured_orig_lower.contains(low_p)) continue;
+                if (GetFileAttributesW(norm_p.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+                for (const auto& rb : after_bin) {
+                    const std::wstring low_r = core::ToLowerFast(rb.data_r_path);
+                    if (claimed_r_lower.contains(low_r)) continue;
+                    if (core::ToLowerFast(rb.original_path) == low_p) {
+                        claimed_r_lower.insert(low_r);
+                        captured_orig_lower.insert(low_p);
+                        out_recycled->push_back({rb.original_path, rb.meta_i_path, rb.data_r_path,
+                                                 rb.is_directory || was_dir});
+                        break;
+                    }
+                }
+            }
+        }
     }
     return res;
 }
@@ -490,16 +675,44 @@ OpResult UndoManager::Undo() {
     undo_.pop_back();
 
     if (rec.kind == UndoKind::Rename || rec.kind == UndoKind::Move) {
-        if (MoveFileExW(rec.after_path.c_str(), rec.before_path.c_str(), 0)) {
-            res.ok = true;
-            redo_.push_back(rec);
+        if (!rec.batch_moves.empty()) {
+            size_t ok_cnt = 0;
+            for (auto it = rec.batch_moves.rbegin(); it != rec.batch_moves.rend(); ++it) {
+                const DWORD attr = GetFileAttributesW(it->second.c_str());
+                const bool is_dir = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+                if (MovePathWithCrossVolumeFallback(it->second, it->first, is_dir)) {
+                    ++ok_cnt;
+                }
+            }
+            if (ok_cnt > 0) {
+                res.ok = true;
+                res.created_or_target_path = rec.batch_moves.front().first;
+                res.message = L"已撤销移动 (" + std::to_wstring(ok_cnt) + L" 项)";
+                redo_.push_back(std::move(rec));
+            } else {
+                res.win32_error = GetLastError();
+                res.message = L"撤销批量移动失败";
+            }
         } else {
-            res.win32_error = GetLastError();
-            res.message = L"撤销移动/重命名失败";
+            const DWORD attr = GetFileAttributesW(rec.after_path.c_str());
+            const bool is_dir = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+            const bool moved_ok = (rec.kind == UndoKind::Rename)
+                ? (MoveFileExW(rec.after_path.c_str(), rec.before_path.c_str(), 0) != FALSE)
+                : MovePathWithCrossVolumeFallback(rec.after_path, rec.before_path, is_dir);
+            if (moved_ok) {
+                res.ok = true;
+                res.created_or_target_path = rec.before_path;
+                res.message = (rec.kind == UndoKind::Rename) ? L"已撤销重命名" : L"已撤销移动";
+                redo_.push_back(std::move(rec));
+            } else {
+                res.win32_error = GetLastError();
+                res.message = L"撤销移动/重命名失败";
+            }
         }
     } else if (rec.kind == UndoKind::NewFolder) {
         if (RemoveDirectoryW(rec.after_path.c_str())) {
             res.ok = true;
+            res.message = L"已撤销新建文件夹";
             redo_.push_back(std::move(rec));
         } else {
             res.win32_error = GetLastError();
@@ -526,10 +739,69 @@ OpResult UndoManager::Undo() {
             res.message = L"新建文件已被写入较大内容，为防数据丢失已跳过撤销删除";
         } else if (DeleteFileW(rec.after_path.c_str())) {
             res.ok = true;
+            res.message = L"已撤销新建文件";
             redo_.push_back(std::move(rec));
         } else {
             res.win32_error = GetLastError();
             res.message = L"撤销新建文件失败";
+        }
+    } else if (rec.kind == UndoKind::RecycleDelete) {
+        std::vector<RecycleBinItem> to_restore;
+        to_restore.reserve(rec.recycled_items.size());
+        for (const auto& ri : rec.recycled_items) {
+            if (!ri.data_r_path.empty()) {
+                if (GetFileAttributesW(ri.data_r_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    to_restore.push_back(BuildRecycleItemFromRecord(ri));
+                }
+            } else if (!ri.original_path.empty()) {
+                const std::wstring low_orig = core::ToLowerFast(
+                    core::ExpandLocalShortPath(core::NormalizeDirectoryPath(ri.original_path)));
+                for (const auto& rb : EnumerateSystemRecycleBin()) {
+                    if (core::ToLowerFast(core::ExpandLocalShortPath(rb.original_path)) == low_orig) {
+                        to_restore.push_back(rb);
+                        break;
+                    }
+                }
+            }
+        }
+        if (to_restore.empty()) {
+            res.message = L"无法撤销删除：文件已不在回收站中（可能已被彻底删除或手动还原）";
+            return res;
+        }
+        std::vector<std::wstring> actual_restored;
+        const auto rres = RestoreRecycleBinItems(to_restore, &actual_restored);
+        if (rres.ok && !actual_restored.empty()) {
+            rec.restored_paths = actual_restored;
+            res.ok = true;
+            res.created_or_target_path = actual_restored.front();
+            res.message = L"已从回收站撤销删除 (" + std::to_wstring(actual_restored.size()) + L" 项)";
+            redo_.push_back(std::move(rec));
+        } else {
+            res.win32_error = rres.win32_error;
+            res.message = rres.message.empty() ? L"从回收站撤销删除失败" : rres.message;
+        }
+    } else if (rec.kind == UndoKind::RecycleRestore) {
+        std::vector<std::wstring> existing_paths;
+        existing_paths.reserve(rec.restored_paths.size());
+        for (const auto& p : rec.restored_paths) {
+            if (!p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                existing_paths.push_back(p);
+            }
+        }
+        if (existing_paths.empty()) {
+            res.message = L"无法撤销还原：还原后的文件已被移动或删除";
+            return res;
+        }
+        std::vector<RecycledItemRecord> fresh_recycled;
+        const auto dres = DeletePathsToRecycleBin(nullptr, existing_paths, &fresh_recycled);
+        if (dres.ok && !fresh_recycled.empty()) {
+            rec.recycled_items = std::move(fresh_recycled);
+            res.ok = true;
+            res.message = L"已撤销还原并重新移回回收站 (" + std::to_wstring(rec.recycled_items.size()) + L" 项)";
+            redo_.push_back(std::move(rec));
+        } else {
+            res.win32_error = dres.win32_error;
+            res.message = dres.message.empty() ? L"撤销回收站还原失败" : dres.message;
         }
     }
     return res;
@@ -545,16 +817,45 @@ OpResult UndoManager::Redo() {
     redo_.pop_back();
 
     if (rec.kind == UndoKind::Rename || rec.kind == UndoKind::Move) {
-        if (MoveFileExW(rec.before_path.c_str(), rec.after_path.c_str(), 0)) {
-            res.ok = true;
-            undo_.push_back(rec);
+        if (!rec.batch_moves.empty()) {
+            size_t ok_cnt = 0;
+            for (const auto& [before_p, after_p] : rec.batch_moves) {
+                const DWORD attr = GetFileAttributesW(before_p.c_str());
+                const bool is_dir = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+                if (MovePathWithCrossVolumeFallback(before_p, after_p, is_dir)) {
+                    ++ok_cnt;
+                }
+            }
+            if (ok_cnt > 0) {
+                res.ok = true;
+                res.created_or_target_path = rec.batch_moves.front().second;
+                res.message = L"已重做移动 (" + std::to_wstring(ok_cnt) + L" 项)";
+                undo_.push_back(std::move(rec));
+            } else {
+                res.win32_error = GetLastError();
+                res.message = L"重做批量移动失败";
+            }
         } else {
-            res.win32_error = GetLastError();
-            res.message = L"重做失败";
+            const DWORD attr = GetFileAttributesW(rec.before_path.c_str());
+            const bool is_dir = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+            const bool moved_ok = (rec.kind == UndoKind::Rename)
+                ? (MoveFileExW(rec.before_path.c_str(), rec.after_path.c_str(), 0) != FALSE)
+                : MovePathWithCrossVolumeFallback(rec.before_path, rec.after_path, is_dir);
+            if (moved_ok) {
+                res.ok = true;
+                res.created_or_target_path = rec.after_path;
+                res.message = L"已重做操作";
+                undo_.push_back(std::move(rec));
+            } else {
+                res.win32_error = GetLastError();
+                res.message = L"重做失败";
+            }
         }
     } else if (rec.kind == UndoKind::NewFolder) {
         if (CreateDirectoryW(rec.after_path.c_str(), nullptr)) {
             res.ok = true;
+            res.created_or_target_path = rec.after_path;
+            res.message = L"已重做新建文件夹";
             undo_.push_back(std::move(rec));
         } else {
             res.win32_error = GetLastError();
@@ -568,6 +869,8 @@ OpResult UndoManager::Redo() {
             CloseHandle(hf);
             if (wok) {
                 res.ok = true;
+                res.created_or_target_path = rec.after_path;
+                res.message = L"已重做新建文件";
                 undo_.push_back(std::move(rec));
             } else {
                 DeleteFileW(rec.after_path.c_str());
@@ -576,6 +879,61 @@ OpResult UndoManager::Redo() {
         } else {
             res.win32_error = GetLastError();
             res.message = L"重做新建文件失败";
+        }
+    } else if (rec.kind == UndoKind::RecycleDelete) {
+        std::vector<std::wstring> to_recycle;
+        for (const auto& p : rec.restored_paths) {
+            if (!p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                to_recycle.push_back(p);
+            }
+        }
+        if (to_recycle.empty()) {
+            for (const auto& ri : rec.recycled_items) {
+                if (!ri.original_path.empty() &&
+                    GetFileAttributesW(ri.original_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    to_recycle.push_back(ri.original_path);
+                }
+            }
+        }
+        if (to_recycle.empty()) {
+            res.message = L"无法重做删除：目标文件已不存在";
+            return res;
+        }
+        std::vector<RecycledItemRecord> fresh_recycled;
+        const auto dres = DeletePathsToRecycleBin(nullptr, to_recycle, &fresh_recycled);
+        if (dres.ok && !fresh_recycled.empty()) {
+            rec.recycled_items = std::move(fresh_recycled);
+            rec.restored_paths.clear();
+            res.ok = true;
+            res.message = L"已重做移入回收站 (" + std::to_wstring(rec.recycled_items.size()) + L" 项)";
+            undo_.push_back(std::move(rec));
+        } else {
+            res.win32_error = dres.win32_error;
+            res.message = dres.message.empty() ? L"重做移入回收站失败" : dres.message;
+        }
+    } else if (rec.kind == UndoKind::RecycleRestore) {
+        std::vector<RecycleBinItem> to_restore;
+        for (const auto& ri : rec.recycled_items) {
+            if (!ri.data_r_path.empty() &&
+                GetFileAttributesW(ri.data_r_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                to_restore.push_back(BuildRecycleItemFromRecord(ri));
+            }
+        }
+        if (to_restore.empty()) {
+            res.message = L"无法重做还原：文件已不在回收站中";
+            return res;
+        }
+        std::vector<std::wstring> actual_restored;
+        const auto rres = RestoreRecycleBinItems(to_restore, &actual_restored);
+        if (rres.ok && !actual_restored.empty()) {
+            rec.restored_paths = actual_restored;
+            res.ok = true;
+            res.created_or_target_path = actual_restored.front();
+            res.message = L"已重做从回收站还原 (" + std::to_wstring(actual_restored.size()) + L" 项)";
+            undo_.push_back(std::move(rec));
+        } else {
+            res.win32_error = rres.win32_error;
+            res.message = rres.message.empty() ? L"重做回收站还原失败" : rres.message;
         }
     }
     return res;

@@ -49,7 +49,7 @@ struct PropHit {
 };
 
 struct PropsDlgState {
-    std::wstring path, name, type_str, size_text, created_str, modified_str, toast, alias_str;
+    std::wstring path, display_location, name, type_str, size_text, created_str, modified_str, toast, alias_str;
     bool is_dir = false, is_drive = false;
     core::ThemeConfig theme;
     core::ThemePalette pal;
@@ -229,7 +229,7 @@ void RenderPropsDlg(PropsDlgState* st) {
         txt(v, D2D1::RectF(gcard.left + 88, y, gcard.right - 16, y + 22), st->f_body.Get(), b_txt.Get());
     };
     row(60, L"类型", st->type_str);
-    row(88, L"位置", st->path);
+    row(88, L"位置", st->display_location.empty() ? st->path : st->display_location);
     row(116, L"大小", st->size_text);
     row(144, L"创建时间", st->created_str + L"   ·   修改：" + st->modified_str);
 
@@ -561,7 +561,8 @@ LRESULT CALLBACK PropsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 bool ShowBlinkPropertiesDialog(
     HWND owner, const std::wstring& path, remote::ShareConfig& share_cfg,
     const core::ThemeConfig& theme, const core::ThemePalette& palette,
-    const std::function<void()>& on_open_system_props, const std::function<void()>& on_open_share_manager) {
+    const std::function<void()>& on_open_system_props, const std::function<void()>& on_open_share_manager,
+    const std::wstring& display_name_override, const std::wstring& display_location_override) {
     if (path.empty()) return false;
     static bool reg = false;
     if (!reg) {
@@ -591,9 +592,14 @@ bool ShowBlinkPropertiesDialog(
     st.attr_hidden = (st.orig_attr & FILE_ATTRIBUTE_HIDDEN) != 0;
     st.is_dir = st.is_drive || ((st.orig_attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
     const size_t sep = path.find_last_of(L"\\/");
-    st.name = st.is_drive ? path : ((sep == std::wstring::npos) ? path : path.substr(sep + 1));
+    st.name = !display_name_override.empty()
+        ? display_name_override
+        : (st.is_drive ? path : ((sep == std::wstring::npos) ? path : path.substr(sep + 1)));
+    st.display_location = display_location_override;
     SHFILEINFOW sfi{};
-    SHGetFileInfoW(path.c_str(), st.orig_attr, &sfi, sizeof(sfi), SHGFI_TYPENAME);
+    const std::wstring type_probe = !display_name_override.empty() ? display_name_override : path;
+    SHGetFileInfoW(type_probe.c_str(), st.orig_attr, &sfi, sizeof(sfi),
+                   !display_name_override.empty() ? (SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) : SHGFI_TYPENAME);
     st.type_str = sfi.szTypeName[0] ? sfi.szTypeName : (st.is_drive ? L"本地磁盘" : (st.is_dir ? L"文件夹" : L"文件"));
     st.created_str = has_attr ? FormatFullFileTime(fad.ftCreationTime) : L"—";
     st.modified_str = has_attr ? FormatFullFileTime(fad.ftLastWriteTime) : L"—";

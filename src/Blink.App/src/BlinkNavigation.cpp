@@ -414,6 +414,28 @@ void BlinkWindow::RefreshActivePane() {
     }
 }
 
+void BlinkWindow::RefreshAllLocalAndRecyclePanes() {
+    bool any_refreshed = false;
+    for (int t = 0; t < static_cast<int>(tabs_.size()); ++t) {
+        auto& ws = tabs_[static_cast<size_t>(t)];
+        const int pane_count = ws.split_mode ? 2 : 1;
+        for (int p = 0; p < pane_count; ++p) {
+            auto& pane = ws.panes[p];
+            if (IsPaneRemote(pane) || pane.is_search_view || pane.current_path.empty()) {
+                continue;
+            }
+            if (!pane.IsRecycleBin()) {
+                RefreshExpandedSidebarNodesForLocalDir(pane.current_path);
+            }
+            NavigatePane(t, p, pane.current_path, false);
+            any_refreshed = true;
+        }
+    }
+    if (!any_refreshed) {
+        Render();
+    }
+}
+
 void BlinkWindow::RequestLaunchLocalFile(const std::wstring& raw_file_path,
                                          const std::wstring& raw_work_dir,
                                          bool force_runas) {

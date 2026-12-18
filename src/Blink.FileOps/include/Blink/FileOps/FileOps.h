@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 #include <windows.h>
 
@@ -21,11 +22,20 @@ struct ClipboardPayload {
     bool is_cut = false;
 };
 
+struct RecycledItemRecord {
+    std::wstring original_path;
+    std::wstring meta_i_path;
+    std::wstring data_r_path;
+    bool is_directory = false;
+};
+
 enum class UndoKind : uint8_t {
     Rename = 0,
     Move = 1,
     NewFolder = 2,
-    NewFile = 3
+    NewFile = 3,
+    RecycleDelete = 4,
+    RecycleRestore = 5
 };
 
 struct UndoRecord {
@@ -34,6 +44,9 @@ struct UndoRecord {
     std::wstring after_path;
     std::vector<uint8_t> saved_bytes;
     bool allow_large_snapshot = false; // Up to 32 MB for pasted clipboard screenshots / text files
+    std::vector<RecycledItemRecord> recycled_items;
+    std::vector<std::wstring> restored_paths;
+    std::vector<std::pair<std::wstring, std::wstring>> batch_moves;
 };
 
 struct BatchRenamePreview {
@@ -52,7 +65,9 @@ struct ArchiveItem {
 // Native non-paranoid file operations (supports OneDrive, junctions, UNC, \\wsl$, dotfiles).
 OpResult CopyOrMovePaths(HWND owner, const std::vector<std::wstring>& sources,
                          const std::wstring& dest_dir, bool is_move);
-OpResult DeletePathsToRecycleBin(HWND owner, const std::vector<std::wstring>& paths);
+OpResult DeletePathsToRecycleBin(HWND owner,
+                                 const std::vector<std::wstring>& paths,
+                                 std::vector<RecycledItemRecord>* out_recycled = nullptr);
 OpResult DeletePathsPermanently(HWND owner, const std::vector<std::wstring>& paths, bool confirmed);
 OpResult RenamePath(const std::wstring& old_full_path, const std::wstring& new_name);
 OpResult CreateNewFolder(const std::wstring& parent_dir, const std::wstring& base_name = L"新建文件夹");
@@ -76,7 +91,7 @@ OpResult WriteUtf8TextFileToDirectory(const std::wstring& parent_dir,
 bool SetClipboardFiles(HWND owner, const std::vector<std::wstring>& paths, bool is_cut);
 ClipboardPayload ReadClipboardFiles(HWND owner);
 
-// Safe Undo/Redo stack (no .blink-history-* temp folder pollution).
+// Safe Undo/Redo stack (supports Rename, Move, NewFolder, NewFile, RecycleDelete, RecycleRestore).
 class UndoManager final {
 public:
     void Push(UndoRecord rec);

@@ -19,6 +19,8 @@ bool ShowBlinkPropertiesDialog(
     const core::ThemeConfig& theme,
     const core::ThemePalette& palette,
     const std::function<void()>& on_open_system_props,
-    const std::function<void()>& on_open_share_manager);
+    const std::function<void()>& on_open_share_manager,
+    const std::wstring& display_name_override = L"",
+    const std::wstring& display_location_override = L"");
 
 } // namespace blink::app

@@ -307,12 +307,21 @@ void FilePane::RebuildVisible() {
 }
 
 void FilePane::ResortPreservingSelection() {
-    std::unordered_set<std::wstring> sel_names;
-    std::wstring focused_name;
+    const bool key_by_full_path = IsRecycleBin() || is_search_view;
+    auto key_for_vis = [&](size_t vi) -> std::wstring {
+        if (key_by_full_path) {
+            const std::wstring fp = FullPathAtVisible(static_cast<int>(vi));
+            if (!fp.empty()) return core::ToLowerFast(fp);
+        }
+        return entries[visible_indices[vi]].name_lower;
+    };
+
+    std::unordered_set<std::wstring> sel_keys;
+    std::wstring focused_key;
     for (size_t vi = 0; vi < visible_indices.size() && vi < selected.size(); ++vi) {
-        const auto& e = entries[visible_indices[vi]];
-        if (selected[vi]) sel_names.insert(e.name_lower);
-        if (static_cast<int>(vi) == focused_row) focused_name = e.name_lower;
+        const std::wstring k = key_for_vis(vi);
+        if (selected[vi]) sel_keys.insert(k);
+        if (static_cast<int>(vi) == focused_row) focused_key = k;
     }
 
     RecomputeMaxEntrySize();
@@ -335,11 +344,11 @@ void FilePane::ResortPreservingSelection() {
 
     int new_focus = -1;
     for (size_t vi = 0; vi < visible_indices.size(); ++vi) {
-        const auto& e = entries[visible_indices[vi]];
-        if (sel_names.find(e.name_lower) != sel_names.end()) {
+        const std::wstring k = key_for_vis(vi);
+        if (sel_keys.find(k) != sel_keys.end()) {
             selected[vi] = 1;
         }
-        if (!focused_name.empty() && e.name_lower == focused_name) {
+        if (!focused_key.empty() && k == focused_key) {
             new_focus = static_cast<int>(vi);
         }
     }

@@ -36,10 +36,30 @@ struct RemoteDragResult {
     bool any_external_fetch_failed = false;
 };
 
+struct FileDragOutcome {
+    HRESULT hr = S_OK;
+    DWORD drop_effect = DROPEFFECT_NONE;
+    DWORD performed_effect = DROPEFFECT_NONE;
+    DWORD logical_effect = DROPEFFECT_NONE;
+    bool has_performed_effect = false;
+    bool has_logical_effect = false;
+};
+
 // Initiates a standard Windows OLE CF_HDROP drag operation (supports cross-process
 // drag to Explorer/Desktop/Browsers/WeChat/other Blink windows, plus intra-window dual-pane drag).
-// Returns the resulting DROPEFFECT (DROPEFFECT_NONE, DROPEFFECT_COPY, or DROPEFFECT_MOVE).
+// When `prefer_move == true` (e.g. Recycle Bin drag-out), advertises CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE
+// and captures CFSTR_PERFORMEDDROPEFFECT / CFSTR_LOGICALPERFORMEDDROPEFFECT feedback from targets.
+FileDragOutcome StartFileDragDropEx(const std::vector<std::wstring>& paths, bool prefer_move = false);
 DWORD StartFileDragDrop(const std::vector<std::wstring>& paths);
+
+// Creates a standalone COM IDataObject backed by local CF_HDROP (+ optional CFSTR_PREFERREDDROPEFFECT = MOVE).
+// Caller owns 1 reference and must call Release(). Exposed for deterministic COM unit tests.
+IDataObject* CreateLocalFileDataObject(const std::vector<std::wstring>& paths, bool prefer_move = false);
+bool QueryLocalFileDataObjectEffects(IDataObject* obj,
+                                     bool& out_has_performed,
+                                     DWORD& out_performed_effect,
+                                     bool& out_has_logical,
+                                     DWORD& out_logical_effect);
 
 // Initiates a driver-free OLE remote file drag operation:
 // - Always exposes BlinkInternalRemoteDragV1 first so intra-Blink drops stay 100% async with 0ms hover.

@@ -14,6 +14,7 @@
 #include "Blink/Core/Theme.h"
 #include "Blink/Core/ThreadPool.h"
 #include "Blink/FileOps/FileOps.h"
+#include "Blink/FileOps/RecycleBinOps.h"
 #include "Blink/FileOps/ShellSelectBridge.h"
 #include "Blink/FileOps/ShellLauncher.h"
 #include "Blink/Remote/RemoteClient.h"
@@ -230,6 +231,13 @@ struct RemoteClipboardState {
     DWORD clipboard_seq = 0;
 };
 
+struct RecycleClipboardState {
+    bool active = false;
+    bool is_cut = false;
+    std::vector<ops::RecycleBinItem> items;
+    DWORD clipboard_seq = 0;
+};
+
 struct SidebarToggleTarget {
     std::wstring scope_id;
     std::wstring node_key;
@@ -294,6 +302,7 @@ private:
     void GoForward();
     void GoUp();
     void RefreshActivePane();
+    void RefreshAllLocalAndRecyclePanes();
     void ActivateVisibleItem(int pane_idx, int vis_idx, bool force_runas = false);
     void RequestLaunchLocalFile(const std::wstring& raw_file_path,
                                 const std::wstring& raw_work_dir,
@@ -359,6 +368,14 @@ private:
 
     // Everyday File Operations & Preview (BlinkFileActions.cpp)
     std::vector<std::wstring> SelectedPathsOfActivePane() const;
+    std::vector<ops::RecycleBinItem> SelectedRecycleBinItemsOfPane(const FilePane& pane, bool fallback_focus = true) const;
+    void StartRecycleToLocalTransfer(std::vector<ops::RecycleBinItem> items,
+                                     std::wstring local_dest_dir,
+                                     bool consume_from_recycle_bin);
+    void StartRecycleToRemoteTransfer(std::vector<ops::RecycleBinItem> items,
+                                      int target_remote_idx,
+                                      std::wstring target_remote_dir,
+                                      bool consume_from_recycle_bin);
     void CopySelected(bool is_cut);
     void PasteIntoActivePane();
     bool PasteClipboardDirectToActivePane(int mode); // 0=auto (PNG or TXT), 1=image PNG, 2=text TXT
@@ -414,7 +431,9 @@ private:
     void ActivateFromSpare(StartupOptions child_opts);
     void ShowOrUpdateTabGhost(POINT screen_pt, const std::wstring& title, bool merge_ready);
     void HideTabGhost();
-    void OpenBlinkPropertiesForPath(const std::wstring& path);
+    void OpenBlinkPropertiesForPath(const std::wstring& path,
+                                    const std::wstring& display_name_override = L"",
+                                    const std::wstring& display_location_override = L"");
     void ScanLanPeersAsync();
     void ConnectToLanPeer(int peer_idx);
     bool MigrateRemoteProfileToPeer(remote::RemoteProfile& prof, const remote::LanPeerInfo& peer);
@@ -562,11 +581,19 @@ private:
     std::wstring ready_remote_preview_text_;
     std::wstring ready_remote_preview_img_file_;
     RemoteClipboardState remote_clipboard_;
+    RecycleClipboardState recycle_clipboard_;
     bool internal_remote_drag_active_ = false;
     bool internal_remote_drag_dropped_ = false;
     int internal_remote_drag_src_idx_ = -1;
     remote::RemoteProfile internal_remote_drag_profile_;
     std::vector<RemoteTransferItem> internal_remote_drag_items_;
+    bool internal_recycle_drag_active_ = false;
+    bool internal_recycle_drag_dropped_ = false;
+    bool internal_recycle_drop_is_remote_ = false;
+    int internal_recycle_drop_ridx_ = -1;
+    std::wstring internal_recycle_drop_dest_;
+    bool internal_recycle_drop_consume_ = true;
+    std::vector<ops::RecycleBinItem> internal_recycle_drag_items_;
     std::wstring status_toast_;
     std::wstring index_status_text_;
     int hovered_hit_ = -1;

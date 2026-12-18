@@ -453,6 +453,10 @@ void CtxMenuState::OpenForRecycleBinItem(int pane_idx, float x, float y, float w
         {L"↺", L"还原到原位置", L"Enter", CtxAction::RecycleRestore},
         {L"⌖", L"打开原所在文件夹", L"", CtxAction::RecycleOpenOrigDir},
         {L"", L"", L"", CtxAction::None, true},
+        {L"✂", L"剪切（还原到其他位置）", L"Ctrl+X", CtxAction::Cut},
+        {L"⧉", L"复制", L"Ctrl+C", CtxAction::Copy},
+        {L"⎘", L"复制原路径", L"", CtxAction::CopyPath},
+        {L"", L"", L"", CtxAction::None, true},
         {L"✕", L"彻底删除选中项…", L"Del", CtxAction::RecycleDeletePerm, false, true},
         {L"♻", L"清空回收站…", L"", CtxAction::RecycleEmptyBin, false, true},
         {L"", L"", L"", CtxAction::None, true},
@@ -487,6 +491,7 @@ void CtxMenuState::OpenForRecycleBinEmpty(int pane_idx, float x, float y, float 
         items.push_back({L"", L"", L"", CtxAction::None, true});
     }
     items.push_back({L"↻", L"刷新", L"F5", CtxAction::Refresh});
+    items.push_back({L"↩", L"撤销", L"Ctrl+Z", CtxAction::Undo});
     items.push_back({L"☰", L"切换视图模式", L"", CtxAction::ToggleView});
     items.push_back(MakeSortByRootItem(sort_field, sort_asc, true));
     items.push_back({L"◫", L"切换左右分屏", L"F3", CtxAction::ToggleSplit});
