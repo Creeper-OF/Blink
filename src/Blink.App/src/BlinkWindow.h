@@ -303,6 +303,7 @@ private:
     void GoUp();
     void RefreshActivePane();
     void RefreshAllLocalAndRecyclePanes();
+    void SetSplitPaneEnabled(bool enable);
     void ActivateVisibleItem(int pane_idx, int vis_idx, bool force_runas = false);
     void RequestLaunchLocalFile(const std::wstring& raw_file_path,
                                 const std::wstring& raw_work_dir,

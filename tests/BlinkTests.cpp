@@ -1793,8 +1793,8 @@ int wmain(int argc, wchar_t** argv) {
 
     // 14. v2.9.7 Cross-Process SHOpenFolderAndSelectItems Protocol (SWC_BROWSER + get_Document + Alias PIDLs + Non-Blocking STA)
     {
-        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.14",
-              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.14 across build targets");
+        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.15",
+              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.15 across build targets");
 
         const std::wstring rev_dir = blink::core::JoinPath(root, L"v297_shell_select");
         CreateDirectoryW(rev_dir.c_str(), nullptr);
@@ -3561,6 +3561,82 @@ int wmain(int argc, wchar_t** argv) {
                   has_empty_undo && has_item_copy && has_item_cut && has_item_copypath,
                   "Recycle Bin ResortPreservingSelection isolates duplicate filenames by $R path and exposes Undo/Copy/Cut/CopyPath menus");
         }
+    }
+
+    // 22. v2.9.15 Remote (SFTP / WebDAV) Split-Pane URI Routing, '/' vs '\' Slash Normalization & Tab DisplayTitle
+    {
+        blink::remote::RemoteProfile p_nas;
+        p_nas.name = L"nas";
+        p_nas.protocol = blink::remote::RemoteProtocol::Sftp;
+        p_nas.endpoint = L"192.168.1.50";
+        p_nas.port = 22;
+
+        blink::remote::RemoteProfile p_main;
+        p_main.name = L"主站点";
+        p_main.protocol = blink::remote::RemoteProtocol::WebDav;
+        p_main.endpoint = L"https://dav.0721.blog:8443/dav";
+
+        blink::remote::RemoteProfile p_spaced;
+        p_spaced.name = L"My Office NAS";
+        p_spaced.protocol = blink::remote::RemoteProtocol::Sftp;
+        p_spaced.endpoint = L"10.0.0.8";
+
+        const std::vector<blink::remote::RemoteProfile> profs = {p_nas, p_main, p_spaced};
+
+        // 22a. Canonical formatting + standard & space-separated SFTP/WebDAV URI parsing
+        const std::wstring canon_uri = blink::remote::FormatRemoteLocationUri(
+            p_nas, LR"(\vol02\1000-1\GoogleDrive\Work\Project\Blink\Windows版本\)");
+        int idx1 = -1, idx2 = -1, idx3 = -1;
+        std::wstring dir1, dir2, dir3;
+        const bool ok1 = blink::remote::TryParseRemoteLocationUri(canon_uri, profs, -1, idx1, dir1);
+        const bool ok2 = blink::remote::TryParseRemoteLocationUri(
+            L"sftp://nas /vol02/1000-1/GoogleDrive/Work/Project/Blink/Windows版本", profs, -1, idx2, dir2);
+        const bool ok3 = blink::remote::TryParseRemoteLocationUri(
+            L"sftp://My Office NAS /vol02/shared/photos/", profs, -1, idx3, dir3);
+
+        Check(canon_uri == L"sftp://nas/vol02/1000-1/GoogleDrive/Work/Project/Blink/Windows版本" &&
+              ok1 && idx1 == 0 && dir1 == L"/vol02/1000-1/GoogleDrive/Work/Project/Blink/Windows版本" &&
+              ok2 && idx2 == 0 && dir2 == L"/vol02/1000-1/GoogleDrive/Work/Project/Blink/Windows版本" &&
+              ok3 && idx3 == 2 && dir3 == L"/vol02/shared/photos",
+              "FormatRemoteLocationUri & TryParseRemoteLocationUri resolve SFTP/WebDAV URIs (including profile names with spaces)");
+
+        // 22b. Backslash-mangled URIs (e.g. after Win32 NormalizeDirectoryPath converted '/' -> '\') recover clean POSIX '/' paths
+        const std::wstring mangled_double = blink::core::NormalizeDirectoryPath(
+            L"sftp://nas /vol02/1000-1/GoogleDrive/Work/Project/Blink/Windows版本");
+        const std::wstring mangled_single = LR"(sftp:\nas\vol02\1000-1\Windows版本)";
+        const std::wstring mangled_dav = LR"(webdav:\\主站点\\OpenList\\GoogleDrive\\)";
+
+        int m_idx1 = -1, m_idx2 = -1, m_idx3 = -1, m_bad = -1;
+        std::wstring m_dir1, m_dir2, m_dir3, m_baddir, bad_host;
+        const bool m_ok1 = blink::remote::IsRemoteLocationUri(mangled_double) &&
+                           blink::remote::TryParseRemoteLocationUri(mangled_double, profs, -1, m_idx1, m_dir1);
+        const bool m_ok2 = blink::remote::IsRemoteLocationUri(mangled_single) &&
+                           blink::remote::TryParseRemoteLocationUri(mangled_single, profs, -1, m_idx2, m_dir2);
+        const bool m_ok3 = blink::remote::IsRemoteLocationUri(mangled_dav) &&
+                           blink::remote::TryParseRemoteLocationUri(mangled_dav, profs, -1, m_idx3, m_dir3);
+        const bool rejected_local = !blink::remote::IsRemoteLocationUri(LR"(C:\Users\Creeper\Desktop)");
+        const bool rejected_unknown = !blink::remote::TryParseRemoteLocationUri(
+            L"sftp://nonexistent_host/vol02", profs, 0, m_bad, m_baddir, &bad_host);
+
+        Check(m_ok1 && m_idx1 == 0 && m_dir1 == L"/vol02/1000-1/GoogleDrive/Work/Project/Blink/Windows版本" &&
+              m_ok2 && m_idx2 == 0 && m_dir2 == L"/vol02/1000-1/Windows版本" &&
+              m_ok3 && m_idx3 == 1 && m_dir3 == L"/OpenList/GoogleDrive" &&
+              rejected_local && rejected_unknown && bad_host == L"nonexistent_host",
+              "IsRemoteLocationUri & TryParseRemoteLocationUri heal '\\' vs '/' mangled remote paths without affecting local drives");
+
+        // 22c. Remote FilePane::DisplayTitle extracts clean POSIX leaf folder name and root profile label
+        blink::app::FilePane rem_pane;
+        rem_pane.remote_idx = 0;
+        rem_pane.remote_dir = L"/vol02/1000-1/GoogleDrive/Work/Project/Blink/Windows版本";
+        rem_pane.current_path = blink::remote::FormatRemoteLocationUri(p_nas, rem_pane.remote_dir);
+        const std::wstring leaf_title = rem_pane.DisplayTitle();
+
+        rem_pane.remote_dir = L"/";
+        rem_pane.current_path = blink::remote::FormatRemoteLocationUri(p_nas, rem_pane.remote_dir);
+        const std::wstring root_title = rem_pane.DisplayTitle();
+
+        Check(leaf_title == L"Windows版本" && root_title == L"nas",
+              "FilePane::DisplayTitle renders clean leaf directory name and root profile name for remote POSIX paths");
     }
 
     // Clean up temp folder

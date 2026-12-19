@@ -97,6 +97,14 @@ RemoteOpResult WebDavCopy(const RemoteProfile& prof, const std::wstring& src_rem
 // Native Persistent libssh2 (WinCNG) SFTP Engine (zero subprocesses, 15-40ms readdir, streaming progress)
 bool IsSafeSshToken(const std::wstring& token);
 std::wstring NormalizeRemotePath(const std::wstring& raw);
+bool IsRemoteLocationUri(const std::wstring& raw_input);
+std::wstring FormatRemoteLocationUri(const RemoteProfile& prof, const std::wstring& remote_dir);
+bool TryParseRemoteLocationUri(const std::wstring& raw_input,
+                               const std::vector<RemoteProfile>& profiles,
+                               int fallback_remote_idx,
+                               int& out_remote_idx,
+                               std::wstring& out_remote_dir,
+                               std::wstring* out_host_token = nullptr);
 RemoteOpResult SftpList(const RemoteProfile& prof, const std::wstring& remote_dir, bool force_refresh = false);
 RemoteOpResult SftpDownload(const RemoteProfile& prof, const std::wstring& remote_path,
                             const std::wstring& local_file, RemoteProgressCallback progress = nullptr);

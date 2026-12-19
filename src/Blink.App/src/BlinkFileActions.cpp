@@ -1194,13 +1194,7 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
             Render();
             break;
         case CtxAction::ToggleSplit:
-            ws.split_mode = !ws.split_mode;
-            if (ws.split_mode && ws.panes[1].current_path.empty() && !ws.panes[0].current_path.empty()) {
-                NavigatePane(active_tab_, 1, ws.panes[0].current_path, true);
-            }
-            settings_.split_pane = ws.split_mode;
-            core::SaveSettings(settings_);
-            Render();
+            SetSplitPaneEnabled(!ws.split_mode);
             break;
         case CtxAction::OpenTerminal: OpenTerminalInActivePane(); break;
         case CtxAction::Properties: {

@@ -199,6 +199,30 @@ void BlinkWindow::NavigatePane(int tab_idx, int pane_idx, const std::wstring& ra
     if (pane_idx < 0 || pane_idx > 1) return;
 
     auto& pane = tabs_[static_cast<size_t>(tab_idx)].panes[pane_idx];
+
+    // Guardrail: never allow sftp:// or webdav:// (even if slash-mangled with '\') to fall through
+    // into core::NormalizeDirectoryPath / Win32 FindFirstFileExW! Route directly to BrowseRemoteProfileInPane.
+    if (remote::IsRemoteLocationUri(raw_path)) {
+        int matched_ridx = -1;
+        std::wstring parsed_rdir;
+        std::wstring host_tok;
+        if (remote::TryParseRemoteLocationUri(raw_path, remotes_, pane.remote_idx,
+                                              matched_ridx, parsed_rdir, &host_tok) &&
+            matched_ridx >= 0) {
+            BrowseRemoteProfileInPane(tab_idx, pane_idx, matched_ridx, parsed_rdir, push_history);
+            return;
+        }
+        pane.is_loading = false;
+        pane.is_search_view = false;
+        pane.entries.clear();
+        pane.visible_indices.clear();
+        pane.selected.clear();
+        pane.error_message = L"未找到匹配的远端连接：" + (host_tok.empty() ? raw_path : host_tok);
+        status_toast_ = pane.error_message;
+        Render();
+        return;
+    }
+
     const std::wstring norm = core::NormalizeDirectoryPath(raw_path);
     pane.remote_idx = -1;
     pane.remote_dir.clear();
@@ -434,6 +458,38 @@ void BlinkWindow::RefreshAllLocalAndRecyclePanes() {
     if (!any_refreshed) {
         Render();
     }
+}
+
+void BlinkWindow::SetSplitPaneEnabled(bool enable) {
+    if (active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return;
+    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    ws.split_mode = enable;
+    if (!ws.split_mode) {
+        compare_mode_ = false;
+        ws.active_pane = 0;
+    }
+    SyncPaneWatchers();
+    SyncShellSelectFolder();
+
+    if (ws.split_mode &&
+        !IsPaneRemote(ws.panes[1]) &&
+        ws.panes[1].current_path.empty() &&
+        !ws.panes[1].is_search_view) {
+        const auto& left = ws.panes[0];
+        ws.panes[1].view_mode = left.view_mode;
+        ws.panes[1].sort_field = left.sort_field;
+        ws.panes[1].sort_asc = left.sort_asc;
+        ws.panes[1].group_by = left.group_by;
+        if (IsPaneRemote(left)) {
+            BrowseRemoteProfileInPane(active_tab_, 1, left.remote_idx, left.remote_dir, true);
+        } else if (!left.current_path.empty() && !left.is_search_view) {
+            NavigatePane(active_tab_, 1, left.current_path, true);
+        }
+    }
+
+    settings_.split_pane = ws.split_mode;
+    core::SaveSettings(settings_);
+    Render();
 }
 
 void BlinkWindow::RequestLaunchLocalFile(const std::wstring& raw_file_path,
@@ -971,7 +1027,12 @@ void BlinkWindow::RunGlobalSearch(const std::wstring& query) {
 
     if (query.empty()) {
         if (pane.is_search_view) {
-            NavigatePane(active_tab_, ws.split_mode ? ws.active_pane : 0, pane.current_path, false);
+            const int target_p = ws.split_mode ? ws.active_pane : 0;
+            if (IsPaneRemote(pane)) {
+                BrowseRemoteProfileInPane(active_tab_, target_p, pane.remote_idx, pane.remote_dir, false);
+            } else {
+                NavigatePane(active_tab_, target_p, pane.current_path, false);
+            }
         } else {
             Render();
         }
@@ -1174,8 +1235,7 @@ void BlinkWindow::BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remot
     remote_states_[remote_idx] = remote::RemoteConnState::Syncing;
     if (tab_idx == active_tab_) SyncPaneWatchers();
 
-    pane.current_path = (prof.protocol == remote::RemoteProtocol::Sftp ? L"sftp://" : L"webdav://") +
-                        prof.name + L" " + pane.remote_dir;
+    pane.current_path = remote::FormatRemoteLocationUri(prof, pane.remote_dir);
     pane.is_search_view = false;
     pane.error_message.clear();
     pane.load_generation++;

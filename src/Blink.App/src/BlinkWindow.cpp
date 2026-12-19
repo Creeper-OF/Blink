@@ -2251,7 +2251,11 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
             case HitKind::GlobalSearchToggle:
                 global_search_mode_ = !global_search_mode_;
                 if (!global_search_mode_ && ws.Active().is_search_view) {
-                    NavigatePane(active_tab_, active_p, ws.Active().current_path, false);
+                    if (IsPaneRemote(ws.Active())) {
+                        BrowseRemoteProfileInPane(active_tab_, active_p, ws.Active().remote_idx, ws.Active().remote_dir, false);
+                    } else {
+                        NavigatePane(active_tab_, active_p, ws.Active().current_path, false);
+                    }
                 } else {
                     Render();
                 }
@@ -2325,18 +2329,7 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
                 return;
             }
             case HitKind::SplitToggle:
-                ws.split_mode = !ws.split_mode;
-                if (!ws.split_mode) {
-                    compare_mode_ = false;
-                    ws.active_pane = 0;
-                }
-                SyncShellSelectFolder();
-                if (ws.split_mode && ws.panes[1].current_path.empty() && !ws.panes[0].current_path.empty()) {
-                    NavigatePane(active_tab_, 1, ws.panes[0].current_path, true);
-                }
-                settings_.split_pane = ws.split_mode;
-                core::SaveSettings(settings_);
-                Render();
+                SetSplitPaneEnabled(!ws.split_mode);
                 return;
             case HitKind::CompareToggle:
                 compare_mode_ = !compare_mode_;
@@ -3222,9 +3215,7 @@ void BlinkWindow::OnKeyDown(WPARAM vk) {
     }
     if (match("refresh")) { RefreshActivePane(); return; }
     if (match("split_pane") || (ctrl && !shift && !alt && vku == VK_OEM_5)) {
-        ws.split_mode = !ws.split_mode;
-        SyncPaneWatchers();
-        Render();
+        SetSplitPaneEnabled(!ws.split_mode);
         return;
     }
     if (match("go_up")) { GoUp(); return; }
@@ -3483,37 +3474,20 @@ void BlinkWindow::CommitEditOverlay(bool apply) {
                 OpenTerminalInActivePane(low);
                 return;
             }
-            const bool is_sftp_url = low.starts_with(L"sftp://");
-            const bool is_dav_url  = low.starts_with(L"webdav://");
-            if (is_sftp_url || is_dav_url) {
-                std::wstring norm_url = addr;
-                for (auto& ch : norm_url) if (ch == L'\\') ch = L'/';
-                const size_t rest_pos = is_sftp_url ? 7 : 9;
-                std::wstring rest = norm_url.substr(rest_pos);
-                size_t slash = rest.find(L'/');
-                std::wstring prof_key = (slash == std::wstring::npos) ? rest : rest.substr(0, slash);
-                std::wstring rdir = (slash == std::wstring::npos) ? L"/" : rest.substr(slash);
-                while (!prof_key.empty() && prof_key.back() == L' ') prof_key.pop_back();
-                const std::wstring prof_low = core::ToLowerFast(prof_key);
+            if (remote::IsRemoteLocationUri(addr)) {
                 int matched = -1;
-                for (int i = 0; i < static_cast<int>(remotes_.size()); ++i) {
-                    const auto& rp = remotes_[static_cast<size_t>(i)];
-                    if (core::ToLowerFast(rp.name) == prof_low || core::ToLowerFast(rp.endpoint) == prof_low) {
-                        matched = i;
-                        break;
-                    }
-                }
-                if (matched < 0 && IsPaneRemote(ws.panes[active_p])) {
-                    matched = ws.panes[active_p].remote_idx;
-                }
-                if (matched >= 0) {
-                    BrowseRemoteProfileInPane(active_tab_, active_p, matched, remote::NormalizeRemotePath(rdir));
+                std::wstring rdir;
+                std::wstring host_tok;
+                if (remote::TryParseRemoteLocationUri(addr, remotes_, ws.panes[active_p].remote_idx,
+                                                      matched, rdir, &host_tok) &&
+                    matched >= 0) {
+                    BrowseRemoteProfileInPane(active_tab_, active_p, matched, rdir);
                 } else {
-                    status_toast_ = L"未找到匹配的远端连接：" + prof_key;
+                    status_toast_ = L"未找到匹配的远端连接：" + (host_tok.empty() ? addr : host_tok);
                     Render();
                 }
             } else if (IsPaneRemote(ws.panes[active_p]) &&
-                       !addr.empty() && addr.front() == L'/') {
+                       !addr.empty() && (addr.front() == L'/' || addr.front() == L'\\')) {
                 BrowseRemoteProfileInPane(active_tab_, active_p, ws.panes[active_p].remote_idx, remote::NormalizeRemotePath(addr));
             } else {
                 NavigatePane(active_tab_, active_p, addr, true);
@@ -4725,20 +4699,11 @@ void BlinkWindow::ExecuteCommandPaletteIndex(int filtered_idx) {
         case 2: ws.Active().view_mode = core::ViewMode::Details;   PersistPaneViewPrefs(ws.Active()); break;
         case 3: ws.Active().view_mode = core::ViewMode::Compact;   PersistPaneViewPrefs(ws.Active()); break;
         case 4:
-            ws.split_mode = !ws.split_mode;
-            if (!ws.split_mode) compare_mode_ = false;
-            if (ws.split_mode && ws.panes[1].current_path.empty() && !ws.panes[0].current_path.empty()) {
-                NavigatePane(active_tab_, 1, ws.panes[0].current_path, true);
-            }
-            settings_.split_pane = ws.split_mode;
-            core::SaveSettings(settings_);
-            break;
+            SetSplitPaneEnabled(!ws.split_mode);
+            return;
         case 5:
             if (!ws.split_mode) {
-                ws.split_mode = true;
-                if (ws.panes[1].current_path.empty() && !ws.panes[0].current_path.empty()) {
-                    NavigatePane(active_tab_, 1, ws.panes[0].current_path, true);
-                }
+                SetSplitPaneEnabled(true);
             }
             compare_mode_ = !compare_mode_;
             status_toast_ = compare_mode_ ? L"已开启双栏目录差异对比" : L"已关闭双栏目录对比";

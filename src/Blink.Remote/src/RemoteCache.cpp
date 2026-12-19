@@ -1,4 +1,5 @@
 #include "Blink/Remote/RemoteClient.h"
+#include "Blink/Core/FileBrowser.h"
 
 #include <fstream>
 #include <mutex>
@@ -171,6 +172,149 @@ std::wstring NormalizeRemotePath(const std::wstring& raw) {
     }
     while (norm.size() > 1 && norm.back() == L'/') norm.pop_back();
     return norm;
+}
+
+namespace {
+
+std::wstring TrimWideSpacesAndQuotes(std::wstring s) {
+    auto is_trim = [](wchar_t ch) {
+        return ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n' || ch == L'"';
+    };
+    while (!s.empty() && is_trim(s.front())) s.erase(s.begin());
+    while (!s.empty() && is_trim(s.back())) s.pop_back();
+    return s;
+}
+
+std::wstring StripHttpSchemeForMatch(std::wstring ep) {
+    ep = TrimWideSpacesAndQuotes(std::move(ep));
+    for (auto& ch : ep) {
+        if (ch == L'\\') ch = L'/';
+    }
+    const std::wstring low = core::ToLowerFast(ep);
+    if (low.starts_with(L"https://")) ep.erase(0, 8);
+    else if (low.starts_with(L"http://")) ep.erase(0, 7);
+    while (!ep.empty() && ep.back() == L'/') ep.pop_back();
+    return ep;
+}
+
+} // namespace
+
+bool IsRemoteLocationUri(const std::wstring& raw_input) {
+    std::wstring s = TrimWideSpacesAndQuotes(raw_input);
+    if (s.empty()) return false;
+    for (auto& ch : s) {
+        if (ch == L'\\') ch = L'/';
+    }
+    const std::wstring low = core::ToLowerFast(s);
+    return low.starts_with(L"sftp:/") || low.starts_with(L"webdav:/");
+}
+
+std::wstring FormatRemoteLocationUri(const RemoteProfile& prof, const std::wstring& remote_dir) {
+    const std::wstring scheme = (prof.protocol == RemoteProtocol::Sftp) ? L"sftp://" : L"webdav://";
+    const std::wstring label = prof.name.empty() ? StripHttpSchemeForMatch(prof.endpoint) : prof.name;
+    return scheme + label + NormalizeRemotePath(remote_dir);
+}
+
+bool TryParseRemoteLocationUri(const std::wstring& raw_input,
+                               const std::vector<RemoteProfile>& profiles,
+                               int fallback_remote_idx,
+                               int& out_remote_idx,
+                               std::wstring& out_remote_dir,
+                               std::wstring* out_host_token) {
+    out_remote_idx = -1;
+    out_remote_dir = L"/";
+    if (out_host_token) out_host_token->clear();
+
+    std::wstring s = TrimWideSpacesAndQuotes(raw_input);
+    if (s.empty()) return false;
+    for (auto& ch : s) {
+        if (ch == L'\\') ch = L'/';
+    }
+    const std::wstring low = core::ToLowerFast(s);
+    const bool is_sftp = low.starts_with(L"sftp:/");
+    const bool is_dav = low.starts_with(L"webdav:/");
+    if (!is_sftp && !is_dav) return false;
+
+    const RemoteProtocol wanted_proto = is_sftp ? RemoteProtocol::Sftp : RemoteProtocol::WebDav;
+    size_t pos = is_sftp ? 5 : 7; // right after "sftp:" or "webdav:"
+    while (pos < s.size() && (s[pos] == L'/' || s[pos] == L' ')) {
+        ++pos;
+    }
+    const std::wstring rest = s.substr(pos);
+    const std::wstring rest_low = core::ToLowerFast(rest);
+
+    auto match_prefix_boundary = [&](const std::wstring& candidate_raw, size_t& out_consumed) -> bool {
+        const std::wstring key = TrimWideSpacesAndQuotes(candidate_raw);
+        if (key.empty()) return false;
+        const std::wstring key_low = core::ToLowerFast(key);
+        if (!rest_low.starts_with(key_low)) return false;
+        size_t after = key_low.size();
+        while (after < rest.size() && rest[after] == L' ') {
+            ++after;
+        }
+        if (after == rest.size() || rest[after] == L'/') {
+            out_consumed = after;
+            return true;
+        }
+        return false;
+    };
+
+    int best_idx = -1;
+    int best_proto_score = -1;
+    size_t best_key_len = 0;
+    size_t best_consumed = 0;
+
+    for (int i = 0; i < static_cast<int>(profiles.size()); ++i) {
+        const auto& rp = profiles[static_cast<size_t>(i)];
+        if (rp.protocol == RemoteProtocol::Smb) continue;
+        const int proto_score = (rp.protocol == wanted_proto) ? 1 : 0;
+
+        const std::wstring candidates[3] = {
+            rp.name,
+            rp.endpoint,
+            StripHttpSchemeForMatch(rp.endpoint),
+        };
+        for (const auto& cand : candidates) {
+            if (cand.empty()) continue;
+            size_t consumed = 0;
+            if (match_prefix_boundary(cand, consumed)) {
+                const size_t klen = TrimWideSpacesAndQuotes(cand).size();
+                if (proto_score > best_proto_score ||
+                    (proto_score == best_proto_score && klen > best_key_len)) {
+                    best_idx = i;
+                    best_proto_score = proto_score;
+                    best_key_len = klen;
+                    best_consumed = consumed;
+                }
+            }
+        }
+    }
+
+    if (best_idx >= 0) {
+        const std::wstring raw_dir = (best_consumed < rest.size()) ? rest.substr(best_consumed) : L"/";
+        out_remote_idx = best_idx;
+        out_remote_dir = NormalizeRemotePath(raw_dir);
+        if (out_host_token) {
+            const auto& bp = profiles[static_cast<size_t>(best_idx)];
+            *out_host_token = bp.name.empty() ? bp.endpoint : bp.name;
+        }
+        return true;
+    }
+
+    const size_t slash = rest.find(L'/');
+    std::wstring host_tok = (slash == std::wstring::npos) ? rest : rest.substr(0, slash);
+    while (!host_tok.empty() && host_tok.back() == L' ') host_tok.pop_back();
+    if (out_host_token) *out_host_token = host_tok;
+
+    if (host_tok.empty() &&
+        fallback_remote_idx >= 0 &&
+        fallback_remote_idx < static_cast<int>(profiles.size()) &&
+        profiles[static_cast<size_t>(fallback_remote_idx)].protocol != RemoteProtocol::Smb) {
+        out_remote_idx = fallback_remote_idx;
+        out_remote_dir = NormalizeRemotePath(slash == std::wstring::npos ? L"/" : rest.substr(slash));
+        return true;
+    }
+    return false;
 }
 
 std::wstring RemoteCacheKey(const RemoteProfile& prof, const std::wstring& remote_dir) {

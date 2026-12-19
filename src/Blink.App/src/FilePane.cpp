@@ -1,4 +1,5 @@
 #include "FilePane.h"
+#include "Blink/Remote/RemoteClient.h"
 
 #include <algorithm>
 #include <unordered_map>
@@ -7,12 +8,30 @@
 namespace blink::app {
 
 std::wstring FilePane::DisplayTitle() const {
-    if (current_path.empty()) return L"主页";
+    if (current_path.empty() && !IsRemote()) return L"主页";
     if (IsRecycleBin()) return L"回收站";
+    if (IsRemote()) {
+        const std::wstring norm_r = remote::NormalizeRemotePath(remote_dir);
+        if (norm_r.size() > 1) {
+            const size_t sl = norm_r.find_last_of(L'/');
+            if (sl != std::wstring::npos && sl + 1 < norm_r.size()) {
+                return norm_r.substr(sl + 1);
+            }
+        }
+        std::wstring host = current_path;
+        const size_t scheme = host.find(L"://");
+        if (scheme != std::wstring::npos) host.erase(0, scheme + 3);
+        while (!host.empty() && (host.back() == L'/' || host.back() == L' ')) host.pop_back();
+        const size_t sl = host.find(L'/');
+        if (sl != std::wstring::npos) host.resize(sl);
+        while (!host.empty() && host.back() == L' ') host.pop_back();
+        if (!host.empty()) return host;
+        return L"远端存储";
+    }
     if (current_path.size() == 3 && current_path[1] == L':') {
         return L"磁盘 (" + current_path.substr(0, 2) + L")";
     }
-    const size_t slash = current_path.find_last_of(L'\\');
+    const size_t slash = current_path.find_last_of(L"\\/");
     if (slash != std::wstring::npos && slash + 1 < current_path.size()) {
         return current_path.substr(slash + 1);
     }
