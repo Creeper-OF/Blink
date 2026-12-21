@@ -103,6 +103,8 @@ bool StartOrUpdateShareServer(const ShareConfig& cfg, std::wstring* out_err = nu
 void StopShareServer();
 bool IsShareServerRunning();
 uint16_t ActiveShareServerPort();
+void ClearShareServerThumbCache();
+size_t ShareServerThumbCacheCount();
 
 // LAN Peer Discovery (UDP candidate ports 52441, 52451, 52461; only replies when ShareConfig::enabled == true)
 std::vector<uint16_t> LanDiscoveryCandidatePorts();

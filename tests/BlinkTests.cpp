@@ -48,6 +48,8 @@
 #include <thread>
 #include <vector>
 #include <windows.h>
+#include <winhttp.h>
+#include <wincodec.h>
 
 namespace {
 
@@ -1793,8 +1795,8 @@ int wmain(int argc, wchar_t** argv) {
 
     // 14. v2.9.7 Cross-Process SHOpenFolderAndSelectItems Protocol (SWC_BROWSER + get_Document + Alias PIDLs + Non-Blocking STA)
     {
-        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.15",
-              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.15 across build targets");
+        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.16",
+              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.16 across build targets");
 
         const std::wstring rev_dir = blink::core::JoinPath(root, L"v297_shell_select");
         CreateDirectoryW(rev_dir.c_str(), nullptr);
@@ -3637,6 +3639,355 @@ int wmain(int argc, wchar_t** argv) {
 
         Check(leaf_title == L"Windows版本" && root_title == L"nas",
               "FilePane::DisplayTitle renders clean leaf directory name and root profile name for remote POSIX paths");
+    }
+
+    // 23. v2.9.16 Dual-End WebDAV Fast Thumbnail (?blink_thumb=<px>) Server, LRU, MP3/FLAC Cover & 3rd-Party Circuit Breaker
+    {
+        const std::wstring thumb_dir = root + L"\\blink_thumb_v2916";
+        CreateDirectoryW(thumb_dir.c_str(), nullptr);
+
+        // Helper: generate a real valid PNG of exact (img_w x img_h) in memory via WIC
+        auto make_test_png_bytes = [](UINT img_w, UINT img_h) -> std::vector<uint8_t> {
+            std::vector<uint8_t> out;
+            Microsoft::WRL::ComPtr<IWICImagingFactory> fac;
+            if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac))) || !fac) {
+                return out;
+            }
+            std::vector<uint8_t> bgra(static_cast<size_t>(img_w) * img_h * 4);
+            for (UINT y = 0; y < img_h; ++y) {
+                for (UINT x = 0; x < img_w; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * img_w + x) * 4;
+                    bgra[idx + 0] = static_cast<uint8_t>((x * 255) / std::max<UINT>(1, img_w));
+                    bgra[idx + 1] = static_cast<uint8_t>((y * 255) / std::max<UINT>(1, img_h));
+                    bgra[idx + 2] = 180;
+                    bgra[idx + 3] = 255;
+                }
+            }
+            Microsoft::WRL::ComPtr<IStream> strm;
+            if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &strm)) || !strm) return out;
+            Microsoft::WRL::ComPtr<IWICBitmap> bmp;
+            if (FAILED(fac->CreateBitmapFromMemory(img_w, img_h, GUID_WICPixelFormat32bppBGRA,
+                                                   img_w * 4, static_cast<UINT>(bgra.size()),
+                                                   bgra.data(), &bmp))) return out;
+            Microsoft::WRL::ComPtr<IWICBitmapEncoder> enc;
+            if (FAILED(fac->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc))) return out;
+            if (FAILED(enc->Initialize(strm.Get(), WICBitmapEncoderNoCache))) return out;
+            Microsoft::WRL::ComPtr<IWICBitmapFrameEncode> frm;
+            if (FAILED(enc->CreateNewFrame(&frm, nullptr))) return out;
+            if (FAILED(frm->Initialize(nullptr)) || FAILED(frm->SetSize(img_w, img_h)) ||
+                FAILED(frm->WriteSource(bmp.Get(), nullptr)) || FAILED(frm->Commit()) || FAILED(enc->Commit())) {
+                return out;
+            }
+            STATSTG st{};
+            HGLOBAL hg = nullptr;
+            if (SUCCEEDED(strm->Stat(&st, STATFLAG_NONAME)) && st.cbSize.QuadPart > 0 &&
+                SUCCEEDED(GetHGlobalFromStream(strm.Get(), &hg)) && hg) {
+                const void* p = GlobalLock(hg);
+                if (p) {
+                    out.assign(static_cast<const uint8_t*>(p),
+                               static_cast<const uint8_t*>(p) + static_cast<size_t>(st.cbSize.QuadPart));
+                    GlobalUnlock(hg);
+                }
+            }
+            return out;
+        };
+
+        auto query_encoded_image_dims = [](const void* data, size_t len, UINT& out_w, UINT& out_h) -> bool {
+            out_w = 0; out_h = 0;
+            Microsoft::WRL::ComPtr<IWICImagingFactory> fac;
+            if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac))) || !fac) return false;
+            Microsoft::WRL::ComPtr<IWICStream> strm;
+            Microsoft::WRL::ComPtr<IWICBitmapDecoder> dec;
+            Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frm;
+            if (FAILED(fac->CreateStream(&strm)) ||
+                FAILED(strm->InitializeFromMemory(reinterpret_cast<WICInProcPointer>(const_cast<void*>(data)), static_cast<DWORD>(len))) ||
+                FAILED(fac->CreateDecoderFromStream(strm.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &dec)) ||
+                FAILED(dec->GetFrame(0, &frm)) ||
+                FAILED(frm->GetSize(&out_w, &out_h))) {
+                return false;
+            }
+            return out_w > 0 && out_h > 0;
+        };
+
+        const std::vector<uint8_t> png_640x480 = make_test_png_bytes(640, 480);
+        const std::vector<uint8_t> cover_400x300 = make_test_png_bytes(400, 300);
+
+        const std::wstring photo_path = thumb_dir + L"\\photo_640x480.png";
+        const std::wstring mp3_path   = thumb_dir + L"\\track_id3v2_utf16.mp3";
+        const std::wstring flac_path  = thumb_dir + L"\\track_picture.flac";
+        const std::wstring txt_path   = thumb_dir + L"\\notes.txt";
+
+        {
+            std::ofstream fp(photo_path, std::ios::binary | std::ios::trunc);
+            fp.write(reinterpret_cast<const char*>(png_640x480.data()), static_cast<std::streamsize>(png_640x480.size()));
+        }
+        {
+            std::ofstream ft(txt_path, std::ios::binary | std::ios::trunc);
+            ft << "plain text without thumbnail";
+        }
+
+        // 23a. Build real MP3 (ID3v2.3 APIC with UTF-16LE BOM description "Cover") & FLAC (METADATA_BLOCK_PICTURE type 6)
+        {
+            std::vector<uint8_t> apic_payload;
+            apic_payload.push_back(0x01); // text encoding = UTF-16 with BOM
+            const char mime[] = "image/png";
+            apic_payload.insert(apic_payload.end(), mime, mime + sizeof(mime)); // includes trailing NUL
+            apic_payload.push_back(0x03); // picture type = Front Cover
+            // UTF-16LE BOM + "Cover" + 2-byte aligned 0x00 0x00 terminator (tests ASCII trailing 0x00 + 0x0000 boundary!)
+            const uint8_t desc_utf16[] = {0xFF, 0xFE, 'C', 0x00, 'o', 0x00, 'v', 0x00, 'e', 0x00, 'r', 0x00, 0x00, 0x00};
+            apic_payload.insert(apic_payload.end(), desc_utf16, desc_utf16 + sizeof(desc_utf16));
+            apic_payload.insert(apic_payload.end(), cover_400x300.begin(), cover_400x300.end());
+
+            const uint32_t fsz = static_cast<uint32_t>(apic_payload.size());
+            const uint32_t tag_sz = 10u + fsz;
+            std::vector<uint8_t> mp3_bytes = {
+                'I', 'D', '3', 0x03, 0x00, 0x00,
+                static_cast<uint8_t>((tag_sz >> 21) & 0x7Fu),
+                static_cast<uint8_t>((tag_sz >> 14) & 0x7Fu),
+                static_cast<uint8_t>((tag_sz >> 7) & 0x7Fu),
+                static_cast<uint8_t>(tag_sz & 0x7Fu),
+                'A', 'P', 'I', 'C',
+                static_cast<uint8_t>((fsz >> 24) & 0xFFu),
+                static_cast<uint8_t>((fsz >> 16) & 0xFFu),
+                static_cast<uint8_t>((fsz >> 8) & 0xFFu),
+                static_cast<uint8_t>(fsz & 0xFFu),
+                0x00, 0x00
+            };
+            mp3_bytes.insert(mp3_bytes.end(), apic_payload.begin(), apic_payload.end());
+            // Dummy MPEG frame tail
+            mp3_bytes.insert(mp3_bytes.end(), {0xFF, 0xFB, 0x90, 0x64, 0x00, 0x00, 0x00, 0x00});
+            std::ofstream fm(mp3_path, std::ios::binary | std::ios::trunc);
+            fm.write(reinterpret_cast<const char*>(mp3_bytes.data()), static_cast<std::streamsize>(mp3_bytes.size()));
+        }
+        {
+            auto push_be32 = [](std::vector<uint8_t>& v, uint32_t x) {
+                v.push_back(static_cast<uint8_t>((x >> 24) & 0xFFu));
+                v.push_back(static_cast<uint8_t>((x >> 16) & 0xFFu));
+                v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+                v.push_back(static_cast<uint8_t>(x & 0xFFu));
+            };
+            std::vector<uint8_t> pic_blk;
+            push_be32(pic_blk, 3); // Front Cover
+            const std::string mime = "image/png";
+            push_be32(pic_blk, static_cast<uint32_t>(mime.size()));
+            pic_blk.insert(pic_blk.end(), mime.begin(), mime.end());
+            const std::string desc = "Album Cover";
+            push_be32(pic_blk, static_cast<uint32_t>(desc.size()));
+            pic_blk.insert(pic_blk.end(), desc.begin(), desc.end());
+            push_be32(pic_blk, 400);
+            push_be32(pic_blk, 300);
+            push_be32(pic_blk, 32);
+            push_be32(pic_blk, 0);
+            push_be32(pic_blk, static_cast<uint32_t>(cover_400x300.size()));
+            pic_blk.insert(pic_blk.end(), cover_400x300.begin(), cover_400x300.end());
+
+            std::vector<uint8_t> flac_bytes = {'f', 'L', 'a', 'C'};
+            // STREAMINFO block (type 0, length 34)
+            flac_bytes.push_back(0x00);
+            flac_bytes.push_back(0x00); flac_bytes.push_back(0x00); flac_bytes.push_back(34);
+            flac_bytes.insert(flac_bytes.end(), 34, 0x00);
+            // METADATA_BLOCK_PICTURE (last=1 | type=6 => 0x86)
+            const uint32_t plen = static_cast<uint32_t>(pic_blk.size());
+            flac_bytes.push_back(0x86);
+            flac_bytes.push_back(static_cast<uint8_t>((plen >> 16) & 0xFFu));
+            flac_bytes.push_back(static_cast<uint8_t>((plen >> 8) & 0xFFu));
+            flac_bytes.push_back(static_cast<uint8_t>(plen & 0xFFu));
+            flac_bytes.insert(flac_bytes.end(), pic_blk.begin(), pic_blk.end());
+
+            std::ofstream ff(flac_path, std::ios::binary | std::ios::trunc);
+            ff.write(reinterpret_cast<const char*>(flac_bytes.data()), static_cast<std::streamsize>(flac_bytes.size()));
+        }
+
+        uint32_t mp3_w = 0, mp3_h = 0, flac_w = 0, flac_h = 0;
+        std::vector<uint8_t> mp3_bgra, flac_bgra;
+        const bool ok_mp3_local = blink::ui::ExtractAudioCoverThumbnailFromFile(mp3_path, mp3_w, mp3_h, mp3_bgra);
+        const bool ok_flac_local = blink::ui::ExtractAudioCoverThumbnailFromFile(flac_path, flac_w, flac_h, flac_bgra);
+        Check(ok_mp3_local && mp3_w == 320 && mp3_h == 240 &&
+              ok_flac_local && flac_w == 320 && flac_h == 240,
+              "MP3 ID3v2 APIC (UTF-16 description) & FLAC METADATA_BLOCK_PICTURE extract crisp 320x240 embedded covers");
+
+        // 23b. Live ShareServer WebDAV ?blink_thumb=<px> roundtrip, clamp(64, 512), HEAD, LRU & X-Blink-Thumb: 0
+        blink::remote::ClearShareServerThumbCache();
+        blink::remote::ResetWebDavThumbCapabilityCache();
+
+        uint16_t thumb_srv_port = 54820;
+        for (uint16_t cand = 54820; cand < 54880; ++cand) {
+            SOCKET probe = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (probe == INVALID_SOCKET) break;
+            sockaddr_in sa{};
+            sa.sin_family = AF_INET;
+            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            sa.sin_port = htons(cand);
+            const bool free_p = (bind(probe, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0);
+            closesocket(probe);
+            if (free_p) { thumb_srv_port = cand; break; }
+        }
+
+        blink::remote::ShareConfig tcfg;
+        tcfg.enabled = true;
+        tcfg.enable_webdav = true;
+        tcfg.enable_ftp = false;
+        tcfg.enable_sftp = false;
+        tcfg.port = thumb_srv_port;
+        tcfg.require_auth = true;
+        tcfg.username = L"blink";
+        tcfg.password = L"thumb_pass_2916";
+        tcfg.shares.push_back({L"media", thumb_dir, true, true});
+
+        const bool srv_started = blink::remote::StartOrUpdateShareServer(tcfg);
+        blink::remote::RemoteProfile dav_prof;
+        dav_prof.name = L"LocalBlinkThumbPeer";
+        dav_prof.protocol = blink::remote::RemoteProtocol::WebDav;
+        dav_prof.endpoint = L"http://127.0.0.1:" + std::to_wstring(thumb_srv_port) + L"/dav";
+        dav_prof.username = L"blink";
+        dav_prof.password = L"thumb_pass_2916";
+        dav_prof.allow_http = true;
+
+        const auto r_photo = blink::remote::WebDavFetchBlinkThumbnail(dav_prof, L"/media/photo_640x480.png", 240);
+        UINT dec_pw = 0, dec_ph = 0;
+        const bool dim_ok = (r_photo.outcome == blink::remote::WebDavThumbFetchOutcome::Hit) &&
+                            query_encoded_image_dims(r_photo.image_bytes.data(), r_photo.image_bytes.size(), dec_pw, dec_ph);
+
+        const auto r_mp3 = blink::remote::WebDavFetchBlinkThumbnail(dav_prof, L"/media/track_id3v2_utf16.mp3", 240);
+        const auto r_flac = blink::remote::WebDavFetchBlinkThumbnail(dav_prof, L"/media/track_picture.flac", 240);
+        const auto r_txt = blink::remote::WebDavFetchBlinkThumbnail(dav_prof, L"/media/notes.txt", 240);
+        const auto r_miss = blink::remote::WebDavFetchBlinkThumbnail(dav_prof, L"/media/no_such_file.jpg", 240);
+
+        // Verify server-side clamp(64, 512) & HEAD verb directly over WinHTTP
+        bool clamp_64_ok = false;
+        bool head_ok = false;
+        {
+            HINTERNET hs = WinHttpOpen(L"BlinkTest/2.9.16", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+            HINTERNET hc = hs ? WinHttpConnect(hs, L"127.0.0.1", thumb_srv_port, 0) : nullptr;
+            // Auth: Basic Ymxpbms6dGh1bWJfcGFzc18yOTE2 ("blink:thumb_pass_2916")
+            const wchar_t* kAuthHdr = L"Authorization: Basic Ymxpbms6dGh1bWJfcGFzc18yOTE2\r\n";
+            if (hc) {
+                HINTERNET hr1 = WinHttpOpenRequest(hc, L"GET", L"/dav/media/photo_640x480.png?blink_thumb=16",
+                                                   nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+                if (hr1 && WinHttpSendRequest(hr1, kAuthHdr, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                    WinHttpReceiveResponse(hr1, nullptr)) {
+                    wchar_t xh[16]{}; DWORD xsz = sizeof(xh);
+                    WinHttpQueryHeaders(hr1, WINHTTP_QUERY_CUSTOM, L"X-Blink-Thumb", xh, &xsz, WINHTTP_NO_HEADER_INDEX);
+                    std::string body;
+                    char buf[8192]; DWORD av = 0, rd = 0;
+                    while (WinHttpQueryDataAvailable(hr1, &av) && av > 0 && WinHttpReadData(hr1, buf, std::min<DWORD>(av, sizeof(buf)), &rd) && rd > 0) {
+                        body.append(buf, rd);
+                    }
+                    UINT cw = 0, ch = 0;
+                    clamp_64_ok = (std::wstring(xh) == L"1") && query_encoded_image_dims(body.data(), body.size(), cw, ch) &&
+                                  cw == 64 && ch == 48;
+                }
+                if (hr1) WinHttpCloseHandle(hr1);
+
+                HINTERNET hr2 = WinHttpOpenRequest(hc, L"HEAD", L"/dav/media/photo_640x480.png?blink_thumb=240",
+                                                   nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+                if (hr2 && WinHttpSendRequest(hr2, kAuthHdr, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                    WinHttpReceiveResponse(hr2, nullptr)) {
+                    DWORD st_code = 0, st_sz = sizeof(st_code);
+                    WinHttpQueryHeaders(hr2, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                        WINHTTP_HEADER_NAME_BY_INDEX, &st_code, &st_sz, WINHTTP_NO_HEADER_INDEX);
+                    wchar_t xh[16]{}; DWORD xsz = sizeof(xh);
+                    WinHttpQueryHeaders(hr2, WINHTTP_QUERY_CUSTOM, L"X-Blink-Thumb", xh, &xsz, WINHTTP_NO_HEADER_INDEX);
+                    wchar_t cl[32]{}; DWORD clsz = sizeof(cl);
+                    WinHttpQueryHeaders(hr2, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, cl, &clsz, WINHTTP_NO_HEADER_INDEX);
+                    head_ok = (st_code == 200) && (std::wstring(xh) == L"1") && (_wtoi(cl) > 0);
+                }
+                if (hr2) WinHttpCloseHandle(hr2);
+            }
+            if (hc) WinHttpCloseHandle(hc);
+            if (hs) WinHttpCloseHandle(hs);
+        }
+
+        // Verify normal GET without ?blink_thumb still returns full untouched 640x480 PNG
+        std::string full_orig_bytes;
+        const auto dl_orig = blink::remote::RemoteDownloadToMemory(dav_prof, L"/media/photo_640x480.png", full_orig_bytes);
+        const size_t lru_entries = blink::remote::ShareServerThumbCacheCount();
+        blink::remote::StopShareServer();
+
+        Check(srv_started && dim_ok && dec_pw == 240 && dec_ph == 180 &&
+              r_mp3.outcome == blink::remote::WebDavThumbFetchOutcome::Hit &&
+              r_flac.outcome == blink::remote::WebDavThumbFetchOutcome::Hit &&
+              r_txt.outcome == blink::remote::WebDavThumbFetchOutcome::NoThumbOnServer && r_txt.http_status == 404 &&
+              r_miss.outcome == blink::remote::WebDavThumbFetchOutcome::NoThumbOnServer && r_miss.http_status == 404 &&
+              blink::remote::GetWebDavThumbCapability(dav_prof) == blink::remote::WebDavThumbCapability::Supported &&
+              clamp_64_ok && head_ok && lru_entries == 4 &&
+              dl_orig.ok && full_orig_bytes.size() == png_640x480.size(),
+              "ShareServer & WebDavFetchBlinkThumbnail handle ?blink_thumb GET/HEAD, clamp(64,512), MP3/FLAC covers, LRU & X-Blink-Thumb: 0");
+
+        // 23c. 3rd-party WebDAV mock server (ignores ?blink_thumb and streams 16 MiB 200 OK without X-Blink-Thumb):
+        //      client must abort immediately without pulling the 16 MiB body and circuit-break to 0 further probes!
+        SOCKET mock_ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        uint16_t mock_port = 0;
+        if (mock_ls != INVALID_SOCKET) {
+            sockaddr_in msa{};
+            msa.sin_family = AF_INET;
+            msa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            msa.sin_port = 0; // ephemeral free port
+            if (bind(mock_ls, reinterpret_cast<const sockaddr*>(&msa), sizeof(msa)) == 0 &&
+                listen(mock_ls, 4) == 0) {
+                int alen = sizeof(msa);
+                if (getsockname(mock_ls, reinterpret_cast<sockaddr*>(&msa), &alen) == 0) {
+                    mock_port = ntohs(msa.sin_port);
+                }
+            }
+        }
+
+        std::atomic<int> mock_reqs{0};
+        std::atomic<uint64_t> mock_body_sent{0};
+        std::atomic<bool> mock_stop{false};
+        std::thread mock_thr([&]() {
+            while (!mock_stop.load()) {
+                fd_set rfds{};
+                FD_ZERO(&rfds);
+                FD_SET(mock_ls, &rfds);
+                timeval tv{0, 100000};
+                if (select(0, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                SOCKET cs = accept(mock_ls, nullptr, nullptr);
+                if (cs == INVALID_SOCKET) break;
+                mock_reqs.fetch_add(1);
+                char rbuf[2048];
+                recv(cs, rbuf, sizeof(rbuf), 0);
+                // Simulate Nextcloud / Alist returning 200 OK for a 16 MiB raw file WITHOUT X-Blink-Thumb
+                const char hdr[] =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: video/mp4\r\n"
+                    "Content-Length: 16777216\r\n"
+                    "Connection: close\r\n\r\n";
+                send(cs, hdr, sizeof(hdr) - 1, 0);
+                std::vector<char> chunk(65536, 'X');
+                for (int i = 0; i < 256; ++i) {
+                    Sleep(5); // give client header parser a moment to close socket before streaming megabytes
+                    const int sn = send(cs, chunk.data(), static_cast<int>(chunk.size()), 0);
+                    if (sn <= 0) break;
+                    mock_body_sent.fetch_add(static_cast<uint64_t>(sn));
+                }
+                closesocket(cs);
+            }
+        });
+
+        blink::remote::RemoteProfile third_party_prof;
+        third_party_prof.name = L"MockThirdPartyOpenList";
+        third_party_prof.protocol = blink::remote::RemoteProtocol::WebDav;
+        third_party_prof.endpoint = L"http://127.0.0.1:" + std::to_wstring(mock_port) + L"/dav";
+        third_party_prof.allow_http = true;
+
+        const auto tp1 = blink::remote::WebDavFetchBlinkThumbnail(third_party_prof, L"/huge_4k.mp4", 240);
+        const auto tp2 = blink::remote::WebDavFetchBlinkThumbnail(third_party_prof, L"/another_raw.jpg", 240);
+        const auto tp_cap = blink::remote::GetWebDavThumbCapability(third_party_prof);
+
+        mock_stop.store(true);
+        if (mock_ls != INVALID_SOCKET) closesocket(mock_ls);
+        if (mock_thr.joinable()) mock_thr.join();
+
+        Check(mock_port > 0 &&
+              tp1.outcome == blink::remote::WebDavThumbFetchOutcome::UnsupportedServer &&
+              tp1.image_bytes.empty() &&
+              tp2.outcome == blink::remote::WebDavThumbFetchOutcome::UnsupportedServer &&
+              tp_cap == blink::remote::WebDavThumbCapability::Unsupported &&
+              mock_reqs.load() == 1 &&
+              mock_body_sent.load() < 1024ULL * 1024ULL,
+              "3rd-party WebDAV without X-Blink-Thumb aborts body stream immediately and circuit-breaks host after 1 probe");
     }
 
     // Clean up temp folder

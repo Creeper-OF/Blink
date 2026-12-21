@@ -1,17 +1,26 @@
 #include "Blink/Remote/ShareServer.h"
 #include "RemoteInternal.h"
+#include "Blink/Core/FileBrowser.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
 #include <mutex>
+#include <shobjidl.h>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
+#include <wincodec.h>
+#include <wrl/client.h>
 
 namespace blink::remote {
 
@@ -70,6 +79,8 @@ std::string XmlEscape(const std::string& s) {
     }
     return out;
 }
+
+using Microsoft::WRL::ComPtr;
 
 std::string FormatRfc1123FileTime(const FILETIME& ft) {
     SYSTEMTIME st{};
@@ -669,6 +680,559 @@ void HandleWebDavMoveOrCopy(SOCKET s, const ShareConfig& cfg, const std::wstring
     SendHttpText(s, dst_existed ? 204 : 201, dst_existed ? "No Content" : "Created", "text/plain", "");
 }
 
+// ---------------------------------------------------------------------------
+// Blink Dual-End WebDAV Fast Thumbnail Direct-Out (?blink_thumb=<px>)
+// - Server clamp: clamp(px, 64, 512)
+// - Mandatory response header: X-Blink-Thumb: 1 (200 OK) or X-Blink-Thumb: 0 (404 Not Found)
+// - Process-wide 128-entry / 12 MiB LRU cache keyed by lower_path|size|mtime|clamped_px
+// ---------------------------------------------------------------------------
+struct ServerThumbLruEntry {
+    std::string bytes;
+    std::string content_type;
+    uint64_t lru_seq = 0;
+};
+
+struct ServerThumbLruState {
+    std::mutex mu;
+    std::unordered_map<std::wstring, ServerThumbLruEntry> map;
+    size_t total_bytes = 0;
+    uint64_t seq = 0;
+};
+
+ServerThumbLruState& ServerThumbLru() {
+    static ServerThumbLruState st;
+    return st;
+}
+
+constexpr size_t kMaxServerThumbLruEntries = 128;
+constexpr size_t kMaxServerThumbLruBytes   = 12ULL * 1024ULL * 1024ULL;
+constexpr size_t kMaxSingleThumbBytes      = 2ULL * 1024ULL * 1024ULL;
+
+bool TryParseBlinkThumbQueryPx(const std::string& query_raw, int& out_clamped_px) {
+    out_clamped_px = 240;
+    if (query_raw.empty()) return false;
+    std::string q = query_raw;
+    const size_t hash = q.find('#');
+    if (hash != std::string::npos) q.resize(hash);
+
+    size_t pos = 0;
+    while (pos < q.size()) {
+        const size_t amp = q.find('&', pos);
+        const std::string pair = (amp == std::string::npos) ? q.substr(pos) : q.substr(pos, amp - pos);
+        const size_t eq = pair.find('=');
+        const std::string key = (eq == std::string::npos) ? pair : pair.substr(0, eq);
+        if (key == "blink_thumb") {
+            const std::string val = (eq == std::string::npos) ? std::string{} : pair.substr(eq + 1);
+            if (!val.empty()) {
+                char* endp = nullptr;
+                const long long parsed = std::strtoll(val.c_str(), &endp, 10);
+                if (endp != val.c_str() && parsed > 0) {
+                    out_clamped_px = static_cast<int>(std::clamp<long long>(parsed, 64, 512));
+                }
+            }
+            return true;
+        }
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
+    }
+    return false;
+}
+
+std::wstring ToLongPathForServer(const std::wstring& p) {
+    if (p.size() < MAX_PATH || p.starts_with(L"\\\\?\\")) return p;
+    if (p.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + p.substr(2);
+    return L"\\\\?\\" + p;
+}
+
+ComPtr<IWICImagingFactory> CreateServerWicFactory() {
+    ComPtr<IWICImagingFactory> fac;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac)))) {
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac));
+    }
+    return fac;
+}
+
+WICBitmapTransformOptions QueryServerExifTransform(IWICBitmapFrameDecode* frame) {
+    if (!frame) return WICBitmapTransformRotate0;
+    ComPtr<IWICMetadataQueryReader> meta;
+    if (FAILED(frame->GetMetadataQueryReader(&meta)) || !meta) return WICBitmapTransformRotate0;
+    PROPVARIANT pv{};
+    PropVariantInit(&pv);
+    uint16_t orient = 1;
+    if (SUCCEEDED(meta->GetMetadataByName(L"/app1/ifd/{ushort=274}", &pv)) ||
+        SUCCEEDED(meta->GetMetadataByName(L"/ifd/{ushort=274}", &pv))) {
+        if (pv.vt == VT_UI2) orient = pv.uiVal;
+        else if (pv.vt == VT_UI4) orient = static_cast<uint16_t>(pv.ulVal);
+        else if (pv.vt == VT_I2) orient = static_cast<uint16_t>(pv.iVal);
+    }
+    PropVariantClear(&pv);
+    switch (orient) {
+        case 2: return WICBitmapTransformFlipHorizontal;
+        case 3: return WICBitmapTransformRotate180;
+        case 4: return WICBitmapTransformFlipVertical;
+        case 5: return static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate270 | WICBitmapTransformFlipVertical);
+        case 6: return WICBitmapTransformRotate90;
+        case 7: return static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate90 | WICBitmapTransformFlipVertical);
+        case 8: return WICBitmapTransformRotate270;
+        default: return WICBitmapTransformRotate0;
+    }
+}
+
+bool DecodeWicToStraightBgra(IWICImagingFactory* fac, IWICBitmapDecoder* dec, int max_px,
+                             uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_bgra) {
+    if (!fac || !dec || max_px <= 0) return false;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(dec->GetFrame(0, &frame)) || !frame) return false;
+
+    UINT sw = 0, sh = 0;
+    if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0) return false;
+
+    const float sc = std::min(1.0f, static_cast<float>(max_px) / static_cast<float>(std::max(sw, sh)));
+    UINT dw = std::max<UINT>(1, static_cast<UINT>(std::round(sw * sc)));
+    UINT dh = std::max<UINT>(1, static_cast<UINT>(std::round(sh * sc)));
+
+    ComPtr<IWICBitmapSource> src = frame;
+    if (dw != sw || dh != sh) {
+        ComPtr<IWICBitmapScaler> scaler;
+        if (SUCCEEDED(fac->CreateBitmapScaler(&scaler)) && scaler &&
+            SUCCEEDED(scaler->Initialize(frame.Get(), dw, dh, WICBitmapInterpolationModeFant))) {
+            src = scaler;
+        }
+    }
+
+    const WICBitmapTransformOptions xform = QueryServerExifTransform(frame.Get());
+    if (xform != WICBitmapTransformRotate0) {
+        ComPtr<IWICBitmapFlipRotator> rot;
+        if (SUCCEEDED(fac->CreateBitmapFlipRotator(&rot)) && rot &&
+            SUCCEEDED(rot->Initialize(src.Get(), xform))) {
+            UINT rw = 0, rh = 0;
+            if (SUCCEEDED(rot->GetSize(&rw, &rh)) && rw > 0 && rh > 0) {
+                src = rot;
+                dw = rw;
+                dh = rh;
+            }
+        }
+    }
+
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(fac->CreateFormatConverter(&conv)) || !conv) return false;
+    if (FAILED(conv->Initialize(src.Get(), GUID_WICPixelFormat32bppBGRA,
+                                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+
+    out_w = dw;
+    out_h = dh;
+    out_bgra.resize(static_cast<size_t>(dw) * dh * 4);
+    if (FAILED(conv->CopyPixels(nullptr, dw * 4, static_cast<UINT>(out_bgra.size()), out_bgra.data()))) {
+        out_bgra.clear();
+        return false;
+    }
+    return true;
+}
+
+bool EncodeBgraToWicStreamBytes(IWICImagingFactory* fac, uint32_t w, uint32_t h,
+                                const std::vector<uint8_t>& bgra, bool use_png, float jpeg_quality,
+                                std::string& out_bytes, std::string& out_content_type) {
+    out_bytes.clear();
+    out_content_type.clear();
+    if (!fac || w == 0 || h == 0 || bgra.size() != static_cast<size_t>(w) * h * 4) return false;
+
+    ComPtr<IStream> mem_stream;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &mem_stream)) || !mem_stream) return false;
+
+    ComPtr<IWICBitmap> src_bmp;
+    if (FAILED(fac->CreateBitmapFromMemory(
+            w, h, GUID_WICPixelFormat32bppBGRA, w * 4,
+            static_cast<UINT>(bgra.size()),
+            const_cast<BYTE*>(bgra.data()), &src_bmp)) || !src_bmp) {
+        return false;
+    }
+
+    ComPtr<IWICBitmapEncoder> enc;
+    if (FAILED(fac->CreateEncoder(use_png ? GUID_ContainerFormatPng : GUID_ContainerFormatJpeg,
+                                  nullptr, &enc)) || !enc) {
+        return false;
+    }
+    if (FAILED(enc->Initialize(mem_stream.Get(), WICBitmapEncoderNoCache))) return false;
+
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IPropertyBag2> bag;
+    if (FAILED(enc->CreateNewFrame(&frame, &bag)) || !frame) return false;
+
+    if (!use_png && bag) {
+        PROPBAG2 opt{};
+        wchar_t opt_name[] = L"ImageQuality";
+        opt.pstrName = opt_name;
+        VARIANT var{};
+        var.vt = VT_R4;
+        var.fltVal = jpeg_quality;
+        bag->Write(1, &opt, &var);
+    }
+
+    if (FAILED(frame->Initialize(bag.Get()))) return false;
+    if (FAILED(frame->SetSize(w, h))) return false;
+    if (FAILED(frame->WriteSource(src_bmp.Get(), nullptr))) return false;
+    if (FAILED(frame->Commit()) || FAILED(enc->Commit())) return false;
+
+    STATSTG st{};
+    if (FAILED(mem_stream->Stat(&st, STATFLAG_NONAME)) ||
+        st.cbSize.QuadPart == 0 || st.cbSize.QuadPart > kMaxSingleThumbBytes) {
+        return false;
+    }
+    HGLOBAL hg = nullptr;
+    if (FAILED(GetHGlobalFromStream(mem_stream.Get(), &hg)) || !hg) return false;
+    const void* ptr = GlobalLock(hg);
+    if (!ptr) return false;
+    out_bytes.assign(static_cast<const char*>(ptr), static_cast<size_t>(st.cbSize.QuadPart));
+    GlobalUnlock(hg);
+    out_content_type = use_png ? "image/png" : "image/jpeg";
+    return true;
+}
+
+bool ExtractHbitmapToStraightBgra(HBITMAP hbmp, int max_px,
+                                  uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_bgra) {
+    BITMAP bm{};
+    if (!GetObjectW(hbmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0) return false;
+    const uint32_t sw = static_cast<uint32_t>(bm.bmWidth);
+    const uint32_t sh = static_cast<uint32_t>(bm.bmHeight);
+
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = static_cast<LONG>(sw);
+    bi.bmiHeader.biHeight = -static_cast<LONG>(sh);
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    std::vector<uint8_t> raw(static_cast<size_t>(sw) * sh * 4);
+    HDC hdc = GetDC(nullptr);
+    const int lines = GetDIBits(hdc, hbmp, 0, sh, raw.data(), &bi, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, hdc);
+    if (lines == 0) return false;
+
+    bool any_alpha = false;
+    for (size_t i = 3; i < raw.size(); i += 4) {
+        if (raw[i] != 0) { any_alpha = true; break; }
+    }
+    if (!any_alpha) {
+        for (size_t i = 3; i < raw.size(); i += 4) raw[i] = 255;
+    }
+
+    const float sc = std::min(1.0f, static_cast<float>(max_px) / static_cast<float>(std::max(sw, sh)));
+    out_w = std::max<uint32_t>(1, static_cast<uint32_t>(std::round(sw * sc)));
+    out_h = std::max<uint32_t>(1, static_cast<uint32_t>(std::round(sh * sc)));
+    if (out_w == sw && out_h == sh) {
+        out_bgra = std::move(raw);
+        return true;
+    }
+
+    out_bgra.resize(static_cast<size_t>(out_w) * out_h * 4);
+    for (uint32_t y = 0; y < out_h; ++y) {
+        const uint32_t sy = std::min(sh - 1, (y * sh) / out_h);
+        const uint8_t* srow = raw.data() + static_cast<size_t>(sy) * sw * 4;
+        uint8_t* drow = out_bgra.data() + static_cast<size_t>(y) * out_w * 4;
+        for (uint32_t x = 0; x < out_w; ++x) {
+            const uint32_t sx = std::min(sw - 1, (x * sw) / out_w);
+            std::memcpy(drow + static_cast<size_t>(x) * 4, srow + static_cast<size_t>(sx) * 4, 4);
+        }
+    }
+    return true;
+}
+
+bool TryExtractVideoFrameViaMediaFoundation(const std::wstring& local_path, int max_px,
+                                            uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_bgra) {
+    const HRESULT mf_hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    struct MfGuard {
+        HRESULT hr;
+        ~MfGuard() { if (SUCCEEDED(hr)) MFShutdown(); }
+    } mf_guard{mf_hr};
+    if (FAILED(mf_hr)) return false;
+
+    ComPtr<IMFAttributes> attrs;
+    if (FAILED(MFCreateAttributes(&attrs, 2))) return false;
+    attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+
+    ComPtr<IMFSourceReader> reader;
+    if (FAILED(MFCreateSourceReaderFromURL(local_path.c_str(), attrs.Get(), &reader)) || !reader) return false;
+    reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+    if (FAILED(reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE))) return false;
+
+    ComPtr<IMFMediaType> out_type;
+    if (FAILED(MFCreateMediaType(&out_type))) return false;
+    out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+    if (FAILED(reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, out_type.Get()))) {
+        return false;
+    }
+
+    PROPVARIANT pos{};
+    PropVariantInit(&pos);
+    pos.vt = VT_I8;
+    pos.hVal.QuadPart = 12000000LL;
+    reader->SetCurrentPosition(GUID_NULL, pos);
+    PropVariantClear(&pos);
+
+    ComPtr<IMFSample> sample;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        DWORD flags = 0;
+        LONGLONG ts = 0;
+        sample.Reset();
+        if (FAILED(reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nullptr, &flags, &ts, &sample))) break;
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+            if (attempt == 0) {
+                PROPVARIANT zero{};
+                PropVariantInit(&zero);
+                zero.vt = VT_I8;
+                zero.hVal.QuadPart = 0;
+                reader->SetCurrentPosition(GUID_NULL, zero);
+                PropVariantClear(&zero);
+                continue;
+            }
+            break;
+        }
+        if (sample) break;
+    }
+    if (!sample) return false;
+
+    ComPtr<IMFMediaType> cur_type;
+    if (FAILED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &cur_type)) || !cur_type) return false;
+    UINT32 fw = 0, fh = 0;
+    if (FAILED(MFGetAttributeSize(cur_type.Get(), MF_MT_FRAME_SIZE, &fw, &fh)) || fw == 0 || fh == 0) return false;
+    LONG stride = static_cast<LONG>(fw * 4);
+    UINT32 raw_stride = 0;
+    if (SUCCEEDED(cur_type->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride)) && raw_stride != 0) {
+        stride = static_cast<LONG>(raw_stride);
+    }
+
+    ComPtr<IMFMediaBuffer> buf;
+    if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || !buf) return false;
+    BYTE* data = nullptr;
+    DWORD cur_len = 0;
+    if (FAILED(buf->Lock(&data, nullptr, &cur_len)) || !data) return false;
+
+    const int abs_stride = (stride < 0) ? -stride : stride;
+    const bool ok = (cur_len >= static_cast<size_t>(abs_stride) * fh);
+    if (ok) {
+        const float sc = std::min(1.0f, static_cast<float>(max_px) / static_cast<float>(std::max(fw, fh)));
+        out_w = std::max<uint32_t>(1, static_cast<uint32_t>(std::round(fw * sc)));
+        out_h = std::max<uint32_t>(1, static_cast<uint32_t>(std::round(fh * sc)));
+        out_bgra.resize(static_cast<size_t>(out_w) * out_h * 4);
+        const bool bottom_up = (stride < 0);
+        const uint8_t* base = bottom_up ? (data + static_cast<ptrdiff_t>(fh - 1) * stride) : data;
+        for (uint32_t y = 0; y < out_h; ++y) {
+            const uint32_t sy = std::min<uint32_t>(fh - 1, (y * fh) / out_h);
+            const uint8_t* srow = bottom_up
+                ? (base - static_cast<ptrdiff_t>(sy) * abs_stride)
+                : (base + static_cast<ptrdiff_t>(sy) * abs_stride);
+            uint8_t* drow = out_bgra.data() + static_cast<size_t>(y) * out_w * 4;
+            for (uint32_t x = 0; x < out_w; ++x) {
+                const uint32_t sx = std::min<uint32_t>(fw - 1, (x * fw) / out_w);
+                const uint8_t* sp = srow + static_cast<size_t>(sx) * 4;
+                uint8_t* dp = drow + static_cast<size_t>(x) * 4;
+                dp[0] = sp[0];
+                dp[1] = sp[1];
+                dp[2] = sp[2];
+                dp[3] = 255;
+            }
+        }
+    }
+    buf->Unlock();
+    return ok;
+}
+
+bool GenerateServerThumbnailBytes(const std::wstring& local_path, bool is_cloud_offline, int clamped_px,
+                                  std::string& out_bytes, std::string& out_content_type) {
+    out_bytes.clear();
+    out_content_type.clear();
+
+    const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    struct CoGuard {
+        HRESULT hr;
+        ~CoGuard() { if (SUCCEEDED(hr)) CoUninitialize(); }
+    } co_guard{co_hr};
+
+    auto fac = CreateServerWicFactory();
+    if (!fac) return false;
+
+    std::wstring ext_low;
+    const size_t dot = local_path.find_last_of(L'.');
+    if (dot != std::wstring::npos && dot + 1 < local_path.size()) {
+        ext_low = core::ToLowerFast(local_path.substr(dot + 1));
+    }
+    const auto cat = core::ClassifyExtension(ext_low, false);
+
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> bgra;
+    bool decoded = false;
+
+    // 1. Embedded MP3 ID3v2 APIC / FLAC METADATA_BLOCK_PICTURE cover art (front 192 KB fast-path)
+    if (!is_cloud_offline && (ext_low == L"mp3" || ext_low == L"flac")) {
+        std::vector<uint8_t> raw_cover;
+        if (core::ReadAudioEmbeddedCoverFromFile(local_path, raw_cover) && !raw_cover.empty()) {
+            ComPtr<IWICStream> mem;
+            ComPtr<IWICBitmapDecoder> dec;
+            if (SUCCEEDED(fac->CreateStream(&mem)) && mem &&
+                SUCCEEDED(mem->InitializeFromMemory(raw_cover.data(), static_cast<DWORD>(raw_cover.size()))) &&
+                SUCCEEDED(fac->CreateDecoderFromStream(mem.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &dec)) && dec) {
+                decoded = DecodeWicToStraightBgra(fac.Get(), dec.Get(), clamped_px, w, h, bgra);
+            }
+        }
+    }
+
+    // 2. Direct WIC decoding with EXIF orientation for local hydrated images
+    if (!decoded && !is_cloud_offline && cat == core::FileCategory::Image) {
+        const std::wstring open_p = ToLongPathForServer(local_path);
+        HANDLE hf = CreateFileW(open_p.c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) {
+            ComPtr<IWICBitmapDecoder> dec;
+            if (SUCCEEDED(fac->CreateDecoderFromFileHandle(
+                    reinterpret_cast<ULONG_PTR>(hf), nullptr, WICDecodeMetadataCacheOnDemand, &dec)) && dec) {
+                decoded = DecodeWicToStraightBgra(fac.Get(), dec.Get(), clamped_px, w, h, bgra);
+            }
+            CloseHandle(hf);
+        }
+    }
+
+    // 3. Windows Shell IShellItemImageFactory (SIIGBF_THUMBNAILONLY — never returns generic file icons!)
+    if (!decoded && (cat == core::FileCategory::Image || cat == core::FileCategory::Video ||
+                     cat == core::FileCategory::Audio || cat == core::FileCategory::Document)) {
+        ComPtr<IShellItem> item;
+        if (SUCCEEDED(SHCreateItemFromParsingName(local_path.c_str(), nullptr, IID_PPV_ARGS(&item))) && item) {
+            ComPtr<IShellItemImageFactory> sh_fac;
+            if (SUCCEEDED(item.As(&sh_fac)) && sh_fac) {
+                const SIIGBF flags = is_cloud_offline
+                    ? static_cast<SIIGBF>(SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY | SIIGBF_BIGGERSIZEOK)
+                    : static_cast<SIIGBF>(SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK);
+                HBITMAP hbmp = nullptr;
+                if (SUCCEEDED(sh_fac->GetImage(SIZE{clamped_px, clamped_px}, flags, &hbmp)) && hbmp) {
+                    decoded = ExtractHbitmapToStraightBgra(hbmp, clamped_px, w, h, bgra);
+                    DeleteObject(hbmp);
+                }
+            }
+        }
+    }
+
+    // 4. Media Foundation video keyframe fallback for local videos (works even on headless Windows Server)
+    if (!decoded && !is_cloud_offline && cat == core::FileCategory::Video) {
+        decoded = TryExtractVideoFrameViaMediaFoundation(ToLongPathForServer(local_path), clamped_px, w, h, bgra);
+    }
+
+    if (!decoded || w == 0 || h == 0 || bgra.empty()) return false;
+
+    bool has_transparency = false;
+    for (size_t i = 3; i < bgra.size(); i += 4) {
+        if (bgra[i] < 250) { has_transparency = true; break; }
+    }
+
+    if (has_transparency && EncodeBgraToWicStreamBytes(fac.Get(), w, h, bgra, true, 0.82f, out_bytes, out_content_type)) {
+        return true;
+    }
+    if (EncodeBgraToWicStreamBytes(fac.Get(), w, h, bgra, false, 0.82f, out_bytes, out_content_type)) {
+        return true;
+    }
+    return EncodeBgraToWicStreamBytes(fac.Get(), w, h, bgra, false, 0.65f, out_bytes, out_content_type);
+}
+
+void SendBlinkThumbNotFound(SOCKET s, bool head_only) {
+    const std::string body = head_only ? std::string{} : std::string("No thumbnail");
+    std::ostringstream oss;
+    oss << "HTTP/1.1 404 Not Found\r\n"
+        << "X-Blink-Thumb: 0\r\n"
+        << "Content-Type: text/plain; charset=utf-8\r\n"
+        << "Content-Length: " << (head_only ? 0 : body.size()) << "\r\n"
+        << "Connection: close\r\n\r\n";
+    const std::string hdr = oss.str();
+    SendAll(s, hdr.data(), hdr.size());
+    if (!body.empty()) SendAll(s, body.data(), body.size());
+}
+
+void HandleWebDavBlinkThumb(SOCKET s, const ShareConfig& cfg, const std::wstring& sub,
+                            int clamped_px, bool head_only) {
+    std::wstring local;
+    if (!ResolveShareSubpath(cfg, sub, local, nullptr)) {
+        SendBlinkThumbNotFound(s, head_only);
+        return;
+    }
+
+    const std::wstring open_p = ToLongPathForServer(local);
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(open_p.c_str(), GetFileExInfoStandard, &fad) ||
+        (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        SendBlinkThumbNotFound(s, head_only);
+        return;
+    }
+
+    const uint64_t fsize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+    const uint64_t mtime_ft = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                              fad.ftLastWriteTime.dwLowDateTime;
+    const bool is_cloud_offline = (fad.dwFileAttributes &
+        (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0;
+
+    const std::wstring lru_key = core::ToLowerFast(local) + L"|" + std::to_wstring(fsize) + L"|" +
+                                 std::to_wstring(mtime_ft) + L"|" + std::to_wstring(clamped_px);
+
+    std::string thumb_bytes;
+    std::string content_type;
+    bool hit_lru = false;
+    {
+        auto& lru = ServerThumbLru();
+        std::lock_guard<std::mutex> lk(lru.mu);
+        auto it = lru.map.find(lru_key);
+        if (it != lru.map.end()) {
+            it->second.lru_seq = ++lru.seq;
+            thumb_bytes = it->second.bytes;
+            content_type = it->second.content_type;
+            hit_lru = true;
+        }
+    }
+
+    if (!hit_lru) {
+        if (!GenerateServerThumbnailBytes(local, is_cloud_offline, clamped_px, thumb_bytes, content_type) ||
+            thumb_bytes.empty() || thumb_bytes.size() > kMaxSingleThumbBytes) {
+            SendBlinkThumbNotFound(s, head_only);
+            return;
+        }
+        auto& lru = ServerThumbLru();
+        std::lock_guard<std::mutex> lk(lru.mu);
+        auto existing = lru.map.find(lru_key);
+        if (existing != lru.map.end()) {
+            lru.total_bytes -= existing->second.bytes.size();
+            lru.map.erase(existing);
+        }
+        while (!lru.map.empty() &&
+               (lru.map.size() >= kMaxServerThumbLruEntries ||
+                lru.total_bytes + thumb_bytes.size() > kMaxServerThumbLruBytes)) {
+            auto oldest = lru.map.begin();
+            for (auto it = lru.map.begin(); it != lru.map.end(); ++it) {
+                if (it->second.lru_seq < oldest->second.lru_seq) oldest = it;
+            }
+            lru.total_bytes -= oldest->second.bytes.size();
+            lru.map.erase(oldest);
+        }
+        lru.total_bytes += thumb_bytes.size();
+        lru.map.emplace(lru_key, ServerThumbLruEntry{thumb_bytes, content_type, ++lru.seq});
+    }
+
+    const std::string last_mod = FormatRfc1123FileTime(fad.ftLastWriteTime);
+    std::ostringstream hdr;
+    hdr << "HTTP/1.1 200 OK\r\n"
+        << "X-Blink-Thumb: 1\r\n"
+        << "Content-Type: " << content_type << "\r\n"
+        << "Content-Length: " << thumb_bytes.size() << "\r\n"
+        << "Cache-Control: public, max-age=86400\r\n"
+        << "Last-Modified: " << last_mod << "\r\n"
+        << "Connection: close\r\n\r\n";
+    const std::string hdr_s = hdr.str();
+    SendAll(s, hdr_s.data(), hdr_s.size());
+    if (!head_only) {
+        SendAll(s, thumb_bytes.data(), thumb_bytes.size());
+    }
+}
+
 void HandleClientConnection(SOCKET s) {
     DWORD rto = 15000;
     DWORD sto = 30000;
@@ -695,7 +1259,10 @@ void HandleClientConnection(SOCKET s) {
 
     const size_t qpos = raw_uri.find('?');
     const std::string uri_path_enc = (qpos == std::string::npos) ? raw_uri : raw_uri.substr(0, qpos);
+    const std::string query_raw = (qpos == std::string::npos) ? std::string{} : raw_uri.substr(qpos + 1);
     const std::wstring uri_path = detail::Utf8ToWide(UrlDecodeUtf8(uri_path_enc));
+    int blink_thumb_px = 240;
+    const bool has_blink_thumb = TryParseBlinkThumbQueryPx(query_raw, blink_thumb_px);
 
     std::string auth_hdr, range_hdr, dest_hdr, overwrite_hdr, transfer_enc_hdr, if_none_match_hdr, expect_hdr;
     int depth = 1;
@@ -776,8 +1343,7 @@ void HandleClientConnection(SOCKET s) {
     const bool is_root_dav_get = cfg.enable_webdav &&
                                  (method == "GET" || method == "HEAD") &&
                                  !explicit_dav_uri &&
-                                 uri_path != L"/" &&
-                                 !uri_path.starts_with(L"/browse");
+                                 (has_blink_thumb || (uri_path != L"/" && !uri_path.starts_with(L"/browse")));
     if (explicit_dav_uri || (cfg.enable_webdav && is_dav_method) || is_root_dav_get) {
         if (!cfg.enable_webdav) {
             SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "WebDAV 文件共享未启用（当前为仅浏览器下载模式）");
@@ -814,17 +1380,21 @@ void HandleClientConnection(SOCKET s) {
         } else if (method == "UNLOCK") {
             SendHttpText(s, 204, "No Content", "text/plain", "", "DAV: 1, 2\r\n");
         } else if (method == "GET" || method == "HEAD") {
-            std::wstring local;
-            if (!ResolveShareSubpath(cfg, sub, local, nullptr)) {
-                SendHttpText(s, 404, "Not Found", "text/plain", "Not Found");
+            if (has_blink_thumb) {
+                HandleWebDavBlinkThumb(s, cfg, sub, blink_thumb_px, method == "HEAD");
             } else {
-                const DWORD attr = GetFileAttributesW(local.c_str());
-                if (attr == INVALID_FILE_ATTRIBUTES) {
+                std::wstring local;
+                if (!ResolveShareSubpath(cfg, sub, local, nullptr)) {
                     SendHttpText(s, 404, "Not Found", "text/plain", "Not Found");
-                } else if (attr & FILE_ATTRIBUTE_DIRECTORY) {
-                    HandleBrowserDir(s, cfg, sub);
                 } else {
-                    SendFileWithRange(s, local, L"", range_hdr, method == "HEAD", false);
+                    const DWORD attr = GetFileAttributesW(local.c_str());
+                    if (attr == INVALID_FILE_ATTRIBUTES) {
+                        SendHttpText(s, 404, "Not Found", "text/plain", "Not Found");
+                    } else if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+                        HandleBrowserDir(s, cfg, sub);
+                    } else {
+                        SendFileWithRange(s, local, L"", range_hdr, method == "HEAD", false);
+                    }
                 }
             }
         } else if (method == "MOVE" || method == "COPY") {
@@ -1075,6 +1645,19 @@ bool IsShareServerRunning() { return g_srv_running.load(); }
 uint16_t ActiveShareServerPort() {
     std::lock_guard<std::mutex> lock(g_srv_mu);
     return g_active_port;
+}
+
+void ClearShareServerThumbCache() {
+    auto& lru = ServerThumbLru();
+    std::lock_guard<std::mutex> lk(lru.mu);
+    lru.map.clear();
+    lru.total_bytes = 0;
+}
+
+size_t ShareServerThumbCacheCount() {
+    auto& lru = ServerThumbLru();
+    std::lock_guard<std::mutex> lk(lru.mu);
+    return lru.map.size();
 }
 
 } // namespace blink::remote

@@ -3,15 +3,18 @@
 #endif
 #include "Blink/Remote/RemoteClient.h"
 #include "RemoteInternal.h"
+#include "Blink/Core/FileBrowser.h"
 #include "Blink/Core/Logger.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <windows.h>
 #include <winhttp.h>
@@ -96,17 +99,20 @@ ParsedUrl ParseEndpointUrl(const std::wstring& raw_url) {
     uc.dwStructSize = sizeof(uc);
     wchar_t host[256]{};
     wchar_t path[2048]{};
+    wchar_t extra[512]{};
     uc.lpszHostName = host;
     uc.dwHostNameLength = static_cast<DWORD>(std::size(host));
     uc.lpszUrlPath = path;
     uc.dwUrlPathLength = static_cast<DWORD>(std::size(path));
+    uc.lpszExtraInfo = extra;
+    uc.dwExtraInfoLength = static_cast<DWORD>(std::size(extra));
     if (!WinHttpCrackUrl(raw_url.c_str(), 0, 0, &uc)) return u;
     u.ok = (uc.nScheme == INTERNET_SCHEME_HTTP || uc.nScheme == INTERNET_SCHEME_HTTPS);
     u.is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
     u.explicit_port_in_url = UrlAuthorityHasExplicitPort(raw_url);
     u.host = host;
     u.port = uc.nPort;
-    u.path = path[0] ? std::wstring(path) : L"/";
+    u.path = (path[0] ? std::wstring(path) : std::wstring(L"/")) + std::wstring(extra);
     return u;
 }
 
@@ -873,6 +879,289 @@ RemoteOpResult WebDavCopy(const RemoteProfile& prof, const std::wstring& src_rem
     out.disconnected = (http.status == 0);
     out.message = http.ok ? L"远端复制完成" : http.error;
     return out;
+}
+
+namespace {
+
+struct WebDavThumbCapRegistry {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::unordered_map<std::wstring, WebDavThumbCapability> caps;
+    std::unordered_set<std::wstring> probing;
+};
+
+WebDavThumbCapRegistry& ThumbCapReg() {
+    static WebDavThumbCapRegistry r;
+    return r;
+}
+
+std::wstring MakeWebDavThumbBaseKey(const ResolvedWebDavEndpoint& ep) {
+    if (!ep.ok) return {};
+    return (ep.is_https ? L"https://" : L"http://") +
+           core::ToLowerFast(ep.host) + L":" + std::to_wstring(ep.port) + ep.base_path;
+}
+
+std::wstring TrimHeaderWide(std::wstring s) {
+    while (!s.empty() && (s.front() == L' ' || s.front() == L'\t' || s.front() == L'\r' || s.front() == L'\n')) {
+        s.erase(s.begin());
+    }
+    while (!s.empty() && (s.back() == L' ' || s.back() == L'\t' || s.back() == L'\r' || s.back() == L'\n')) {
+        s.pop_back();
+    }
+    return s;
+}
+
+} // namespace
+
+WebDavThumbCapability GetWebDavThumbCapability(const RemoteProfile& prof) {
+    const auto ep = ResolveWebDavEndpoint(prof);
+    const std::wstring key = MakeWebDavThumbBaseKey(ep);
+    if (key.empty()) return WebDavThumbCapability::Unknown;
+    auto& reg = ThumbCapReg();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    const auto it = reg.caps.find(key);
+    return (it == reg.caps.end()) ? WebDavThumbCapability::Unknown : it->second;
+}
+
+void ResetWebDavThumbCapabilityCache() {
+    auto& reg = ThumbCapReg();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    reg.caps.clear();
+    reg.probing.clear();
+    reg.cv.notify_all();
+}
+
+WebDavThumbFetchResult WebDavFetchBlinkThumbnail(const RemoteProfile& prof,
+                                                 const std::wstring& remote_path,
+                                                 int target_px) {
+    WebDavThumbFetchResult res;
+    if (prof.protocol != RemoteProtocol::WebDav) {
+        res.outcome = WebDavThumbFetchOutcome::UnsupportedServer;
+        return res;
+    }
+    const auto ep = ResolveWebDavEndpoint(prof);
+    if (!ep.ok) return res;
+    if (!ep.is_https && !prof.allow_http) return res;
+
+    const std::wstring base_key = MakeWebDavThumbBaseKey(ep);
+    auto& reg = ThumbCapReg();
+    bool own_probe_lock = false;
+    {
+        std::unique_lock<std::mutex> lk(reg.mu);
+        for (;;) {
+            const auto it = reg.caps.find(base_key);
+            const WebDavThumbCapability cur = (it == reg.caps.end()) ? WebDavThumbCapability::Unknown : it->second;
+            if (cur == WebDavThumbCapability::Unsupported) {
+                res.outcome = WebDavThumbFetchOutcome::UnsupportedServer;
+                return res;
+            }
+            if (cur == WebDavThumbCapability::Supported) {
+                break; // Fully parallel fast path once host capability is confirmed!
+            }
+            // Unknown host: serialize the initial single probe so concurrent workers never send 2 probes
+            // to a 3rd-party WebDAV server before the first header arrives!
+            if (reg.probing.find(base_key) == reg.probing.end()) {
+                reg.probing.insert(base_key);
+                own_probe_lock = true;
+                break;
+            }
+            reg.cv.wait(lk);
+        }
+    }
+
+    struct ProbeReleaseGuard {
+        WebDavThumbCapRegistry& r;
+        std::wstring key;
+        bool active;
+        ~ProbeReleaseGuard() {
+            if (active) {
+                std::lock_guard<std::mutex> lk(r.mu);
+                r.probing.erase(key);
+                r.cv.notify_all();
+            }
+        }
+    } probe_guard{reg, base_key, own_probe_lock};
+
+    auto set_capability = [&](WebDavThumbCapability cap) {
+        std::lock_guard<std::mutex> lk(reg.mu);
+        reg.caps[base_key] = cap;
+        if (own_probe_lock) {
+            reg.probing.erase(base_key);
+            own_probe_lock = false;
+            probe_guard.active = false;
+            reg.cv.notify_all();
+        }
+    };
+
+    const int clamped_px = std::clamp(target_px, 96, 512);
+    const std::wstring query_suffix = L"?blink_thumb=" + std::to_wstring(clamped_px);
+    std::wstring cur_url = BuildTargetUrl(ep, remote_path) + query_suffix;
+    const ParsedUrl orig = ParseEndpointUrl(cur_url);
+    if (!orig.ok) return res;
+
+    constexpr size_t kMaxThumbResponseBytes = 2 * 1024 * 1024; // Hard 2 MiB contract ceiling
+    bool retried_stale = false;
+
+    for (int hop = 0; hop < 4; ++hop) {
+        ParsedUrl u = ParseEndpointUrl(cur_url);
+        if (!u.ok) break;
+        if (hop == 0 && prof.port > 0 && !u.explicit_port_in_url) {
+            u.port = prof.port;
+        }
+        if (orig.is_https && !u.is_https) break;
+
+        HINTERNET hConn = detail::AcquirePooledWinHttpConnect(u.host, u.port, u.is_https);
+        if (!hConn) break;
+
+        const DWORD req_flags = u.is_https ? WINHTTP_FLAG_SECURE : 0;
+        HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", u.path.c_str(), nullptr,
+                                            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, req_flags);
+        if (!hReq) break;
+
+        WinHttpSetTimeouts(hReq, 3000, 4000, 8000, 10000);
+        DWORD disable_red = WINHTTP_DISABLE_REDIRECTS;
+        WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disable_red, sizeof(disable_red));
+
+        if (u.is_https && prof.allow_self_signed) {
+            DWORD sec = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                        SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+            WinHttpSetOption(hReq, WINHTTP_OPTION_SECURITY_FLAGS, &sec, sizeof(sec));
+        }
+
+        std::wstring hdrs = L"X-Blink-Client-Thumb: 1\r\n";
+        const bool same_host = (_wcsicmp(u.host.c_str(), orig.host.c_str()) == 0 && u.port == orig.port);
+        if (same_host && !prof.username.empty()) {
+            const std::string creds = WideToUtf8(prof.username) + ":" + WideToUtf8(prof.password);
+            hdrs += L"Authorization: Basic " + Utf8ToWide(Base64Encode(creds)) + L"\r\n";
+        }
+        WinHttpAddRequestHeaders(hReq, hdrs.c_str(), static_cast<DWORD>(-1),
+                                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+
+        if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+            !WinHttpReceiveResponse(hReq, nullptr)) {
+            const DWORD err = GetLastError();
+            WinHttpCloseHandle(hReq);
+            if (!retried_stale && (err == ERROR_WINHTTP_CONNECTION_ERROR || err == ERROR_WINHTTP_RESEND_REQUEST)) {
+                retried_stale = true;
+                --hop;
+                continue;
+            }
+            break;
+        }
+
+        DWORD status = 0, st_sz = sizeof(status);
+        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &st_sz, WINHTTP_NO_HEADER_INDEX);
+        res.http_status = status;
+
+        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+            wchar_t loc[2048]{};
+            DWORD loc_sz = sizeof(loc);
+            if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                                    loc, &loc_sz, WINHTTP_NO_HEADER_INDEX)) {
+                cur_url = loc;
+                if (!cur_url.starts_with(L"http://") && !cur_url.starts_with(L"https://")) {
+                    const std::wstring scheme = u.is_https ? L"https://" : L"http://";
+                    cur_url = scheme + u.host + L":" + std::to_wstring(u.port) +
+                              (cur_url.starts_with(L"/") ? cur_url : (L"/" + cur_url));
+                }
+                if (cur_url.find(L"blink_thumb=") == std::wstring::npos &&
+                    cur_url.find(L'?') == std::wstring::npos) {
+                    cur_url += query_suffix;
+                }
+                WinHttpCloseHandle(hReq);
+                continue;
+            }
+        }
+
+        // Inspect X-Blink-Thumb BEFORE reading a single byte of response body!
+        wchar_t xthumb_buf[32]{};
+        DWORD xthumb_sz = sizeof(xthumb_buf);
+        std::wstring xthumb;
+        if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CUSTOM, L"X-Blink-Thumb",
+                                xthumb_buf, &xthumb_sz, WINHTTP_NO_HEADER_INDEX)) {
+            xthumb = TrimHeaderWide(xthumb_buf);
+        }
+
+        if (xthumb == L"0") {
+            // Peer explicitly speaks ?blink_thumb, and this specific file has no server thumbnail
+            WinHttpCloseHandle(hReq);
+            set_capability(WebDavThumbCapability::Supported);
+            res.outcome = WebDavThumbFetchOutcome::NoThumbOnServer;
+            return res;
+        }
+
+        if (status >= 200 && status < 300) {
+            if (xthumb != L"1") {
+                // 3rd-party WebDAV server (Nextcloud / Synology / OpenList / Alist / Apache) ignored
+                // ?blink_thumb and started returning the raw file! Abort connection IMMEDIATELY with
+                // ZERO body bytes read and circuit-break this baseUrl to Unsupported!
+                WinHttpCloseHandle(hReq);
+                set_capability(WebDavThumbCapability::Unsupported);
+                res.outcome = WebDavThumbFetchOutcome::UnsupportedServer;
+                return res;
+            }
+
+            set_capability(WebDavThumbCapability::Supported);
+
+            wchar_t ct_buf[128]{};
+            DWORD ct_sz = sizeof(ct_buf);
+            if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX,
+                                    ct_buf, &ct_sz, WINHTTP_NO_HEADER_INDEX)) {
+                res.content_type = WideToUtf8(TrimHeaderWide(ct_buf));
+            }
+
+            wchar_t cl_buf[64]{};
+            DWORD cl_sz = sizeof(cl_buf);
+            if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                                    cl_buf, &cl_sz, WINHTTP_NO_HEADER_INDEX)) {
+                const uint64_t declared_len = _wcstoui64(cl_buf, nullptr, 10);
+                if (declared_len > kMaxThumbResponseBytes) {
+                    WinHttpCloseHandle(hReq);
+                    res.outcome = WebDavThumbFetchOutcome::NoThumbOnServer;
+                    return res;
+                }
+                if (declared_len > 0) {
+                    res.image_bytes.reserve(static_cast<size_t>(declared_len));
+                }
+            }
+
+            char buf[32768];
+            DWORD avail = 0;
+            bool overflow = false;
+            while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+                DWORD got = 0;
+                const DWORD want = std::min<DWORD>(avail, sizeof(buf));
+                if (!WinHttpReadData(hReq, buf, want, &got) || got == 0) break;
+                if (res.image_bytes.size() + got > kMaxThumbResponseBytes) {
+                    overflow = true;
+                    break;
+                }
+                res.image_bytes.append(buf, got);
+            }
+            WinHttpCloseHandle(hReq);
+
+            if (!overflow && !res.image_bytes.empty()) {
+                res.outcome = WebDavThumbFetchOutcome::Hit;
+            } else {
+                res.image_bytes.clear();
+                res.outcome = WebDavThumbFetchOutcome::NoThumbOnServer;
+            }
+            return res;
+        }
+
+        // Non-2xx without X-Blink-Thumb: 0 -> if 400 / 405 / 501, circuit-break immediately
+        WinHttpCloseHandle(hReq);
+        if (status == 400 || status == 405 || status == 501) {
+            set_capability(WebDavThumbCapability::Unsupported);
+            res.outcome = WebDavThumbFetchOutcome::UnsupportedServer;
+            return res;
+        }
+        break;
+    }
+
+    return res;
 }
 
 } // namespace blink::remote

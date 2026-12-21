@@ -443,4 +443,16 @@ bool ExtractImageThumbnailFromMemory(
     return DecodeWicDecoderToThumb(fac.Get(), dec.Get(), out_w, out_h, out_bgra);
 }
 
+bool ExtractAudioCoverThumbnailFromFile(
+    const std::wstring& file_path,
+    uint32_t& out_w,
+    uint32_t& out_h,
+    std::vector<uint8_t>& out_bgra) {
+    std::vector<uint8_t> cover_bytes;
+    if (!core::ReadAudioEmbeddedCoverFromFile(file_path, cover_bytes) || cover_bytes.empty()) {
+        return false;
+    }
+    return ExtractImageThumbnailFromMemory(cover_bytes.data(), cover_bytes.size(), out_w, out_h, out_bgra);
+}
+
 } // namespace blink::ui

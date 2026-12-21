@@ -129,4 +129,11 @@ std::wstring ToLowerFast(const std::wstring& s);
 void EnsureValidQpcTiming(int64_t& io_start_qpc, int64_t& io_qpc_freq) noexcept;
 double ComputeElapsedMillisFromQpc(int64_t start_qpc, int64_t end_qpc, int64_t qpc_freq) noexcept;
 
+// Fast zero-dependency embedded album cover parser for MP3 (ID3v2.2 PIC / v2.3 & v2.4 APIC) and
+// FLAC (METADATA_BLOCK_PICTURE type 6). Reads only the front 192 KB header by default (expanding up to
+// 2 MiB only when an identified tag/picture header explicitly spans past 192 KB) and strictly refuses
+// dehydrated Cloud Files / OneDrive placeholders.
+bool ExtractAudioEmbeddedCoverBytes(const uint8_t* data, size_t len, std::vector<uint8_t>& out_image_bytes);
+bool ReadAudioEmbeddedCoverFromFile(const std::wstring& file_path, std::vector<uint8_t>& out_image_bytes);
+
 } // namespace blink::core

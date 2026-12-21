@@ -81,6 +81,32 @@ ResolvedWebDavEndpoint ResolveWebDavEndpoint(const RemoteProfile& prof);
 uint64_t ParseHttpTimeToFileTime(const std::wstring& http_time);
 uint64_t UnixSecondsToFileTime(uint64_t unix_sec);
 
+enum class WebDavThumbCapability : uint8_t {
+    Unknown = 0,
+    Supported = 1,
+    Unsupported = 2
+};
+
+enum class WebDavThumbFetchOutcome : uint8_t {
+    Hit = 0,               // HTTP 200..299 + X-Blink-Thumb: 1 -> image_bytes populated (<= 2 MiB)
+    NoThumbOnServer = 1,   // X-Blink-Thumb: 0 (e.g. HTTP 404) -> server supports blink_thumb, file has no thumb
+    UnsupportedServer = 2, // 200..299 without X-Blink-Thumb: 1, or 400/405/501 -> aborted 0-body & circuit-broken
+    NetworkOrAuthError = 3 // Network/auth/transient error -> capability state preserved
+};
+
+struct WebDavThumbFetchResult {
+    WebDavThumbFetchOutcome outcome = WebDavThumbFetchOutcome::NetworkOrAuthError;
+    uint32_t http_status = 0;
+    std::string content_type;
+    std::string image_bytes;
+};
+
+WebDavThumbCapability GetWebDavThumbCapability(const RemoteProfile& prof);
+void ResetWebDavThumbCapabilityCache();
+WebDavThumbFetchResult WebDavFetchBlinkThumbnail(const RemoteProfile& prof,
+                                                 const std::wstring& remote_path,
+                                                 int target_px = 240);
+
 // WebDAV (WinHTTP with persistent Keep-Alive session/connection pool)
 RemoteOpResult WebDavList(const RemoteProfile& prof, const std::wstring& remote_dir);
 RemoteOpResult WebDavDownload(const RemoteProfile& prof, const std::wstring& remote_path,

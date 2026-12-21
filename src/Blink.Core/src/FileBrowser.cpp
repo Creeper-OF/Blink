@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <cwchar>
 #include <cwctype>
 #include <memory>
@@ -730,6 +731,335 @@ double ComputeElapsedMillisFromQpc(int64_t start_qpc, int64_t end_qpc, int64_t q
     }
     const int64_t delta = std::max<int64_t>(0, end_qpc - start_qpc);
     return static_cast<double>(delta) * 1000.0 / static_cast<double>(qpc_freq);
+}
+
+namespace {
+
+uint32_t ReadBe24(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << 16) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           static_cast<uint32_t>(p[2]);
+}
+
+uint32_t ReadBe32(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+uint32_t ReadSynchsafe32(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0] & 0x7Fu) << 21) |
+           (static_cast<uint32_t>(p[1] & 0x7Fu) << 14) |
+           (static_cast<uint32_t>(p[2] & 0x7Fu) << 7) |
+           static_cast<uint32_t>(p[3] & 0x7Fu);
+}
+
+bool LooksLikeEncodedImageHeader(const uint8_t* p, size_t n) noexcept {
+    if (!p || n < 12) return false;
+    // JPEG (FF D8 FF)
+    if (p[0] == 0xFF && p[1] == 0xD8 && p[2] == 0xFF) return true;
+    // PNG (89 50 4E 47 0D 0A 1A 0A)
+    if (p[0] == 0x89 && p[1] == 0x50 && p[2] == 0x4E && p[3] == 0x47) return true;
+    // WebP (RIFF....WEBP)
+    if (std::memcmp(p, "RIFF", 4) == 0 && std::memcmp(p + 8, "WEBP", 4) == 0) return true;
+    // GIF (GIF87a / GIF89a)
+    if (std::memcmp(p, "GIF8", 4) == 0) return true;
+    // BMP (BM)
+    if (p[0] == 'B' && p[1] == 'M') return true;
+    return false;
+}
+
+std::vector<uint8_t> DeUnsynchronizeId3(const uint8_t* src, size_t len) {
+    std::vector<uint8_t> out;
+    out.reserve(len);
+    for (size_t i = 0; i < len; ++i) {
+        out.push_back(src[i]);
+        if (src[i] == 0xFF && i + 1 < len && src[i + 1] == 0x00) {
+            ++i;
+        }
+    }
+    return out;
+}
+
+size_t SkipId3EncodedString(const uint8_t* p, size_t pos, size_t end, uint8_t encoding) noexcept {
+    if (encoding == 1 || encoding == 2) {
+        // UTF-16 / UTF-16BE: advance strictly in 2-byte code-unit steps so an ASCII char's high/low 0x00
+        // byte adjacent to the terminator's first 0x00 never causes an off-by-one into JPEG FF D8!
+        while (pos + 1 < end) {
+            if (p[pos] == 0x00 && p[pos + 1] == 0x00) {
+                return pos + 2;
+            }
+            pos += 2;
+        }
+        return end;
+    }
+    // ISO-8859-1 (0) or UTF-8 (3): single-byte NUL terminator
+    while (pos < end) {
+        if (p[pos] == 0x00) return pos + 1;
+        ++pos;
+    }
+    return end;
+}
+
+} // namespace
+
+bool ExtractAudioEmbeddedCoverBytes(const uint8_t* data, size_t len, std::vector<uint8_t>& out_image_bytes) {
+    out_image_bytes.clear();
+    if (!data || len < 16) return false;
+
+    // 1. MP3 ID3v2 ("ID3")
+    if (len >= 10 && data[0] == 'I' && data[1] == 'D' && data[2] == '3') {
+        const uint8_t ver = data[3];
+        const uint8_t flags = data[5];
+        if (ver >= 2 && ver <= 4 &&
+            (data[6] & 0x80u) == 0 && (data[7] & 0x80u) == 0 &&
+            (data[8] & 0x80u) == 0 && (data[9] & 0x80u) == 0) {
+            const size_t declared_tag_sz = ReadSynchsafe32(data + 6);
+            const size_t avail_body = std::min<size_t>(declared_tag_sz, len - 10);
+            std::vector<uint8_t> unsync_buf;
+            const uint8_t* body = data + 10;
+            size_t body_len = avail_body;
+            if ((flags & 0x80u) != 0 && ver <= 3) {
+                unsync_buf = DeUnsynchronizeId3(body, body_len);
+                body = unsync_buf.data();
+                body_len = unsync_buf.size();
+            }
+
+            size_t pos = 0;
+            if ((flags & 0x40u) != 0 && ver >= 3) {
+                if (body_len < 4) return false;
+                const size_t ext_sz = (ver == 4) ? ReadSynchsafe32(body) : (4u + ReadBe32(body));
+                if (ext_sz < 4 || ext_sz > body_len) return false;
+                pos = ext_sz;
+            }
+
+            std::vector<uint8_t> fallback_img;
+            while (pos < body_len) {
+                if (body[pos] == 0x00) break; // Padding reached
+                if (ver == 2) {
+                    if (pos + 6 > body_len) break;
+                    const bool is_pic = (std::memcmp(body + pos, "PIC", 3) == 0);
+                    const size_t fsz = ReadBe24(body + pos + 3);
+                    pos += 6;
+                    if (fsz == 0 || pos + fsz > body_len) break;
+                    if (is_pic && fsz > 16) {
+                        const uint8_t enc = body[pos];
+                        const uint8_t pic_type = body[pos + 4];
+                        const size_t img_off = SkipId3EncodedString(body, pos + 5, pos + fsz, enc);
+                        if (img_off < pos + fsz) {
+                            const uint8_t* ip = body + img_off;
+                            const size_t ilen = (pos + fsz) - img_off;
+                            if (LooksLikeEncodedImageHeader(ip, ilen)) {
+                                if (pic_type == 3) {
+                                    out_image_bytes.assign(ip, ip + ilen);
+                                    return true;
+                                }
+                                if (fallback_img.empty()) fallback_img.assign(ip, ip + ilen);
+                            }
+                        }
+                    }
+                    pos += fsz;
+                } else {
+                    if (pos + 10 > body_len) break;
+                    const bool is_apic = (std::memcmp(body + pos, "APIC", 4) == 0);
+                    const uint8_t* sz_p = body + pos + 4;
+                    size_t fsz = 0;
+                    if (ver == 4 && (sz_p[0] & 0x80u) == 0 && (sz_p[1] & 0x80u) == 0 &&
+                        (sz_p[2] & 0x80u) == 0 && (sz_p[3] & 0x80u) == 0) {
+                        fsz = ReadSynchsafe32(sz_p);
+                        // Disambiguate non-compliant v2.4 encoders that wrote big-endian 32-bit size
+                        const size_t be_cand = ReadBe32(sz_p);
+                        if (be_cand != fsz && pos + 10 + be_cand <= body_len && pos + 10 + fsz < body_len) {
+                            const uint8_t nxt = body[pos + 10 + fsz];
+                            const bool sync_valid_next = (nxt == 0) || (nxt >= 'A' && nxt <= 'Z') || (nxt >= '0' && nxt <= '9');
+                            if (!sync_valid_next) fsz = be_cand;
+                        }
+                    } else {
+                        fsz = ReadBe32(sz_p);
+                    }
+                    const uint8_t flag2 = body[pos + 9];
+                    pos += 10;
+                    if (fsz == 0 || pos + fsz > body_len) break;
+
+                    if (is_apic && fsz > 16) {
+                        const bool v23_comp_or_enc = (ver == 3) && ((flag2 & 0xC0u) != 0);
+                        const bool v24_comp_or_enc = (ver == 4) && ((flag2 & 0x0Cu) != 0);
+                        if (!v23_comp_or_enc && !v24_comp_or_enc) {
+                            const uint8_t* fp = body + pos;
+                            size_t flen = fsz;
+                            if (ver == 4 && (flag2 & 0x01u) != 0) {
+                                if (flen <= 4) { pos += fsz; continue; }
+                                fp += 4;
+                                flen -= 4;
+                            }
+                            std::vector<uint8_t> frame_unsync;
+                            if ((ver == 4 && (flag2 & 0x02u) != 0) || (ver == 4 && (flags & 0x80u) != 0)) {
+                                frame_unsync = DeUnsynchronizeId3(fp, flen);
+                                fp = frame_unsync.data();
+                                flen = frame_unsync.size();
+                            }
+                            if (flen > 16) {
+                                const uint8_t enc = fp[0];
+                                const size_t after_mime = SkipId3EncodedString(fp, 1, flen, 0);
+                                if (after_mime + 1 < flen) {
+                                    const uint8_t pic_type = fp[after_mime];
+                                    size_t img_off = SkipId3EncodedString(fp, after_mime + 1, flen, enc);
+                                    // Tolerance if a quirky encoder left 1 extra NUL before SOI/PNG magic
+                                    if (img_off < flen && !LooksLikeEncodedImageHeader(fp + img_off, flen - img_off) &&
+                                        img_off + 1 < flen && LooksLikeEncodedImageHeader(fp + img_off + 1, flen - img_off - 1)) {
+                                        ++img_off;
+                                    }
+                                    if (img_off < flen && LooksLikeEncodedImageHeader(fp + img_off, flen - img_off)) {
+                                        if (pic_type == 3) {
+                                            out_image_bytes.assign(fp + img_off, fp + flen);
+                                            return true;
+                                        }
+                                        if (fallback_img.empty()) {
+                                            fallback_img.assign(fp + img_off, fp + flen);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pos += fsz;
+                }
+            }
+            if (!fallback_img.empty()) {
+                out_image_bytes = std::move(fallback_img);
+                return true;
+            }
+        }
+    }
+
+    // 2. FLAC ("fLaC") METADATA_BLOCK_PICTURE (block type 6)
+    if (len >= 8 && std::memcmp(data, "fLaC", 4) == 0) {
+        size_t pos = 4;
+        std::vector<uint8_t> fallback_img;
+        while (pos + 4 <= len) {
+            const bool is_last = (data[pos] & 0x80u) != 0;
+            const uint8_t btype = data[pos] & 0x7Fu;
+            const size_t blen = ReadBe24(data + pos + 1);
+            pos += 4;
+            if (pos + blen > len) break;
+            if (btype == 6 && blen > 32) {
+                const uint8_t* bp = data + pos;
+                size_t bpos = 0;
+                const uint32_t pic_type = ReadBe32(bp + bpos); bpos += 4;
+                const uint32_t mime_len = ReadBe32(bp + bpos); bpos += 4;
+                if (mime_len <= blen - bpos && bpos + mime_len + 4 <= blen) {
+                    bpos += mime_len;
+                    const uint32_t desc_len = ReadBe32(bp + bpos); bpos += 4;
+                    if (desc_len <= blen - bpos && bpos + desc_len + 20 <= blen) {
+                        bpos += desc_len + 16; // skip width, height, depth, indexed colors
+                        const uint32_t data_len = ReadBe32(bp + bpos); bpos += 4;
+                        if (data_len >= 12 && data_len <= blen - bpos &&
+                            LooksLikeEncodedImageHeader(bp + bpos, data_len)) {
+                            if (pic_type == 3) {
+                                out_image_bytes.assign(bp + bpos, bp + bpos + data_len);
+                                return true;
+                            }
+                            if (fallback_img.empty()) {
+                                fallback_img.assign(bp + bpos, bp + bpos + data_len);
+                            }
+                        }
+                    }
+                }
+            }
+            pos += blen;
+            if (is_last) break;
+        }
+        if (!fallback_img.empty()) {
+            out_image_bytes = std::move(fallback_img);
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool ReadAudioEmbeddedCoverFromFile(const std::wstring& file_path, std::vector<uint8_t>& out_image_bytes) {
+    out_image_bytes.clear();
+    if (file_path.empty()) return false;
+
+    std::wstring open_path = file_path;
+    if (open_path.size() >= MAX_PATH && !open_path.starts_with(L"\\\\?\\")) {
+        open_path = open_path.starts_with(L"\\\\")
+            ? (L"\\\\?\\UNC\\" + open_path.substr(2))
+            : (L"\\\\?\\" + open_path);
+    }
+
+    constexpr DWORD kDehydratedMask =
+        FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN;
+    const DWORD attrs = GetFileAttributesW(open_path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (attrs & kDehydratedMask) != 0) {
+        return false;
+    }
+
+    HANDLE hf = CreateFileW(open_path.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER fsz{};
+    if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < 16) {
+        CloseHandle(hf);
+        return false;
+    }
+    const uint64_t total_size = static_cast<uint64_t>(fsz.QuadPart);
+    constexpr size_t kInitialPrefixBytes = 192 * 1024; // 192 KB fast-path per Blink dual-end spec
+    constexpr size_t kMaxCoverScanBytes  = 2 * 1024 * 1024; // 2 MiB safety cap for high-res covers
+
+    const size_t first_read = static_cast<size_t>(std::min<uint64_t>(total_size, kInitialPrefixBytes));
+    std::vector<uint8_t> buf(first_read);
+    DWORD got = 0;
+    if (!ReadFile(hf, buf.data(), static_cast<DWORD>(first_read), &got, nullptr) || got < 16) {
+        CloseHandle(hf);
+        return false;
+    }
+    buf.resize(got);
+
+    // Check if an ID3v2 tag or FLAC picture metadata block spans beyond the initial 192 KB read
+    size_t want_total = buf.size();
+    if (buf.size() >= 10 && buf[0] == 'I' && buf[1] == 'D' && buf[2] == '3' &&
+        (buf[6] & 0x80u) == 0 && (buf[7] & 0x80u) == 0 && (buf[8] & 0x80u) == 0 && (buf[9] & 0x80u) == 0) {
+        const size_t id3_end = 10u + ReadSynchsafe32(buf.data() + 6);
+        if (id3_end > want_total) {
+            want_total = static_cast<size_t>(std::min<uint64_t>({total_size, static_cast<uint64_t>(id3_end), static_cast<uint64_t>(kMaxCoverScanBytes)}));
+        }
+    } else if (buf.size() >= 8 && std::memcmp(buf.data(), "fLaC", 4) == 0) {
+        size_t pos = 4;
+        while (pos + 4 <= buf.size()) {
+            const bool is_last = (buf[pos] & 0x80u) != 0;
+            const uint8_t btype = buf[pos] & 0x7Fu;
+            const size_t blen = ReadBe24(buf.data() + pos + 1);
+            const size_t bend = pos + 4 + blen;
+            if (btype == 6 && bend > buf.size() && bend <= kMaxCoverScanBytes) {
+                want_total = static_cast<size_t>(std::min<uint64_t>(total_size, bend));
+                break;
+            }
+            if (bend > buf.size() || is_last) break;
+            pos = bend;
+        }
+    }
+
+    if (want_total > buf.size()) {
+        const size_t old_sz = buf.size();
+        const size_t extra = want_total - old_sz;
+        buf.resize(want_total);
+        DWORD got2 = 0;
+        if (ReadFile(hf, buf.data() + old_sz, static_cast<DWORD>(extra), &got2, nullptr) && got2 > 0) {
+            buf.resize(old_sz + got2);
+        } else {
+            buf.resize(old_sz);
+        }
+    }
+    CloseHandle(hf);
+
+    return ExtractAudioEmbeddedCoverBytes(buf.data(), buf.size(), out_image_bytes);
 }
 
 } // namespace blink::core

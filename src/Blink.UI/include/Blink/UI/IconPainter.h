@@ -188,4 +188,10 @@ bool ExtractImageThumbnailFromMemory(
     uint32_t& out_h,
     std::vector<uint8_t>& out_bgra);
 
+bool ExtractAudioCoverThumbnailFromFile(
+    const std::wstring& file_path,
+    uint32_t& out_w,
+    uint32_t& out_h,
+    std::vector<uint8_t>& out_bgra);
+
 } // namespace blink::ui

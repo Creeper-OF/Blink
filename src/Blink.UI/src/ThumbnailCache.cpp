@@ -152,6 +152,7 @@ struct RemoteThumbJob {
 };
 
 constexpr size_t kLocalThumbWorkerCount = 2;
+constexpr size_t kRemoteThumbWorkerCount = 2;
 
 struct ThumbCacheState {
     std::mutex mtx;
@@ -162,7 +163,7 @@ struct ThumbCacheState {
     std::vector<DelayedThumbJob> delayed_queue;
     std::deque<RemoteThumbJob> remote_queue;
     std::array<std::thread, kLocalThumbWorkerCount> workers;
-    std::thread remote_worker;
+    std::array<std::thread, kRemoteThumbWorkerCount> remote_workers;
     bool running = false;
     bool stop = false;
     std::vector<std::pair<HWND, UINT>> notify_targets;
@@ -420,6 +421,8 @@ void WorkerLoop() {
                         // decode directly via sharing-safe WIC / Media Foundation with 0 delay!
                         if (job.category == core::FileCategory::Image) {
                             ok = ExtractImageThumbnailFromFile(job.path, w, h, bgra);
+                        } else if (job.category == core::FileCategory::Audio) {
+                            ok = ExtractAudioCoverThumbnailFromFile(job.path, w, h, bgra);
                         } else if (job.category == core::FileCategory::Video) {
                             if (st == ShellThumbExtractStatus::PendingAsync && job.retry_count < 3) {
                                 retry_pending = true;
@@ -628,7 +631,9 @@ void InitThumbnailCache(HWND notify_hwnd, UINT notify_msg) {
         for (auto& w : s.workers) {
             w = std::thread(WorkerLoop);
         }
-        s.remote_worker = std::thread(RemoteWorkerLoop);
+        for (auto& rw : s.remote_workers) {
+            rw = std::thread(RemoteWorkerLoop);
+        }
     }
 }
 
@@ -645,7 +650,7 @@ void UnregisterThumbnailNotifyWindow(HWND notify_hwnd) {
 void ShutdownThumbnailCache() {
     auto& s = State();
     std::array<std::thread, kLocalThumbWorkerCount> to_join;
-    std::thread remote_to_join;
+    std::array<std::thread, kRemoteThumbWorkerCount> remote_to_join;
     {
         std::lock_guard<std::mutex> lk(s.mtx);
         s.stop = true;
@@ -657,7 +662,9 @@ void ShutdownThumbnailCache() {
             for (size_t i = 0; i < kLocalThumbWorkerCount; ++i) {
                 to_join[i] = std::move(s.workers[i]);
             }
-            remote_to_join = std::move(s.remote_worker);
+            for (size_t i = 0; i < kRemoteThumbWorkerCount; ++i) {
+                remote_to_join[i] = std::move(s.remote_workers[i]);
+            }
             s.running = false;
         }
     }
@@ -666,7 +673,9 @@ void ShutdownThumbnailCache() {
     for (auto& t : to_join) {
         if (t.joinable()) t.join();
     }
-    if (remote_to_join.joinable()) remote_to_join.join();
+    for (auto& rt : remote_to_join) {
+        if (rt.joinable()) rt.join();
+    }
     {
         std::lock_guard<std::mutex> lk(s.mtx);
         s.entries.clear();
@@ -694,7 +703,9 @@ bool TryDrawMediaThumbnail(
     float corner_radius,
     uint64_t modified_ft) {
     if (!dc || is_remote || full_path.empty()) return false;
-    if (category != core::FileCategory::Video && category != core::FileCategory::Image) return false;
+    if (category != core::FileCategory::Video &&
+        category != core::FileCategory::Image &&
+        category != core::FileCategory::Audio) return false;
     const float avail_w = bounds.Width();
     const float avail_h = bounds.Height();
     if (avail_w <= 4.0f || avail_h <= 4.0f) return false;
@@ -823,7 +834,9 @@ bool TryDrawRemoteThumbnail(
     float corner_radius,
     RemoteThumbJobFn fetch_fn) {
     if (!dc || cache_key.empty() || !fetch_fn) return false;
-    if (category != core::FileCategory::Video && category != core::FileCategory::Image) return false;
+    if (category != core::FileCategory::Video &&
+        category != core::FileCategory::Image &&
+        category != core::FileCategory::Audio) return false;
     const float avail_w = bounds.Width();
     const float avail_h = bounds.Height();
     if (avail_w <= 4.0f || avail_h <= 4.0f) return false;
@@ -843,7 +856,7 @@ bool TryDrawRemoteThumbnail(
             entry.lru_tick = ++s.tick_counter;
             s.entries.emplace(key, std::move(entry));
 
-            constexpr size_t kMaxPending = 64;
+            constexpr size_t kMaxPending = 96;
             if (s.remote_queue.size() >= kMaxPending) {
                 const std::wstring dropped = s.remote_queue.front().key;
                 s.remote_queue.pop_front();
@@ -859,6 +872,21 @@ bool TryDrawRemoteThumbnail(
 
         ThumbEntry& entry = it->second;
         entry.lru_tick = ++s.tick_counter;
+        if (entry.state == ThumbState::Pending) {
+            // LIFO viewport promotion: if an item is actively being painted right now, keep it at the
+            // top (back) of remote_queue so fast scrolling always resolves visible items first!
+            if (s.remote_queue.size() > 1 && s.remote_queue.back().key != key) {
+                for (auto qit = s.remote_queue.begin(); qit != s.remote_queue.end(); ++qit) {
+                    if (qit->key == key) {
+                        RemoteThumbJob promoted = std::move(*qit);
+                        s.remote_queue.erase(qit);
+                        s.remote_queue.push_back(std::move(promoted));
+                        break;
+                    }
+                }
+            }
+            return false;
+        }
         if (entry.state != ThumbState::Ready) return false;
 
         if (!entry.bmp) {
