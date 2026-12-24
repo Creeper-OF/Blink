@@ -1795,8 +1795,8 @@ int wmain(int argc, wchar_t** argv) {
 
     // 14. v2.9.7 Cross-Process SHOpenFolderAndSelectItems Protocol (SWC_BROWSER + get_Document + Alias PIDLs + Non-Blocking STA)
     {
-        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.16",
-              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.16 across build targets");
+        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.17",
+              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.17 across build targets");
 
         const std::wstring rev_dir = blink::core::JoinPath(root, L"v297_shell_select");
         CreateDirectoryW(rev_dir.c_str(), nullptr);
@@ -3988,6 +3988,112 @@ int wmain(int argc, wchar_t** argv) {
               mock_reqs.load() == 1 &&
               mock_body_sent.load() < 1024ULL * 1024ULL,
               "3rd-party WebDAV without X-Blink-Thumb aborts body stream immediately and circuit-breaks host after 1 probe");
+    }
+
+    // 24. v2.9.17 Auto-Start Registry Engine: Target Verification, StartupApproved\Run Sync, Single-Run Consolidation & Path Self-Healing
+    {
+        // 24a. Command-line executable parser & Win10/11 StartupApproved\Run binary flag evaluation
+        const std::wstring parsed_quoted = blink::app::ExtractExecutableFromRunCommand(
+            LR"("C:\Program Files\Blink v2\Blink-2.9.17-202612231945.exe" --minimized)");
+        const std::wstring parsed_unquoted = blink::app::ExtractExecutableFromRunCommand(
+            LR"(D:\Tools\Blink.exe --register-volatile)");
+
+        const uint8_t blob_enabled_2[12] = {0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        const uint8_t blob_enabled_6[12] = {0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        const uint8_t blob_disabled_3[12] = {0x03, 0, 0, 0, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80};
+        const uint8_t blob_disabled_1[12] = {0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+        Check(parsed_quoted == LR"(C:\Program Files\Blink v2\Blink-2.9.17-202612231945.exe)" &&
+              parsed_unquoted == LR"(D:\Tools\Blink.exe)" &&
+              blink::app::IsStartupApprovedBinaryBlobEnabled(nullptr, 0) &&
+              blink::app::IsStartupApprovedBinaryBlobEnabled(blob_enabled_2, sizeof(blob_enabled_2)) &&
+              blink::app::IsStartupApprovedBinaryBlobEnabled(blob_enabled_6, sizeof(blob_enabled_6)) &&
+              !blink::app::IsStartupApprovedBinaryBlobEnabled(blob_disabled_3, sizeof(blob_disabled_3)) &&
+              !blink::app::IsStartupApprovedBinaryBlobEnabled(blob_disabled_1, sizeof(blob_disabled_1)),
+              "ExtractExecutableFromRunCommand & IsStartupApprovedBinaryBlobEnabled parse Run paths and Win11 StartupApproved blobs");
+
+        // 24b. Isolated HKCU test hive: StartupApproved\Run Task Manager disable detection + re-enable reset
+        const std::wstring reg_base = L"Software\\BlinkV2_UnitTest_AutoStart_" + std::to_wstring(GetCurrentProcessId());
+        const std::wstring reg_run = reg_base + L"\\Run";
+        const std::wstring reg_app = reg_base + L"\\StartupApproved\\Run";
+        RegDeleteTreeW(HKEY_CURRENT_USER, reg_base.c_str());
+
+        const std::wstring as_dir = root + L"\\autostart_v2917";
+        CreateDirectoryW(as_dir.c_str(), nullptr);
+        const std::wstring old_exe = as_dir + L"\\Blink-2.9.15-202612182150.exe";
+        const std::wstring new_exe = as_dir + L"\\Blink-2.9.17-202612231945.exe";
+        {
+            std::ofstream f1(old_exe, std::ios::binary | std::ios::trunc); f1 << "MZ_OLD";
+            std::ofstream f2(new_exe, std::ios::binary | std::ios::trunc); f2 << "MZ_NEW";
+        }
+
+        std::wstring st_msg;
+        const bool set_on_ok = blink::app::SetBlinkAutoStartForExeAt(true, old_exe, true, reg_run, reg_app, &st_msg);
+        const bool initially_enabled = blink::app::IsBlinkAutoStartEnabledAt(reg_run, reg_app, true);
+
+        // Simulate Windows Task Manager disabling BlinkV2AutoStart via StartupApproved\Run (0x03...)
+        HKEY hk_app = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, reg_app.c_str(), 0, nullptr,
+                            REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &hk_app, nullptr) == ERROR_SUCCESS) {
+            RegSetValueExW(hk_app, L"BlinkV2AutoStart", 0, REG_BINARY, blob_disabled_3, sizeof(blob_disabled_3));
+            RegCloseKey(hk_app);
+        }
+        const bool detected_tm_disabled = !blink::app::IsBlinkAutoStartEnabledAt(reg_run, reg_app, true);
+
+        // Re-enabling inside Blink must reset StartupApproved\Run back to enabled (0x02...)
+        const bool reenable_ok = blink::app::SetBlinkAutoStartForExeAt(true, old_exe, true, reg_run, reg_app, nullptr);
+        const bool reenabled_now = blink::app::IsBlinkAutoStartEnabledAt(reg_run, reg_app, true);
+
+        Check(set_on_ok && initially_enabled && detected_tm_disabled && reenable_ok && reenabled_now,
+              "AutoStart engine detects Win10/11 Task Manager StartupApproved disable and resets it when re-enabled");
+
+        // 24c. Old version deletion / relocation detection, path self-healing & single-Run consolidation
+        auto read_test_run_val = [&](const wchar_t* vname) -> std::wstring {
+            HKEY hk = nullptr;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, reg_run.c_str(), 0, KEY_READ, &hk) != ERROR_SUCCESS) return {};
+            wchar_t buf[1024]{};
+            DWORD cb = sizeof(buf), tp = 0;
+            const LONG rc = RegQueryValueExW(hk, vname, nullptr, &tp, reinterpret_cast<BYTE*>(buf), &cb);
+            RegCloseKey(hk);
+            return (rc == ERROR_SUCCESS) ? std::wstring(buf) : std::wstring{};
+        };
+
+        // Inject a duplicate legacy BlinkVolatileDefaultFM value and delete old_exe (simulating First-Run relocation or version swap)
+        {
+            HKEY hk_run = nullptr;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, reg_run.c_str(), 0, KEY_SET_VALUE, &hk_run) == ERROR_SUCCESS) {
+                const std::wstring dup_val = L"\"" + old_exe + L"\" --register-volatile";
+                RegSetValueExW(hk_run, L"BlinkVolatileDefaultFM", 0, REG_SZ,
+                               reinterpret_cast<const BYTE*>(dup_val.c_str()),
+                               static_cast<DWORD>((dup_val.size() + 1) * sizeof(wchar_t)));
+                RegCloseKey(hk_run);
+            }
+        }
+        DeleteFileW(old_exe.c_str());
+
+        // With old_exe deleted, IsBlinkAutoStartEnabledAt(..., require_existing_target=true) must NOT report false-positive ON!
+        const bool dead_target_rejected = !blink::app::IsBlinkAutoStartEnabledAt(reg_run, reg_app, true);
+
+        // Launching new_exe runs SyncAndHealBlinkStartupRegistrationsAt: heals BlinkV2AutoStart -> new_exe AND removes duplicate BlinkVolatileDefaultFM!
+        blink::app::SyncAndHealBlinkStartupRegistrationsAt(true, new_exe, reg_run, reg_app, false);
+        const bool healed_enabled = blink::app::IsBlinkAutoStartEnabledAt(reg_run, reg_app, true);
+        const std::wstring healed_auto_cmd = read_test_run_val(L"BlinkV2AutoStart");
+        const std::wstring consolidated_vol_cmd = read_test_run_val(L"BlinkVolatileDefaultFM");
+
+        // Turning OFF resident tray Auto-Start while prefer_default_fm==true must restore BlinkVolatileDefaultFM -> new_exe
+        blink::app::SetBlinkAutoStartForExeAt(false, new_exe, true, reg_run, reg_app, nullptr);
+        const bool tray_off_now = !blink::app::IsBlinkAutoStartEnabledAt(reg_run, reg_app, true);
+        const std::wstring restored_vol_cmd = read_test_run_val(L"BlinkVolatileDefaultFM");
+
+        RegDeleteTreeW(HKEY_CURRENT_USER, reg_base.c_str());
+
+        Check(dead_target_rejected &&
+              healed_enabled &&
+              healed_auto_cmd == (L"\"" + new_exe + L"\" --minimized") &&
+              consolidated_vol_cmd.empty() &&
+              tray_off_now &&
+              restored_vol_cmd == (L"\"" + new_exe + L"\" --register-volatile"),
+              "AutoStart rejects deleted exe paths, self-heals to new version/location, and consolidates duplicate Run entries");
     }
 
     // Clean up temp folder

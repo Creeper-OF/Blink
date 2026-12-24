@@ -85,6 +85,15 @@ BlinkWindow::BlinkWindow(StartupOptions opts)
         ApplyCustomRemoteOrder();
         share_cfg_ = remote::LoadShareConfig();
         is_default_fm_ = IsBlinkDefaultFileManager();
+        if (opts_.is_primary_instance && !opts_.measure_startup && opts_.bench_dir.empty()) {
+            if (!settings_.prefer_default_fm_set) {
+                settings_.prefer_default_fm = is_default_fm_ || HasVolatileDefaultFmRunEntry();
+                settings_.prefer_default_fm_set = true;
+                core::SaveSettings(settings_);
+            }
+            SyncAndHealBlinkStartupRegistrations(settings_.prefer_default_fm);
+            is_default_fm_ = IsBlinkDefaultFileManager();
+        }
     }
     palette_ = core::ResolvePalette(settings_.theme);
     if (!opts_.has_shared_state) {
@@ -274,7 +283,11 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
         });
     }
     if (opts_.is_primary_instance && !opts_.measure_startup) {
-        InitTrayIcon();
+        msg_taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
+        if (msg_taskbar_created_ != 0) {
+            ChangeWindowMessageFilterEx(hwnd_, msg_taskbar_created_, MSGFLT_ALLOW, nullptr);
+        }
+        EnsureTrayIconWithRetry();
         SyncGlobalSummonHotkey();
         quicksearch::QuickSearchCallbacks qcbs;
         qcbs.get_file_index = [this]() -> const core::BlkIndex* {
@@ -479,10 +492,12 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
         SyncShellSelectFolder(true);
         PostMessageW(hwnd_, kMsgPostInit, 0, 0);
     }
-    if (!is_spare_ && !settings_.default_fm_prompted && !opts_.measure_startup && opts_.bench_dir.empty() && !is_default_fm_) {
+    if (!is_spare_ && !opts_.start_minimized && !settings_.default_fm_prompted &&
+        !opts_.measure_startup && opts_.bench_dir.empty() && !is_default_fm_) {
         PostMessageW(hwnd_, kMsgFirstRunPrompt, 0, 0);
     }
-    if (opts_.is_primary_instance && !opts_.measure_startup && opts_.bench_dir.empty() && settings_.auto_check_update) {
+    if (opts_.is_primary_instance && !opts_.start_minimized &&
+        !opts_.measure_startup && opts_.bench_dir.empty() && settings_.auto_check_update) {
         CheckForUpdatesAsync(false);
     }
     return true;
@@ -857,6 +872,22 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 SyncCtxMenuAimTimer();
                 return 0;
             }
+            if (wp == kTrayRetryTimerId) {
+                InitTrayIcon();
+                if (tray_added_) {
+                    KillTimer(hwnd_, kTrayRetryTimerId);
+                    tray_retry_timer_active_ = false;
+                } else if (++tray_retry_count_ >= 20) {
+                    KillTimer(hwnd_, kTrayRetryTimerId);
+                    tray_retry_timer_active_ = false;
+                    // Safety fallback: if Windows shell tray never initialized after 30s during --minimized boot,
+                    // reveal the window rather than leaving an unreachable invisible background process!
+                    if (opts_.start_minimized && !IsWindowVisible(hwnd_)) {
+                        WakeWindowToFront();
+                    }
+                }
+                return 0;
+            }
             OnTimer(wp);
             return 0;
         case kMsgDrivesReady:
@@ -892,12 +923,15 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 bool want_shortcut = true;
                 if (ShowFirstRunDialog(hwnd_, settings_.theme, palette_, want_default_fm, want_autostart, want_shortcut)) {
                     std::wstring msg1, msg2;
+                    settings_.prefer_default_fm = want_default_fm;
+                    settings_.prefer_default_fm_set = true;
+                    core::SaveSettings(settings_);
                     if (want_default_fm) {
-                        SetBlinkDefaultFileManager(true, true, &msg1);
+                        SetBlinkDefaultFileManager(true, !want_autostart, &msg1);
                         is_default_fm_ = IsBlinkDefaultFileManager();
                     }
                     if (want_autostart) {
-                        SetBlinkAutoStart(true, &msg2);
+                        SetBlinkAutoStart(true, &msg2, want_default_fm);
                     }
                     if (want_shortcut && PromptCreateDesktopShortcutAndRelocate()) {
                         return 0;
@@ -1248,7 +1282,8 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             if (res) {
                 if (res->ok && res->has_update) {
                     if (manual) SetSettingsDialogToast(L"发现新版本 Blink v" + res->latest_version);
-                    if (manual || (settings_.auto_check_update && settings_.ignored_update_version != res->latest_version)) {
+                    if (manual || (IsWindowVisible(hwnd_) && settings_.auto_check_update &&
+                                   settings_.ignored_update_version != res->latest_version)) {
                         const auto choice = ShowUpdateAvailableDialog(
                             hwnd_, *res, settings_.theme, core::ResolvePalette(settings_.theme),
                             [this]() { CloseAllBlinkInstances(); });
@@ -1283,14 +1318,9 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         }
         case kMsgTrayIcon:
             if (lp == WM_LBUTTONUP) {
-                ShowWindow(hwnd_, SW_SHOW);
-                if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
-                SetForegroundWindow(hwnd_);
-                Render();
+                WakeWindowToFront();
             } else if (lp == WM_LBUTTONDBLCLK) {
-                ShowWindow(hwnd_, SW_SHOW);
-                if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
-                SetForegroundWindow(hwnd_);
+                WakeWindowToFront();
                 NavigatePane(active_tab_, 0, L"", true);
                 Render();
             } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
@@ -1334,9 +1364,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 } else if (payload.size() >= 2 && payload[0] == L'L' && payload[1] == L'|') {
                     NavigatePane(active_tab_, 0, payload.substr(2), true);
                 }
-                ShowWindow(hwnd_, SW_SHOW);
-                if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
-                SetForegroundWindow(hwnd_);
+                WakeWindowToFront();
                 SyncPaneWatchers();
                 KickAnimation();
                 Render();
@@ -1369,6 +1397,10 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             if (ctx_aim_timer_active_ && hwnd_) {
                 KillTimer(hwnd_, kCtxMenuAimTimerId);
                 ctx_aim_timer_active_ = false;
+            }
+            if (tray_retry_timer_active_ && hwnd_) {
+                KillTimer(hwnd_, kTrayRetryTimerId);
+                tray_retry_timer_active_ = false;
             }
             animated_wallpaper_.Stop();
             host_.ClearVideoLayer();
@@ -1408,6 +1440,14 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         default:
+            if (msg_taskbar_created_ != 0 && msg == msg_taskbar_created_) {
+                if (opts_.is_primary_instance && !opts_.measure_startup) {
+                    tray_added_ = false;
+                    tray_retry_count_ = 0;
+                    EnsureTrayIconWithRetry();
+                }
+                return 0;
+            }
             return DefWindowProcW(hwnd_, msg, wp, lp);
     }
 }
@@ -4172,13 +4212,53 @@ void BlinkWindow::InitTrayIcon() {
         GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON,
         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
     wcsncpy_s(nid.szTip, L"Blink 文件管理器（右键打开设置与共享中心）", _TRUNCATE);
-    if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+    if (Shell_NotifyIconW(NIM_ADD, &nid) || Shell_NotifyIconW(NIM_MODIFY, &nid)) {
         tray_added_ = true;
     }
     if (nid.hIcon) DestroyIcon(nid.hIcon);
 }
 
+void BlinkWindow::EnsureTrayIconWithRetry() {
+    if (!hwnd_) return;
+    InitTrayIcon();
+    if (tray_added_) {
+        if (tray_retry_timer_active_) {
+            KillTimer(hwnd_, kTrayRetryTimerId);
+            tray_retry_timer_active_ = false;
+        }
+        tray_retry_count_ = 0;
+        return;
+    }
+    if (!tray_retry_timer_active_) {
+        tray_retry_count_ = 0;
+        if (SetTimer(hwnd_, kTrayRetryTimerId, 1500, nullptr) != 0) {
+            tray_retry_timer_active_ = true;
+        }
+    }
+}
+
+void BlinkWindow::WakeWindowToFront() {
+    if (!hwnd_) return;
+    const bool was_hidden = !IsWindowVisible(hwnd_);
+    opts_.start_minimized = false;
+    if (was_hidden) {
+        ui::ShowGlassWindow(hwnd_, SW_SHOW, [this]() { Render(); }, &host_);
+        if (opts_.is_primary_instance && !opts_.measure_startup && opts_.bench_dir.empty() && !g_spare_window) {
+            SetTimer(hwnd_, kSpareWarmTimerId, 400, nullptr);
+        }
+    } else if (IsIconic(hwnd_)) {
+        ShowWindow(hwnd_, SW_RESTORE);
+    }
+    ForceWindowToForeground(hwnd_);
+    SyncShellSelectFolder(true);
+    Render();
+}
+
 void BlinkWindow::RemoveTrayIcon() {
+    if (tray_retry_timer_active_ && hwnd_) {
+        KillTimer(hwnd_, kTrayRetryTimerId);
+        tray_retry_timer_active_ = false;
+    }
     if (!tray_added_ || !hwnd_) return;
     NOTIFYICONDATAW nid{sizeof(nid)};
     nid.hWnd = hwnd_;
@@ -4197,9 +4277,11 @@ void BlinkWindow::ShowTrayContextMenu() {
     constexpr UINT kCmdShare = 1003;
     constexpr UINT kCmdIndex = 1004;
     constexpr UINT kCmdToggleDefaultFm = 1009;
+    constexpr UINT kCmdToggleAutoStart = 1010;
     constexpr UINT kCmdToggleTray = 1005;
     constexpr UINT kCmdExit = 1006;
 
+    const bool cur_autostart = IsBlinkAutoStartEnabled();
     AppendMenuW(menu, MF_STRING, kCmdOpen, L"打开 Blink");
     AppendMenuW(menu, MF_STRING, kCmdNewWin, L"新建 Blink 窗口");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -4210,6 +4292,8 @@ void BlinkWindow::ShowTrayContextMenu() {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (is_default_fm_ ? MF_CHECKED : 0),
                 kCmdToggleDefaultFm, L"设为 Windows 默认文件管理器");
+    AppendMenuW(menu, MF_STRING | (cur_autostart ? MF_CHECKED : 0),
+                kCmdToggleAutoStart, L"开机自动启动 Blink（静默托盘）");
     AppendMenuW(menu, MF_STRING | (settings_.close_action == 2 ? MF_CHECKED : 0),
                 kCmdToggleTray, L"关闭按钮：最小化到系统托盘");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -4222,14 +4306,11 @@ void BlinkWindow::ShowTrayContextMenu() {
     DestroyMenu(menu);
 
     auto bring_front = [&]() {
-        ShowWindow(hwnd_, SW_SHOW);
-        if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
-        SetForegroundWindow(hwnd_);
+        WakeWindowToFront();
     };
     switch (cmd) {
         case kCmdOpen:
             bring_front();
-            Render();
             break;
         case kCmdNewWin:
             SpawnInProcessWindow();
@@ -4255,8 +4336,19 @@ void BlinkWindow::ShowTrayContextMenu() {
             break;
         case kCmdToggleDefaultFm: {
             std::wstring msg;
-            SetBlinkDefaultFileManager(!is_default_fm_, !is_default_fm_, &msg);
+            const bool want_on = !is_default_fm_;
+            settings_.prefer_default_fm = want_on;
+            settings_.prefer_default_fm_set = true;
+            core::SaveSettings(settings_);
+            SetBlinkDefaultFileManager(want_on, true, &msg);
             is_default_fm_ = IsBlinkDefaultFileManager();
+            status_toast_ = msg;
+            Render();
+            break;
+        }
+        case kCmdToggleAutoStart: {
+            std::wstring msg;
+            SetBlinkAutoStart(!cur_autostart, &msg, settings_.prefer_default_fm);
             status_toast_ = msg;
             Render();
             break;
@@ -4317,7 +4409,7 @@ void BlinkWindow::HandleCloseRequest() {
         core::SaveSettings(settings_);
     }
     if (settings_.close_action == 2) {
-        if (!tray_added_) InitTrayIcon();
+        if (!tray_added_) EnsureTrayIconWithRetry();
         SaveTabSession();
         ShowWindow(hwnd_, SW_HIDE);
     } else {
@@ -4355,12 +4447,15 @@ void BlinkWindow::OpenSettingsCenter() {
         PromptCreateDesktopShortcutAndRelocate();
     };
     cbs.on_toggle_default_fm = [this](bool enable, std::wstring* out_msg) -> bool {
-        SetBlinkDefaultFileManager(enable, enable, out_msg);
+        settings_.prefer_default_fm = enable;
+        settings_.prefer_default_fm_set = true;
+        core::SaveSettings(settings_);
+        SetBlinkDefaultFileManager(enable, true, out_msg);
         is_default_fm_ = IsBlinkDefaultFileManager();
         return is_default_fm_;
     };
-    cbs.on_toggle_autostart = [](bool enable, std::wstring* out_msg) -> bool {
-        SetBlinkAutoStart(enable, out_msg);
+    cbs.on_toggle_autostart = [this](bool enable, std::wstring* out_msg) -> bool {
+        SetBlinkAutoStart(enable, out_msg, settings_.prefer_default_fm);
         return IsBlinkAutoStartEnabled();
     };
 
@@ -4753,14 +4848,7 @@ void BlinkWindow::HandleGlobalSummonHotkey() {
         SpawnInProcessWindow();
         return;
     }
-    if (!IsWindowVisible(hwnd_)) {
-        ui::ShowGlassWindow(hwnd_, SW_SHOW, [this]() { Render(); }, &host_);
-    } else {
-        if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
-        SetForegroundWindow(hwnd_);
-        BringWindowToTop(hwnd_);
-        Render();
-    }
+    WakeWindowToFront();
 }
 
 void BlinkWindow::ApplyCustomHomeOrdersLocked() {
@@ -4938,6 +5026,15 @@ bool BlinkWindow::PromptCreateDesktopShortcutAndRelocate() {
     }
 
     if (relocated) {
+        // Migrate active Auto-Start and Default File Manager paths to final_exe BEFORE
+        // spawning final_exe with `--cleanup-old` (which deletes self_exe)!
+        const bool had_autostart = IsBlinkAutoStartEnabled();
+        if (had_autostart) {
+            SetBlinkAutoStartForExe(true, final_exe, settings_.prefer_default_fm, nullptr);
+        }
+        if (settings_.prefer_default_fm || is_default_fm_) {
+            SetBlinkDefaultFileManagerForExe(true, final_exe, !had_autostart, nullptr);
+        }
         std::wstring cmd = L"\"" + final_exe + L"\" --cleanup-old " +
                            std::to_wstring(GetCurrentProcessId()) + L" \"" + self_exe + L"\"";
         STARTUPINFOW si{sizeof(si)};
@@ -5244,14 +5341,15 @@ void BlinkWindow::DrainPendingExternalRequests() {
 
             if (!IsWindowVisible(hwnd_)) {
                 if (!select_path.empty()) {
+                    opts_.start_minimized = false;
                     RevealTargetInBlink(select_path);
+                    if (opts_.is_primary_instance && !opts_.measure_startup && opts_.bench_dir.empty() && !g_spare_window) {
+                        SetTimer(hwnd_, kSpareWarmTimerId, 400, nullptr);
+                    }
                 } else {
-                    ui::ShowGlassWindow(hwnd_, SW_SHOW, [this]() { Render(); }, &host_);
-                    if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
                     tabs_[static_cast<size_t>(active_tab_)].active_pane = 0;
                     NavigatePane(active_tab_, 0, open_path, true);
-                    SyncShellSelectFolder(true);
-                    Render();
+                    WakeWindowToFront();
                 }
                 ForceWindowToForeground(hwnd_);
             } else if (same_visible_open) {
@@ -5274,7 +5372,9 @@ void BlinkWindow::RunPostFirstFrameInit() {
     }
     LoadIndexAsync();
     if (opts_.measure_startup || !opts_.is_primary_instance) return;
-    SetTimer(hwnd_, kSpareWarmTimerId, 400, nullptr);
+    if (!opts_.start_minimized || IsWindowVisible(hwnd_)) {
+        SetTimer(hwnd_, kSpareWarmTimerId, 400, nullptr);
+    }
     if (share_cfg_.enabled) {
         const auto cfg_copy = share_cfg_;
         pool_.Post(core::TaskLane::BackgroundUi, [cfg_copy]() {

@@ -100,6 +100,8 @@ struct AppSettings {
     bool ctrl_wheel_zoom = true;     // Ctrl + Wheel zooms grid/list view
     bool shift_wheel_view = true;    // Shift + Wheel cycles Details / Grid / Compact
     bool default_fm_prompted = false;
+    bool prefer_default_fm = false;     // Remembers whether user enabled volatile Default File Manager across reboots/updates
+    bool prefer_default_fm_set = false; // True once prefer_default_fm has been explicitly initialized or loaded from settings.ini
     int close_action = 0; // 0 = ask on first close, 1 = exit directly, 2 = minimize to tray
     std::vector<std::wstring> session_tabs;
     int session_active_tab = 0;

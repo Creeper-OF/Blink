@@ -498,6 +498,7 @@ private:
     static constexpr UINT_PTR kSpareWarmTimerId = 2;
     static constexpr UINT_PTR kClipDebounceTimerId = 3;
     static constexpr UINT_PTR kCtxMenuAimTimerId = 4;
+    static constexpr UINT_PTR kTrayRetryTimerId = 5;
     static constexpr int kGlobalSummonHotkeyId = 0x424C;
     static constexpr int kQuickSearchHotkeyId = 0x424D;
     static constexpr float kTitleBarHeight = 40.0f;
@@ -656,12 +657,17 @@ private:
     void SyncPaneWatchers();
     void SaveTabSession();
     void InitTrayIcon();
+    void EnsureTrayIconWithRetry();
+    void WakeWindowToFront();
     void RemoveTrayIcon();
     void ShowTrayContextMenu();
     void HandleCloseRequest();
     void CloseAllBlinkInstances();
 
     bool tray_added_ = false;
+    bool tray_retry_timer_active_ = false;
+    int tray_retry_count_ = 0;
+    UINT msg_taskbar_created_ = 0;
     bool global_hotkey_registered_ = false;
     bool quick_search_hotkey_registered_ = false;
     quicksearch::QuickSearchBar quick_search_bar_;

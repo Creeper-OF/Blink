@@ -112,12 +112,38 @@ IDropTarget* CreateBlinkDropTarget(DropTargetCallbacks callbacks);
 // Uses REG_OPTION_VOLATILE so if Blink is deleted and Windows reboots, the folder
 // association evaporates automatically and restores Windows Explorer cleanly!
 bool IsBlinkDefaultFileManager();
+bool HasVolatileDefaultFmRunEntry();
 bool SetBlinkDefaultFileManager(bool enable, bool manage_autostart = true, std::wstring* status_msg = nullptr);
+bool SetBlinkDefaultFileManagerForExe(bool enable, const std::wstring& target_exe_path,
+                                      bool manage_autostart = true, std::wstring* status_msg = nullptr);
 // Fast (<3ms, zero-UI, HIGH_PRIORITY_CLASS) logon helper invoked via `Blink.exe --register-volatile`.
 bool RegisterVolatileAssocSilently();
 
 // User-controlled Windows logon auto-start (`Blink.exe --minimized` into System Tray).
+// Verifies target executable existence, honors/clears Win10/11 Explorer\StartupApproved\Run
+// Task Manager disable flags, consolidates duplicate Run entries, and self-heals moved/updated paths.
+std::wstring ExtractExecutableFromRunCommand(const std::wstring& cmd_line);
+bool IsStartupApprovedBinaryBlobEnabled(const uint8_t* data, size_t len) noexcept;
+
+bool IsBlinkAutoStartEnabledAt(const std::wstring& run_subkey,
+                               const std::wstring& approved_subkey,
+                               bool require_existing_target = true);
+bool SetBlinkAutoStartForExeAt(bool enable,
+                               const std::wstring& target_exe_path,
+                               bool restore_volatile_run_if_disabled,
+                               const std::wstring& run_subkey,
+                               const std::wstring& approved_subkey,
+                               std::wstring* status_msg = nullptr);
+void SyncAndHealBlinkStartupRegistrationsAt(bool prefer_default_fm,
+                                            const std::wstring& current_exe_path,
+                                            const std::wstring& run_subkey,
+                                            const std::wstring& approved_subkey,
+                                            bool refresh_live_volatile_assoc);
+
 bool IsBlinkAutoStartEnabled();
-bool SetBlinkAutoStart(bool enable, std::wstring* status_msg = nullptr);
+bool SetBlinkAutoStart(bool enable, std::wstring* status_msg = nullptr, bool restore_volatile_run_if_disabled = false);
+bool SetBlinkAutoStartForExe(bool enable, const std::wstring& target_exe_path,
+                             bool restore_volatile_run_if_disabled = false, std::wstring* status_msg = nullptr);
+void SyncAndHealBlinkStartupRegistrations(bool prefer_default_fm);
 
 } // namespace blink::app

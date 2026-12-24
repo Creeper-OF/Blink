@@ -1079,11 +1079,13 @@ private:
     std::vector<std::wstring> cached_paths_;
 };
 
-constexpr const wchar_t* kFolderShellKey   = L"Software\\Classes\\Folder\\shell";
-constexpr const wchar_t* kFolderOpenParent = L"Software\\Classes\\Folder\\shell\\open";
-constexpr const wchar_t* kFolderOpenSubkey = L"Software\\Classes\\Folder\\shell\\open\\command";
-constexpr const wchar_t* kRunSubkey        = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr const wchar_t* kRunValueName     = L"BlinkVolatileDefaultFM";
+constexpr const wchar_t* kFolderShellKey        = L"Software\\Classes\\Folder\\shell";
+constexpr const wchar_t* kFolderOpenParent      = L"Software\\Classes\\Folder\\shell\\open";
+constexpr const wchar_t* kFolderOpenSubkey      = L"Software\\Classes\\Folder\\shell\\open\\command";
+constexpr const wchar_t* kRunSubkey             = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr const wchar_t* kStartupApprovedSubkey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+constexpr const wchar_t* kRunValueName          = L"BlinkVolatileDefaultFM";
+constexpr const wchar_t* kAutoStartValueName    = L"BlinkV2AutoStart";
 
 std::wstring CurrentExePath() {
     wchar_t buf[MAX_PATH * 4]{};
@@ -1127,9 +1129,88 @@ bool WriteVolatileFolderOpenKey(const std::wstring& exe) {
     return (r1 == ERROR_SUCCESS && r2 == ERROR_SUCCESS);
 }
 
-void UpdateAutostartRunValue(bool enable, const std::wstring& exe) {
+std::wstring ReadRegistryStringValue(HKEY root, const std::wstring& subkey, const wchar_t* value_name) {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(root, subkey.c_str(), 0, KEY_READ, &hk) != ERROR_SUCCESS) {
+        return {};
+    }
+    DWORD type = 0;
+    DWORD bytes = 0;
+    LONG rc = RegQueryValueExW(hk, value_name, nullptr, &type, nullptr, &bytes);
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || bytes < sizeof(wchar_t)) {
+        RegCloseKey(hk);
+        return {};
+    }
+    std::wstring buf(bytes / sizeof(wchar_t) + 1, L'\0');
+    rc = RegQueryValueExW(hk, value_name, nullptr, &type, reinterpret_cast<BYTE*>(buf.data()), &bytes);
+    RegCloseKey(hk);
+    if (rc != ERROR_SUCCESS) return {};
+    const size_t nul = buf.find(L'\0');
+    if (nul != std::wstring::npos) buf.resize(nul);
+    return buf;
+}
+
+bool IsStartupApprovedForValueAt(const std::wstring& approved_subkey, const wchar_t* value_name) {
+    if (approved_subkey.empty()) return true;
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, approved_subkey.c_str(), 0, KEY_READ, &hk) != ERROR_SUCCESS) {
+        return true; // Key absent -> approved by default
+    }
+    DWORD type = 0;
+    uint8_t blob[64]{};
+    DWORD bytes = sizeof(blob);
+    const LONG rc = RegQueryValueExW(hk, value_name, nullptr, &type, blob, &bytes);
+    RegCloseKey(hk);
+    if (rc != ERROR_SUCCESS) return true; // Value absent -> approved
+    if (type != REG_BINARY) return true;
+    return IsStartupApprovedBinaryBlobEnabled(blob, bytes);
+}
+
+void EnsureStartupApprovedEnabledAt(const std::wstring& approved_subkey, const wchar_t* value_name) {
+    if (approved_subkey.empty()) return;
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, approved_subkey.c_str(), 0, KEY_READ | KEY_SET_VALUE, &hk) != ERROR_SUCCESS) {
+        return; // No StartupApproved key -> nothing blocking startup
+    }
+    DWORD type = 0;
+    uint8_t blob[64]{};
+    DWORD bytes = sizeof(blob);
+    const LONG rc = RegQueryValueExW(hk, value_name, nullptr, &type, blob, &bytes);
+    if (rc == ERROR_SUCCESS && type == REG_BINARY && !IsStartupApprovedBinaryBlobEnabled(blob, bytes)) {
+        // Windows 10/11 standard 12-byte enabled StartupApproved record (0x02 followed by 11 zero bytes)
+        static constexpr uint8_t kEnabledRecord[12] = {0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        if (RegSetValueExW(hk, value_name, 0, REG_BINARY, kEnabledRecord, sizeof(kEnabledRecord)) != ERROR_SUCCESS) {
+            RegDeleteValueW(hk, value_name);
+        }
+    }
+    RegCloseKey(hk);
+}
+
+void DeleteStartupApprovedValueAt(const std::wstring& approved_subkey, const wchar_t* value_name) {
+    if (approved_subkey.empty()) return;
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, approved_subkey.c_str(), 0, KEY_SET_VALUE, &hk) == ERROR_SUCCESS) {
+        RegDeleteValueW(hk, value_name);
+        RegCloseKey(hk);
+    }
+}
+
+bool DoesLocalExeFileExist(const std::wstring& raw_path) {
+    if (raw_path.empty()) return false;
+    std::wstring p = raw_path;
+    if (p.size() >= MAX_PATH && !p.starts_with(L"\\\\?\\")) {
+        p = p.starts_with(L"\\\\") ? (L"\\\\?\\UNC\\" + p.substr(2)) : (L"\\\\?\\" + p);
+    }
+    const DWORD attr = GetFileAttributesW(p.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+void UpdateVolatileDefaultFmRunValueAt(bool enable,
+                                       const std::wstring& exe,
+                                       const std::wstring& run_subkey,
+                                       const std::wstring& approved_subkey) {
     HKEY h_run = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunSubkey, 0, nullptr,
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, run_subkey.c_str(), 0, nullptr,
                         REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &h_run, nullptr) != ERROR_SUCCESS) {
         return;
     }
@@ -1138,8 +1219,10 @@ void UpdateAutostartRunValue(bool enable, const std::wstring& exe) {
         const DWORD bytes = static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t));
         RegSetValueExW(h_run, kRunValueName, 0, REG_SZ,
                        reinterpret_cast<const BYTE*>(val.c_str()), bytes);
+        EnsureStartupApprovedEnabledAt(approved_subkey, kRunValueName);
     } else {
         RegDeleteValueW(h_run, kRunValueName);
+        DeleteStartupApprovedValueAt(approved_subkey, kRunValueName);
     }
     RegCloseKey(h_run);
 }
@@ -1291,48 +1374,89 @@ IDropTarget* CreateBlinkDropTarget(DropTargetCallbacks callbacks) {
     return new BlinkDropTargetImpl(std::move(callbacks));
 }
 
-bool IsBlinkDefaultFileManager() {
-    HKEY hk = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kFolderOpenSubkey, 0, KEY_READ, &hk) != ERROR_SUCCESS) {
-        return false;
+std::wstring ExtractExecutableFromRunCommand(const std::wstring& cmd_line) {
+    std::wstring s = cmd_line;
+    while (!s.empty() && (s.front() == L' ' || s.front() == L'\t')) s.erase(s.begin());
+    if (s.empty()) return {};
+    if (s.front() == L'"') {
+        const size_t q2 = s.find(L'"', 1);
+        if (q2 != std::wstring::npos && q2 > 1) {
+            return s.substr(1, q2 - 1);
+        }
+        return s.substr(1);
     }
-    wchar_t val[MAX_PATH * 4]{};
-    DWORD bytes = sizeof(val);
-    DWORD type = 0;
-    const LONG rc = RegQueryValueExW(hk, nullptr, nullptr, &type, reinterpret_cast<BYTE*>(val), &bytes);
-    RegCloseKey(hk);
-    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return false;
-    std::wstring cmd(val);
-    return cmd.find(L"Blink.exe") != std::wstring::npos || cmd.find(L"blink.exe") != std::wstring::npos;
+    const std::wstring low = ToLowerAsciiWide(s);
+    const size_t exe_pos = low.find(L".exe");
+    if (exe_pos != std::wstring::npos) {
+        const size_t end = exe_pos + 4;
+        if (end == s.size() || s[end] == L' ' || s[end] == L'\t') {
+            return s.substr(0, end);
+        }
+    }
+    const size_t sp = s.find_first_of(L" \t");
+    return (sp == std::wstring::npos) ? s : s.substr(0, sp);
 }
 
-bool SetBlinkDefaultFileManager(bool enable, bool manage_autostart, std::wstring* status_msg) {
+bool IsStartupApprovedBinaryBlobEnabled(const uint8_t* data, size_t len) noexcept {
+    if (!data || len == 0) return true;
+    // Windows 10 / 11 Explorer StartupApproved\Run format:
+    // Byte 0 even (0x02, 0x06, 0x00) => Enabled; Byte 0 odd (0x01, 0x03, 0x05, 0x07) => Disabled in Task Manager / Settings.
+    return (data[0] & 0x01u) == 0;
+}
+
+bool IsBlinkDefaultFileManager() {
+    const std::wstring cmd = ReadRegistryStringValue(HKEY_CURRENT_USER, kFolderOpenSubkey, nullptr);
+    if (cmd.empty()) return false;
+    const std::wstring exe = ExtractExecutableFromRunCommand(cmd);
+    const std::wstring low = ToLowerAsciiWide(exe.empty() ? cmd : exe);
+    if (low.find(L"blink") == std::wstring::npos) return false;
+    return exe.empty() || DoesLocalExeFileExist(exe);
+}
+
+bool HasVolatileDefaultFmRunEntry() {
+    const std::wstring cmd = ReadRegistryStringValue(HKEY_CURRENT_USER, kRunSubkey, kRunValueName);
+    return !cmd.empty() && IsStartupApprovedForValueAt(kStartupApprovedSubkey, kRunValueName);
+}
+
+bool SetBlinkDefaultFileManagerForExe(bool enable, const std::wstring& target_exe_path,
+                                      bool manage_autostart, std::wstring* status_msg) {
     if (!enable) {
         const LSTATUS rc = RegDeleteTreeW(HKEY_CURRENT_USER, kFolderOpenParent);
-        if (manage_autostart) UpdateAutostartRunValue(false, {});
+        if (manage_autostart) {
+            UpdateVolatileDefaultFmRunValueAt(false, {}, kRunSubkey, kStartupApprovedSubkey);
+        }
         if (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND) {
             SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-            if (status_msg) *status_msg = L"已还原系统默认文件资源管理器（并移除开机静默注册）";
+            if (status_msg) *status_msg = L"已还原系统默认文件资源管理器";
             return true;
         }
         if (status_msg) *status_msg = L"还原默认文件管理器失败";
         return false;
     }
 
-    const std::wstring exe = CurrentExePath();
+    const std::wstring exe = target_exe_path.empty() ? CurrentExePath() : target_exe_path;
     if (exe.empty()) {
         if (status_msg) *status_msg = L"无法获取 Blink.exe 路径";
         return false;
     }
 
     if (WriteVolatileFolderOpenKey(exe)) {
-        if (manage_autostart) UpdateAutostartRunValue(true, exe);
+        if (manage_autostart) {
+            // Single-entry consolidation: if full tray Auto-Start (BlinkV2AutoStart) is already enabled,
+            // Blink --minimized restores the volatile folder key at logon, so keep Run free of duplicate Blink entries!
+            const bool tray_autostart_on = IsBlinkAutoStartEnabledAt(kRunSubkey, kStartupApprovedSubkey, false);
+            UpdateVolatileDefaultFmRunValueAt(!tray_autostart_on, exe, kRunSubkey, kStartupApprovedSubkey);
+        }
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
         if (status_msg) *status_msg = L"已启用内存级默认接管（删软件重启后自动还原原生）";
         return true;
     }
     if (status_msg) *status_msg = L"写入易失性注册表键失败";
     return false;
+}
+
+bool SetBlinkDefaultFileManager(bool enable, bool manage_autostart, std::wstring* status_msg) {
+    return SetBlinkDefaultFileManagerForExe(enable, CurrentExePath(), manage_autostart, status_msg);
 }
 
 bool RegisterVolatileAssocSilently() {
@@ -1346,44 +1470,137 @@ bool RegisterVolatileAssocSilently() {
     return false;
 }
 
-bool IsBlinkAutoStartEnabled() {
-    HKEY h_run = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunSubkey, 0, KEY_READ, &h_run) != ERROR_SUCCESS) {
-        return false;
+bool IsBlinkAutoStartEnabledAt(const std::wstring& run_subkey,
+                               const std::wstring& approved_subkey,
+                               bool require_existing_target) {
+    const std::wstring cmd = ReadRegistryStringValue(HKEY_CURRENT_USER, run_subkey, kAutoStartValueName);
+    if (cmd.empty()) return false;
+    if (!IsStartupApprovedForValueAt(approved_subkey, kAutoStartValueName)) {
+        return false; // Disabled via Windows Task Manager / Startup Settings
     }
-    wchar_t val[MAX_PATH * 4]{};
-    DWORD bytes = sizeof(val);
-    DWORD type = 0;
-    const LONG rc = RegQueryValueExW(h_run, L"BlinkV2AutoStart", nullptr, &type,
-                                     reinterpret_cast<BYTE*>(val), &bytes);
-    RegCloseKey(h_run);
-    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return false;
-    return val[0] != L'\0';
+    if (require_existing_target) {
+        const std::wstring exe = ExtractExecutableFromRunCommand(cmd);
+        if (exe.empty() || !DoesLocalExeFileExist(exe)) {
+            return false;
+        }
+    }
+    return true;
 }
 
-bool SetBlinkAutoStart(bool enable, std::wstring* status_msg) {
+bool SetBlinkAutoStartForExeAt(bool enable,
+                               const std::wstring& target_exe_path,
+                               bool restore_volatile_run_if_disabled,
+                               const std::wstring& run_subkey,
+                               const std::wstring& approved_subkey,
+                               std::wstring* status_msg) {
     HKEY h_run = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunSubkey, 0, nullptr,
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, run_subkey.c_str(), 0, nullptr,
                         REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &h_run, nullptr) != ERROR_SUCCESS) {
         if (status_msg) *status_msg = L"写入开机自启注册表失败";
         return false;
     }
+
+    const std::wstring exe = target_exe_path.empty() ? CurrentExePath() : target_exe_path;
     bool ok = false;
     if (enable) {
-        wchar_t exe_buf[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
-        const std::wstring val = L"\"" + std::wstring(exe_buf) + L"\" --minimized";
+        if (exe.empty()) {
+            RegCloseKey(h_run);
+            if (status_msg) *status_msg = L"无法获取当前程序路径";
+            return false;
+        }
+        const std::wstring val = L"\"" + exe + L"\" --minimized";
         const DWORD bytes = static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t));
-        ok = (RegSetValueExW(h_run, L"BlinkV2AutoStart", 0, REG_SZ,
+        ok = (RegSetValueExW(h_run, kAutoStartValueName, 0, REG_SZ,
                              reinterpret_cast<const BYTE*>(val.c_str()), bytes) == ERROR_SUCCESS);
+        RegCloseKey(h_run);
+        if (ok) {
+            EnsureStartupApprovedEnabledAt(approved_subkey, kAutoStartValueName);
+            // Consolidate duplicate Task Manager startup rows: Blink --minimized handles volatile Default FM at logon!
+            UpdateVolatileDefaultFmRunValueAt(false, {}, run_subkey, approved_subkey);
+        }
         if (status_msg) *status_msg = ok ? L"已开启开机自启（静默驻留系统托盘）" : L"开启开机自启失败";
     } else {
-        const LSTATUS rc = RegDeleteValueW(h_run, L"BlinkV2AutoStart");
+        const LSTATUS rc = RegDeleteValueW(h_run, kAutoStartValueName);
+        RegCloseKey(h_run);
+        DeleteStartupApprovedValueAt(approved_subkey, kAutoStartValueName);
         ok = (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND);
+        if (ok && restore_volatile_run_if_disabled && !exe.empty()) {
+            // User turned off resident tray auto-start while keeping Default File Manager ON:
+            // restore the lightweight 3ms `--register-volatile` logon helper so Default FM still survives reboots.
+            UpdateVolatileDefaultFmRunValueAt(true, exe, run_subkey, approved_subkey);
+        }
         if (status_msg) *status_msg = ok ? L"已关闭开机自启" : L"关闭开机自启失败";
     }
-    RegCloseKey(h_run);
     return ok;
+}
+
+void SyncAndHealBlinkStartupRegistrationsAt(bool prefer_default_fm,
+                                            const std::wstring& current_exe_path,
+                                            const std::wstring& run_subkey,
+                                            const std::wstring& approved_subkey,
+                                            bool refresh_live_volatile_assoc) {
+    const std::wstring exe = current_exe_path.empty() ? CurrentExePath() : current_exe_path;
+    if (exe.empty()) return;
+
+    // 1. Auto-heal BlinkV2AutoStart if it exists and is approved in Task Manager, but points to an
+    //    old versioned filename (e.g. Blink-2.9.15-....exe) or a relocated directory!
+    const std::wstring auto_cmd = ReadRegistryStringValue(HKEY_CURRENT_USER, run_subkey, kAutoStartValueName);
+    const bool auto_approved = !auto_cmd.empty() && IsStartupApprovedForValueAt(approved_subkey, kAutoStartValueName);
+    if (auto_approved) {
+        const std::wstring expected_cmd = L"\"" + exe + L"\" --minimized";
+        if (_wcsicmp(auto_cmd.c_str(), expected_cmd.c_str()) != 0) {
+            SetBlinkAutoStartForExeAt(true, exe, prefer_default_fm, run_subkey, approved_subkey, nullptr);
+        } else {
+            // Still remove any legacy duplicate BlinkVolatileDefaultFM row when BlinkV2AutoStart is active
+            if (!ReadRegistryStringValue(HKEY_CURRENT_USER, run_subkey, kRunValueName).empty()) {
+                UpdateVolatileDefaultFmRunValueAt(false, {}, run_subkey, approved_subkey);
+            }
+        }
+    }
+
+    // 2. Restore / self-heal volatile Default File Manager association (essential when booting via `--minimized`
+    //    without a separate `--register-volatile` Run entry, or after switching to a newer versioned Blink-*.exe!)
+    if (prefer_default_fm) {
+        if (refresh_live_volatile_assoc) {
+            const std::wstring cur_open_cmd = ReadRegistryStringValue(HKEY_CURRENT_USER, kFolderOpenSubkey, nullptr);
+            const std::wstring expected_open_cmd = L"\"" + exe + L"\" \"%1\"";
+            if (_wcsicmp(cur_open_cmd.c_str(), expected_open_cmd.c_str()) != 0) {
+                if (WriteVolatileFolderOpenKey(exe)) {
+                    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+                }
+            }
+        }
+        if (!auto_approved) {
+            const std::wstring vol_cmd = ReadRegistryStringValue(HKEY_CURRENT_USER, run_subkey, kRunValueName);
+            const bool vol_disabled_by_user = !vol_cmd.empty() && !IsStartupApprovedForValueAt(approved_subkey, kRunValueName);
+            if (!vol_disabled_by_user) {
+                const std::wstring expected_vol_cmd = L"\"" + exe + L"\" --register-volatile";
+                if (_wcsicmp(vol_cmd.c_str(), expected_vol_cmd.c_str()) != 0) {
+                    UpdateVolatileDefaultFmRunValueAt(true, exe, run_subkey, approved_subkey);
+                }
+            }
+        }
+    }
+}
+
+bool IsBlinkAutoStartEnabled() {
+    return IsBlinkAutoStartEnabledAt(kRunSubkey, kStartupApprovedSubkey, true);
+}
+
+bool SetBlinkAutoStart(bool enable, std::wstring* status_msg, bool restore_volatile_run_if_disabled) {
+    return SetBlinkAutoStartForExeAt(enable, CurrentExePath(), restore_volatile_run_if_disabled,
+                                     kRunSubkey, kStartupApprovedSubkey, status_msg);
+}
+
+bool SetBlinkAutoStartForExe(bool enable, const std::wstring& target_exe_path,
+                             bool restore_volatile_run_if_disabled, std::wstring* status_msg) {
+    return SetBlinkAutoStartForExeAt(enable, target_exe_path, restore_volatile_run_if_disabled,
+                                     kRunSubkey, kStartupApprovedSubkey, status_msg);
+}
+
+void SyncAndHealBlinkStartupRegistrations(bool prefer_default_fm) {
+    SyncAndHealBlinkStartupRegistrationsAt(prefer_default_fm, CurrentExePath(),
+                                           kRunSubkey, kStartupApprovedSubkey, true);
 }
 
 } // namespace blink::app
