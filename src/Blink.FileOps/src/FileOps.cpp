@@ -472,13 +472,9 @@ std::wstring ResolveUniqueChildFileName(const std::wstring& base_file_name,
     if (!exists_fn || !exists_fn(base_file_name)) {
         return base_file_name;
     }
-    const size_t dot = base_file_name.find_last_of(L'.');
-    const std::wstring stem = (dot != std::wstring::npos && dot > 0)
-        ? base_file_name.substr(0, dot)
-        : base_file_name;
-    const std::wstring ext = (dot != std::wstring::npos && dot > 0)
-        ? base_file_name.substr(dot)
-        : std::wstring{};
+    const size_t stem_len = core::ComputeRenameStemLength(base_file_name, false);
+    const std::wstring stem = base_file_name.substr(0, stem_len);
+    const std::wstring ext = base_file_name.substr(stem_len);
 
     for (int i = 2; i < 10000; ++i) {
         const std::wstring cand = stem + L" (" + std::to_wstring(i) + L")" + ext;

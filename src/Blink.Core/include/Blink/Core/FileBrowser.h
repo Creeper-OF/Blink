@@ -136,4 +136,42 @@ double ComputeElapsedMillisFromQpc(int64_t start_qpc, int64_t end_qpc, int64_t q
 bool ExtractAudioEmbeddedCoverBytes(const uint8_t* data, size_t len, std::vector<uint8_t>& out_image_bytes);
 bool ReadAudioEmbeddedCoverFromFile(const std::wstring& file_path, std::vector<uint8_t>& out_image_bytes);
 
+// Smart stem-length detector for inline rename, batch rename, archive output & collision disambiguation:
+// - Recognizes compound multi-part extensions (.tar.gz, .tar.xz, .tar.zst, .sql.gz, .nii.gz, .fastq.gz,
+//   .7z.001, .part01.rar, .d.ts, .min.js.map, .module.css, .spec.ts, .xaml.cs, .g.i.cs, .grpc.pb.cc,
+//   .exe.old, .sol.bak, .tar.gz.sha256, .asc/.sig, etc.) so the entire multi-part extension stays protected.
+// - Preserves semantic versions & dates inside stems ("Blink-2.9.17-202612231945.exe" -> stem excludes only ".exe",
+//   extensionless "Blink-2.9.17" -> full name).
+// - Preserves leading-dot dotfiles (".gitignore" -> full name; ".env.local" -> ".env"; ".eslintrc.config.js" -> ".eslintrc").
+// - Directories always select the full folder name.
+size_t ComputeRenameStemLength(std::wstring_view filename, bool is_directory = false) noexcept;
+
+// Directory Opus-style 3-stage F2 inline rename selection cycle:
+//   Stage 1: Stem      [0, stem_len)
+//   Stage 2: Full name [0, filename.size())
+//   Stage 3: Extension [stem_len + 1, filename.size()) -> cycles back to Stage 1
+void ComputeNextRenameSelectionRange(std::wstring_view filename,
+                                     bool is_directory,
+                                     size_t cur_start,
+                                     size_t cur_end,
+                                     size_t& out_start,
+                                     size_t& out_end) noexcept;
+
+enum class RenameExtensionAction : uint8_t {
+    Unchanged = 0,
+    MissingOriginalExt,
+    ChangedExt
+};
+
+struct RenameExtensionCheck {
+    RenameExtensionAction action = RenameExtensionAction::Unchanged;
+    std::wstring old_ext;
+    std::wstring new_ext;
+    std::wstring rescued_name;
+};
+
+RenameExtensionCheck EvaluateRenameExtensionChange(std::wstring_view old_name,
+                                                   std::wstring_view new_name,
+                                                   bool is_directory);
+
 } // namespace blink::core

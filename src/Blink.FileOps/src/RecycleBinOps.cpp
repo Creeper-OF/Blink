@@ -89,10 +89,9 @@ std::wstring DisambiguateExtractTargetPath(const std::wstring& dest_dir,
     if (GetFileAttributesW(initial.c_str()) == INVALID_FILE_ATTRIBUTES) {
         return initial;
     }
-    const size_t dot = item_is_dir ? std::wstring::npos : leaf_name.find_last_of(L'.');
-    const bool has_ext = (dot != std::wstring::npos && dot > 0);
-    const std::wstring stem = has_ext ? leaf_name.substr(0, dot) : leaf_name;
-    const std::wstring ext = has_ext ? leaf_name.substr(dot) : L"";
+    const size_t stem_len = core::ComputeRenameStemLength(leaf_name, item_is_dir);
+    const std::wstring stem = leaf_name.substr(0, stem_len);
+    const std::wstring ext = leaf_name.substr(stem_len);
     for (int i = 2; i < 10000; ++i) {
         const std::wstring cand = core::JoinPath(dest_dir, stem + L" (" + std::to_wstring(i) + L")" + ext);
         if (GetFileAttributesW(cand.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -215,10 +214,9 @@ std::wstring DisambiguateRestoreTargetPath(const std::wstring& desired_full_path
     const std::wstring parent = core::ParentDirectoryPath(desired_full_path);
     const size_t slash = desired_full_path.find_last_of(L'\\');
     const std::wstring leaf = (slash != std::wstring::npos) ? desired_full_path.substr(slash + 1) : desired_full_path;
-    const size_t dot = item_is_dir ? std::wstring::npos : leaf.find_last_of(L'.');
-    const bool has_ext = (dot != std::wstring::npos && dot > 0);
-    const std::wstring stem = has_ext ? leaf.substr(0, dot) : leaf;
-    const std::wstring ext = has_ext ? leaf.substr(dot) : L"";
+    const size_t stem_len = core::ComputeRenameStemLength(leaf, item_is_dir);
+    const std::wstring stem = leaf.substr(0, stem_len);
+    const std::wstring ext = leaf.substr(stem_len);
 
     for (int i = 1; i < 10000; ++i) {
         const std::wstring suffix = (i == 1)

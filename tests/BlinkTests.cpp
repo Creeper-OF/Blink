@@ -1795,8 +1795,8 @@ int wmain(int argc, wchar_t** argv) {
 
     // 14. v2.9.7 Cross-Process SHOpenFolderAndSelectItems Protocol (SWC_BROWSER + get_Document + Alias PIDLs + Non-Blocking STA)
     {
-        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.17",
-              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.17 across build targets");
+        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.18",
+              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.18 across build targets");
 
         const std::wstring rev_dir = blink::core::JoinPath(root, L"v297_shell_select");
         CreateDirectoryW(rev_dir.c_str(), nullptr);
@@ -4094,6 +4094,116 @@ int wmain(int argc, wchar_t** argv) {
               tray_off_now &&
               restored_vol_cmd == (L"\"" + new_exe + L"\" --register-volatile"),
               "AutoStart rejects deleted exe paths, self-heals to new version/location, and consolidates duplicate Run entries");
+    }
+
+
+    // 25. v2.9.18 Smart Stem-Only Inline Rename, Compound Double/Triple-Extension Detection, F2 3-Stage Cycling & Extension-Loss Rescue
+    {
+        auto stem_of = [](std::wstring_view name, bool is_dir = false) {
+            return std::wstring(name.substr(0, blink::core::ComputeRenameStemLength(name, is_dir)));
+        };
+
+        // 25a. Single & compound double/triple extensions (archives, split volumes, codegen, backups, checksums)
+        const bool compound_ok =
+            stem_of(L"www.sol") == L"www" &&
+            stem_of(L"archive.tar.gz") == L"archive" &&
+            stem_of(L"rootfs.tar.zst") == L"rootfs" &&
+            stem_of(L"dump.2026.12.sql.gz") == L"dump.2026.12" &&
+            stem_of(L"brain_scan.nii.gz") == L"brain_scan" &&
+            stem_of(L"reads_R1.fastq.gz") == L"reads_R1" &&
+            stem_of(L"backup.7z.001") == L"backup" &&
+            stem_of(L"backup.tar.gz.001") == L"backup" &&
+            stem_of(L"movie.part01.rar") == L"movie" &&
+            stem_of(L"types.d.ts") == L"types" &&
+            stem_of(L"theme.d.css.ts") == L"theme" &&
+            stem_of(L"bundle.min.js.map") == L"bundle" &&
+            stem_of(L"Button.module.css") == L"Button" &&
+            stem_of(L"auth.spec.ts") == L"auth" &&
+            stem_of(L"MainWindow.xaml.cs") == L"MainWindow" &&
+            stem_of(L"MainWindow.g.i.cs") == L"MainWindow" &&
+            stem_of(L"service.grpc.pb.cc") == L"service" &&
+            stem_of(L"Blink.exe.old") == L"Blink" &&
+            stem_of(L"www.sol.bak") == L"www" &&
+            stem_of(L"Blink-2.9.18.tar.gz.sha256") == L"Blink-2.9.18";
+        Check(compound_ok,
+              "ComputeRenameStemLength preserves single, double, and triple compound extensions (.sol, .tar.gz, .7z.001, .part01.rar, .d.ts, .min.js.map, .g.i.cs, .grpc.pb.cc, .tar.gz.sha256)");
+
+        // 25b. Semantic versions, dates, domain names, dotfiles, extensionless files, and directories (zero false-positive leftmost-dot truncation!)
+        const bool edge_cases_ok =
+            stem_of(L"Blink-2.9.17-202612231945.exe") == L"Blink-2.9.17-202612231945" &&
+            stem_of(L"node-v22.12.0-win-x64.zip") == L"node-v22.12.0-win-x64" &&
+            stem_of(L"2026.12.23.项目周报.pdf") == L"2026.12.23.项目周报" &&
+            stem_of(L"0721.blog.txt") == L"0721.blog" &&
+            stem_of(L"my.project.bak") == L"my.project" &&
+            stem_of(L"Blink-2.9.17") == L"Blink-2.9.17" &&
+            stem_of(L"Makefile") == L"Makefile" &&
+            stem_of(L".gitignore") == L".gitignore" &&
+            stem_of(L".env.local") == L".env" &&
+            stem_of(L".eslintrc.config.js") == L".eslintrc" &&
+            stem_of(L"Node.js-v22.12.0", true) == L"Node.js-v22.12.0" &&
+            stem_of(L"archive.tar.gz", true) == L"archive.tar.gz";
+        Check(edge_cases_ok,
+              "ComputeRenameStemLength protects dotted version/date stems, dotfiles (.gitignore, .env.local, .eslintrc.config.js), extensionless names, and directories");
+
+        // 25c. Directory Opus-style F2 3-stage selection cycle (Stem -> Full -> Extension -> Stem)
+        size_t s1 = 0, e1 = 0, s2 = 0, e2 = 0, s3 = 0, e3 = 0;
+        const std::wstring_view sample = L"release.tar.gz";
+        const size_t init_e = blink::core::ComputeRenameStemLength(sample, false); // [0, 7) == "release"
+        blink::core::ComputeNextRenameSelectionRange(sample, false, 0, init_e, s1, e1); // -> [0, 14) == "release.tar.gz"
+        blink::core::ComputeNextRenameSelectionRange(sample, false, s1, e1, s2, e2);    // -> [8, 14) == "tar.gz"
+        blink::core::ComputeNextRenameSelectionRange(sample, false, s2, e2, s3, e3);    // -> [0, 7)  == "release"
+
+        size_t ds = 0, de = 0;
+        blink::core::ComputeNextRenameSelectionRange(L"Node.js-v22", true, 0, 4, ds, de);
+        Check(init_e == 7 &&
+              s1 == 0 && e1 == 14 &&
+              s2 == 8 && e2 == 14 &&
+              s3 == 0 && e3 == 7 &&
+              ds == 0 && de == 11,
+              "ComputeNextRenameSelectionRange cycles cleanly across Stem -> Whole Name -> Compound Extension -> Stem");
+
+        // 25d. Accidental extension-loss rescue & extension-change classification
+        const auto c_same = blink::core::EvaluateRenameExtensionChange(L"www.sol", L"token.sol", false);
+        const auto c_js_min = blink::core::EvaluateRenameExtensionChange(L"app.js", L"app.min.js", false);
+        const auto c_lost_sol = blink::core::EvaluateRenameExtensionChange(L"www.sol", L"my_token", false);
+        const auto c_lost_tgz = blink::core::EvaluateRenameExtensionChange(L"backup.tar.gz", L"backup_2026.12", false);
+        const auto c_changed = blink::core::EvaluateRenameExtensionChange(L"www.sol", L"www.txt", false);
+        const auto c_tgz_to_tar = blink::core::EvaluateRenameExtensionChange(L"backup.tar.gz", L"backup.tar", false);
+        const auto c_dir_ignore = blink::core::EvaluateRenameExtensionChange(L"foo.bar", L"foo", true);
+
+        Check(c_same.action == blink::core::RenameExtensionAction::Unchanged &&
+              c_js_min.action == blink::core::RenameExtensionAction::Unchanged &&
+              c_lost_sol.action == blink::core::RenameExtensionAction::MissingOriginalExt &&
+              c_lost_sol.rescued_name == L"my_token.sol" &&
+              c_lost_tgz.action == blink::core::RenameExtensionAction::MissingOriginalExt &&
+              c_lost_tgz.rescued_name == L"backup_2026.12.tar.gz" &&
+              c_changed.action == blink::core::RenameExtensionAction::ChangedExt &&
+              c_changed.old_ext == L".sol" && c_changed.new_ext == L".txt" &&
+              c_tgz_to_tar.action == blink::core::RenameExtensionAction::ChangedExt &&
+              c_dir_ignore.action == blink::core::RenameExtensionAction::Unchanged,
+              "EvaluateRenameExtensionChange auto-rescues accidentally omitted single/compound extensions and flags format-changing extension edits");
+
+        // 25e. Batch rename, unique-child collision & SuggestZipOutputPath compound-extension & dotted-folder preservation
+        const std::wstring ren_dir = blink::core::JoinPath(root, L"v2918_rename_suite");
+        CreateDirectoryW(ren_dir.c_str(), nullptr);
+        const std::wstring f_tgz = blink::core::JoinPath(ren_dir, L"dataset.tar.gz");
+        const std::wstring d_dot = blink::core::JoinPath(ren_dir, L"Node.js-v22.12.0");
+        TouchFile(f_tgz, "tgz");
+        CreateDirectoryW(d_dot.c_str(), nullptr);
+
+        const auto batch_plan = blink::ops::PreviewBatchRename({f_tgz, d_dot}, L"", L"", L"bak_", L"", true);
+        const std::wstring zip_tgz = blink::ops::SuggestZipOutputPath({f_tgz});
+        const std::wstring zip_dir = blink::ops::SuggestZipOutputPath({d_dot});
+        const std::wstring uniq_tgz = blink::ops::ResolveUniqueChildFileName(
+            L"dataset.tar.gz", [](const std::wstring& cand) { return cand == L"dataset.tar.gz"; });
+
+        Check(batch_plan.size() == 2 &&
+              !batch_plan[0].conflict && batch_plan[0].new_name == L"bak_dataset_001.tar.gz" &&
+              !batch_plan[1].conflict && batch_plan[1].new_name == L"bak_Node.js-v22.12.0_002" &&
+              zip_tgz == blink::core::JoinPath(ren_dir, L"dataset.zip") &&
+              zip_dir == blink::core::JoinPath(ren_dir, L"Node.js-v22.12.0.zip") &&
+              uniq_tgz == L"dataset (2).tar.gz",
+              "PreviewBatchRename, SuggestZipOutputPath, and ResolveUniqueChildFileName preserve compound .tar.gz extensions and dotted folder names");
     }
 
     // Clean up temp folder

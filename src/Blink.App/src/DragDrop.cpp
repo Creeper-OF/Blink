@@ -1,4 +1,5 @@
 #include "DragDrop.h"
+#include "Blink/Core/FileBrowser.h"
 
 #include <algorithm>
 #include <atomic>
@@ -897,9 +898,9 @@ private:
                     const size_t sep = rel.find_last_of(L'\\');
                     const std::wstring dir_prefix = (sep == std::wstring::npos) ? L"" : rel.substr(0, sep + 1);
                     const std::wstring leaf = (sep == std::wstring::npos) ? rel : rel.substr(sep + 1);
-                    const size_t dot = leaf.find_last_of(L'.');
-                    const std::wstring stem = (dot != std::wstring::npos && dot > 0) ? leaf.substr(0, dot) : leaf;
-                    const std::wstring ext = (dot != std::wstring::npos && dot > 0) ? leaf.substr(dot) : L"";
+                    const size_t stem_len = core::ComputeRenameStemLength(leaf, false);
+                    const std::wstring stem = leaf.substr(0, stem_len);
+                    const std::wstring ext = leaf.substr(stem_len);
                     for (int n = 2; n < 10000; ++n) {
                         candidate = dir_prefix + stem + L" (" + std::to_wstring(n) + L")" + ext;
                         low = ToLowerAsciiWide(candidate);

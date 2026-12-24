@@ -1724,6 +1724,8 @@ void BlinkWindow::BeginRenameSelected() {
         if (!e) return;
         rename_target_path_ = pane.FullPathAtVisible(pane.focused_row);
         rename_target_remote_idx_ = pane.remote_idx;
+        rename_target_is_dir_ = e->is_directory;
+        rename_target_old_name_ = e->name;
         if (rename_target_path_.empty()) return;
         BeginEditOverlay(EditOverlayMode::RenameBox);
         return;
@@ -1745,20 +1747,66 @@ void BlinkWindow::BeginRenameSelected() {
     const auto* e = pane.EntryAtVisible(pane.focused_row);
     if (!e) return;
     rename_target_path_ = pane.FullPathAtVisible(pane.focused_row);
+    rename_target_is_dir_ = e->is_directory;
+    rename_target_old_name_ = e->name;
     if (rename_target_path_.empty()) return;
     BeginEditOverlay(EditOverlayMode::RenameBox);
 }
 
-void BlinkWindow::CommitRenameText(const std::wstring& new_name) {
-    if (rename_target_path_.empty() || new_name.empty()) {
-        rename_target_remote_idx_ = -1;
+void BlinkWindow::CommitRenameText(const std::wstring& raw_new_name) {
+    const std::wstring target_path = rename_target_path_;
+    const std::wstring old_name = rename_target_old_name_;
+    const int target_ridx = rename_target_remote_idx_;
+    const bool target_is_dir = rename_target_is_dir_;
+
+    rename_target_path_.clear();
+    rename_target_old_name_.clear();
+    rename_target_remote_idx_ = -1;
+    rename_target_is_dir_ = false;
+
+    if (target_path.empty() || raw_new_name.empty() || raw_new_name == old_name) {
         return;
     }
-    if (rename_target_remote_idx_ >= 0 && rename_target_remote_idx_ < static_cast<int>(remotes_.size())) {
-        const int ridx = rename_target_remote_idx_;
-        const std::wstring src_path = remote::NormalizeRemotePath(rename_target_path_);
-        rename_target_remote_idx_ = -1;
-        rename_target_path_.clear();
+
+    std::wstring new_name = raw_new_name;
+    if (!target_is_dir && !old_name.empty()) {
+        const auto ext_chk = core::EvaluateRenameExtensionChange(old_name, new_name, false);
+        if (ext_chk.action == core::RenameExtensionAction::MissingOriginalExt) {
+            const std::wstring prompt =
+                L"新文件名“" + new_name + L"”未包含原扩展名“" + ext_chk.old_ext +
+                L"”，直接移除可能导致文件无法正常打开。\n\n"
+                L"• 点击【是(Y)】自动补全为“" + ext_chk.rescued_name + L"”（推荐）\n"
+                L"• 点击【否(N)】仍移除扩展名\n"
+                L"• 点击【取消】放弃本次重命名";
+            const int ans = MessageBoxW(hwnd_, prompt.c_str(), L"保留原文件扩展名？",
+                                        MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
+            if (ans == IDCANCEL || ans == 0) {
+                Render();
+                return;
+            }
+            if (ans == IDYES) {
+                new_name = ext_chk.rescued_name;
+                if (new_name == old_name) {
+                    Render();
+                    return;
+                }
+            }
+        } else if (ext_chk.action == core::RenameExtensionAction::ChangedExt) {
+            const std::wstring prompt =
+                L"如果更改文件扩展名（" + ext_chk.old_ext + L" → " + ext_chk.new_ext +
+                L"），可能会导致文件不可用或无法直接打开。\n\n确定要更改扩展名吗？";
+            const int ans = MessageBoxW(hwnd_, prompt.c_str(), L"确认更改扩展名",
+                                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON1);
+            if (ans != IDYES) {
+                Render();
+                return;
+            }
+        }
+    }
+
+    if (target_ridx >= 0 && target_ridx < static_cast<int>(remotes_.size())) {
+        const int ridx = target_ridx;
+        const std::wstring src_path = remote::NormalizeRemotePath(target_path);
         if (new_name.find_first_of(L"\\/") != std::wstring::npos) {
             status_toast_ = L"名称不能包含斜杠";
             Render();
@@ -1802,17 +1850,15 @@ void BlinkWindow::CommitRenameText(const std::wstring& new_name) {
         });
         return;
     }
-    rename_target_remote_idx_ = -1;
-    const auto res = ops::RenamePath(rename_target_path_, new_name);
+    const auto res = ops::RenamePath(target_path, new_name);
     if (res.ok) {
-        undo_mgr_.Push({ops::UndoKind::Rename, rename_target_path_, res.created_or_target_path});
+        undo_mgr_.Push({ops::UndoKind::Rename, target_path, res.created_or_target_path});
         status_toast_ = L"已重命名为 " + new_name;
         RefreshActivePane();
     } else {
         status_toast_ = res.message;
         Render();
     }
-    rename_target_path_.clear();
 }
 
 void BlinkWindow::UndoLastOp() {
@@ -2380,9 +2426,9 @@ void BlinkWindow::RefreshPreviewForSelection() {
 void BlinkWindow::ExtractSelectedArchive() {
     if (preview_data_.kind != PreviewKind::Archive || preview_data_.full_path.empty()) return;
     const std::wstring parent = core::ParentDirectoryPath(preview_data_.full_path);
-    const size_t dot = preview_data_.name.find_last_of(L'.');
-    const std::wstring folder_name = (dot != std::wstring::npos && dot > 0)
-        ? preview_data_.name.substr(0, dot)
+    const size_t stem_len = core::ComputeRenameStemLength(preview_data_.name, false);
+    const std::wstring folder_name = (stem_len > 0 && stem_len < preview_data_.name.size())
+        ? preview_data_.name.substr(0, stem_len)
         : (preview_data_.name + L"_extracted");
     const std::wstring dest = core::JoinPath(parent, folder_name);
     const auto res = ops::ExtractArchiveToDir(preview_data_.full_path, dest);

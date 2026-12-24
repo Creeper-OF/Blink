@@ -556,7 +556,9 @@ private:
     float col_drag_start_x_ = 0.0f;
     float col_drag_start_w_ = 0.0f;
     std::wstring rename_target_path_;
+    std::wstring rename_target_old_name_;
     int rename_target_remote_idx_ = -1;
+    bool rename_target_is_dir_ = false;
     std::vector<remote::RemoteProfile> remotes_;
     std::unordered_map<int, remote::RemoteConnState> remote_states_;
     remote::ShareConfig share_cfg_;

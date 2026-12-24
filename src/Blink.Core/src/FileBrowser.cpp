@@ -5,6 +5,7 @@
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <shlobj.h>
@@ -1060,6 +1061,339 @@ bool ReadAudioEmbeddedCoverFromFile(const std::wstring& file_path, std::vector<u
     CloseHandle(hf);
 
     return ExtractAudioEmbeddedCoverBytes(buf.data(), buf.size(), out_image_bytes);
+}
+
+namespace {
+
+constexpr wchar_t AsciiLowerCh(wchar_t c) noexcept {
+    return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32) : c;
+}
+
+bool EqAsciiCI(std::wstring_view seg, std::wstring_view lower_lit) noexcept {
+    if (seg.size() != lower_lit.size()) return false;
+    for (size_t i = 0; i < seg.size(); ++i) {
+        if (AsciiLowerCh(seg[i]) != lower_lit[i]) return false;
+    }
+    return true;
+}
+
+bool InAsciiCISet(std::wstring_view seg, std::initializer_list<std::wstring_view> items) noexcept {
+    for (const auto it : items) {
+        if (EqAsciiCI(seg, it)) return true;
+    }
+    return false;
+}
+
+bool IsAllAsciiDigitsSeg(std::wstring_view seg) noexcept {
+    if (seg.empty()) return false;
+    for (wchar_t c : seg) {
+        if (c < L'0' || c > L'9') return false;
+    }
+    return true;
+}
+
+bool IsSplitArchiveBaseToken(std::wstring_view seg) noexcept {
+    return InAsciiCISet(seg, {
+        L"7z", L"zip", L"rar", L"tar", L"gz", L"tgz", L"xz", L"txz",
+        L"zst", L"tzst", L"bz2", L"tbz2", L"iso", L"img", L"bin",
+        L"vhd", L"vhdx", L"vmdk", L"qcow2", L"wim", L"esd", L"bak"
+    });
+}
+
+bool IsPartVolumeToken(std::wstring_view seg) noexcept {
+    if (seg.size() < 5 || seg.size() > 10) return false;
+    if (AsciiLowerCh(seg[0]) != L'p' || AsciiLowerCh(seg[1]) != L'a' ||
+        AsciiLowerCh(seg[2]) != L'r' || AsciiLowerCh(seg[3]) != L't') {
+        return false;
+    }
+    return IsAllAsciiDigitsSeg(seg.substr(4));
+}
+
+bool IsValidExtensionSegment(std::wstring_view seg, std::wstring_view prev_seg) noexcept {
+    if (seg.empty() || seg.size() > 16) return false;
+    bool has_alnum = false;
+    for (wchar_t c : seg) {
+        if (c <= L' ' || c == L'\\' || c == L'/' || c == L':' || c == L'*' ||
+            c == L'?' || c == L'"' || c == L'<' || c == L'>' || c == L'|') {
+            return false;
+        }
+        if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9')) {
+            has_alnum = true;
+        }
+    }
+    if (!has_alnum) return false;
+    if (IsAllAsciiDigitsSeg(seg)) {
+        // Pure-digit suffixes are treated as extensions only for 3-digit split volumes (.001)
+        // or 2..4-digit split volumes preceded by an archive token (.7z.01), never version numbers ("Blink-2.9.17").
+        if (seg.size() == 3) return true;
+        if (seg.size() >= 2 && seg.size() <= 4 && IsSplitArchiveBaseToken(prev_seg)) return true;
+        return false;
+    }
+    return true;
+}
+
+bool IsKnownStandardExtensionForWrapper(std::wstring_view seg) noexcept {
+    return InAsciiCISet(seg, {
+        // Archives & disk images
+        L"zip", L"7z", L"rar", L"tar", L"gz", L"tgz", L"bz2", L"tbz2", L"xz", L"txz",
+        L"zst", L"tzst", L"lz", L"lz4", L"lzma", L"br", L"z", L"cab", L"msi", L"msix",
+        L"appx", L"deb", L"rpm", L"apk", L"aab", L"ipa", L"dmg", L"pkg", L"iso", L"img",
+        L"vhd", L"vhdx", L"vmdk", L"qcow2", L"wim", L"esd", L"jar", L"war", L"whl", L"nupkg",
+        // Executables, libraries & binaries
+        L"exe", L"dll", L"sys", L"drv", L"ocx", L"cpl", L"scr", L"efi", L"so", L"dylib",
+        L"a", L"lib", L"obj", L"o", L"pdb", L"dmp", L"bin", L"rom", L"elf", L"hex", L"uf2", L"wasm",
+        // Source code, scripts & web
+        L"c", L"h", L"cc", L"cpp", L"cxx", L"hpp", L"hh", L"hxx", L"inl", L"ipp", L"ixx",
+        L"cs", L"fs", L"vb", L"rs", L"go", L"zig", L"odin", L"nim", L"d", L"swift", L"kt", L"kts",
+        L"java", L"scala", L"groovy", L"gradle", L"clj", L"py", L"pyi", L"pyw", L"pyc", L"rb",
+        L"php", L"pl", L"pm", L"lua", L"tcl", L"r", L"jl", L"m", L"mm", L"dart", L"sol", L"vy",
+        L"move", L"cairo", L"circom", L"wgsl", L"hlsl", L"glsl", L"frag", L"vert", L"comp",
+        L"js", L"jsx", L"mjs", L"cjs", L"ts", L"tsx", L"mts", L"cts", L"vue", L"svelte", L"astro",
+        L"html", L"htm", L"xhtml", L"css", L"scss", L"sass", L"less", L"styl",
+        L"sh", L"bash", L"zsh", L"fish", L"ps1", L"psm1", L"psd1", L"bat", L"cmd", L"vbs", L"ahk",
+        // Config, data & database
+        L"json", L"jsonc", L"json5", L"jsonl", L"ndjson", L"xml", L"plist", L"xaml", L"qrc", L"ui",
+        L"yml", L"yaml", L"toml", L"ini", L"cfg", L"conf", L"properties", L"env", L"reg", L"inf",
+        L"csv", L"tsv", L"parquet", L"arrow", L"feather", L"avro", L"orc", L"hdf5", L"h5", L"nc",
+        L"nii", L"fastq", L"fq", L"bam", L"sam", L"vcf",
+        L"sql", L"db", L"sqlite", L"sqlite3", L"mdb", L"accdb", L"ldf", L"mdf",
+        L"proto", L"thrift", L"avsc", L"fbs", L"graphql", L"gql", L"prisma",
+        // Documents & office
+        L"txt", L"md", L"markdown", L"rst", L"adoc", L"org", L"tex", L"bib", L"rtf", L"log",
+        L"pdf", L"epub", L"mobi", L"azw3", L"djvu", L"chm",
+        L"doc", L"docx", L"xls", L"xlsx", L"xlsm", L"xlsb", L"ppt", L"pptx", L"odt", L"ods", L"odp",
+        // Media, fonts & 3D/CAD
+        L"png", L"jpg", L"jpeg", L"webp", L"gif", L"bmp", L"ico", L"cur", L"tif", L"tiff", L"svg",
+        L"avif", L"heic", L"heif", L"jxl", L"psd", L"psb", L"ai", L"eps", L"xcf", L"kra", L"raw", L"dng", L"exr", L"hdr", L"dds", L"ktx", L"ktx2", L"tga",
+        L"mp3", L"flac", L"wav", L"ogg", L"opus", L"m4a", L"aac", L"wma", L"aiff", L"mid", L"midi",
+        L"mp4", L"mkv", L"webm", L"avi", L"mov", L"wmv", L"flv", L"m4v", L"ts", L"m2ts",
+        L"srt", L"ass", L"ssa", L"vtt", L"lrc",
+        L"ttf", L"otf", L"woff", L"woff2",
+        L"blend", L"fbx", L"gltf", L"glb", L"stl", L"step", L"stp", L"iges", L"igs", L"dwg", L"dxf",
+        // Security, certs & build
+        L"pem", L"crt", L"cer", L"der", L"key", L"pub", L"pfx", L"p12", L"jks", L"kdbx",
+        L"cmake", L"mk", L"sln", L"vcxproj", L"csproj", L"props", L"targets", L"lock", L"patch", L"diff"
+    });
+}
+
+bool CanCombineExtensionPair(std::wstring_view prev_seg, std::wstring_view curr_head) noexcept {
+    if (prev_seg.empty() || curr_head.empty()) return false;
+
+    // 1. Multi-volume split archives: .7z.001, .zip.001, .tar.gz.001, .part01.rar
+    if (IsAllAsciiDigitsSeg(curr_head)) {
+        if ((curr_head.size() >= 2 && curr_head.size() <= 4) && IsSplitArchiveBaseToken(prev_seg)) {
+            return true;
+        }
+        return false;
+    }
+    if (EqAsciiCI(curr_head, L"rar") && IsPartVolumeToken(prev_seg)) {
+        return true;
+    }
+
+    // 2. Compressed stream containers: .tar.gz, .tar.xz, .tar.zst, .tar.bz2, .sql.gz, .nii.gz, .fastq.gz, .svg.gz
+    if (InAsciiCISet(curr_head, {L"gz", L"bz2", L"xz", L"zst", L"lz", L"lz4", L"lzma", L"br", L"z", L"snappy"})) {
+        return InAsciiCISet(prev_seg, {
+            L"tar", L"cpio", L"shar", L"pax", L"ar",
+            L"sql", L"svg", L"json", L"jsonl", L"ndjson", L"csv", L"tsv", L"xml",
+            L"log", L"txt", L"bmp", L"ppm", L"pgm", L"pbm",
+            L"nii", L"fastq", L"fq", L"vcf", L"sam", L"bam",
+            L"img", L"iso", L"raw", L"qcow2", L"vhd", L"vmdk", L"dmp", L"bak"
+        });
+    }
+
+    // 3. Checksums, detached signatures, backups, temp/partial downloads, source maps & templates
+    if (InAsciiCISet(curr_head, {
+            L"sha256", L"sha256sum", L"sha512", L"sha512sum", L"sha1", L"md5",
+            L"asc", L"sig", L"gpg", L"pgp", L"minisig",
+            L"bak", L"old", L"orig", L"tmp", L"temp", L"save", L"swp", L"disabled",
+            L"part", L"partial", L"crdownload", L"download",
+            L"map",
+            L"in", L"jinja", L"jinja2", L"j2", L"tmpl", L"tpl",
+            L"example", L"sample", L"dist", L"default"
+        })) {
+        return IsKnownStandardExtensionForWrapper(prev_seg);
+    }
+
+    // 4. Web / TypeScript / JavaScript / CSS multi-part extensions (.d.ts, .d.css.ts, .min.js, .module.css, .spec.ts, .stories.tsx, .config.js)
+    if (InAsciiCISet(curr_head, {L"ts", L"tsx", L"mts", L"cts"})) {
+        if (InAsciiCISet(prev_seg, {
+                L"d", L"css", L"scss", L"min", L"bundle", L"chunk",
+                L"spec", L"test", L"e2e", L"stories", L"story",
+                L"config", L"conf", L"setup", L"gen", L"generated", L"g", L"pb"
+            })) {
+            return true;
+        }
+    }
+    if (InAsciiCISet(curr_head, {L"js", L"jsx", L"mjs", L"cjs"})) {
+        if (InAsciiCISet(prev_seg, {
+                L"min", L"bundle", L"chunk", L"umd", L"esm", L"cjs", L"es", L"prod", L"dev",
+                L"spec", L"test", L"e2e", L"stories", L"story",
+                L"config", L"conf", L"setup", L"gen", L"generated", L"pb", L"worker"
+            })) {
+            return true;
+        }
+    }
+    if (InAsciiCISet(curr_head, {L"css", L"scss", L"sass", L"less"})) {
+        if (InAsciiCISet(prev_seg, {L"d", L"min", L"module", L"global", L"scoped"})) {
+            return true;
+        }
+    }
+
+    // 5. Native / .NET / WinUI / Qt / Protobuf codegen multi-part extensions (.xaml.cs, .Designer.cs, .g.i.cs, .grpc.pb.cc, .pb.h, .pb.go)
+    if (EqAsciiCI(curr_head, L"cs")) {
+        return InAsciiCISet(prev_seg, {
+            L"xaml", L"designer", L"razor", L"aspx", L"ascx", L"master",
+            L"g", L"i", L"gen", L"generated", L"pb", L"spec", L"test"
+        });
+    }
+    if (EqAsciiCI(curr_head, L"i")) {
+        return EqAsciiCI(prev_seg, L"g");
+    }
+    if (InAsciiCISet(curr_head, {L"h", L"hpp", L"hh", L"hxx", L"c", L"cc", L"cpp", L"cxx"})) {
+        return InAsciiCISet(prev_seg, {L"xaml", L"pb", L"g", L"moc", L"ui", L"gen", L"generated"});
+    }
+    if (EqAsciiCI(curr_head, L"go")) {
+        return InAsciiCISet(prev_seg, {L"pb", L"gen", L"generated"});
+    }
+    if (EqAsciiCI(curr_head, L"pb")) {
+        return InAsciiCISet(prev_seg, {L"grpc", L"twirp", L"connect"});
+    }
+    if (InAsciiCISet(curr_head, {L"py", L"pyi"})) {
+        return InAsciiCISet(prev_seg, {L"pb2"});
+    }
+
+    // 6. Structured schema/config & PKI multi-part extensions (.schema.json, .cert.pem, .key.pem)
+    if (InAsciiCISet(curr_head, {L"json", L"xml", L"yml", L"yaml", L"toml", L"html", L"htm"})) {
+        return InAsciiCISet(prev_seg, {L"schema", L"config", L"manifest", L"min", L"abi"});
+    }
+    if (EqAsciiCI(curr_head, L"pem")) {
+        return InAsciiCISet(prev_seg, {L"cert", L"crt", L"key", L"pub", L"priv", L"ca", L"chain", L"fullchain"});
+    }
+
+    return false;
+}
+
+} // namespace
+
+size_t ComputeRenameStemLength(std::wstring_view filename, bool is_directory) noexcept {
+    if (filename.empty() || is_directory) return filename.size();
+    if (filename.back() == L'.' || filename.back() == L' ') return filename.size();
+
+    const size_t last_dot = filename.find_last_of(L'.');
+    if (last_dot == std::wstring_view::npos || last_dot == 0 || last_dot + 1 >= filename.size()) {
+        return filename.size();
+    }
+
+    const size_t prev_before_last = filename.substr(0, last_dot).find_last_of(L'.');
+    const std::wstring_view prev_for_last =
+        (prev_before_last != std::wstring_view::npos && prev_before_last + 1 < last_dot)
+            ? filename.substr(prev_before_last + 1, last_dot - prev_before_last - 1)
+            : filename.substr(0, last_dot);
+    const std::wstring_view last_seg = filename.substr(last_dot + 1);
+    if (!IsValidExtensionSegment(last_seg, prev_for_last)) {
+        return filename.size();
+    }
+
+    size_t ext_dot = last_dot;
+    std::wstring_view curr_head = last_seg;
+
+    // Walk up to 3 compound extension hops right-to-left (e.g. ".tar.gz.sha256", ".min.js.map", ".g.i.cs"),
+    // never crossing index 0 so dotfiles like ".env.local" or ".eslintrc.config.js" preserve a non-empty stem.
+    for (int hop = 0; hop < 3 && ext_dot > 0; ++hop) {
+        const size_t prev_dot = filename.substr(0, ext_dot).find_last_of(L'.');
+        if (prev_dot == std::wstring_view::npos || prev_dot == 0 || prev_dot + 1 >= ext_dot) {
+            break;
+        }
+        const std::wstring_view prev_seg = filename.substr(prev_dot + 1, ext_dot - prev_dot - 1);
+        if (!CanCombineExtensionPair(prev_seg, curr_head)) {
+            break;
+        }
+        ext_dot = prev_dot;
+        curr_head = prev_seg;
+    }
+
+    return (ext_dot > 0) ? ext_dot : filename.size();
+}
+
+void ComputeNextRenameSelectionRange(std::wstring_view filename,
+                                     bool is_directory,
+                                     size_t cur_start,
+                                     size_t cur_end,
+                                     size_t& out_start,
+                                     size_t& out_end) noexcept {
+    const size_t len = filename.size();
+    if (len == 0) {
+        out_start = 0;
+        out_end = 0;
+        return;
+    }
+    const size_t lo = std::min(cur_start, cur_end);
+    const size_t hi = std::min(len, std::max(cur_start, cur_end));
+    const size_t stem_len = ComputeRenameStemLength(filename, is_directory);
+    if (stem_len >= len || stem_len + 1 >= len) {
+        out_start = 0;
+        out_end = len;
+        return;
+    }
+    const size_t ext_start = stem_len + 1;
+    if (lo == 0 && hi == stem_len) {
+        out_start = 0;
+        out_end = len;
+    } else if (lo == 0 && hi == len) {
+        out_start = ext_start;
+        out_end = len;
+    } else {
+        out_start = 0;
+        out_end = stem_len;
+    }
+}
+
+RenameExtensionCheck EvaluateRenameExtensionChange(std::wstring_view old_name,
+                                                   std::wstring_view new_name,
+                                                   bool is_directory) {
+    RenameExtensionCheck out;
+    if (is_directory || old_name.empty() || new_name.empty()) {
+        return out;
+    }
+    const size_t old_stem_len = ComputeRenameStemLength(old_name, false);
+    if (old_stem_len >= old_name.size()) {
+        return out;
+    }
+    out.old_ext.assign(old_name.substr(old_stem_len));
+    const size_t old_last_dot = old_name.find_last_of(L'.');
+    const std::wstring_view old_term =
+        (old_last_dot != std::wstring_view::npos) ? old_name.substr(old_last_dot) : std::wstring_view{};
+
+    std::wstring_view trimmed_new = new_name;
+    while (!trimmed_new.empty() && (trimmed_new.back() == L' ' || trimmed_new.back() == L'.')) {
+        trimmed_new.remove_suffix(1);
+    }
+    if (trimmed_new.empty()) {
+        return out;
+    }
+
+    const size_t new_stem_len = ComputeRenameStemLength(trimmed_new, false);
+    if (new_stem_len >= trimmed_new.size()) {
+        out.action = RenameExtensionAction::MissingOriginalExt;
+        out.rescued_name = std::wstring(trimmed_new) + out.old_ext;
+        return out;
+    }
+
+    out.new_ext.assign(trimmed_new.substr(new_stem_len));
+    if (EqAsciiCI(out.old_ext, out.new_ext)) {
+        return out;
+    }
+
+    const size_t new_last_dot = trimmed_new.find_last_of(L'.');
+    const std::wstring_view new_term =
+        (new_last_dot != std::wstring_view::npos) ? trimmed_new.substr(new_last_dot) : std::wstring_view{};
+    if (!old_term.empty() && EqAsciiCI(old_term, new_term)) {
+        // Terminal file-type suffix stayed identical (e.g. "app.js" -> "app.min.js" or "app.min.js" -> "app.js").
+        return out;
+    }
+
+    out.action = RenameExtensionAction::ChangedExt;
+    return out;
 }
 
 } // namespace blink::core

@@ -913,10 +913,11 @@ std::vector<BatchRenamePreview> PreviewBatchRename(
     int counter = 1;
     for (const auto& full : full_paths) {
         const std::wstring old_name = FileNameOf(full);
-        const size_t dot = old_name.find_last_of(L'.');
-        const bool has_ext = (dot != std::wstring::npos && dot > 0);
-        std::wstring stem = has_ext ? old_name.substr(0, dot) : old_name;
-        const std::wstring ext = has_ext ? old_name.substr(dot) : L"";
+        const DWORD attr = GetFileAttributesW(full.c_str());
+        const bool is_dir = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        const size_t stem_len = core::ComputeRenameStemLength(old_name, is_dir);
+        std::wstring stem = old_name.substr(0, stem_len);
+        const std::wstring ext = old_name.substr(stem_len);
 
         if (!find_text.empty()) {
             size_t pos = 0;
@@ -1069,14 +1070,16 @@ std::wstring SuggestZipOutputPath(const std::vector<std::wstring>& source_paths)
         const std::wstring leaf = FileNameOf(first);
         const DWORD attr = GetFileAttributesW(first.c_str());
         const bool is_dir = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
-        const size_t dot = is_dir ? std::wstring::npos : leaf.find_last_of(L'.');
-        stem = (dot != std::wstring::npos && dot > 0) ? leaf.substr(0, dot) : leaf;
+        const size_t stem_len = core::ComputeRenameStemLength(leaf, is_dir);
+        stem = leaf.substr(0, stem_len);
     } else {
         stem = FileNameOf(parent);
         if (stem.empty() || (stem.size() <= 3 && stem.find(L':') != std::wstring::npos)) {
             const std::wstring leaf = FileNameOf(first);
-            const size_t dot = leaf.find_last_of(L'.');
-            stem = ((dot != std::wstring::npos && dot > 0) ? leaf.substr(0, dot) : leaf) + L"_归档";
+            const DWORD attr = GetFileAttributesW(first.c_str());
+            const bool is_dir = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+            const size_t stem_len = core::ComputeRenameStemLength(leaf, is_dir);
+            stem = leaf.substr(0, stem_len) + L"_归档";
         }
     }
     if (stem.empty()) stem = L"新建压缩包";
@@ -1108,11 +1111,11 @@ OpResult CreateZipArchive(const std::vector<std::wstring>& source_paths, const s
         if (leaf.empty()) continue;
         std::wstring unique_leaf = leaf;
         int dup = 2;
+        const DWORD src_attr = GetFileAttributesW(src.c_str());
+        const bool src_is_dir = (src_attr != INVALID_FILE_ATTRIBUTES && (src_attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
         while (!top_names_lower.insert(core::ToLowerFast(unique_leaf)).second) {
-            const size_t dot = leaf.find_last_of(L'.');
-            unique_leaf = (dot != std::wstring::npos && dot > 0)
-                ? (leaf.substr(0, dot) + L"_" + std::to_wstring(dup++) + leaf.substr(dot))
-                : (leaf + L"_" + std::to_wstring(dup++));
+            const size_t stem_len = core::ComputeRenameStemLength(leaf, src_is_dir);
+            unique_leaf = leaf.substr(0, stem_len) + L"_" + std::to_wstring(dup++) + leaf.substr(stem_len);
         }
         CollectZipPlanRecursive(src, unique_leaf, dest_lower, plan);
     }

@@ -576,9 +576,47 @@ LRESULT CALLBACK BlinkWindow::StaticEditProc(HWND hwnd, UINT msg, WPARAM wp, LPA
             self->Render();
             return 0;
         }
+        if (self->edit_mode_ == EditOverlayMode::RenameBox ||
+            self->edit_mode_ == EditOverlayMode::RemoteNewTextFileBox) {
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            const uint32_t vku = static_cast<uint32_t>(wp);
+            const bool is_cycle_key =
+                (vku == VK_F2 && !ctrl && !shift && !alt) ||
+                core::MatchesShortcut(self->settings_, "rename", vku, ctrl, shift, alt);
+            if (is_cycle_key || (ctrl && !shift && !alt && (vku == 'N' || vku == 'E'))) {
+                wchar_t ebuf[1024]{};
+                const int elen = GetWindowTextW(hwnd, ebuf, static_cast<int>(std::size(ebuf)));
+                const std::wstring_view etext(ebuf, static_cast<size_t>(std::max(0, elen)));
+                const bool is_dir = (self->edit_mode_ == EditOverlayMode::RenameBox)
+                    ? self->rename_target_is_dir_
+                    : false;
+                size_t ns = 0, ne = etext.size();
+                if (is_cycle_key) {
+                    DWORD cs = 0, ce = 0;
+                    SendMessageW(hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&cs), reinterpret_cast<LPARAM>(&ce));
+                    core::ComputeNextRenameSelectionRange(etext, is_dir, cs, ce, ns, ne);
+                } else if (vku == 'N') {
+                    ns = 0;
+                    ne = core::ComputeRenameStemLength(etext, is_dir);
+                } else {
+                    const size_t sl = core::ComputeRenameStemLength(etext, is_dir);
+                    ns = (sl + 1 < etext.size()) ? (sl + 1) : 0;
+                    ne = etext.size();
+                }
+                SendMessageW(hwnd, EM_SETSEL, static_cast<WPARAM>(ns), static_cast<LPARAM>(ne));
+                self->Render();
+                return 0;
+            }
+        }
     }
-    if (self && msg == WM_CHAR && wp == 1) {
-        return 0; // Suppress Ctrl+A beep
+    if (self && msg == WM_CHAR &&
+        (wp == 1 ||
+         ((wp == 5 || wp == 14) &&
+          (self->edit_mode_ == EditOverlayMode::RenameBox ||
+           self->edit_mode_ == EditOverlayMode::RemoteNewTextFileBox)))) {
+        return 0; // Suppress Ctrl+A / Ctrl+E / Ctrl+N beep
     }
     if (self && msg == WM_KILLFOCUS) {
         self->CommitEditOverlay(self->edit_mode_ == EditOverlayMode::FilterBox);
@@ -3473,10 +3511,10 @@ void BlinkWindow::BeginEditOverlay(EditOverlayMode mode) {
                TRUE);
     ShowWindow(edit_hwnd_, SW_SHOW);
     SetFocus(edit_hwnd_);
-    if (mode == EditOverlayMode::RemoteNewTextFileBox) {
-        const size_t dot = init_text.find_last_of(L'.');
-        SendMessageW(edit_hwnd_, EM_SETSEL, 0,
-                     static_cast<LPARAM>(dot != std::wstring::npos ? dot : init_text.size()));
+    if (mode == EditOverlayMode::RenameBox || mode == EditOverlayMode::RemoteNewTextFileBox) {
+        const bool is_dir = (mode == EditOverlayMode::RenameBox) ? rename_target_is_dir_ : false;
+        const size_t stem_len = core::ComputeRenameStemLength(init_text, is_dir);
+        SendMessageW(edit_hwnd_, EM_SETSEL, 0, static_cast<LPARAM>(stem_len));
     } else {
         SendMessageW(edit_hwnd_, EM_SETSEL, 0, -1);
     }
@@ -3544,6 +3582,9 @@ void BlinkWindow::CommitEditOverlay(bool apply) {
         }
     } else {
         rename_target_path_.clear();
+        rename_target_old_name_.clear();
+        rename_target_remote_idx_ = -1;
+        rename_target_is_dir_ = false;
         Render();
     }
 }
