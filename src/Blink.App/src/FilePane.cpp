@@ -1,4 +1,5 @@
 #include "FilePane.h"
+#include "Blink/FileOps/FileOps.h"
 #include "Blink/Remote/RemoteClient.h"
 
 #include <algorithm>
@@ -132,11 +133,30 @@ void FilePane::ApplyListing(core::DirectoryListing listing, uint64_t generation)
     if (preserve_scroll_next_load) {
         preserve_scroll_next_load = false;
         scroll_y.Snap(std::max(0.0f, saved_scroll_y));
-        if (saved_focused_row >= 0 && !visible_indices.empty()) {
+        int restored_focus = -1;
+        if (!saved_selected_names_lower.empty() || !saved_focused_name_lower.empty()) {
+            for (size_t vi = 0; vi < visible_indices.size(); ++vi) {
+                const auto& nl = entries[visible_indices[vi]].name_lower;
+                if (saved_selected_names_lower.find(nl) != saved_selected_names_lower.end()) {
+                    selected[vi] = 1;
+                }
+                if (!saved_focused_name_lower.empty() && nl == saved_focused_name_lower) {
+                    restored_focus = static_cast<int>(vi);
+                }
+            }
+        }
+        if (restored_focus >= 0) {
+            focused_row = restored_focus;
+            anchor_row = restored_focus;
+        } else if (saved_focused_row >= 0 && !visible_indices.empty()) {
             focused_row = std::clamp(saved_focused_row, 0, static_cast<int>(visible_indices.size()) - 1);
             anchor_row = focused_row;
         }
+        saved_selected_names_lower.clear();
+        saved_focused_name_lower.clear();
     } else {
+        saved_selected_names_lower.clear();
+        saved_focused_name_lower.clear();
         scroll_y.Snap(0.0f);
     }
 }
@@ -223,11 +243,30 @@ void FilePane::ApplyRecycleBinItems(std::vector<ops::RecycleBinItem> items, doub
     if (preserve_scroll_next_load) {
         preserve_scroll_next_load = false;
         scroll_y.Snap(std::max(0.0f, saved_scroll_y));
-        if (saved_focused_row >= 0 && !visible_indices.empty()) {
+        int restored_focus = -1;
+        if (!saved_selected_names_lower.empty() || !saved_focused_name_lower.empty()) {
+            for (size_t vi = 0; vi < visible_indices.size(); ++vi) {
+                const auto& nl = entries[visible_indices[vi]].name_lower;
+                if (saved_selected_names_lower.find(nl) != saved_selected_names_lower.end()) {
+                    selected[vi] = 1;
+                }
+                if (!saved_focused_name_lower.empty() && nl == saved_focused_name_lower) {
+                    restored_focus = static_cast<int>(vi);
+                }
+            }
+        }
+        if (restored_focus >= 0) {
+            focused_row = restored_focus;
+            anchor_row = restored_focus;
+        } else if (saved_focused_row >= 0 && !visible_indices.empty()) {
             focused_row = std::clamp(saved_focused_row, 0, static_cast<int>(visible_indices.size()) - 1);
             anchor_row = focused_row;
         }
+        saved_selected_names_lower.clear();
+        saved_focused_name_lower.clear();
     } else {
+        saved_selected_names_lower.clear();
+        saved_focused_name_lower.clear();
         scroll_y.Snap(0.0f);
     }
 }
@@ -574,6 +613,271 @@ std::wstring FilePane::FullPathAtVisible(int vis_idx) const {
         return entry_full_paths[raw_idx];
     }
     return core::JoinPath(current_path, entries[raw_idx].name);
+}
+
+void FilePane::CaptureSelectionForReload() {
+    saved_selected_names_lower.clear();
+    saved_focused_name_lower.clear();
+    for (size_t vi = 0; vi < visible_indices.size() && vi < selected.size(); ++vi) {
+        const auto& nl = entries[visible_indices[vi]].name_lower;
+        if (selected[vi]) {
+            saved_selected_names_lower.insert(nl);
+        }
+        if (static_cast<int>(vi) == focused_row) {
+            saved_focused_name_lower = nl;
+        }
+    }
+}
+
+int FilePane::UpsertLocalEntryAndFocus(core::FileEntry entry) {
+    if (entry.name.empty()) return -1;
+    if (entry.name_lower.empty()) entry.name_lower = core::ToLowerFast(entry.name);
+    if (!filter_text.empty() &&
+        !core::ContainsCaseInsensitive(entry.name_lower, core::ToLowerFast(filter_text))) {
+        filter_text.clear();
+    }
+    const std::wstring match_low = entry.name_lower;
+    bool replaced = false;
+    if (!is_search_view && !IsRecycleBin()) {
+        for (auto& ex : entries) {
+            if (ex.name_lower == match_low) {
+                ex = std::move(entry);
+                replaced = true;
+                break;
+            }
+        }
+    }
+    if (!replaced) {
+        entries.push_back(std::move(entry));
+    }
+    RecomputeMaxEntrySize();
+    if (!is_search_view && !IsRecycleBin()) {
+        core::SortEntries(entries, sort_field, sort_asc, &known_sized_folders_lower);
+    }
+    EnsureUncollapsedForTargets({match_low});
+    RebuildVisible();
+
+    int found_vi = -1;
+    std::fill(selected.begin(), selected.end(), static_cast<uint8_t>(0));
+    for (size_t vi = 0; vi < visible_indices.size(); ++vi) {
+        if (entries[visible_indices[vi]].name_lower == match_low) {
+            selected[vi] = 1;
+            found_vi = static_cast<int>(vi);
+            break;
+        }
+    }
+    if (found_vi >= 0) {
+        focused_row = found_vi;
+        anchor_row = found_vi;
+        pending_center_row = found_vi;
+    }
+    return found_vi;
+}
+
+int FilePane::ApplyInPlaceLocalRename(const std::wstring& old_full_path,
+                                      const std::wstring& new_full_path,
+                                      const std::wstring& new_name) {
+    if (new_name.empty()) return -1;
+    const std::wstring old_norm_low = core::ToLowerFast(core::NormalizeDirectoryPath(old_full_path));
+    const size_t sep = old_full_path.find_last_of(L"\\/");
+    const std::wstring old_leaf_low = core::ToLowerFast(
+        (sep != std::wstring::npos && sep + 1 < old_full_path.size()) ? old_full_path.substr(sep + 1) : old_full_path);
+    const std::wstring new_low = core::ToLowerFast(new_name);
+
+    bool updated = false;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        bool match = false;
+        if (is_search_view && i < entry_full_paths.size()) {
+            match = (core::ToLowerFast(core::NormalizeDirectoryPath(entry_full_paths[i])) == old_norm_low);
+        } else {
+            match = (entries[i].name_lower == old_leaf_low);
+        }
+        if (match) {
+            auto& e = entries[i];
+            e.name = new_name;
+            e.name_lower = new_low;
+            e.extension.clear();
+            if (!e.is_directory) {
+                const size_t dot = e.name_lower.find_last_of(L'.');
+                if (dot != std::wstring::npos && dot > 0 && dot + 1 < e.name_lower.size()) {
+                    e.extension = e.name_lower.substr(dot + 1);
+                }
+            }
+            e.category = core::ClassifyExtension(e.extension, e.is_directory);
+            if (i < entry_full_paths.size() && !new_full_path.empty()) {
+                entry_full_paths[i] = new_full_path;
+            }
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) return -1;
+
+    if (!filter_text.empty() &&
+        !core::ContainsCaseInsensitive(new_low, core::ToLowerFast(filter_text))) {
+        filter_text.clear();
+    }
+    if (!is_search_view && !IsRecycleBin()) {
+        core::SortEntries(entries, sort_field, sort_asc, &known_sized_folders_lower);
+    }
+    EnsureUncollapsedForTargets({new_low});
+    RebuildVisible();
+
+    int found_vi = -1;
+    std::fill(selected.begin(), selected.end(), static_cast<uint8_t>(0));
+    const std::wstring new_norm_low = core::ToLowerFast(core::NormalizeDirectoryPath(new_full_path));
+    for (size_t vi = 0; vi < visible_indices.size(); ++vi) {
+        const uint32_t raw_i = visible_indices[vi];
+        const bool match = (is_search_view && raw_i < entry_full_paths.size() && !new_norm_low.empty())
+            ? (core::ToLowerFast(core::NormalizeDirectoryPath(entry_full_paths[raw_i])) == new_norm_low)
+            : (entries[raw_i].name_lower == new_low);
+        if (match) {
+            selected[vi] = 1;
+            found_vi = static_cast<int>(vi);
+            break;
+        }
+    }
+    if (found_vi >= 0) {
+        focused_row = found_vi;
+        anchor_row = found_vi;
+        pending_center_row = found_vi;
+    }
+    return found_vi;
+}
+
+int FilePane::InsertRemoteInlineDraft(bool is_folder, std::wstring& out_default_name) {
+    RemoveRemoteInlineDrafts();
+
+    const std::wstring base_default = is_folder ? L"新建文件夹" : L"新建文本文档.txt";
+    out_default_name = ops::ResolveUniqueChildFileName(
+        base_default, [&](const std::wstring& cand) {
+            const std::wstring cl = core::ToLowerFast(cand);
+            for (const auto& ex : entries) {
+                if (ex.name_lower == cl) return true;
+            }
+            return false;
+        });
+
+    const std::wstring draft_low = core::ToLowerFast(out_default_name);
+    if (!filter_text.empty() &&
+        !core::ContainsCaseInsensitive(draft_low, core::ToLowerFast(filter_text))) {
+        filter_text.clear();
+    }
+
+    core::FileEntry draft;
+    draft.name = out_default_name;
+    draft.name_lower = draft_low;
+    draft.is_directory = is_folder;
+    if (!is_folder) {
+        const size_t dot = draft.name_lower.find_last_of(L'.');
+        if (dot != std::wstring::npos && dot > 0 && dot + 1 < draft.name_lower.size()) {
+            draft.extension = draft.name_lower.substr(dot + 1);
+        }
+    }
+    draft.category = core::ClassifyExtension(draft.extension, is_folder);
+    FILETIME nft{};
+    GetSystemTimeAsFileTime(&nft);
+    draft.modified_ft = (static_cast<uint64_t>(nft.dwHighDateTime) << 32) | nft.dwLowDateTime;
+    draft.created_ft = draft.modified_ft;
+
+    entries.push_back(std::move(draft));
+    core::SortEntries(entries, sort_field, sort_asc, nullptr);
+
+    std::wstring base = remote::NormalizeRemotePath(remote_dir);
+    if (base.empty() || base.back() != L'/') base.push_back(L'/');
+    entry_full_paths.clear();
+    entry_full_paths.reserve(entries.size());
+    for (const auto& en : entries) {
+        if (en.name_lower == draft_low && en.is_directory == is_folder) {
+            entry_full_paths.push_back(kRemoteInlineDraftPath);
+        } else {
+            entry_full_paths.push_back(base + en.name);
+        }
+    }
+
+    EnsureUncollapsedForTargets({draft_low});
+    RebuildVisible();
+
+    int draft_vi = -1;
+    std::fill(selected.begin(), selected.end(), static_cast<uint8_t>(0));
+    for (size_t vi = 0; vi < visible_indices.size(); ++vi) {
+        const uint32_t raw_i = visible_indices[vi];
+        if (raw_i < entry_full_paths.size() && entry_full_paths[raw_i] == kRemoteInlineDraftPath) {
+            selected[vi] = 1;
+            draft_vi = static_cast<int>(vi);
+            break;
+        }
+    }
+    if (draft_vi >= 0) {
+        focused_row = draft_vi;
+        anchor_row = draft_vi;
+        pending_center_row = draft_vi;
+    }
+    return draft_vi;
+}
+
+bool FilePane::RemoveRemoteInlineDrafts() {
+    if (entry_full_paths.empty()) return false;
+    bool any_removed = false;
+    std::vector<core::FileEntry> kept_e;
+    std::vector<std::wstring> kept_p;
+    kept_e.reserve(entries.size());
+    kept_p.reserve(entry_full_paths.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const bool is_draft = (i < entry_full_paths.size() && entry_full_paths[i] == kRemoteInlineDraftPath);
+        if (is_draft) {
+            any_removed = true;
+            continue;
+        }
+        kept_e.push_back(std::move(entries[i]));
+        if (i < entry_full_paths.size()) {
+            kept_p.push_back(std::move(entry_full_paths[i]));
+        }
+    }
+    if (!any_removed) return false;
+    entries = std::move(kept_e);
+    entry_full_paths = std::move(kept_p);
+    RecomputeMaxEntrySize();
+    RebuildVisible();
+    return true;
+}
+
+ui::RectF ComputeListInlineEditRect(const ui::RectF& row_rc,
+                                    float icon_size,
+                                    float name_right,
+                                    const ui::RectF& viewport_rc) noexcept {
+    const float edit_l = row_rc.left + icon_size + 12.0f;
+    const float vp_max_r = std::max(edit_l + 60.0f, viewport_rc.right - 4.0f);
+    const float edit_r = std::min(vp_max_r, std::max(edit_l + 168.0f, name_right));
+    const float top = std::min(row_rc.top + 1.0f, row_rc.bottom - 18.0f);
+    const float bot = std::max(top + 20.0f, row_rc.bottom - 1.0f);
+    return {edit_l, top, edit_r, bot};
+}
+
+ui::RectF ComputeGridInlineEditRect(const ui::RectF& card_rc,
+                                    float thumb_bottom,
+                                    const ui::RectF& viewport_rc) noexcept {
+    const float cx = (card_rc.left + card_rc.right) * 0.5f;
+    const float desired_w = std::max(card_rc.Width() + 14.0f, 128.0f);
+    const float half_w = desired_w * 0.5f;
+    float l = std::max(viewport_rc.left + 2.0f, cx - half_w);
+    float r = std::min(viewport_rc.right - 2.0f, l + desired_w);
+    l = std::max(viewport_rc.left + 2.0f, r - desired_w);
+    const float avail_top = thumb_bottom + 1.0f;
+    const float h = std::clamp(card_rc.bottom - avail_top - 1.0f, 23.0f, 28.0f);
+    return {l, avail_top, std::max(l + 48.0f, r), avail_top + h};
+}
+
+ui::RectF ComputePhotoWallInlineEditRect(const ui::RectF& card_rc,
+                                         const ui::RectF& viewport_rc) noexcept {
+    const float cx = (card_rc.left + card_rc.right) * 0.5f;
+    const float desired_w = std::max(card_rc.Width() - 6.0f, 132.0f);
+    float l = std::max(viewport_rc.left + 2.0f, cx - desired_w * 0.5f);
+    float r = std::min(viewport_rc.right - 2.0f, l + desired_w);
+    l = std::max(viewport_rc.left + 2.0f, r - desired_w);
+    const float bot = card_rc.bottom - 3.0f;
+    const float top = bot - 24.0f;
+    return {l, top, std::max(l + 48.0f, r), bot};
 }
 
 } // namespace blink::app

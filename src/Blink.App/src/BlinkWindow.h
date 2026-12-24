@@ -389,6 +389,24 @@ private:
     void ApplyGroupByModeToActivePane(core::GroupByMode mode);
     void StartAsyncTransfer(std::vector<std::wstring> sources, std::wstring dest_dir, bool is_move);
     void DeleteSelected(bool permanent);
+    static constexpr bool IsInlineItemEditMode(EditOverlayMode m) noexcept {
+        return m == EditOverlayMode::RenameBox ||
+               m == EditOverlayMode::RemoteNewFolderBox ||
+               m == EditOverlayMode::RemoteNewTextFileBox;
+    }
+    static constexpr bool IsAutoCommitOnBlurMode(EditOverlayMode m) noexcept {
+        return m == EditOverlayMode::FilterBox || IsInlineItemEditMode(m);
+    }
+    bool IsEditingPaneRow(int pane_idx, int vis_idx) const noexcept {
+        return IsInlineItemEditMode(edit_mode_) &&
+               inline_edit_tab_ == active_tab_ &&
+               inline_edit_pane_ == pane_idx &&
+               inline_edit_vis_row_ == vis_idx;
+    }
+    void RenderInlineItemEditBox(ID2D1DeviceContext* dc, const ui::RectF& edit_rc);
+    void SyncInlineEditHwndBounds();
+    void BeginInlineRenameForCreatedLocalPath(const std::wstring& created_full_path, bool is_dir);
+    void BeginRemoteInlineCreate(EditOverlayMode mode);
     void CreateNewFolderInActivePane();
     void CreateNewTextFileInActivePane();
     void CreateFileFromTemplateInActivePane(uint32_t tpl_idx);
@@ -559,6 +577,13 @@ private:
     std::wstring rename_target_old_name_;
     int rename_target_remote_idx_ = -1;
     bool rename_target_is_dir_ = false;
+    bool rename_is_fresh_local_create_ = false;
+    int inline_edit_tab_ = -1;
+    int inline_edit_pane_ = -1;
+    int inline_edit_vis_row_ = -1;
+    ui::RectF inline_edit_rect_{};
+    RECT last_edit_hwnd_px_{};
+    bool deferred_watcher_refresh_[2] = {false, false};
     std::vector<remote::RemoteProfile> remotes_;
     std::unordered_map<int, remote::RemoteConnState> remote_states_;
     remote::ShareConfig share_cfg_;

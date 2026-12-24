@@ -510,6 +510,8 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
     pane.vis_item_height.assign(total, 0.0f);
 
     dc->PushAxisAlignedClip(ToD2D(vp), D2D1_ANTIALIAS_MODE_ALIASED);
+    bool has_deferred_inline_edit = false;
+    ui::RectF deferred_inline_edit_rc{};
 
     const float zoom = std::clamp(settings_.view_zoom, 0.75f, 1.60f);
     const bool has_groups = !pane.groups.empty();
@@ -797,8 +799,11 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                                            e.is_directory, e.is_reparse, e.is_cloud_offline,
                                            IsPaneRemote(pane), palette_.is_dark, folder_preset_for(e));
                 }
-                if (sel || hov || e.is_directory ||
-                    (e.category != core::FileCategory::Image && e.category != core::FileCategory::Video)) {
+                if (IsEditingPaneRow(pane_idx, vi)) {
+                    has_deferred_inline_edit = true;
+                    deferred_inline_edit_rc = ComputePhotoWallInlineEditRect(cr, vp);
+                } else if (sel || hov || e.is_directory ||
+                           (e.category != core::FileCategory::Image && e.category != core::FileCategory::Video)) {
                     const ui::RectF cap_r{cr.left + 4.0f, cr.bottom - 24.0f, cr.right - 4.0f, cr.bottom - 4.0f};
                     dc->FillRoundedRectangle(ToRounded(cap_r, 5.0f), br_cap_bg.Get());
                     draw_text(e.name, {cap_r.left + 6.0f, cap_r.top, cap_r.right - 6.0f, cap_r.bottom},
@@ -861,8 +866,13 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                                   visual_icon_rc.top + 3.5f,
                                   std::clamp(8.4f * zoom, 6.8f, 12.2f));
             }
-            draw_text(e.name, {cr.left + 4.0f, thumb_b + 2.0f, cr.right - 4.0f, cr.bottom - 4.0f},
-                      fmt_center_.Get(), br_text.Get());
+            if (IsEditingPaneRow(pane_idx, vi)) {
+                has_deferred_inline_edit = true;
+                deferred_inline_edit_rc = ComputeGridInlineEditRect(cr, thumb_b, vp);
+            } else {
+                draw_text(e.name, {cr.left + 4.0f, thumb_b + 2.0f, cr.right - 4.0f, cr.bottom - 4.0f},
+                          fmt_center_.Get(), br_text.Get());
+            }
         };
 
         if (!has_groups) {
@@ -1031,8 +1041,13 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
             }
 
             const float name_r = show_cols ? std::min(col0_r - 6.0f, row_r) : (rr.right - 90.0f);
-            draw_text(e.name, {rr.left + icon_s + 16.0f, rr.top, name_r, rr.bottom},
-                      fmt_body_.Get(), e.is_hidden ? br_muted.Get() : br_text.Get());
+            if (IsEditingPaneRow(pane_idx, vi)) {
+                has_deferred_inline_edit = true;
+                deferred_inline_edit_rc = ComputeListInlineEditRect(rr, icon_s, name_r, vp);
+            } else {
+                draw_text(e.name, {rr.left + icon_s + 16.0f, rr.top, name_r, rr.bottom},
+                          fmt_body_.Get(), e.is_hidden ? br_muted.Get() : br_text.Get());
+            }
 
             const bool show_dir_sz = e.is_directory &&
                 ((settings_.show_folder_sizes && pane.HasKnownFolderSize(e.name_lower)) || e.size_bytes > 0);
@@ -1175,6 +1190,11 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                 }
             }
         }
+    }
+
+    if (has_deferred_inline_edit) {
+        inline_edit_rect_ = deferred_inline_edit_rc;
+        RenderInlineItemEditBox(dc, deferred_inline_edit_rc);
     }
 
     dc->PopAxisAlignedClip();

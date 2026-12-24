@@ -576,8 +576,7 @@ LRESULT CALLBACK BlinkWindow::StaticEditProc(HWND hwnd, UINT msg, WPARAM wp, LPA
             self->Render();
             return 0;
         }
-        if (self->edit_mode_ == EditOverlayMode::RenameBox ||
-            self->edit_mode_ == EditOverlayMode::RemoteNewTextFileBox) {
+        if (IsInlineItemEditMode(self->edit_mode_)) {
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
@@ -589,9 +588,7 @@ LRESULT CALLBACK BlinkWindow::StaticEditProc(HWND hwnd, UINT msg, WPARAM wp, LPA
                 wchar_t ebuf[1024]{};
                 const int elen = GetWindowTextW(hwnd, ebuf, static_cast<int>(std::size(ebuf)));
                 const std::wstring_view etext(ebuf, static_cast<size_t>(std::max(0, elen)));
-                const bool is_dir = (self->edit_mode_ == EditOverlayMode::RenameBox)
-                    ? self->rename_target_is_dir_
-                    : false;
+                const bool is_dir = self->rename_target_is_dir_;
                 size_t ns = 0, ne = etext.size();
                 if (is_cycle_key) {
                     DWORD cs = 0, ce = 0;
@@ -612,14 +609,17 @@ LRESULT CALLBACK BlinkWindow::StaticEditProc(HWND hwnd, UINT msg, WPARAM wp, LPA
         }
     }
     if (self && msg == WM_CHAR &&
-        (wp == 1 ||
-         ((wp == 5 || wp == 14) &&
-          (self->edit_mode_ == EditOverlayMode::RenameBox ||
-           self->edit_mode_ == EditOverlayMode::RemoteNewTextFileBox)))) {
+        (wp == 1 || ((wp == 5 || wp == 14) && IsInlineItemEditMode(self->edit_mode_)))) {
         return 0; // Suppress Ctrl+A / Ctrl+E / Ctrl+N beep
     }
     if (self && msg == WM_KILLFOCUS) {
-        self->CommitEditOverlay(self->edit_mode_ == EditOverlayMode::FilterBox);
+        const HWND new_focus = reinterpret_cast<HWND>(wp);
+        const bool focus_stayed_in_window =
+            (new_focus != nullptr) &&
+            (new_focus == self->hwnd_ || GetAncestor(new_focus, GA_ROOT) == self->hwnd_);
+        if (focus_stayed_in_window || !IsInlineItemEditMode(self->edit_mode_)) {
+            self->CommitEditOverlay(IsAutoCommitOnBlurMode(self->edit_mode_));
+        }
     }
     const LRESULT res = (self && self->orig_edit_proc_)
         ? CallWindowProcW(self->orig_edit_proc_, hwnd, msg, wp, lp)
@@ -695,6 +695,8 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             if (LOWORD(wp) == WA_INACTIVE && ctx_menu_.open) {
                 ctx_menu_.Close();
                 Render();
+            } else if (LOWORD(wp) == WA_ACTIVE && IsInlineItemEditMode(edit_mode_) && edit_hwnd_) {
+                SetFocus(edit_hwnd_);
             }
             return 0;
         case WM_NCLBUTTONDOWN:
@@ -728,7 +730,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                         Render();
                     }
                 } else if (edit_mode_ == EditOverlayMode::AddressBar ||
-                           edit_mode_ == EditOverlayMode::RenameBox ||
+                           IsInlineItemEditMode(edit_mode_) ||
                            edit_mode_ == EditOverlayMode::CommandPalette) {
                     if (edit_mode_ == EditOverlayMode::CommandPalette) cmd_palette_sel_ = 0;
                     Render();
@@ -1020,6 +1022,10 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         case kMsgDirChanged: {
             const int p = static_cast<int>(wp);
             if (active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size()) && p >= 0 && p <= 1) {
+                if (IsInlineItemEditMode(edit_mode_) && inline_edit_tab_ == active_tab_ && inline_edit_pane_ == p) {
+                    deferred_watcher_refresh_[p] = true;
+                    return 0;
+                }
                 const auto& pane = tabs_[static_cast<size_t>(active_tab_)].panes[p];
                 if (!pane.IsRemote() && !pane.current_path.empty() && !pane.is_search_view && !pane.is_loading) {
                     RefreshExpandedSidebarNodesForLocalDir(pane.current_path);
@@ -1967,7 +1973,7 @@ void BlinkWindow::OnLButtonDown(float x, float y) {
         Render();
     }
     if (edit_mode_ != EditOverlayMode::None) {
-        CommitEditOverlay(edit_mode_ == EditOverlayMode::FilterBox);
+        CommitEditOverlay(IsAutoCommitOnBlurMode(edit_mode_));
     }
     SetFocus(hwnd_);
 
@@ -2824,6 +2830,9 @@ void BlinkWindow::OnLButtonDblClk(float x, float y) {
 }
 
 void BlinkWindow::OnRButtonUp(float x, float y) {
+    if (edit_mode_ != EditOverlayMode::None) {
+        CommitEditOverlay(IsAutoCommitOnBlurMode(edit_mode_));
+    }
     const float W = host_.WidthDip();
     const float H = host_.HeightDip();
 
@@ -3468,16 +3477,51 @@ void BlinkWindow::OnTimer(UINT_PTR timer_id) {
     }
 }
 
+void BlinkWindow::SyncInlineEditHwndBounds() {
+    if (!edit_hwnd_ || !IsInlineItemEditMode(edit_mode_)) return;
+    const float s = host_.Dpi() / 96.0f;
+    RECT target_px{-32000, -32000, -31880, -31976};
+    if (inline_edit_tab_ == active_tab_ && inline_edit_pane_ >= 0 && inline_edit_pane_ <= 1 &&
+        inline_edit_rect_.Width() > 4.0f && inline_edit_rect_.Height() > 4.0f) {
+        const auto& epane = tabs_[static_cast<size_t>(active_tab_)].panes[inline_edit_pane_];
+        ui::RectF clipped{};
+        if (ui::ClipRectToViewport(inline_edit_rect_, epane.viewport_rect, clipped) &&
+            clipped.Width() >= 24.0f && clipped.Height() >= 12.0f) {
+            const int px = static_cast<int>((clipped.left + 4.0f) * s);
+            const int py = static_cast<int>((clipped.top + 1.0f) * s);
+            const int pw = std::max(24, static_cast<int>((clipped.Width() - 8.0f) * s));
+            const int ph = std::max(14, static_cast<int>((clipped.Height() - 2.0f) * s));
+            target_px = {px, py, px + pw, py + ph};
+        }
+    }
+    if (target_px.left != last_edit_hwnd_px_.left ||
+        target_px.top != last_edit_hwnd_px_.top ||
+        target_px.right != last_edit_hwnd_px_.right ||
+        target_px.bottom != last_edit_hwnd_px_.bottom) {
+        last_edit_hwnd_px_ = target_px;
+        MoveWindow(edit_hwnd_,
+                   target_px.left,
+                   target_px.top,
+                   target_px.right - target_px.left,
+                   target_px.bottom - target_px.top,
+                   FALSE);
+    }
+}
+
 void BlinkWindow::BeginEditOverlay(EditOverlayMode mode) {
     if (!edit_hwnd_ || mode == EditOverlayMode::None) return;
+    if (edit_mode_ != EditOverlayMode::None) {
+        CommitEditOverlay(false);
+    }
     edit_mode_ = mode;
-    const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
-    const ui::RectF& r = (mode == EditOverlayMode::FilterBox) ? filter_box_rect_ : addr_bar_rect_;
+    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    const int active_p = ws.split_mode ? ws.active_pane : 0;
+    auto& pane = ws.panes[active_p];
     const float s = host_.Dpi() / 96.0f;
 
     if (edit_font_) DeleteObject(edit_font_);
     edit_font_ = CreateFontW(
-        -static_cast<int>(13.5f * s), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        -static_cast<int>(13.0f * s), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_SWISS, L"Segoe UI Variable Text");
     SendMessageW(edit_hwnd_, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE);
@@ -3494,26 +3538,44 @@ void BlinkWindow::BeginEditOverlay(EditOverlayMode mode) {
         }
     } else if (mode == EditOverlayMode::FilterBox) {
         init_text = pane.filter_text;
-    } else if (mode == EditOverlayMode::RenameBox && pane.focused_row >= 0) {
-        if (const auto* e = pane.EntryAtVisible(pane.focused_row)) init_text = e->name;
-    } else if (mode == EditOverlayMode::RemoteNewFolderBox) {
-        init_text = L"新建文件夹";
-    } else if (mode == EditOverlayMode::RemoteNewTextFileBox) {
-        init_text = L"新建文本文档.txt";
+    } else if (IsInlineItemEditMode(mode)) {
+        if (!rename_target_old_name_.empty()) {
+            init_text = rename_target_old_name_;
+        } else if (pane.focused_row >= 0) {
+            if (const auto* e = pane.EntryAtVisible(pane.focused_row)) init_text = e->name;
+        }
     }
     SetWindowTextW(edit_hwnd_, init_text.c_str());
 
-    MoveWindow(edit_hwnd_,
-               static_cast<int>((r.left + 8.0f) * s),
-               static_cast<int>((r.top + 6.0f) * s),
-               static_cast<int>(std::max(40.0f, r.Width() - 16.0f) * s),
-               static_cast<int>(std::max(18.0f, r.Height() - 12.0f) * s),
-               TRUE);
+    if (IsInlineItemEditMode(mode)) {
+        pane_enter_anim_[active_p].Snap(1.0f);
+        if (inline_edit_vis_row_ >= 0 &&
+            static_cast<size_t>(inline_edit_vis_row_) < pane.vis_item_top.size() &&
+            pane.pending_center_row < 0) {
+            const float it_y = pane.vis_item_top[static_cast<size_t>(inline_edit_vis_row_)];
+            const float it_h = std::max(24.0f, pane.vis_item_height[static_cast<size_t>(inline_edit_vis_row_)]);
+            const float vp_h = std::max(40.0f, pane.viewport_rect.Height());
+            const float cur_sy = std::clamp(pane.scroll_y.value, 0.0f, pane.max_scroll);
+            if (it_y < cur_sy || (it_y + it_h) > (cur_sy + vp_h)) {
+                pane.pending_center_row = inline_edit_vis_row_;
+            }
+        }
+        inline_edit_rect_ = {};
+        last_edit_hwnd_px_ = {-32000, -32000, -31880, -31976};
+        MoveWindow(edit_hwnd_, -32000, -32000, 120, 24, FALSE);
+    } else {
+        const ui::RectF& r = (mode == EditOverlayMode::FilterBox) ? filter_box_rect_ : addr_bar_rect_;
+        MoveWindow(edit_hwnd_,
+                   static_cast<int>((r.left + 8.0f) * s),
+                   static_cast<int>((r.top + 6.0f) * s),
+                   static_cast<int>(std::max(40.0f, r.Width() - 16.0f) * s),
+                   static_cast<int>(std::max(18.0f, r.Height() - 12.0f) * s),
+                   TRUE);
+    }
     ShowWindow(edit_hwnd_, SW_SHOW);
     SetFocus(edit_hwnd_);
-    if (mode == EditOverlayMode::RenameBox || mode == EditOverlayMode::RemoteNewTextFileBox) {
-        const bool is_dir = (mode == EditOverlayMode::RenameBox) ? rename_target_is_dir_ : false;
-        const size_t stem_len = core::ComputeRenameStemLength(init_text, is_dir);
+    if (IsInlineItemEditMode(mode)) {
+        const size_t stem_len = core::ComputeRenameStemLength(init_text, rename_target_is_dir_);
         SendMessageW(edit_hwnd_, EM_SETSEL, 0, static_cast<LPARAM>(stem_len));
     } else {
         SendMessageW(edit_hwnd_, EM_SETSEL, 0, -1);
@@ -3524,12 +3586,25 @@ void BlinkWindow::BeginEditOverlay(EditOverlayMode mode) {
 void BlinkWindow::CommitEditOverlay(bool apply) {
     if (edit_mode_ == EditOverlayMode::None || !edit_hwnd_) return;
     const EditOverlayMode mode = edit_mode_;
+    const int edit_tab = inline_edit_tab_;
+    const int edit_pane = inline_edit_pane_;
     edit_mode_ = EditOverlayMode::None;
+    inline_edit_tab_ = -1;
+    inline_edit_pane_ = -1;
+    inline_edit_vis_row_ = -1;
+    inline_edit_rect_ = {};
+    last_edit_hwnd_px_ = {};
 
     wchar_t buf[1024]{};
     GetWindowTextW(edit_hwnd_, buf, static_cast<int>(std::size(buf)));
     ShowWindow(edit_hwnd_, SW_HIDE);
     SetFocus(hwnd_);
+
+    if ((mode == EditOverlayMode::RemoteNewFolderBox || mode == EditOverlayMode::RemoteNewTextFileBox) &&
+        edit_tab >= 0 && edit_tab < static_cast<int>(tabs_.size()) &&
+        edit_pane >= 0 && edit_pane <= 1) {
+        tabs_[static_cast<size_t>(edit_tab)].panes[edit_pane].RemoveRemoteInlineDrafts();
+    }
 
     auto& ws = tabs_[static_cast<size_t>(active_tab_)];
     const int active_p = ws.split_mode ? ws.active_pane : 0;
@@ -3585,7 +3660,16 @@ void BlinkWindow::CommitEditOverlay(bool apply) {
         rename_target_old_name_.clear();
         rename_target_remote_idx_ = -1;
         rename_target_is_dir_ = false;
+        rename_is_fresh_local_create_ = false;
         Render();
+    }
+    if (edit_tab == active_tab_ && edit_pane >= 0 && edit_pane <= 1 && deferred_watcher_refresh_[edit_pane]) {
+        deferred_watcher_refresh_[edit_pane] = false;
+        auto& dp = tabs_[static_cast<size_t>(edit_tab)].panes[edit_pane];
+        if (!dp.IsRemote() && !dp.current_path.empty() && !dp.is_search_view && !dp.is_loading) {
+            RefreshExpandedSidebarNodesForLocalDir(dp.current_path);
+            NavigatePane(edit_tab, edit_pane, dp.current_path, false);
+        }
     }
 }
 

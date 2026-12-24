@@ -1795,8 +1795,8 @@ int wmain(int argc, wchar_t** argv) {
 
     // 14. v2.9.7 Cross-Process SHOpenFolderAndSelectItems Protocol (SWC_BROWSER + get_Document + Alias PIDLs + Non-Blocking STA)
     {
-        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.18",
-              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.18 across build targets");
+        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.19",
+              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.19 across build targets");
 
         const std::wstring rev_dir = blink::core::JoinPath(root, L"v297_shell_select");
         CreateDirectoryW(rev_dir.c_str(), nullptr);
@@ -4204,6 +4204,186 @@ int wmain(int argc, wchar_t** argv) {
               zip_dir == blink::core::JoinPath(ren_dir, L"Node.js-v22.12.0.zip") &&
               uniq_tgz == L"dataset (2).tar.gz",
               "PreviewBatchRename, SuggestZipOutputPath, and ResolveUniqueChildFileName preserve compound .tar.gz extensions and dotted folder names");
+    }
+
+
+    // 26. v2.9.19 Unified In-Place Inline Creation & Inline Rename (Local + Remote, All 4 Views, Coalesced Undo & Zero Address-Bar Hijack)
+    {
+        const std::wstring inl_dir = blink::core::JoinPath(root, L"v2919_inline_create_suite");
+        CreateDirectoryW(inl_dir.c_str(), nullptr);
+
+        // 26a. Local folder & file creation + immediate inline rename + UndoManager::CoalesceFreshCreatedRename single-step Undo/Redo
+        {
+            blink::ops::UndoManager um;
+            const auto mk_dir = blink::ops::CreateNewFolder(inl_dir);
+            um.Push({blink::ops::UndoKind::NewFolder, L"", mk_dir.created_or_target_path});
+            const auto rn_dir = blink::ops::RenamePath(mk_dir.created_or_target_path, L"00_项目设计稿");
+            const bool coalesced_dir = um.CoalesceFreshCreatedRename(mk_dir.created_or_target_path, rn_dir.created_or_target_path);
+            const auto undo_dir = um.Undo();
+            const bool dir_gone_on_single_undo =
+                (GetFileAttributesW(rn_dir.created_or_target_path.c_str()) == INVALID_FILE_ATTRIBUTES) &&
+                (GetFileAttributesW(mk_dir.created_or_target_path.c_str()) == INVALID_FILE_ATTRIBUTES) &&
+                !um.CanUndo();
+            const auto redo_dir = um.Redo();
+            const bool dir_restored_on_redo =
+                (GetFileAttributesW(rn_dir.created_or_target_path.c_str()) != INVALID_FILE_ATTRIBUTES);
+
+            const auto mk_txt = blink::ops::CreateNewTextFile(inl_dir);
+            um.Push({blink::ops::UndoKind::NewFile, L"", mk_txt.created_or_target_path});
+            const auto rn_txt = blink::ops::RenamePath(mk_txt.created_or_target_path, L"架构说明.md");
+            const bool coalesced_txt = um.CoalesceFreshCreatedRename(mk_txt.created_or_target_path, rn_txt.created_or_target_path);
+            const auto undo_txt = um.Undo();
+            const bool txt_gone_on_single_undo =
+                (GetFileAttributesW(rn_txt.created_or_target_path.c_str()) == INVALID_FILE_ATTRIBUTES) &&
+                (GetFileAttributesW(mk_txt.created_or_target_path.c_str()) == INVALID_FILE_ATTRIBUTES);
+            const auto redo_txt = um.Redo();
+            const bool txt_restored_on_redo =
+                (GetFileAttributesW(rn_txt.created_or_target_path.c_str()) != INVALID_FILE_ATTRIBUTES);
+
+            Check(mk_dir.ok && rn_dir.ok && coalesced_dir && undo_dir.ok && dir_gone_on_single_undo &&
+                  redo_dir.ok && dir_restored_on_redo &&
+                  mk_txt.ok && rn_txt.ok && coalesced_txt && undo_txt.ok && txt_gone_on_single_undo &&
+                  redo_txt.ok && txt_restored_on_redo,
+                  "CoalesceFreshCreatedRename merges local NewFolder/NewFile + immediate inline rename into 1-step Undo & Redo");
+        }
+
+        // 26b. FilePane::UpsertLocalEntryAndFocus & ApplyInPlaceLocalRename (0ms synchronous insert, filter auto-clear, re-sort & focus tracking)
+        {
+            blink::app::FilePane lp;
+            lp.current_path = inl_dir;
+            lp.sort_field = blink::core::SortField::Name;
+            lp.sort_asc = true;
+            lp.filter_text = L"only_old_filter";
+
+            blink::core::FileEntry existing_dir;
+            existing_dir.name = L"BetaFolder";
+            existing_dir.name_lower = L"betafolder";
+            existing_dir.is_directory = true;
+            existing_dir.category = blink::core::FileCategory::Folder;
+            lp.entries.push_back(existing_dir);
+            lp.RebuildVisible();
+
+            blink::core::FileEntry created_dir;
+            created_dir.name = L"新建文件夹";
+            created_dir.name_lower = L"新建文件夹";
+            created_dir.is_directory = true;
+            created_dir.category = blink::core::FileCategory::Folder;
+            const int vi_created = lp.UpsertLocalEntryAndFocus(created_dir);
+            const bool created_focused_ok =
+                lp.filter_text.empty() &&
+                vi_created == 1 &&
+                lp.focused_row == 1 &&
+                lp.selected.size() == 2 && lp.selected[1] == 1 && lp.selected[0] == 0;
+
+            const int vi_renamed = lp.ApplyInPlaceLocalRename(
+                blink::core::JoinPath(inl_dir, L"新建文件夹"),
+                blink::core::JoinPath(inl_dir, L"AlphaFolder"),
+                L"AlphaFolder");
+            const bool renamed_resorted_ok =
+                vi_renamed == 0 &&
+                lp.focused_row == 0 &&
+                lp.selected.size() == 2 && lp.selected[0] == 1 && lp.selected[1] == 0 &&
+                lp.EntryAtVisible(0) != nullptr && lp.EntryAtVisible(0)->name == L"AlphaFolder";
+
+            Check(created_focused_ok && renamed_resorted_ok,
+                  "FilePane::UpsertLocalEntryAndFocus & ApplyInPlaceLocalRename insert, clear conflicting filter, re-sort, and track focus in 0ms");
+        }
+
+        // 26c. Remote inline draft creation on empty & populated remote folders + duplicate disambiguation + Esc clean removal
+        {
+            blink::app::FilePane rp;
+            rp.remote_idx = 0;
+            rp.remote_dir = L"/Work";
+
+            // Empty remote folder -> InsertRemoteInlineDraft materializes visible row 0 instead of using Address Bar!
+            std::wstring def_dir1;
+            const int dvi1 = rp.InsertRemoteInlineDraft(true, def_dir1);
+            const bool empty_folder_draft_ok =
+                dvi1 == 0 && def_dir1 == L"新建文件夹" &&
+                rp.visible_indices.size() == 1 &&
+                rp.focused_row == 0 && rp.selected[0] == 1 &&
+                rp.FullPathAtVisible(0) == blink::app::FilePane::kRemoteInlineDraftPath;
+            const bool cancel_restores_empty = rp.RemoveRemoteInlineDrafts() && rp.entries.empty() && rp.visible_indices.empty();
+
+            // Populated remote folder already containing "新建文件夹" and "新建文本文档.txt"
+            blink::core::FileEntry e_dir;
+            e_dir.name = L"新建文件夹";
+            e_dir.name_lower = blink::core::ToLowerFast(e_dir.name);
+            e_dir.is_directory = true;
+            blink::core::FileEntry e_txt;
+            e_txt.name = L"新建文本文档.txt";
+            e_txt.name_lower = blink::core::ToLowerFast(e_txt.name);
+            e_txt.extension = L"txt";
+            e_txt.is_directory = false;
+            rp.entries = {e_dir, e_txt};
+            rp.entry_full_paths = {L"/Work/新建文件夹", L"/Work/新建文本文档.txt"};
+            rp.RebuildVisible();
+
+            std::wstring def_dir2, def_txt2;
+            const int dvi_dir2 = rp.InsertRemoteInlineDraft(true, def_dir2);
+            const bool dup_dir_ok = (dvi_dir2 >= 0 && def_dir2 == L"新建文件夹 (2)");
+            const int dvi_txt2 = rp.InsertRemoteInlineDraft(false, def_txt2);
+            const size_t txt2_stem = blink::core::ComputeRenameStemLength(def_txt2, false);
+            const bool dup_txt_ok =
+                (dvi_txt2 >= 0 && def_txt2 == L"新建文本文档 (2).txt" &&
+                 def_txt2.substr(0, txt2_stem) == L"新建文本文档 (2)" &&
+                 rp.entries.size() == 3); // prior draft automatically replaced!
+            const bool final_clean = rp.RemoveRemoteInlineDrafts() && rp.entries.size() == 2;
+
+            Check(empty_folder_draft_ok && cancel_restores_empty && dup_dir_ok && dup_txt_ok && final_clean,
+                  "FilePane::InsertRemoteInlineDraft & RemoveRemoteInlineDrafts manage in-pane remote drafts with collision-free defaults and clean Esc rollback");
+        }
+
+        // 26d. In-place inline edit box geometry across List (Details/Compact), Grid, and PhotoWall + reload selection preservation
+        {
+            const blink::ui::RectF addr_bar{156.0f, 45.0f, 620.0f, 75.0f};
+            const blink::ui::RectF pane_vp{236.0f, 124.0f, 1020.0f, 740.0f};
+
+            const auto list_rc = blink::app::ComputeListInlineEditRect(
+                {238.0f, 156.0f, 980.0f, 186.0f}, 24.0f, 340.0f, pane_vp);
+            const auto grid_rc = blink::app::ComputeGridInlineEditRect(
+                {240.0f, 130.0f, 346.0f, 220.0f}, 182.0f, pane_vp);
+            const auto wall_rc = blink::app::ComputePhotoWallInlineEditRect(
+                {244.0f, 132.0f, 410.0f, 296.0f}, pane_vp);
+
+            const bool geom_ok =
+                list_rc.top > addr_bar.bottom && list_rc.left >= pane_vp.left && list_rc.right <= pane_vp.right &&
+                list_rc.Width() >= 160.0f && list_rc.Height() >= 20.0f &&
+                grid_rc.top > addr_bar.bottom && grid_rc.left >= pane_vp.left && grid_rc.right <= pane_vp.right &&
+                grid_rc.Width() >= 120.0f && grid_rc.Height() >= 22.0f &&
+                wall_rc.top > addr_bar.bottom && wall_rc.left >= pane_vp.left && wall_rc.right <= pane_vp.right &&
+                wall_rc.Width() >= 128.0f && wall_rc.Height() >= 22.0f;
+
+            // Reload selection preservation test
+            blink::app::FilePane sp;
+            sp.current_path = inl_dir;
+            auto listing1 = blink::core::EnumerateDirectory(inl_dir, true);
+            sp.load_generation = 1;
+            sp.ApplyListing(listing1, 1);
+            if (sp.visible_indices.size() >= 2) {
+                sp.ClickRow(1, false, false);
+            }
+            const std::wstring expected_sel_name = (sp.focused_row >= 0 && sp.EntryAtVisible(sp.focused_row))
+                ? sp.EntryAtVisible(sp.focused_row)->name
+                : L"";
+            sp.preserve_scroll_next_load = true;
+            sp.saved_scroll_y = 42.0f;
+            sp.saved_focused_row = sp.focused_row;
+            sp.CaptureSelectionForReload();
+            auto listing2 = blink::core::EnumerateDirectory(inl_dir, true);
+            sp.load_generation = 2;
+            sp.ApplyListing(listing2, 2);
+            const bool reload_sel_preserved =
+                !expected_sel_name.empty() &&
+                sp.SelectedCount() == 1 &&
+                sp.focused_row >= 0 &&
+                sp.EntryAtVisible(sp.focused_row) != nullptr &&
+                sp.EntryAtVisible(sp.focused_row)->name == expected_sel_name &&
+                sp.selected[static_cast<size_t>(sp.focused_row)] == 1;
+
+            Check(geom_ok && reload_sel_preserved,
+                  "Inline edit rects stay strictly inside FilePane viewport (never in AddressBar) across List/Grid/PhotoWall and preserve selection across reloads");
+        }
     }
 
     // Clean up temp folder

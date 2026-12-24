@@ -655,6 +655,20 @@ ClipboardPayload ReadClipboardFiles(HWND owner) {
     return out;
 }
 
+bool UndoManager::CoalesceFreshCreatedRename(const std::wstring& initial_created_path,
+                                             const std::wstring& renamed_path) {
+    if (undo_.empty() || initial_created_path.empty() || renamed_path.empty()) return false;
+    auto& top = undo_.back();
+    if ((top.kind == UndoKind::NewFolder || top.kind == UndoKind::NewFile) &&
+        core::ToLowerFast(core::NormalizeDirectoryPath(top.after_path)) ==
+            core::ToLowerFast(core::NormalizeDirectoryPath(initial_created_path))) {
+        top.after_path = renamed_path;
+        redo_.clear();
+        return true;
+    }
+    return false;
+}
+
 void UndoManager::Push(UndoRecord rec) {
     undo_.push_back(std::move(rec));
     if (undo_.size() > 64) undo_.erase(undo_.begin());

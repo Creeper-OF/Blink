@@ -95,6 +95,10 @@ ClipboardPayload ReadClipboardFiles(HWND owner);
 class UndoManager final {
 public:
     void Push(UndoRecord rec);
+    // Coalesces an immediate post-creation inline rename into the NewFolder/NewFile UndoRecord
+    // so a single Ctrl+Z cleanly deletes the newly created & named item.
+    bool CoalesceFreshCreatedRename(const std::wstring& initial_created_path,
+                                    const std::wstring& renamed_path);
     bool CanUndo() const noexcept { return !undo_.empty(); }
     bool CanRedo() const noexcept { return !redo_.empty(); }
     OpResult Undo();

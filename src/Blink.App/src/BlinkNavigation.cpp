@@ -197,6 +197,9 @@ std::vector<RemoteDragItem> ExpandRemoteDragItems(const remote::RemoteProfile& p
 void BlinkWindow::NavigatePane(int tab_idx, int pane_idx, const std::wstring& raw_path, bool push_history) {
     if (tab_idx < 0 || tab_idx >= static_cast<int>(tabs_.size())) return;
     if (pane_idx < 0 || pane_idx > 1) return;
+    if (IsInlineItemEditMode(edit_mode_) && inline_edit_tab_ == tab_idx && inline_edit_pane_ == pane_idx) {
+        CommitEditOverlay(false);
+    }
 
     auto& pane = tabs_[static_cast<size_t>(tab_idx)].panes[pane_idx];
 
@@ -235,6 +238,7 @@ void BlinkWindow::NavigatePane(int tab_idx, int pane_idx, const std::wstring& ra
         pane.preserve_scroll_next_load = true;
         pane.saved_scroll_y = pane.scroll_y.target;
         pane.saved_focused_row = pane.focused_row;
+        pane.CaptureSelectionForReload();
     } else {
         pane.preserve_scroll_next_load = false;
         pane.ClearLocatedHighlight();
@@ -650,10 +654,11 @@ void BlinkWindow::DrainListingResults() {
             const bool gen_match = (target_pane.load_generation == item.generation);
             const std::wstring listing_path = item.listing.path;
             if (gen_match && target_pane.preserve_scroll_next_load) {
-                // Capture the user's LIVE scroll position & focus right now (in case they scrolled
-                // while background remote/local sync was in flight!)
+                // Capture the user's LIVE scroll position, focus & selected items right now (in case they scrolled
+                // or renamed while background remote/local sync was in flight!)
                 target_pane.saved_scroll_y = target_pane.scroll_y.target;
                 target_pane.saved_focused_row = target_pane.focused_row;
+                target_pane.CaptureSelectionForReload();
             }
             if (item.is_recycle_bin) {
                 target_pane.ApplyRecycleBinItems(std::move(item.recycle_items), item.listing.elapsed_ms, item.generation);
@@ -857,6 +862,23 @@ void BlinkWindow::ApplyRemoteMutations() {
                         pane.anchor_row = found_vi;
                         pane.pending_center_row = found_vi;
                         KickAnimation();
+                    }
+                } else if (m.kind == RemoteMutationKind::RenamePath && !m.new_name.empty()) {
+                    const std::wstring nl = core::ToLowerFast(m.new_name);
+                    int found_vi = -1;
+                    for (size_t vi = 0; vi < pane.visible_indices.size(); ++vi) {
+                        if (pane.entries[pane.visible_indices[vi]].name_lower == nl) {
+                            pane.selected[vi] = 1;
+                            found_vi = static_cast<int>(vi);
+                            break;
+                        }
+                    }
+                    if (found_vi >= 0) {
+                        pane.focused_row = found_vi;
+                        pane.anchor_row = found_vi;
+                        pane.pending_center_row = found_vi;
+                    } else {
+                        pane.scroll_y.Snap(std::max(0.0f, saved_scroll));
                     }
                 } else {
                     pane.scroll_y.Snap(std::max(0.0f, saved_scroll));
@@ -1196,6 +1218,9 @@ void BlinkWindow::BrowseRemoteProfileInPane(int tab_idx, int pane_idx, int remot
     if (tab_idx < 0 || tab_idx >= static_cast<int>(tabs_.size())) return;
     if (pane_idx < 0 || pane_idx > 1) return;
     if (remote_idx < 0 || remote_idx >= static_cast<int>(remotes_.size())) return;
+    if (IsInlineItemEditMode(edit_mode_) && inline_edit_tab_ == tab_idx && inline_edit_pane_ == pane_idx) {
+        CommitEditOverlay(false);
+    }
     auto& pane = tabs_[static_cast<size_t>(tab_idx)].panes[pane_idx];
     const int p = pane_idx;
 
@@ -2062,9 +2087,15 @@ void BlinkWindow::StartRemoteToRemoteTransfer(const remote::RemoteProfile& src_p
     });
 }
 
-void BlinkWindow::CommitRemoteNewFolder(const std::wstring& folder_name) {
+void BlinkWindow::CommitRemoteNewFolder(const std::wstring& raw_folder_name) {
     const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
-    if (folder_name.empty() || !IsPaneRemote(pane)) return;
+    std::wstring folder_name = raw_folder_name;
+    while (!folder_name.empty() && (folder_name.front() == L' ' || folder_name.front() == L'\t')) folder_name.erase(folder_name.begin());
+    while (!folder_name.empty() && (folder_name.back() == L' ' || folder_name.back() == L'\t')) folder_name.pop_back();
+    if (folder_name.empty() || !IsPaneRemote(pane)) {
+        Render();
+        return;
+    }
     if (folder_name.find_first_of(L"\\/") != std::wstring::npos) {
         status_toast_ = L"文件夹名称不能包含斜杠";
         Render();
@@ -2074,6 +2105,8 @@ void BlinkWindow::CommitRemoteNewFolder(const std::wstring& folder_name) {
     const auto prof = remotes_[static_cast<size_t>(ridx)];
     const std::wstring base = remote::NormalizeRemotePath(pane.remote_dir);
     const std::wstring target_dir = (base == L"/") ? (L"/" + folder_name) : (base + L"/" + folder_name);
+    status_toast_ = L"正在新建远端文件夹：" + folder_name + L"…";
+    Render();
     HWND target = hwnd_;
     pool_.Post(core::TaskLane::HeavyIo, [this, target, ridx, prof, base, target_dir, folder_name]() {
         const auto r = remote::RemoteMakeDir(prof, target_dir);
@@ -2084,6 +2117,7 @@ void BlinkWindow::CommitRemoteNewFolder(const std::wstring& folder_name) {
             mut.remote_dir = base;
             mut.new_path = target_dir;
             mut.new_name = folder_name;
+            mut.highlight_new_item = true;
             mut.toast = L"已新建远端文件夹：" + folder_name;
             {
                 std::lock_guard<std::mutex> lock(data_mutex_);
@@ -2120,6 +2154,8 @@ void BlinkWindow::CommitRemoteNewTextFile(const std::wstring& raw_name) {
     const auto prof = remotes_[static_cast<size_t>(ridx)];
     const std::wstring base = remote::NormalizeRemotePath(pane.remote_dir);
     const std::wstring target_file = (base == L"/") ? (L"/" + file_name) : (base + L"/" + file_name);
+    status_toast_ = L"正在新建远端文本文档：" + file_name + L"…";
+    Render();
     HWND target = hwnd_;
     pool_.Post(core::TaskLane::HeavyIo, [this, target, ridx, prof, base, target_file, file_name]() {
         const auto r = remote::RemoteUploadBytes(prof, "", 0, target_file, false);
@@ -2130,6 +2166,7 @@ void BlinkWindow::CommitRemoteNewTextFile(const std::wstring& raw_name) {
             mut.remote_dir = base;
             mut.new_path = target_file;
             mut.new_name = file_name;
+            mut.highlight_new_item = true;
             mut.toast = L"已新建远端文本文档：" + file_name;
             {
                 std::lock_guard<std::mutex> lock(data_mutex_);

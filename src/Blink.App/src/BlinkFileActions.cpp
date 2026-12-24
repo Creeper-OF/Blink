@@ -768,18 +768,105 @@ void BlinkWindow::DeleteSelected(bool permanent) {
     RefreshAllLocalAndRecyclePanes();
 }
 
+void BlinkWindow::BeginInlineRenameForCreatedLocalPath(const std::wstring& created_full_path, bool is_dir) {
+    if (created_full_path.empty() || active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return;
+    if (edit_mode_ != EditOverlayMode::None) {
+        CommitEditOverlay(IsAutoCommitOnBlurMode(edit_mode_));
+    }
+    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    const int active_p = ws.split_mode ? ws.active_pane : 0;
+    auto& pane = ws.panes[active_p];
+
+    const size_t sep = created_full_path.find_last_of(L"\\/");
+    const std::wstring leaf = (sep != std::wstring::npos && sep + 1 < created_full_path.size())
+        ? created_full_path.substr(sep + 1)
+        : created_full_path;
+    if (leaf.empty()) return;
+
+    core::FileEntry entry;
+    entry.name = leaf;
+    entry.name_lower = core::ToLowerFast(leaf);
+    entry.is_directory = is_dir;
+    if (!is_dir) {
+        const size_t dot = entry.name_lower.find_last_of(L'.');
+        if (dot != std::wstring::npos && dot > 0 && dot + 1 < entry.name_lower.size()) {
+            entry.extension = entry.name_lower.substr(dot + 1);
+        }
+    }
+    entry.category = core::ClassifyExtension(entry.extension, is_dir);
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(created_full_path.c_str(), GetFileExInfoStandard, &fad)) {
+        entry.attributes = fad.dwFileAttributes;
+        entry.is_hidden = (fad.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != 0;
+        entry.is_reparse = (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        entry.size_bytes = is_dir ? 0 : ((static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow);
+        entry.modified_ft = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime;
+        entry.created_ft = (static_cast<uint64_t>(fad.ftCreationTime.dwHighDateTime) << 32) | fad.ftCreationTime.dwLowDateTime;
+    } else {
+        FILETIME nft{};
+        GetSystemTimeAsFileTime(&nft);
+        entry.modified_ft = (static_cast<uint64_t>(nft.dwHighDateTime) << 32) | nft.dwLowDateTime;
+        entry.created_ft = entry.modified_ft;
+    }
+
+    pane.ClearLocatedHighlight();
+    const int target_vi = pane.UpsertLocalEntryAndFocus(std::move(entry));
+    if (target_vi < 0) {
+        RefreshActivePane();
+        return;
+    }
+    RefreshPreviewForSelection();
+    rename_target_path_ = created_full_path;
+    rename_target_remote_idx_ = -1;
+    rename_target_is_dir_ = is_dir;
+    rename_target_old_name_ = leaf;
+    rename_is_fresh_local_create_ = true;
+    inline_edit_tab_ = active_tab_;
+    inline_edit_pane_ = active_p;
+    inline_edit_vis_row_ = target_vi;
+    BeginEditOverlay(EditOverlayMode::RenameBox);
+}
+
+void BlinkWindow::BeginRemoteInlineCreate(EditOverlayMode mode) {
+    if (mode != EditOverlayMode::RemoteNewFolderBox && mode != EditOverlayMode::RemoteNewTextFileBox) return;
+    if (edit_mode_ != EditOverlayMode::None) {
+        CommitEditOverlay(IsAutoCommitOnBlurMode(edit_mode_));
+    }
+    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    const int active_p = ws.split_mode ? ws.active_pane : 0;
+    auto& pane = ws.panes[active_p];
+    if (!IsPaneRemote(pane) || pane.is_loading) return;
+
+    const bool is_folder = (mode == EditOverlayMode::RemoteNewFolderBox);
+    std::wstring default_name;
+    pane.ClearLocatedHighlight();
+    const int draft_vi = pane.InsertRemoteInlineDraft(is_folder, default_name);
+    if (draft_vi < 0) return;
+
+    rename_target_path_.clear();
+    rename_target_remote_idx_ = pane.remote_idx;
+    rename_target_is_dir_ = is_folder;
+    rename_target_old_name_ = default_name;
+    rename_is_fresh_local_create_ = false;
+    inline_edit_tab_ = active_tab_;
+    inline_edit_pane_ = active_p;
+    inline_edit_vis_row_ = draft_vi;
+    BeginEditOverlay(mode);
+}
+
 void BlinkWindow::CreateNewFolderInActivePane() {
     auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
     if (IsPaneRemote(pane)) {
-        BeginEditOverlay(EditOverlayMode::RemoteNewFolderBox);
+        BeginRemoteInlineCreate(EditOverlayMode::RemoteNewFolderBox);
         return;
     }
     if (pane.current_path.empty() || pane.is_search_view || pane.IsRecycleBin()) return;
     const auto res = ops::CreateNewFolder(pane.current_path);
     if (res.ok) {
         undo_mgr_.Push({ops::UndoKind::NewFolder, L"", res.created_or_target_path});
-        status_toast_ = L"已新建文件夹";
-        RefreshActivePane();
+        status_toast_ = L"已新建文件夹，可直接输入名称";
+        RefreshExpandedSidebarNodesForLocalDir(pane.current_path);
+        BeginInlineRenameForCreatedLocalPath(res.created_or_target_path, true);
     } else {
         status_toast_ = res.message;
         Render();
@@ -789,15 +876,15 @@ void BlinkWindow::CreateNewFolderInActivePane() {
 void BlinkWindow::CreateNewTextFileInActivePane() {
     auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
     if (IsPaneRemote(pane)) {
-        BeginEditOverlay(EditOverlayMode::RemoteNewTextFileBox);
+        BeginRemoteInlineCreate(EditOverlayMode::RemoteNewTextFileBox);
         return;
     }
     if (pane.current_path.empty() || pane.is_search_view || pane.IsRecycleBin()) return;
     const auto res = ops::CreateNewTextFile(pane.current_path);
-    status_toast_ = res.ok ? L"已新建文本文档" : res.message;
+    status_toast_ = res.ok ? L"已新建文本文档，可直接输入名称" : res.message;
     if (res.ok) {
         undo_mgr_.Push({ops::UndoKind::NewFile, L"", res.created_or_target_path});
-        RevealTargetInBlink(res.created_or_target_path);
+        BeginInlineRenameForCreatedLocalPath(res.created_or_target_path, false);
     } else {
         Render();
     }
@@ -806,7 +893,7 @@ void BlinkWindow::CreateNewTextFileInActivePane() {
 void BlinkWindow::CreateFileFromTemplateInActivePane(uint32_t tpl_idx) {
     auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
     if (IsPaneRemote(pane)) {
-        if (tpl_idx == 0) BeginEditOverlay(EditOverlayMode::RemoteNewTextFileBox);
+        if (tpl_idx == 0) BeginRemoteInlineCreate(EditOverlayMode::RemoteNewTextFileBox);
         return;
     }
     if (pane.current_path.empty() || pane.is_search_view || pane.IsRecycleBin()) return;
@@ -816,7 +903,7 @@ void BlinkWindow::CreateFileFromTemplateInActivePane(uint32_t tpl_idx) {
     status_toast_ = res.message;
     if (res.ok) {
         undo_mgr_.Push({ops::UndoKind::NewFile, L"", res.created_or_target_path});
-        RevealTargetInBlink(res.created_or_target_path);
+        BeginInlineRenameForCreatedLocalPath(res.created_or_target_path, false);
     } else {
         Render();
     }
@@ -1502,7 +1589,7 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
             DownloadSelectedRemoteItemTo();
             break;
         case CtxAction::RemoteNewFolder:
-            BeginEditOverlay(EditOverlayMode::RemoteNewFolderBox);
+            CreateNewFolderInActivePane();
             break;
         case CtxAction::RemoteDeleteItem:
             DeleteSelectedRemoteItem();
@@ -1716,7 +1803,12 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
 }
 
 void BlinkWindow::BeginRenameSelected() {
-    auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (edit_mode_ != EditOverlayMode::None) {
+        CommitEditOverlay(IsAutoCommitOnBlurMode(edit_mode_));
+    }
+    auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+    const int active_p = ws.split_mode ? ws.active_pane : 0;
+    auto& pane = ws.panes[active_p];
     if (pane.IsRecycleBin()) return;
     if (IsPaneRemote(pane)) {
         if (pane.focused_row < 0) return;
@@ -1726,7 +1818,11 @@ void BlinkWindow::BeginRenameSelected() {
         rename_target_remote_idx_ = pane.remote_idx;
         rename_target_is_dir_ = e->is_directory;
         rename_target_old_name_ = e->name;
-        if (rename_target_path_.empty()) return;
+        rename_is_fresh_local_create_ = false;
+        if (rename_target_path_.empty() || rename_target_path_ == FilePane::kRemoteInlineDraftPath) return;
+        inline_edit_tab_ = active_tab_;
+        inline_edit_pane_ = active_p;
+        inline_edit_vis_row_ = pane.focused_row;
         BeginEditOverlay(EditOverlayMode::RenameBox);
         return;
     }
@@ -1749,7 +1845,11 @@ void BlinkWindow::BeginRenameSelected() {
     rename_target_path_ = pane.FullPathAtVisible(pane.focused_row);
     rename_target_is_dir_ = e->is_directory;
     rename_target_old_name_ = e->name;
+    rename_is_fresh_local_create_ = false;
     if (rename_target_path_.empty()) return;
+    inline_edit_tab_ = active_tab_;
+    inline_edit_pane_ = active_p;
+    inline_edit_vis_row_ = pane.focused_row;
     BeginEditOverlay(EditOverlayMode::RenameBox);
 }
 
@@ -1758,11 +1858,13 @@ void BlinkWindow::CommitRenameText(const std::wstring& raw_new_name) {
     const std::wstring old_name = rename_target_old_name_;
     const int target_ridx = rename_target_remote_idx_;
     const bool target_is_dir = rename_target_is_dir_;
+    const bool fresh_local_create = rename_is_fresh_local_create_;
 
     rename_target_path_.clear();
     rename_target_old_name_.clear();
     rename_target_remote_idx_ = -1;
     rename_target_is_dir_ = false;
+    rename_is_fresh_local_create_ = false;
 
     if (target_path.empty() || raw_new_name.empty() || raw_new_name == old_name) {
         return;
@@ -1852,9 +1954,35 @@ void BlinkWindow::CommitRenameText(const std::wstring& raw_new_name) {
     }
     const auto res = ops::RenamePath(target_path, new_name);
     if (res.ok) {
-        undo_mgr_.Push({ops::UndoKind::Rename, target_path, res.created_or_target_path});
+        if (!fresh_local_create || !undo_mgr_.CoalesceFreshCreatedRename(target_path, res.created_or_target_path)) {
+            undo_mgr_.Push({ops::UndoKind::Rename, target_path, res.created_or_target_path});
+        }
         status_toast_ = L"已重命名为 " + new_name;
-        RefreshActivePane();
+        const std::wstring parent_dir = core::ParentDirectoryPath(target_path);
+        if (target_is_dir && !parent_dir.empty()) {
+            RefreshExpandedSidebarNodesForLocalDir(parent_dir);
+        }
+        bool updated_in_place = false;
+        if (active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
+            auto& ws = tabs_[static_cast<size_t>(active_tab_)];
+            for (int p = 0; p < (ws.split_mode ? 2 : 1); ++p) {
+                auto& pn = ws.panes[p];
+                if (pn.IsRemote() || pn.IsRecycleBin()) continue;
+                if (pn.is_search_view ||
+                    core::ToLowerFast(core::NormalizeDirectoryPath(pn.current_path)) ==
+                        core::ToLowerFast(core::NormalizeDirectoryPath(parent_dir))) {
+                    if (pn.ApplyInPlaceLocalRename(target_path, res.created_or_target_path, new_name) >= 0) {
+                        updated_in_place = true;
+                    }
+                }
+            }
+        }
+        if (updated_in_place) {
+            RefreshPreviewForSelection();
+            Render();
+        } else {
+            RefreshActivePane();
+        }
     } else {
         status_toast_ = res.message;
         Render();

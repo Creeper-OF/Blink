@@ -87,6 +87,9 @@ void BlinkWindow::InitTextFormats() {
 void BlinkWindow::Render() {
     LARGE_INTEGER frame_start{};
     QueryPerformanceCounter(&frame_start);
+    if (IsInlineItemEditMode(edit_mode_)) {
+        inline_edit_rect_ = {};
+    }
 
     auto* dc = host_.BeginDraw();
     if (!dc) return;
@@ -344,10 +347,7 @@ void BlinkWindow::Render() {
 
     // Interactive Breadcrumb Address Bar
     addr_bar_rect_ = {bx, tb_y + 5.0f, addr_right, tb_y + 35.0f};
-    const bool addr_editing = (edit_mode_ == EditOverlayMode::AddressBar ||
-                               edit_mode_ == EditOverlayMode::RenameBox ||
-                               edit_mode_ == EditOverlayMode::RemoteNewFolderBox ||
-                               edit_mode_ == EditOverlayMode::RemoteNewTextFileBox);
+    const bool addr_editing = (edit_mode_ == EditOverlayMode::AddressBar);
     dc->FillRoundedRectangle(ToRounded(addr_bar_rect_, 8.0f), br_card.Get());
     dc->DrawRoundedRectangle(ToRounded(addr_bar_rect_, 8.0f),
                              addr_editing ? br_accent.Get() : br_border.Get(),
@@ -1165,6 +1165,9 @@ void BlinkWindow::Render() {
     }
 
     host_.EndDraw(true);
+    if (IsInlineItemEditMode(edit_mode_)) {
+        SyncInlineEditHwndBounds();
+    }
 
     LARGE_INTEGER frame_end{};
     QueryPerformanceCounter(&frame_end);
@@ -1669,6 +1672,20 @@ void BlinkWindow::RenderCommandPalette(ID2D1DeviceContext* dc, float W, float H)
     }
 }
 
+void BlinkWindow::RenderInlineItemEditBox(ID2D1DeviceContext* dc, const ui::RectF& edit_rc) {
+    if (!dc || edit_rc.Width() <= 4.0f || edit_rc.Height() <= 4.0f) return;
+    auto br_shadow = host_.CreateBrush({0.0f, 0.0f, 0.0f, palette_.is_dark ? 0.36f : 0.14f});
+    auto br_bg = host_.CreateBrush(palette_.is_dark
+        ? core::ColorRgba{0.08f, 0.09f, 0.12f, 0.97f}
+        : core::ColorRgba{1.00f, 1.00f, 1.00f, 0.98f});
+    auto br_accent = host_.CreateBrush(palette_.accent);
+    dc->FillRoundedRectangle(ToRounded({edit_rc.left, edit_rc.top + 1.0f, edit_rc.right, edit_rc.bottom + 1.4f}, 5.5f),
+                             br_shadow.Get());
+    dc->FillRoundedRectangle(ToRounded(edit_rc, 5.0f), br_bg.Get());
+    dc->DrawRoundedRectangle(ToRounded(edit_rc, 5.0f), br_accent.Get(), 1.5f);
+    RenderActiveEditOverlay(dc, edit_rc);
+}
+
 void BlinkWindow::RenderActiveEditOverlay(ID2D1DeviceContext* dc, const ui::RectF& box_rect) {
     if (!dc || !edit_hwnd_ || !host_.DWrite()) return;
 
@@ -1680,8 +1697,10 @@ void BlinkWindow::RenderActiveEditOverlay(ID2D1DeviceContext* dc, const ui::Rect
     SendMessageW(edit_hwnd_, EM_GETSEL, reinterpret_cast<WPARAM>(&sel_start),
                  reinterpret_cast<LPARAM>(&sel_end));
 
-    const ui::RectF inner{box_rect.left + 8.0f, box_rect.top + 3.0f,
-                          box_rect.right - 8.0f, box_rect.bottom - 3.0f};
+    const float hpad = (box_rect.Width() < 130.0f) ? 5.5f : 7.5f;
+    const float vpad = (box_rect.Height() < 28.0f) ? 1.0f : 2.5f;
+    const ui::RectF inner{box_rect.left + hpad, box_rect.top + vpad,
+                          box_rect.right - hpad, box_rect.bottom - vpad};
     const float inner_w = std::max(10.0f, inner.Width());
     const float inner_h = std::max(10.0f, inner.Height());
 

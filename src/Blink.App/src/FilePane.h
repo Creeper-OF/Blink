@@ -74,9 +74,13 @@ struct FilePane {
 
     ui::SpringFloat scroll_y;
     float max_scroll = 0.0f;
+    static constexpr const wchar_t* kRemoteInlineDraftPath = L"__blink_remote_inline_draft__";
+
     bool preserve_scroll_next_load = false;
     float saved_scroll_y = 0.0f;
     int saved_focused_row = -1;
+    std::wstring saved_focused_name_lower;
+    std::unordered_set<std::wstring> saved_selected_names_lower;
     std::vector<std::wstring> pending_select_names;
     std::unordered_set<std::wstring> located_names_lower;
     uint64_t locate_anim_start_ms = 0;
@@ -128,11 +132,30 @@ struct FilePane {
     void MoveFocus(int delta, bool shift);
     void EnsureRowVisible(int row, float row_height, float viewport_height);
 
+    void CaptureSelectionForReload();
+    int UpsertLocalEntryAndFocus(core::FileEntry entry);
+    int ApplyInPlaceLocalRename(const std::wstring& old_full_path,
+                                const std::wstring& new_full_path,
+                                const std::wstring& new_name);
+    int InsertRemoteInlineDraft(bool is_folder, std::wstring& out_default_name);
+    bool RemoveRemoteInlineDrafts();
+
     size_t SelectedCount() const;
     uint64_t SelectedTotalBytes() const;
     const core::FileEntry* EntryAtVisible(int vis_idx) const;
     std::wstring FullPathAtVisible(int vis_idx) const;
 };
+
+// Deterministic in-place inline filename editor bounds for Details/Compact, Grid, and PhotoWall views.
+ui::RectF ComputeListInlineEditRect(const ui::RectF& row_rc,
+                                    float icon_size,
+                                    float name_right,
+                                    const ui::RectF& viewport_rc) noexcept;
+ui::RectF ComputeGridInlineEditRect(const ui::RectF& card_rc,
+                                    float thumb_bottom,
+                                    const ui::RectF& viewport_rc) noexcept;
+ui::RectF ComputePhotoWallInlineEditRect(const ui::RectF& card_rc,
+                                         const ui::RectF& viewport_rc) noexcept;
 
 struct TabWorkspace {
     FilePane panes[2];
