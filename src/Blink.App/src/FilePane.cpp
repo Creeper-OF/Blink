@@ -753,7 +753,8 @@ int FilePane::InsertRemoteInlineDraft(bool is_folder, std::wstring& out_default_
         base_default, [&](const std::wstring& cand) {
             const std::wstring cl = core::ToLowerFast(cand);
             for (const auto& ex : entries) {
-                if (ex.name_lower == cl) return true;
+                const std::wstring ex_low = ex.name_lower.empty() ? core::ToLowerFast(ex.name) : ex.name_lower;
+                if (ex_low == cl) return true;
             }
             return false;
         });
@@ -818,15 +819,21 @@ int FilePane::InsertRemoteInlineDraft(bool is_folder, std::wstring& out_default_
 
 bool FilePane::RemoveRemoteInlineDrafts() {
     if (entry_full_paths.empty()) return false;
-    bool any_removed = false;
+    bool has_draft = false;
+    for (const auto& fp : entry_full_paths) {
+        if (fp == kRemoteInlineDraftPath) {
+            has_draft = true;
+            break;
+        }
+    }
+    if (!has_draft) return false;
+
     std::vector<core::FileEntry> kept_e;
     std::vector<std::wstring> kept_p;
     kept_e.reserve(entries.size());
     kept_p.reserve(entry_full_paths.size());
     for (size_t i = 0; i < entries.size(); ++i) {
-        const bool is_draft = (i < entry_full_paths.size() && entry_full_paths[i] == kRemoteInlineDraftPath);
-        if (is_draft) {
-            any_removed = true;
+        if (i < entry_full_paths.size() && entry_full_paths[i] == kRemoteInlineDraftPath) {
             continue;
         }
         kept_e.push_back(std::move(entries[i]));
@@ -834,7 +841,6 @@ bool FilePane::RemoveRemoteInlineDrafts() {
             kept_p.push_back(std::move(entry_full_paths[i]));
         }
     }
-    if (!any_removed) return false;
     entries = std::move(kept_e);
     entry_full_paths = std::move(kept_p);
     RecomputeMaxEntrySize();
