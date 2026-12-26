@@ -4924,9 +4924,10 @@ int wmain(int argc, wchar_t** argv) {
             blink::remote::ShareConfig scfg;
             scfg.enabled = true;
             scfg.enable_webdav = true;
+            scfg.webdav_http_enabled = true;
+            scfg.require_auth = true;
             scfg.enable_ftp = false;
             scfg.enable_sftp = false;
-            scfg.bind_address = L"127.0.0.1";
             scfg.port = port;
             scfg.username = L"cfluser";
             scfg.password = L"cflpass_2921";
