@@ -287,6 +287,14 @@ public:
         state_ = st;
 
         std::thread([st, dir_path, cb = std::move(on_event)]() {
+            auto signal_ready = [&](bool ok) {
+                std::lock_guard<std::mutex> lk(st->mu);
+                if (!st->ready) {
+                    st->ready = true;
+                    st->armed = ok;
+                    st->ready_cv.notify_all();
+                }
+            };
             HANDLE hdir = CreateFileW(
                 dir_path.c_str(),
                 FILE_LIST_DIRECTORY,
@@ -296,8 +304,11 @@ public:
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
                 nullptr);
             if (hdir == INVALID_HANDLE_VALUE) {
-                std::lock_guard<std::mutex> lk(st->mu);
-                if (st->stop_event) { CloseHandle(st->stop_event); st->stop_event = nullptr; }
+                {
+                    std::lock_guard<std::mutex> lk(st->mu);
+                    if (st->stop_event) { CloseHandle(st->stop_event); st->stop_event = nullptr; }
+                }
+                signal_ready(false);
                 return;
             }
             {
@@ -307,6 +318,9 @@ public:
                     CloseHandle(hdir);
                     st->dir_handle = INVALID_HANDLE_VALUE;
                     if (st->stop_event) { CloseHandle(st->stop_event); st->stop_event = nullptr; }
+                    st->ready = true;
+                    st->armed = false;
+                    st->ready_cv.notify_all();
                     return;
                 }
             }
@@ -328,8 +342,10 @@ public:
                     DWORD bytes = 0;
                     if (!ReadDirectoryChangesW(hdir, buf.data(), static_cast<DWORD>(buf.size()),
                                                TRUE, kFilter, &bytes, &ov, nullptr)) {
+                        signal_ready(false);
                         break;
                     }
+                    signal_ready(true);
                     const DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
                     if (wr != WAIT_OBJECT_0 + 1 || st->stop.load(std::memory_order_acquire)) {
                         CancelIoEx(hdir, &ov);
@@ -342,6 +358,8 @@ public:
                     if (!st->stop.load(std::memory_order_acquire)) cb();
                 }
                 CloseHandle(hevt);
+            } else {
+                signal_ready(false);
             }
 
             std::lock_guard<std::mutex> lk(st->mu);
@@ -353,8 +371,15 @@ public:
                 CloseHandle(st->stop_event);
                 st->stop_event = nullptr;
             }
+            if (!st->ready) {
+                st->ready = true;
+                st->ready_cv.notify_all();
+            }
         }).detach();
-        return true;
+
+        std::unique_lock<std::mutex> lk(st->mu);
+        st->ready_cv.wait_for(lk, std::chrono::milliseconds(500), [&]() { return st->ready; });
+        return st->armed;
     }
 
     void Stop() {
@@ -370,6 +395,9 @@ private:
     struct State {
         std::atomic<bool> stop{false};
         std::mutex mu;
+        std::condition_variable ready_cv;
+        bool ready = false;
+        bool armed = false;
         HANDLE dir_handle = INVALID_HANDLE_VALUE;
         HANDLE stop_event = nullptr;
     };
