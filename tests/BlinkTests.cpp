@@ -1795,8 +1795,8 @@ int wmain(int argc, wchar_t** argv) {
 
     // 14. v2.9.7 Cross-Process SHOpenFolderAndSelectItems Protocol (SWC_BROWSER + get_Document + Alias PIDLs + Non-Blocking STA)
     {
-        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.20",
-              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.20 across build targets");
+        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.21",
+              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.21 across build targets");
 
         const std::wstring rev_dir = blink::core::JoinPath(root, L"v297_shell_select");
         CreateDirectoryW(rev_dir.c_str(), nullptr);
