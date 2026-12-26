@@ -1,12 +1,15 @@
 #pragma once
 
 #include "Blink/Core/Theme.h"
+#include "Blink/Remote/RemoteClient.h"
 #include "Blink/Remote/ShareServer.h"
 
 #include <windows.h>
 
+#include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace blink::app {
 
