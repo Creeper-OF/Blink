@@ -293,7 +293,7 @@ void BlinkWindow::StartRecycleToRemoteTransfer(std::vector<ops::RecycleBinItem> 
                                    else if (has_sticky_file) act = sticky_file;
                                    else {
                                        ops::TransferConflictInfo info{
-                                           ck, consume_from_recycle_bin, leaf, L"回收站\" + leaf,
+                                           ck, consume_from_recycle_bin, leaf, L"回收站\\" + leaf,
                                            remote::FormatRemoteLocationUri(prof, dst_r),
                                            src_sz, ex.size_bytes, src_ft, ex.modified_ft, suggest_alt()
                                        };
@@ -309,7 +309,7 @@ void BlinkWindow::StartRecycleToRemoteTransfer(std::vector<ops::RecycleBinItem> 
                                    else if (has_sticky_dir) act = sticky_dir;
                                    else {
                                        ops::TransferConflictInfo info{
-                                           ck, consume_from_recycle_bin, leaf, L"回收站\" + leaf,
+                                           ck, consume_from_recycle_bin, leaf, L"回收站\\" + leaf,
                                            remote::FormatRemoteLocationUri(prof, dst_r),
                                            0, 0, src_ft, ex.modified_ft, suggest_alt()
                                        };
@@ -328,7 +328,7 @@ void BlinkWindow::StartRecycleToRemoteTransfer(std::vector<ops::RecycleBinItem> 
                                    if (has_sticky_mm) act = sticky_mm;
                                    else {
                                        ops::TransferConflictInfo info{
-                                           ck, consume_from_recycle_bin, leaf, L"回收站\" + leaf,
+                                           ck, consume_from_recycle_bin, leaf, L"回收站\\" + leaf,
                                            remote::FormatRemoteLocationUri(prof, dst_r),
                                            src_sz, ex.size_bytes, src_ft, ex.modified_ft, suggest_alt()
                                        };
