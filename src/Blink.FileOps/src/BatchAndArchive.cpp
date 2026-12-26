@@ -782,7 +782,7 @@ void CollectZipPlanRecursive(const std::wstring& disk_path,
     }
 }
 
-bool TryNativeExtractZip(const std::wstring& archive_path, const std::wstring& dest_dir, std::wstring& out_err) {
+bool TryNativeExtractZip(const std::wstring& archive_path, const std::wstring& dest_dir, std::wstring& out_err, bool skip_existing = false) {
     HANDLE hz = CreateFileW(archive_path.c_str(), GENERIC_READ,
                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
@@ -872,6 +872,9 @@ bool TryNativeExtractZip(const std::wstring& archive_path, const std::wstring& d
             break;
         }
 
+        if (skip_existing && GetFileAttributesW(target_full.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            continue;
+        }
         HANDLE hout = CreateFileW(target_full.c_str(), GENERIC_WRITE, 0, nullptr,
                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hout == INVALID_HANDLE_VALUE) {
@@ -899,23 +902,40 @@ bool TryNativeExtractZip(const std::wstring& archive_path, const std::wstring& d
 
 } // namespace
 
-std::vector<BatchRenamePreview> PreviewBatchRename(
-    const std::vector<std::wstring>& full_paths,
+std::vector<BatchRenamePreview> PreviewBatchRenameItems(
+    const std::vector<BatchRenameInputItem>& items,
+    const std::vector<std::wstring>& existing_sibling_names,
     const std::wstring& find_text,
     const std::wstring& replace_text,
     const std::wstring& prefix,
     const std::wstring& suffix,
-    bool add_counter) {
+    bool add_counter,
+    bool remote_posix_rules,
+    bool case_sensitive) {
+    auto norm_key = [&](const std::wstring& s) {
+        return case_sensitive ? s : core::ToLowerFast(s);
+    };
+
+    std::unordered_set<std::wstring> selected_old_keys;
+    for (const auto& it : items) {
+        selected_old_keys.insert(norm_key(it.old_name));
+    }
+    std::unordered_set<std::wstring> unselected_existing_keys;
+    for (const auto& sib : existing_sibling_names) {
+        const std::wstring k = norm_key(sib);
+        if (!selected_old_keys.contains(k)) {
+            unselected_existing_keys.insert(k);
+        }
+    }
+
     std::vector<BatchRenamePreview> plan;
-    plan.reserve(full_paths.size());
-    std::unordered_set<std::wstring> seen_lower;
+    plan.reserve(items.size());
+    std::unordered_set<std::wstring> seen_keys;
 
     int counter = 1;
-    for (const auto& full : full_paths) {
-        const std::wstring old_name = FileNameOf(full);
-        const DWORD attr = GetFileAttributesW(full.c_str());
-        const bool is_dir = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
-        const size_t stem_len = core::ComputeRenameStemLength(old_name, is_dir);
+    for (const auto& it : items) {
+        const std::wstring& old_name = it.old_name;
+        const size_t stem_len = core::ComputeRenameStemLength(old_name, it.is_dir);
         std::wstring stem = old_name.substr(0, stem_len);
         const std::wstring ext = old_name.substr(stem_len);
 
@@ -935,13 +955,56 @@ std::vector<BatchRenamePreview> PreviewBatchRename(
         }
 
         const std::wstring new_name = new_stem + ext;
-        const std::wstring low = core::ToLowerFast(new_name);
-        const bool bad_chars = (new_name.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos);
-        const bool dup = !seen_lower.insert(low).second;
+        const std::wstring key = norm_key(new_name);
+        const bool bad_chars = remote_posix_rules
+            ? (new_name.find_first_of(L"\\/") != std::wstring::npos)
+            : (new_name.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos);
+        const bool dot_special = (new_name == L"." || new_name == L"..");
+        const bool dup_in_batch = !seen_keys.insert(key).second;
+        const bool dup_with_sibling = unselected_existing_keys.contains(key);
 
-        plan.push_back({old_name, new_name, full, bad_chars || dup || new_name.empty()});
+        plan.push_back({
+            old_name,
+            new_name,
+            it.full_old_path,
+            bad_chars || dot_special || dup_in_batch || dup_with_sibling || new_name.empty()
+        });
     }
     return plan;
+}
+
+std::vector<BatchRenamePreview> PreviewBatchRename(
+    const std::vector<std::wstring>& full_paths,
+    const std::wstring& find_text,
+    const std::wstring& replace_text,
+    const std::wstring& prefix,
+    const std::wstring& suffix,
+    bool add_counter) {
+    std::vector<BatchRenameInputItem> items;
+    items.reserve(full_paths.size());
+    std::vector<std::wstring> siblings;
+
+    if (!full_paths.empty()) {
+        const std::wstring parent = core::ParentDirectoryPath(full_paths[0]);
+        if (!parent.empty()) {
+            WIN32_FIND_DATAW fd{};
+            HANDLE h = FindFirstFileW((core::JoinPath(parent, L"*")).c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                    siblings.emplace_back(fd.cFileName);
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+        }
+    }
+    for (const auto& full : full_paths) {
+        const DWORD attr = GetFileAttributesW(full.c_str());
+        const bool is_dir = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        items.push_back({FileNameOf(full), full, is_dir});
+    }
+    return PreviewBatchRenameItems(items, siblings, find_text, replace_text, prefix, suffix,
+                                   add_counter, false, false);
 }
 
 OpResult ExecuteBatchRename(const std::vector<BatchRenamePreview>& plan, UndoManager* undo) {
@@ -1024,7 +1087,9 @@ std::vector<ArchiveItem> ListArchiveEntries(const std::wstring& archive_path) {
     return out;
 }
 
-OpResult ExtractArchiveToDir(const std::wstring& archive_path, const std::wstring& dest_dir) {
+OpResult ExtractArchiveToDir(const std::wstring& archive_path,
+                             const std::wstring& dest_dir,
+                             bool skip_existing) {
     OpResult res;
     if (archive_path.empty() || dest_dir.empty()) return res;
     EnsureDirTreeForZip(dest_dir);
@@ -1032,7 +1097,7 @@ OpResult ExtractArchiveToDir(const std::wstring& archive_path, const std::wstrin
     // Pure C++20 native UTF-16/UTF-8 ZIP extractor (immune to tar.exe narrow-argv locale garbling!)
     if (IsZipPath(archive_path)) {
         std::wstring zip_err;
-        if (TryNativeExtractZip(archive_path, dest_dir, zip_err)) {
+        if (TryNativeExtractZip(archive_path, dest_dir, zip_err, skip_existing)) {
             res.ok = true;
             res.created_or_target_path = dest_dir;
             res.message = L"解压完成";
@@ -1045,7 +1110,7 @@ OpResult ExtractArchiveToDir(const std::wstring& archive_path, const std::wstrin
     }
 
     const std::wstring safe_arch = ShortPathOrOriginal(archive_path);
-    const std::wstring cmd = L"tar.exe -xf \"" + safe_arch + L"\"";
+    const std::wstring cmd = std::wstring(skip_existing ? L"tar.exe -xkf \"" : L"tar.exe -xf \"") + safe_arch + L"\"";
     DWORD exit_code = 1;
     RunHiddenCaptureUtf8(cmd, &exit_code, dest_dir.c_str());
     res.ok = (exit_code == 0);

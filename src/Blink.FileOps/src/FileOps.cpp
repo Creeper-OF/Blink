@@ -241,6 +241,490 @@ OpResult CopyOrMovePaths(HWND owner, const std::vector<std::wstring>& sources,
     return res;
 }
 
+namespace {
+
+uint64_t PackFt64(const FILETIME& ft) noexcept {
+    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+}
+
+std::wstring LeafNameOfLocal(const std::wstring& raw) {
+    std::wstring s = raw;
+    while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+    const size_t sep = s.find_last_of(L"\\/");
+    return (sep != std::wstring::npos) ? s.substr(sep + 1) : s;
+}
+
+uint64_t ComputeLocalSubtreeBytes(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return 0;
+    if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+    }
+    if ((fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return 0;
+    uint64_t sum = 0;
+    std::wstring clean = path;
+    while (clean.size() > 3 && (clean.back() == L'\\' || clean.back() == L'/')) clean.pop_back();
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((clean + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+                    sum += ComputeLocalSubtreeBytes(core::JoinPath(clean, fd.cFileName));
+                }
+            } else {
+                sum += (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return sum;
+}
+
+struct CopyExProgressCtx {
+    const TransferByteProgressFn* fn = nullptr;
+    uint64_t base_done = 0;
+    uint64_t total_bytes = 0;
+    bool cancelled = false;
+};
+
+DWORD CALLBACK CopyFileProgressThunk(LARGE_INTEGER /*total_file*/,
+                                     LARGE_INTEGER transferred_file,
+                                     LARGE_INTEGER /*stream_size*/,
+                                     LARGE_INTEGER /*stream_transferred*/,
+                                     DWORD /*stream_num*/,
+                                     DWORD /*reason*/,
+                                     HANDLE /*hsrc*/,
+                                     HANDLE /*hdst*/,
+                                     LPVOID data) {
+    auto* ctx = static_cast<CopyExProgressCtx*>(data);
+    if (!ctx || !ctx->fn || !(*ctx->fn)) return PROGRESS_CONTINUE;
+    const uint64_t cur = ctx->base_done + static_cast<uint64_t>(std::max<LONGLONG>(0, transferred_file.QuadPart));
+    if (!(*ctx->fn)(cur, ctx->total_bytes)) {
+        ctx->cancelled = true;
+        return PROGRESS_CANCEL;
+    }
+    return PROGRESS_CONTINUE;
+}
+
+bool RemoveExistingConflictTargetSafely(const std::wstring& target_path) {
+    const auto rec_res = DeletePathsToRecycleBin(nullptr, {target_path});
+    if (rec_res.ok && GetFileAttributesW(target_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return true;
+    }
+    const DWORD attr = GetFileAttributesW(target_path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) return true;
+    if ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        if (attr & FILE_ATTRIBUTE_READONLY) {
+            SetFileAttributesW(target_path.c_str(), FILE_ATTRIBUTE_NORMAL);
+        }
+        return DeleteFileW(target_path.c_str()) != FALSE;
+    }
+    return DeletePathsPermanently(nullptr, {target_path}, true).ok &&
+           GetFileAttributesW(target_path.c_str()) == INVALID_FILE_ATTRIBUTES;
+}
+
+} // namespace
+
+TransferExecutionStats CopyOrMovePathsWithConflictResolver(
+    const std::vector<std::wstring>& sources,
+    const std::wstring& dest_dir,
+    bool is_move,
+    const ConflictResolverFn& on_conflict,
+    const TransferByteProgressFn& on_progress) {
+    TransferExecutionStats stats;
+    if (sources.empty() || dest_dir.empty()) {
+        stats.message = L"缺少源路径或目标目录";
+        return stats;
+    }
+
+    const DWORD dest_root_attr = GetFileAttributesW(dest_dir.c_str());
+    if (dest_root_attr == INVALID_FILE_ATTRIBUTES || (dest_root_attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        stats.message = L"目标目录不存在或不可访问";
+        return stats;
+    }
+
+    // Safety guardrail: prevent copying or moving a directory into itself or any of its descendants
+    for (const auto& s : sources) {
+        const DWORD sattr = GetFileAttributesW(s.c_str());
+        if (sattr == INVALID_FILE_ATTRIBUTES) {
+            stats.message = L"源文件或文件夹不存在";
+            return stats;
+        }
+        if ((sattr & FILE_ATTRIBUTE_DIRECTORY) != 0 && IsPathInsideOrEqual(dest_dir, s)) {
+            stats.message = L"无法将文件夹复制或移动到它自身内部";
+            return stats;
+        }
+    }
+
+    uint64_t total_bytes = 0;
+    for (const auto& s : sources) {
+        total_bytes += ComputeLocalSubtreeBytes(s);
+    }
+    uint64_t done_bytes = 0;
+    if (on_progress && !on_progress(0, total_bytes)) {
+        stats.cancelled = true;
+        stats.message = L"操作已取消";
+        return stats;
+    }
+
+    bool has_sticky_file = false;
+    ConflictAction sticky_file_action = ConflictAction::OverwriteOrMerge;
+    bool has_sticky_folder = false;
+    ConflictAction sticky_folder_action = ConflictAction::OverwriteOrMerge;
+    bool has_sticky_mismatch = false;
+    ConflictAction sticky_mismatch_action = ConflictAction::KeepBoth;
+
+    enum class SubtreeFilePolicy : uint8_t {
+        Prompt = 0,
+        OverwriteAll = 1,
+        SkipAll = 2
+    };
+
+    auto suggest_unique_in_dir = [](const std::wstring& parent, const std::wstring& leaf, bool is_dir) {
+        return ResolveUniqueChildItemName(leaf, is_dir, [&](const std::wstring& cand) {
+            return GetFileAttributesW(core::JoinPath(parent, cand).c_str()) != INVALID_FILE_ATTRIBUTES;
+        });
+    };
+
+    auto copy_or_move_single_file = [&](const std::wstring& src_file,
+                                        const std::wstring& dst_file,
+                                        uint64_t file_sz,
+                                        bool allow_overwrite) -> bool {
+        if (on_progress && !on_progress(done_bytes, total_bytes)) {
+            stats.cancelled = true;
+            stats.message = L"操作已取消";
+            return false;
+        }
+        if (allow_overwrite) {
+            const DWORD dattr = GetFileAttributesW(dst_file.c_str());
+            if (dattr != INVALID_FILE_ATTRIBUTES && (dattr & FILE_ATTRIBUTE_READONLY) != 0) {
+                SetFileAttributesW(dst_file.c_str(), dattr & ~FILE_ATTRIBUTE_READONLY);
+            }
+        }
+        if (is_move) {
+            const DWORD mv_flags = allow_overwrite ? MOVEFILE_REPLACE_EXISTING : 0;
+            if (MoveFileExW(src_file.c_str(), dst_file.c_str(), mv_flags)) {
+                done_bytes += file_sz;
+                ++stats.transferred_items;
+                if (on_progress && !on_progress(done_bytes, total_bytes)) {
+                    stats.cancelled = true;
+                    stats.message = L"操作已取消";
+                    return false;
+                }
+                return true;
+            }
+            if (GetLastError() != ERROR_NOT_SAME_DEVICE) {
+                // Fall through to CopyFileExW + DeleteFileW if cross-filesystem or special reparse mount
+            }
+        }
+
+        CopyExProgressCtx pctx{&on_progress, done_bytes, total_bytes, false};
+        BOOL cancel_flag = FALSE;
+        const DWORD cp_flags = allow_overwrite ? 0 : COPY_FILE_FAIL_IF_EXISTS;
+        if (!CopyFileExW(src_file.c_str(), dst_file.c_str(),
+                         on_progress ? &CopyFileProgressThunk : nullptr,
+                         &pctx, &cancel_flag, cp_flags)) {
+            if (pctx.cancelled) {
+                stats.cancelled = true;
+                stats.message = L"操作已取消";
+            } else {
+                stats.message = L"复制文件失败：" + LeafNameOfLocal(src_file);
+            }
+            return false;
+        }
+        if (is_move) {
+            const DWORD sattr = GetFileAttributesW(src_file.c_str());
+            if (sattr != INVALID_FILE_ATTRIBUTES && (sattr & FILE_ATTRIBUTE_READONLY) != 0) {
+                SetFileAttributesW(src_file.c_str(), sattr & ~FILE_ATTRIBUTE_READONLY);
+            }
+            if (!DeleteFileW(src_file.c_str())) {
+                stats.message = L"已复制目标文件，但清理源文件失败：" + LeafNameOfLocal(src_file);
+                return false;
+            }
+        }
+        done_bytes += file_sz;
+        ++stats.transferred_items;
+        if (on_progress && !on_progress(done_bytes, total_bytes)) {
+            stats.cancelled = true;
+            stats.message = L"操作已取消";
+            return false;
+        }
+        return true;
+    };
+
+    std::function<bool(const std::wstring&, const std::wstring&, const std::wstring&,
+                       SubtreeFilePolicy, bool, std::wstring*)> transfer_node;
+
+    transfer_node = [&](const std::wstring& src_path,
+                        const std::wstring& dst_parent,
+                        const std::wstring& desired_leaf,
+                        SubtreeFilePolicy file_policy,
+                        bool is_top_level,
+                        std::wstring* out_final_dst) -> bool {
+        if (on_progress && !on_progress(done_bytes, total_bytes)) {
+            stats.cancelled = true;
+            stats.message = L"操作已取消";
+            return false;
+        }
+
+        WIN32_FILE_ATTRIBUTE_DATA src_fad{};
+        if (!GetFileAttributesExW(src_path.c_str(), GetFileExInfoStandard, &src_fad)) {
+            stats.message = L"读取源路径失败：" + desired_leaf;
+            return false;
+        }
+        const bool src_is_dir = (src_fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const uint64_t src_sz = src_is_dir
+            ? 0ULL
+            : ((static_cast<uint64_t>(src_fad.nFileSizeHigh) << 32) | src_fad.nFileSizeLow);
+        const uint64_t src_ft = PackFt64(src_fad.ftLastWriteTime);
+
+        std::wstring dst_path = core::JoinPath(dst_parent, desired_leaf);
+
+        // Same-directory self-copy / self-move handling at top level
+        if (is_top_level) {
+            const std::wstring norm_src_par = core::ToLowerFast(core::NormalizeDirectoryPath(core::ParentDirectoryPath(src_path)));
+            const std::wstring norm_dst_par = core::ToLowerFast(core::NormalizeDirectoryPath(dst_parent));
+            if (!norm_src_par.empty() && norm_src_par == norm_dst_par &&
+                core::ToLowerFast(LeafNameOfLocal(src_path)) == core::ToLowerFast(desired_leaf)) {
+                if (is_move) {
+                    ++stats.skipped_items;
+                    return true;
+                }
+                const std::wstring copy_leaf = suggest_unique_in_dir(dst_parent, desired_leaf, src_is_dir);
+                dst_path = core::JoinPath(dst_parent, copy_leaf);
+            }
+        }
+
+        WIN32_FILE_ATTRIBUTE_DATA dst_fad{};
+        const bool dst_exists = GetFileAttributesExW(dst_path.c_str(), GetFileExInfoStandard, &dst_fad) != FALSE;
+
+        if (!dst_exists) {
+            if (!src_is_dir) {
+                if (!copy_or_move_single_file(src_path, dst_path, src_sz, false)) return false;
+                if (out_final_dst) *out_final_dst = dst_path;
+                return true;
+            }
+            // Fast O(1) same-volume directory move when destination does not exist!
+            if (is_move && MoveFileExW(src_path.c_str(), dst_path.c_str(), 0)) {
+                done_bytes += ComputeLocalSubtreeBytes(dst_path);
+                ++stats.transferred_items;
+                if (out_final_dst) *out_final_dst = dst_path;
+                if (on_progress && !on_progress(done_bytes, total_bytes)) {
+                    stats.cancelled = true;
+                    stats.message = L"操作已取消";
+                    return false;
+                }
+                return true;
+            }
+            if (!CreateDirectoryW(dst_path.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+                stats.message = L"无法创建目标文件夹：" + LeafNameOfLocal(dst_path);
+                return false;
+            }
+            std::wstring clean_src = src_path;
+            while (clean_src.size() > 3 && (clean_src.back() == L'\\' || clean_src.back() == L'/')) clean_src.pop_back();
+            WIN32_FIND_DATAW fd{};
+            HANDLE h = FindFirstFileW((clean_src + L"\\*").c_str(), &fd);
+            bool any_child_skipped = false;
+            if (h != INVALID_HANDLE_VALUE) {
+                std::vector<std::wstring> children;
+                do {
+                    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                    children.emplace_back(fd.cFileName);
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+                for (const auto& cname : children) {
+                    const size_t sk_before = stats.skipped_items;
+                    if (!transfer_node(core::JoinPath(clean_src, cname), dst_path, cname, file_policy, false, nullptr)) {
+                        return false;
+                    }
+                    if (stats.skipped_items > sk_before) any_child_skipped = true;
+                }
+            }
+            if (is_move && !any_child_skipped) {
+                RemoveDirectoryW(clean_src.c_str());
+            }
+            ++stats.transferred_items;
+            if (out_final_dst) *out_final_dst = dst_path;
+            return true;
+        }
+
+        // Destination already exists -> classify exact collision kind!
+        const bool dst_is_dir = (dst_fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const uint64_t dst_sz = dst_is_dir
+            ? 0ULL
+            : ((static_cast<uint64_t>(dst_fad.nFileSizeHigh) << 32) | dst_fad.nFileSizeLow);
+        const uint64_t dst_ft = PackFt64(dst_fad.ftLastWriteTime);
+
+        ConflictKind ckind = ConflictKind::FileOverwrite;
+        if (!src_is_dir && !dst_is_dir) ckind = ConflictKind::FileOverwrite;
+        else if (src_is_dir && dst_is_dir) ckind = ConflictKind::FolderMerge;
+        else if (!src_is_dir && dst_is_dir) ckind = ConflictKind::TypeMismatchFileOverDir;
+        else ckind = ConflictKind::TypeMismatchDirOverFile;
+
+        ConflictAction action = ConflictAction::Cancel;
+        if (ckind == ConflictKind::FileOverwrite) {
+            if (file_policy == SubtreeFilePolicy::OverwriteAll) {
+                action = ConflictAction::OverwriteOrMerge;
+            } else if (file_policy == SubtreeFilePolicy::SkipAll) {
+                action = ConflictAction::Skip;
+            } else if (has_sticky_file) {
+                action = sticky_file_action;
+            } else if (on_conflict) {
+                TransferConflictInfo info;
+                info.kind = ckind;
+                info.is_move = is_move;
+                info.item_name = desired_leaf;
+                info.source_display_path = src_path;
+                info.dest_display_path = dst_path;
+                info.source_size_bytes = src_sz;
+                info.dest_size_bytes = dst_sz;
+                info.source_modified_ft = src_ft;
+                info.dest_modified_ft = dst_ft;
+                info.suggested_keep_both_name = suggest_unique_in_dir(dst_parent, desired_leaf, false);
+                const auto res = on_conflict(info);
+                action = res.action;
+                if (res.apply_to_all && action != ConflictAction::Cancel) {
+                    has_sticky_file = true;
+                    sticky_file_action = action;
+                }
+            }
+        } else if (ckind == ConflictKind::FolderMerge) {
+            if (file_policy == SubtreeFilePolicy::OverwriteAll) {
+                action = ConflictAction::MergeAndOverwriteFiles;
+            } else if (file_policy == SubtreeFilePolicy::SkipAll) {
+                action = ConflictAction::MergeAndSkipFiles;
+            } else if (has_sticky_folder) {
+                action = sticky_folder_action;
+            } else if (on_conflict) {
+                TransferConflictInfo info;
+                info.kind = ckind;
+                info.is_move = is_move;
+                info.item_name = desired_leaf;
+                info.source_display_path = src_path;
+                info.dest_display_path = dst_path;
+                info.source_modified_ft = src_ft;
+                info.dest_modified_ft = dst_ft;
+                info.suggested_keep_both_name = suggest_unique_in_dir(dst_parent, desired_leaf, true);
+                const auto res = on_conflict(info);
+                action = res.action;
+                if (res.apply_to_all && action != ConflictAction::Cancel) {
+                    has_sticky_folder = true;
+                    sticky_folder_action = action;
+                    if (action == ConflictAction::MergeAndOverwriteFiles) {
+                        has_sticky_file = true;
+                        sticky_file_action = ConflictAction::OverwriteOrMerge;
+                    } else if (action == ConflictAction::MergeAndSkipFiles) {
+                        has_sticky_file = true;
+                        sticky_file_action = ConflictAction::Skip;
+                    }
+                }
+            }
+        } else {
+            if (has_sticky_mismatch) {
+                action = sticky_mismatch_action;
+            } else if (on_conflict) {
+                TransferConflictInfo info;
+                info.kind = ckind;
+                info.is_move = is_move;
+                info.item_name = desired_leaf;
+                info.source_display_path = src_path;
+                info.dest_display_path = dst_path;
+                info.source_size_bytes = src_sz;
+                info.dest_size_bytes = dst_sz;
+                info.source_modified_ft = src_ft;
+                info.dest_modified_ft = dst_ft;
+                info.suggested_keep_both_name = suggest_unique_in_dir(dst_parent, desired_leaf, src_is_dir);
+                const auto res = on_conflict(info);
+                action = res.action;
+                if (res.apply_to_all && action != ConflictAction::Cancel) {
+                    has_sticky_mismatch = true;
+                    sticky_mismatch_action = action;
+                }
+            }
+        }
+
+        if (action == ConflictAction::Cancel) {
+            stats.cancelled = true;
+            stats.message = L"操作已取消";
+            return false;
+        }
+        if (action == ConflictAction::Skip) {
+            ++stats.skipped_items;
+            return true;
+        }
+        if (action == ConflictAction::KeepBoth) {
+            const std::wstring alt_leaf = suggest_unique_in_dir(dst_parent, desired_leaf, src_is_dir);
+            return transfer_node(src_path, dst_parent, alt_leaf, file_policy, false, out_final_dst);
+        }
+
+        if (ckind == ConflictKind::TypeMismatchFileOverDir ||
+            ckind == ConflictKind::TypeMismatchDirOverFile) {
+            if (!RemoveExistingConflictTargetSafely(dst_path)) {
+                stats.message = L"无法替换目标同名冲突项：" + desired_leaf;
+                return false;
+            }
+            return transfer_node(src_path, dst_parent, desired_leaf, file_policy, false, out_final_dst);
+        }
+
+        if (!src_is_dir) {
+            if (!copy_or_move_single_file(src_path, dst_path, src_sz, true)) return false;
+            if (out_final_dst) *out_final_dst = dst_path;
+            return true;
+        }
+
+        // FolderMerge execution
+        SubtreeFilePolicy sub_policy = file_policy;
+        if (action == ConflictAction::MergeAndOverwriteFiles) sub_policy = SubtreeFilePolicy::OverwriteAll;
+        else if (action == ConflictAction::MergeAndSkipFiles) sub_policy = SubtreeFilePolicy::SkipAll;
+
+        std::wstring clean_src = src_path;
+        while (clean_src.size() > 3 && (clean_src.back() == L'\\' || clean_src.back() == L'/')) clean_src.pop_back();
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((clean_src + L"\\*").c_str(), &fd);
+        bool any_child_skipped = false;
+        if (h != INVALID_HANDLE_VALUE) {
+            std::vector<std::wstring> children;
+            do {
+                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                children.emplace_back(fd.cFileName);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+            for (const auto& cname : children) {
+                const size_t sk_before = stats.skipped_items;
+                if (!transfer_node(core::JoinPath(clean_src, cname), dst_path, cname, sub_policy, false, nullptr)) {
+                    return false;
+                }
+                if (stats.skipped_items > sk_before) any_child_skipped = true;
+            }
+        }
+        if (is_move && !any_child_skipped) {
+            RemoveDirectoryW(clean_src.c_str());
+        }
+        ++stats.transferred_items;
+        if (out_final_dst) *out_final_dst = dst_path;
+        return true;
+    };
+
+    for (const auto& s : sources) {
+        const std::wstring leaf = LeafNameOfLocal(s);
+        std::wstring final_dst;
+        const size_t sk_before = stats.skipped_items;
+        if (!transfer_node(s, dest_dir, leaf, SubtreeFilePolicy::Prompt, true, &final_dst)) {
+            return stats;
+        }
+        // Only record single-step Undo move when the item was cleanly moved without colliding/merging over existing data
+        if (is_move && stats.skipped_items == sk_before && !final_dst.empty() &&
+            GetFileAttributesW(s.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            stats.completed_top_moves.emplace_back(s, final_dst);
+        }
+    }
+
+    stats.ok = true;
+    return stats;
+}
+
 OpResult DeletePathsToRecycleBin(HWND owner,
                                  const std::vector<std::wstring>& paths,
                                  std::vector<RecycledItemRecord>* out_recycled) {
@@ -467,20 +951,26 @@ std::wstring BuildTimestampedClipboardFileName(const std::wstring& prefix,
     return (prefix.empty() ? L"剪贴板" : prefix) + L"_" + ts + ext;
 }
 
-std::wstring ResolveUniqueChildFileName(const std::wstring& base_file_name,
+std::wstring ResolveUniqueChildItemName(const std::wstring& base_name,
+                                        bool is_directory,
                                         const std::function<bool(const std::wstring&)>& exists_fn) {
-    if (!exists_fn || !exists_fn(base_file_name)) {
-        return base_file_name;
+    if (!exists_fn || !exists_fn(base_name)) {
+        return base_name;
     }
-    const size_t stem_len = core::ComputeRenameStemLength(base_file_name, false);
-    const std::wstring stem = base_file_name.substr(0, stem_len);
-    const std::wstring ext = base_file_name.substr(stem_len);
+    const size_t stem_len = core::ComputeRenameStemLength(base_name, is_directory);
+    const std::wstring stem = base_name.substr(0, stem_len);
+    const std::wstring ext = base_name.substr(stem_len);
 
     for (int i = 2; i < 10000; ++i) {
         const std::wstring cand = stem + L" (" + std::to_wstring(i) + L")" + ext;
         if (!exists_fn(cand)) return cand;
     }
-    return base_file_name;
+    return base_name;
+}
+
+std::wstring ResolveUniqueChildFileName(const std::wstring& base_file_name,
+                                        const std::function<bool(const std::wstring&)>& exists_fn) {
+    return ResolveUniqueChildItemName(base_file_name, false, exists_fn);
 }
 
 OpResult WriteBinaryFileToDirectory(const std::wstring& parent_dir,

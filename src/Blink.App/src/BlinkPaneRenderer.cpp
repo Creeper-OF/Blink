@@ -518,10 +518,11 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
     const float group_hdr_h = std::clamp(30.0f * zoom, 26.0f, 40.0f);
 
     std::unordered_map<std::wstring, std::pair<uint64_t, uint64_t>> other_map;
+    const auto& other_pane = tabs_[static_cast<size_t>(active_tab_)].panes[1 - pane_idx];
     const bool do_compare = compare_mode_ && tabs_[static_cast<size_t>(active_tab_)].split_mode &&
-                            !pane.is_search_view && !pane.current_path.empty();
+                            !pane.is_search_view && (!pane.current_path.empty() || pane.IsRemote()) &&
+                            !other_pane.is_search_view && (!other_pane.current_path.empty() || other_pane.IsRemote());
     if (do_compare) {
-        const auto& other_pane = tabs_[static_cast<size_t>(active_tab_)].panes[1 - pane_idx];
         other_map.reserve(other_pane.entries.size());
         for (const auto& oe : other_pane.entries) {
             other_map[oe.name_lower] = {oe.modified_ft, oe.size_bytes};

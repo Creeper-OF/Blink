@@ -133,9 +133,11 @@ bool TryParseRemoteLocationUri(const std::wstring& raw_input,
                                std::wstring* out_host_token = nullptr);
 RemoteOpResult SftpList(const RemoteProfile& prof, const std::wstring& remote_dir, bool force_refresh = false);
 RemoteOpResult SftpDownload(const RemoteProfile& prof, const std::wstring& remote_path,
-                            const std::wstring& local_file, RemoteProgressCallback progress = nullptr);
+                            const std::wstring& local_file, RemoteProgressCallback progress = nullptr,
+                            bool allow_overwrite = true);
 RemoteOpResult SftpUpload(const RemoteProfile& prof, const std::wstring& local_file,
-                          const std::wstring& remote_path, RemoteProgressCallback progress = nullptr);
+                          const std::wstring& remote_path, RemoteProgressCallback progress = nullptr,
+                          bool allow_overwrite = true);
 RemoteOpResult SftpMakeDir(const RemoteProfile& prof, const std::wstring& remote_dir);
 RemoteOpResult SftpDelete(const RemoteProfile& prof, const std::wstring& remote_path, bool is_dir);
 RemoteOpResult SftpRename(const RemoteProfile& prof, const std::wstring& src_remote_path,
@@ -269,9 +271,11 @@ void ShutdownRemoteEditSync(bool flush_dirty = true);
 // Unified dispatchers
 RemoteOpResult RemoteList(const RemoteProfile& prof, const std::wstring& remote_dir, bool force_refresh = false);
 RemoteOpResult RemoteDownload(const RemoteProfile& prof, const std::wstring& remote_path,
-                              const std::wstring& local_file, RemoteProgressCallback progress = nullptr);
+                              const std::wstring& local_file, RemoteProgressCallback progress = nullptr,
+                              bool allow_overwrite = true);
 RemoteOpResult RemoteUpload(const RemoteProfile& prof, const std::wstring& local_file,
-                            const std::wstring& remote_path, RemoteProgressCallback progress = nullptr);
+                            const std::wstring& remote_path, RemoteProgressCallback progress = nullptr,
+                            bool allow_overwrite = true);
 RemoteOpResult RemoteMakeDir(const RemoteProfile& prof, const std::wstring& remote_dir);
 RemoteOpResult RemoteDelete(const RemoteProfile& prof, const std::wstring& remote_path, bool is_dir);
 RemoteOpResult RemoteDeleteRecursive(const RemoteProfile& prof, const std::wstring& remote_path, bool is_dir);

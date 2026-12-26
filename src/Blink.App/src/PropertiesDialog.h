@@ -23,4 +23,20 @@ bool ShowBlinkPropertiesDialog(
     const std::wstring& display_name_override = L"",
     const std::wstring& display_location_override = L"");
 
+struct RemoteItemPropsSpec {
+    std::wstring name;
+    std::wstring remote_path;
+    bool is_directory = false;
+    uint64_t size_bytes = 0;
+    uint64_t modified_ft = 0;
+};
+
+// Opens Blink's frameless glass Properties dialog for a remote SFTP/WebDAV file, folder, or multi-selection.
+void ShowBlinkRemotePropertiesDialog(
+    HWND owner,
+    const remote::RemoteProfile& profile,
+    const std::vector<RemoteItemPropsSpec>& items,
+    const core::ThemeConfig& theme,
+    const core::ThemePalette& palette);
+
 } // namespace blink::app

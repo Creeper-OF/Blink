@@ -4598,6 +4598,376 @@ int wmain(int argc, wchar_t** argv) {
         blink::remote::StopShareServer();
     }
 
+    // 28. v2.9.21 Unified Conflict Resolution Engine & Local-vs-Remote Operational Parity
+    {
+        // 28a. ResolveUniqueChildItemName preserves compound file extensions & dotted folder names
+        {
+            std::unordered_set<std::wstring> existing_low = {
+                L"bundle.tar.gz",
+                L"bundle (2).tar.gz",
+                L"v2.9.21.rc1"
+            };
+            const std::wstring next_arch = blink::ops::ResolveUniqueChildItemName(
+                L"bundle.tar.gz", false, [&](const std::wstring& cand) {
+                    return existing_low.contains(blink::core::ToLowerFast(cand));
+                });
+            const std::wstring next_dir = blink::ops::ResolveUniqueChildItemName(
+                L"v2.9.21.rc1", true, [&](const std::wstring& cand) {
+                    return existing_low.contains(blink::core::ToLowerFast(cand));
+                });
+            Check(next_arch == L"bundle (3).tar.gz" && next_dir == L"v2.9.21.rc1 (2)",
+                  "ResolveUniqueChildItemName preserves compound extensions on files and full dotted names on folders");
+        }
+
+        // 28b. CopyOrMovePathsWithConflictResolver: File Overwrite / Skip / KeepBoth + Move Skip preserves source!
+        {
+            const std::wstring c_root = blink::core::JoinPath(root, L"cfl_28b");
+            const std::wstring c_src = blink::core::JoinPath(c_root, L"src");
+            const std::wstring c_dst = blink::core::JoinPath(c_root, L"dst");
+            CreateDirectoryW(c_root.c_str(), nullptr);
+            CreateDirectoryW(c_src.c_str(), nullptr);
+            CreateDirectoryW(c_dst.c_str(), nullptr);
+
+            const std::wstring s_a = blink::core::JoinPath(c_src, L"a.txt");
+            const std::wstring s_b = blink::core::JoinPath(c_src, L"b.txt");
+            const std::wstring s_c = blink::core::JoinPath(c_src, L"pkg.tar.gz");
+            const std::wstring s_f = blink::core::JoinPath(c_src, L"fresh.txt");
+            TouchFile(s_a, "NEW_A");
+            TouchFile(s_b, "NEW_B_MUST_SURVIVE_SKIP");
+            TouchFile(s_c, "NEW_PKG");
+            TouchFile(s_f, "FRESH_MOVED");
+
+            TouchFile(blink::core::JoinPath(c_dst, L"a.txt"), "OLD_A");
+            TouchFile(blink::core::JoinPath(c_dst, L"b.txt"), "OLD_B_STAY");
+            TouchFile(blink::core::JoinPath(c_dst, L"pkg.tar.gz"), "OLD_PKG");
+
+            const auto stats = blink::ops::CopyOrMovePathsWithConflictResolver(
+                {s_a, s_b, s_c, s_f},
+                c_dst,
+                true, // Move!
+                [](const blink::ops::TransferConflictInfo& info) -> blink::ops::ConflictResolution {
+                    if (info.item_name == L"a.txt") return {blink::ops::ConflictAction::OverwriteOrMerge, false};
+                    if (info.item_name == L"b.txt") return {blink::ops::ConflictAction::Skip, false};
+                    if (info.item_name == L"pkg.tar.gz") return {blink::ops::ConflictAction::KeepBoth, false};
+                    return {blink::ops::ConflictAction::Cancel, false};
+                });
+
+            Check(stats.ok && !stats.cancelled &&
+                  stats.transferred_items == 3 && stats.skipped_items == 1 &&
+                  ReadAllBytes(blink::core::JoinPath(c_dst, L"a.txt")) == "NEW_A" &&
+                  GetFileAttributesW(s_a.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                  ReadAllBytes(blink::core::JoinPath(c_dst, L"b.txt")) == "OLD_B_STAY" &&
+                  ReadAllBytes(s_b) == "NEW_B_MUST_SURVIVE_SKIP" &&
+                  ReadAllBytes(blink::core::JoinPath(c_dst, L"pkg.tar.gz")) == "OLD_PKG" &&
+                  ReadAllBytes(blink::core::JoinPath(c_dst, L"pkg (2).tar.gz")) == "NEW_PKG" &&
+                  GetFileAttributesW(s_c.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                  ReadAllBytes(blink::core::JoinPath(c_dst, L"fresh.txt")) == "FRESH_MOVED" &&
+                  GetFileAttributesW(s_f.c_str()) == INVALID_FILE_ATTRIBUTES,
+                  "CopyOrMovePathsWithConflictResolver handles Overwrite, KeepBoth (.tar.gz), and preserves skipped Move source files");
+        }
+
+        // 28c. Same-Name Folder Merge (MergeAndSkipFiles on Move vs MergeAndOverwriteFiles vs Folder KeepBoth)
+        {
+            const std::wstring m_root = blink::core::JoinPath(root, L"cfl_28c");
+            const std::wstring m_src_base = blink::core::JoinPath(m_root, L"src_base");
+            const std::wstring m_dst_base = blink::core::JoinPath(m_root, L"dst_base");
+            CreateDirectoryW(m_root.c_str(), nullptr);
+            CreateDirectoryW(m_src_base.c_str(), nullptr);
+            CreateDirectoryW(m_dst_base.c_str(), nullptr);
+
+            const std::wstring src_proj = blink::core::JoinPath(m_src_base, L"Project");
+            const std::wstring src_sub = blink::core::JoinPath(src_proj, L"sub");
+            CreateDirectoryW(src_proj.c_str(), nullptr);
+            CreateDirectoryW(src_sub.c_str(), nullptr);
+            TouchFile(blink::core::JoinPath(src_proj, L"overlap.txt"), "SRC_OVER");
+            TouchFile(blink::core::JoinPath(src_proj, L"only_src.txt"), "ONLY_SRC");
+            TouchFile(blink::core::JoinPath(src_sub, L"nested.txt"), "SRC_NESTED");
+
+            const std::wstring dst_proj = blink::core::JoinPath(m_dst_base, L"Project");
+            const std::wstring dst_sub = blink::core::JoinPath(dst_proj, L"sub");
+            CreateDirectoryW(dst_proj.c_str(), nullptr);
+            CreateDirectoryW(dst_sub.c_str(), nullptr);
+            TouchFile(blink::core::JoinPath(dst_proj, L"overlap.txt"), "DST_OVER");
+            TouchFile(blink::core::JoinPath(dst_proj, L"only_dst.txt"), "ONLY_DST");
+            TouchFile(blink::core::JoinPath(dst_sub, L"nested.txt"), "DST_NESTED");
+
+            int prompt_count = 0;
+            const auto st_skip_merge = blink::ops::CopyOrMovePathsWithConflictResolver(
+                {src_proj},
+                m_dst_base,
+                true, // Move with MergeAndSkipFiles!
+                [&](const blink::ops::TransferConflictInfo& info) -> blink::ops::ConflictResolution {
+                    ++prompt_count;
+                    if (info.kind == blink::ops::ConflictKind::FolderMerge) {
+                        return {blink::ops::ConflictAction::MergeAndSkipFiles, false};
+                    }
+                    return {blink::ops::ConflictAction::Cancel, false};
+                });
+
+            const bool skip_merge_ok =
+                st_skip_merge.ok && prompt_count == 1 && st_skip_merge.skipped_items == 2 &&
+                ReadAllBytes(blink::core::JoinPath(dst_proj, L"only_src.txt")) == "ONLY_SRC" &&
+                ReadAllBytes(blink::core::JoinPath(dst_proj, L"only_dst.txt")) == "ONLY_DST" &&
+                ReadAllBytes(blink::core::JoinPath(dst_proj, L"overlap.txt")) == "DST_OVER" &&
+                ReadAllBytes(blink::core::JoinPath(dst_sub, L"nested.txt")) == "DST_NESTED" &&
+                GetFileAttributesW(blink::core::JoinPath(src_proj, L"only_src.txt").c_str()) == INVALID_FILE_ATTRIBUTES &&
+                ReadAllBytes(blink::core::JoinPath(src_proj, L"overlap.txt")) == "SRC_OVER" &&
+                ReadAllBytes(blink::core::JoinPath(src_sub, L"nested.txt")) == "SRC_NESTED";
+
+            // Now run MergeAndOverwriteFiles + KeepBoth on folder
+            int ow_prompts = 0;
+            const auto st_ow_merge = blink::ops::CopyOrMovePathsWithConflictResolver(
+                {src_proj},
+                m_dst_base,
+                false,
+                [&](const blink::ops::TransferConflictInfo&) -> blink::ops::ConflictResolution {
+                    ++ow_prompts;
+                    return {blink::ops::ConflictAction::MergeAndOverwriteFiles, false};
+                });
+
+            const auto st_keep_dir = blink::ops::CopyOrMovePathsWithConflictResolver(
+                {src_proj},
+                m_dst_base,
+                false,
+                [](const blink::ops::TransferConflictInfo&) -> blink::ops::ConflictResolution {
+                    return {blink::ops::ConflictAction::KeepBoth, false};
+                });
+
+            Check(skip_merge_ok &&
+                  st_ow_merge.ok && ow_prompts == 1 &&
+                  ReadAllBytes(blink::core::JoinPath(dst_proj, L"overlap.txt")) == "SRC_OVER" &&
+                  ReadAllBytes(blink::core::JoinPath(dst_sub, L"nested.txt")) == "SRC_NESTED" &&
+                  ReadAllBytes(blink::core::JoinPath(dst_proj, L"only_dst.txt")) == "ONLY_DST" &&
+                  st_keep_dir.ok &&
+                  ReadAllBytes(blink::core::JoinPath(blink::core::JoinPath(m_dst_base, L"Project (2)"), L"overlap.txt")) == "SRC_OVER",
+                  "FolderMerge supports MergeAndSkipFiles (preserving skipped Move sources), MergeAndOverwriteFiles, and KeepBoth without nested nag prompts");
+        }
+
+        // 28d. File-vs-Folder Type Mismatch, Same-Folder Self-Copy Disambiguation & Cancel Mid-Batch
+        {
+            const std::wstring t_root = blink::core::JoinPath(root, L"cfl_28d");
+            const std::wstring t_src = blink::core::JoinPath(t_root, L"src");
+            const std::wstring t_dst = blink::core::JoinPath(t_root, L"dst");
+            CreateDirectoryW(t_root.c_str(), nullptr);
+            CreateDirectoryW(t_src.c_str(), nullptr);
+            CreateDirectoryW(t_dst.c_str(), nullptr);
+
+            // Source is a file named "Data", destination already has a folder named "Data"
+            const std::wstring src_file_data = blink::core::JoinPath(t_src, L"Data");
+            TouchFile(src_file_data, "FILE_PAYLOAD");
+            const std::wstring dst_dir_data = blink::core::JoinPath(t_dst, L"Data");
+            CreateDirectoryW(dst_dir_data.c_str(), nullptr);
+            TouchFile(blink::core::JoinPath(dst_dir_data, L"inside.txt"), "KEEP_DIR");
+
+            blink::ops::ConflictKind observed_kind = blink::ops::ConflictKind::FileOverwrite;
+            const auto mm_keep = blink::ops::CopyOrMovePathsWithConflictResolver(
+                {src_file_data}, t_dst, false,
+                [&](const blink::ops::TransferConflictInfo& info) -> blink::ops::ConflictResolution {
+                    observed_kind = info.kind;
+                    return {blink::ops::ConflictAction::KeepBoth, false};
+                });
+
+            // Same-directory self-copy twice: note.txt -> note (2).txt -> note (3).txt with zero conflict prompts
+            const std::wstring self_note = blink::core::JoinPath(t_dst, L"note.txt");
+            TouchFile(self_note, "SELF_NOTE");
+            int self_prompts = 0;
+            const auto sc1 = blink::ops::CopyOrMovePathsWithConflictResolver(
+                {self_note}, t_dst, false,
+                [&](const blink::ops::TransferConflictInfo&) -> blink::ops::ConflictResolution {
+                    ++self_prompts;
+                    return {blink::ops::ConflictAction::Cancel, false};
+                });
+            const auto sc2 = blink::ops::CopyOrMovePathsWithConflictResolver(
+                {self_note}, t_dst, false,
+                [&](const blink::ops::TransferConflictInfo&) -> blink::ops::ConflictResolution {
+                    ++self_prompts;
+                    return {blink::ops::ConflictAction::Cancel, false};
+                });
+
+            // Cancel on conflict aborts cleanly
+            const auto cancelled = blink::ops::CopyOrMovePathsWithConflictResolver(
+                {src_file_data}, t_dst, false,
+                [](const blink::ops::TransferConflictInfo&) -> blink::ops::ConflictResolution {
+                    return {blink::ops::ConflictAction::Cancel, false};
+                });
+
+            Check(mm_keep.ok &&
+                  observed_kind == blink::ops::ConflictKind::TypeMismatchFileOverDir &&
+                  ReadAllBytes(blink::core::JoinPath(dst_dir_data, L"inside.txt")) == "KEEP_DIR" &&
+                  ReadAllBytes(blink::core::JoinPath(t_dst, L"Data (2)")) == "FILE_PAYLOAD" &&
+                  sc1.ok && sc2.ok && self_prompts == 0 &&
+                  ReadAllBytes(blink::core::JoinPath(t_dst, L"note (2).txt")) == "SELF_NOTE" &&
+                  ReadAllBytes(blink::core::JoinPath(t_dst, L"note (3).txt")) == "SELF_NOTE" &&
+                  !cancelled.ok && cancelled.cancelled,
+                  "TypeMismatchFileOverDir KeepBoth, repeated same-folder self-copy, and Cancel work deterministically");
+        }
+
+        // 28e. PreviewBatchRename & PreviewBatchRenameItems: Unselected sibling collision + Remote POSIX rules
+        {
+            const std::wstring br_dir = blink::core::JoinPath(root, L"cfl_28e_batch");
+            CreateDirectoryW(br_dir.c_str(), nullptr);
+            const std::wstring f1 = blink::core::JoinPath(br_dir, L"img_1.png");
+            const std::wstring f2 = blink::core::JoinPath(br_dir, L"img_2.png");
+            const std::wstring existing_unselected = blink::core::JoinPath(br_dir, L"hero_1.png");
+            TouchFile(f1, "1");
+            TouchFile(f2, "2");
+            TouchFile(existing_unselected, "EXIST");
+
+            // Renaming selected {img_1.png, img_2.png} with img -> hero collides with unselected hero_1.png!
+            const auto local_plan = blink::ops::PreviewBatchRename({f1, f2}, L"img", L"hero", L"", L"", false);
+
+            // Remote SFTP POSIX batch rename: ':' allowed, '/' flagged, case-sensitive vs case-insensitive sibling check
+            const std::vector<blink::ops::BatchRenameInputItem> rem_items = {
+                {L"log_a.txt", L"/var/log/log_a.txt", false},
+                {L"log_b.txt", L"/var/log/log_b.txt", false}
+            };
+            const std::vector<std::wstring> rem_sibs = {L"log_a.txt", L"log_b.txt", L"2026:log_B.txt"};
+            const auto sftp_plan = blink::ops::PreviewBatchRenameItems(
+                rem_items, rem_sibs, L"", L"", L"2026:", L"", false, true, true);
+            const auto dav_plan = blink::ops::PreviewBatchRenameItems(
+                rem_items, rem_sibs, L"", L"", L"2026:", L"", false, true, false);
+            const auto slash_plan = blink::ops::PreviewBatchRenameItems(
+                rem_items, rem_sibs, L"", L"", L"sub/", L"", false, true, true);
+
+            Check(local_plan.size() == 2 && local_plan[0].conflict && !local_plan[1].conflict &&
+                  sftp_plan.size() == 2 && !sftp_plan[0].conflict && !sftp_plan[1].conflict &&
+                  dav_plan.size() == 2 && !dav_plan[0].conflict && dav_plan[1].conflict &&
+                  slash_plan.size() == 2 && slash_plan[0].conflict,
+                  "PreviewBatchRenameItems detects unselected sibling collisions and enforces Local Win32 vs Remote SFTP/WebDAV rules");
+        }
+
+        // 28f. ExtractArchiveToDir(skip_existing = true vs false)
+        {
+            const std::wstring ex_root = blink::core::JoinPath(root, L"cfl_28f_zip");
+            const std::wstring pack_src = blink::core::JoinPath(ex_root, L"pack_src");
+            const std::wstring out_dir = blink::core::JoinPath(ex_root, L"extracted");
+            CreateDirectoryW(ex_root.c_str(), nullptr);
+            CreateDirectoryW(pack_src.c_str(), nullptr);
+            CreateDirectoryW(out_dir.c_str(), nullptr);
+
+            const std::wstring z_a = blink::core::JoinPath(pack_src, L"readme.txt");
+            const std::wstring z_b = blink::core::JoinPath(pack_src, L"added.txt");
+            TouchFile(z_a, "ARCHIVE_README");
+            TouchFile(z_b, "ARCHIVE_ADDED");
+
+            const std::wstring zip_file = blink::core::JoinPath(ex_root, L"bundle.zip");
+            const auto cz = blink::ops::CreateZipArchive({z_a, z_b}, zip_file);
+
+            // Pre-populate modified readme.txt in destination folder
+            TouchFile(blink::core::JoinPath(out_dir, L"readme.txt"), "LOCAL_EDITED_README");
+
+            const auto ex_skip = blink::ops::ExtractArchiveToDir(zip_file, out_dir, true);
+            const std::string after_skip_readme = ReadAllBytes(blink::core::JoinPath(out_dir, L"readme.txt"));
+            const std::string after_skip_added = ReadAllBytes(blink::core::JoinPath(out_dir, L"added.txt"));
+
+            const auto ex_ow = blink::ops::ExtractArchiveToDir(zip_file, out_dir, false);
+            const std::string after_ow_readme = ReadAllBytes(blink::core::JoinPath(out_dir, L"readme.txt"));
+
+            Check(cz.ok && ex_skip.ok &&
+                  after_skip_readme == "LOCAL_EDITED_README" &&
+                  after_skip_added == "ARCHIVE_ADDED" &&
+                  ex_ow.ok && after_ow_readme == "ARCHIVE_README",
+                  "ExtractArchiveToDir preserves existing files when skip_existing=true and overwrites when skip_existing=false");
+        }
+
+        // 28g. Remote ContextMenu & SidebarTree Remote Key Normalization Parity
+        {
+            blink::app::CtxMenuState cm_ri;
+            cm_ri.OpenForRemoteItem(0, 100.0f, 100.0f, 1280.0f, 800.0f, true, true, true, true, 3);
+            bool has_rem_del_quick = false;
+            bool has_batch_lbl_quick = false;
+            for (const auto& q : cm_ri.quick_bar) {
+                if (q.action == blink::app::CtxAction::RemoteDeleteItem) has_rem_del_quick = true;
+                if (q.action == blink::app::CtxAction::Rename && q.label == L"批量重命名") has_batch_lbl_quick = true;
+            }
+            auto has_act = [](const std::vector<blink::app::CtxMenuItem>& items, blink::app::CtxAction a) {
+                for (const auto& it : items) if (it.action == a) return true;
+                return false;
+            };
+
+            blink::app::CtxMenuState cm_single_dir;
+            cm_single_dir.OpenForRemoteItem(0, 100.0f, 100.0f, 1280.0f, 800.0f, true, false, false, false, 1);
+
+            blink::app::CtxMenuState cm_re;
+            cm_re.OpenForRemoteEmpty(0, 100.0f, 100.0f, 1280.0f, 800.0f, true, true, false);
+
+            const std::wstring k1 = blink::core::SidebarTreeState::MakeNodeKey(L"rem:0", L"/Work//Blink/", true);
+            const std::wstring k2 = blink::core::SidebarTreeState::MakeNodeKey(L"rem:0", L"Work\Blink", true);
+            const std::wstring kr1 = blink::core::SidebarTreeState::MakeNodeKey(L"rem:0", L"./", true);
+            const std::wstring kr2 = blink::core::SidebarTreeState::MakeNodeKey(L"rem:0", L"/", true);
+
+            Check(has_rem_del_quick && has_batch_lbl_quick &&
+                  has_act(cm_ri.items, blink::app::CtxAction::QuickPreview) &&
+                  has_act(cm_ri.items, blink::app::CtxAction::PasteClipboardImage) &&
+                  has_act(cm_ri.items, blink::app::CtxAction::PasteClipboardText) &&
+                  has_act(cm_ri.items, blink::app::CtxAction::Properties) &&
+                  has_act(cm_single_dir.items, blink::app::CtxAction::OpenInNewWindow) &&
+                  has_act(cm_re.items, blink::app::CtxAction::OpenTerminal) &&
+                  has_act(cm_re.items, blink::app::CtxAction::Properties) &&
+                  k1 == k2 && kr1 == kr2,
+                  "Remote ContextMenu items (Properties, QuickPreview, NewWindow, BatchRename, DirectPaste, SSH Terminal) and SidebarTree keys match Local parity");
+        }
+
+        // 28h. Live WebDAV RemoteUpload & RemoteDownload allow_overwrite=false protocol guard
+        {
+            const std::wstring dav_dir = blink::core::JoinPath(root, L"cfl_28h_dav");
+            const std::wstring loc_dir = blink::core::JoinPath(root, L"cfl_28h_loc");
+            CreateDirectoryW(dav_dir.c_str(), nullptr);
+            CreateDirectoryW(loc_dir.c_str(), nullptr);
+
+            const std::wstring srv_f = blink::core::JoinPath(dav_dir, L"config.json");
+            TouchFile(srv_f, "{"ver":1}");
+            const std::wstring up_src = blink::core::JoinPath(loc_dir, L"new_config.json");
+            TouchFile(up_src, "{"ver":2}");
+
+            const uint16_t port = 47821;
+            blink::remote::ShareConfig scfg;
+            scfg.enabled = true;
+            scfg.enable_webdav = true;
+            scfg.enable_ftp = false;
+            scfg.enable_sftp = false;
+            scfg.bind_address = L"127.0.0.1";
+            scfg.port = port;
+            scfg.username = L"cfluser";
+            scfg.password = L"cflpass_2921";
+            scfg.shares.push_back({L"CflDAV", dav_dir, false, true});
+
+            std::wstring srv_err;
+            const bool started = blink::remote::StartOrUpdateShareServer(scfg, &srv_err);
+
+            blink::remote::RemoteProfile prof;
+            prof.name = L"CflGuardTest";
+            prof.protocol = blink::remote::RemoteProtocol::WebDav;
+            prof.endpoint = L"http://127.0.0.1:" + std::to_wstring(port);
+            prof.port = port;
+            prof.username = scfg.username;
+            prof.password = scfg.password;
+            prof.remote_root = L"/CflDAV";
+            prof.allow_http = true;
+
+            const auto up_denied = blink::remote::RemoteUpload(prof, up_src, L"/CflDAV/config.json", nullptr, false);
+            const std::string srv_after_denied = ReadAllBytes(srv_f);
+            const auto up_allowed = blink::remote::RemoteUpload(prof, up_src, L"/CflDAV/config.json", nullptr, true);
+            const std::string srv_after_allowed = ReadAllBytes(srv_f);
+
+            const std::wstring dl_target = blink::core::JoinPath(loc_dir, L"existing_local.json");
+            TouchFile(dl_target, "LOCAL_PROTECTED");
+            const auto dl_denied = blink::remote::RemoteDownload(prof, L"/CflDAV/config.json", dl_target, nullptr, false);
+            const std::string loc_after_denied = ReadAllBytes(dl_target);
+            const auto dl_allowed = blink::remote::RemoteDownload(prof, L"/CflDAV/config.json", dl_target, nullptr, true);
+            const std::string loc_after_allowed = ReadAllBytes(dl_target);
+
+            blink::remote::StopShareServer();
+
+            Check(started &&
+                  !up_denied.ok && srv_after_denied == "{"ver":1}" &&
+                  up_allowed.ok && srv_after_allowed == "{"ver":2}" &&
+                  !dl_denied.ok && loc_after_denied == "LOCAL_PROTECTED" &&
+                  dl_allowed.ok && loc_after_allowed == "{"ver":2}",
+                  "RemoteUpload and RemoteDownload strictly enforce allow_overwrite=false and allow_overwrite=true");
+        }
+    }
+
     // Clean up temp folder
     blink::ops::DeletePathsPermanently(nullptr, {root}, true);
 

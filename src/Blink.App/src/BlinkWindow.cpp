@@ -2,8 +2,10 @@
 #include "Blink/Core/Logger.h"
 #include <commdlg.h>
 #include <dbt.h>
+#include "ConflictDialog.h"
 #include "DragDrop.h"
 #include "FolderPickerDialog.h"
+#include "PropertiesDialog.h"
 #include "RemoteDialog.h"
 #include "RemoteManagerDialog.h"
 #include "SettingsDialog.h"
@@ -48,6 +50,14 @@ struct SshHostKeyUiReq {
     std::condition_variable cv;
     bool done = false;
     bool approved = false;
+};
+
+struct TransferConflictUiReq {
+    ops::TransferConflictInfo info;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    ops::ConflictResolution result{};
 };
 
 void ForceWindowToForeground(HWND hw) {
@@ -860,31 +870,7 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == VK_RIGHT) { GoForward(); return 0; }
             if (wp == VK_UP) { GoUp(); return 0; }
             if (wp == VK_RETURN) {
-                const auto& ap = tabs_[static_cast<size_t>(active_tab_)].Active();
-                if (ap.IsRecycleBin()) {
-                    const auto rb_sel = SelectedRecycleBinItemsOfPane(ap, true);
-                    if (rb_sel.size() == 1) {
-                        OpenBlinkPropertiesForPath(rb_sel[0].data_r_path,
-                                                   rb_sel[0].display_name,
-                                                   L"回收站（原位置：" + rb_sel[0].original_path + L"）");
-                    } else if (rb_sel.size() > 1) {
-                        std::vector<std::wstring> r_paths;
-                        for (const auto& it : rb_sel) r_paths.push_back(it.data_r_path);
-                        POINT pt{};
-                        GetCursorPos(&pt);
-                        LaunchShellHost(r_paths, true, pt);
-                    }
-                    return 0;
-                }
-                auto paths = SelectedPathsOfActivePane();
-                if (paths.size() > 1) {
-                    POINT pt{};
-                    GetCursorPos(&pt);
-                    LaunchShellHost(paths, true, pt);
-                } else {
-                    const std::wstring target = !paths.empty() ? paths[0] : ap.current_path;
-                    if (!target.empty()) OpenBlinkPropertiesForPath(target);
-                }
+                OpenPropertiesForActiveSelection();
                 return 0;
             }
             return DefWindowProcW(hwnd_, msg, wp, lp);
@@ -1151,6 +1137,28 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                     {
                         std::lock_guard<std::mutex> lk(req->mu);
                         req->approved = ok;
+                        req->done = true;
+                    }
+                    req->cv.notify_all();
+                }
+            }
+            return 0;
+        }
+        case kMsgTransferConflictPrompt: {
+            auto* holder = reinterpret_cast<std::shared_ptr<TransferConflictUiReq>*>(lp);
+            if (holder) {
+                std::shared_ptr<TransferConflictUiReq> req = std::move(*holder);
+                delete holder;
+                if (req) {
+                    ops::ConflictResolution res{ops::ConflictAction::Cancel, false};
+                    if (!shutting_down_.load(std::memory_order_relaxed) &&
+                        !transfer_cancel_.load(std::memory_order_relaxed) &&
+                        hwnd_ && IsWindow(hwnd_)) {
+                        res = ShowBlinkConflictDialog(hwnd_, req->info, settings_.theme, palette_);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(req->mu);
+                        req->result = res;
                         req->done = true;
                     }
                     req->cv.notify_all();
@@ -2487,11 +2495,9 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
             case HitKind::PreviewExtractBtn:
                 ExtractSelectedArchive();
                 return;
-            case HitKind::PreviewPropsBtn: {
-                auto paths = SelectedPathsOfActivePane();
-                if (!paths.empty()) OpenBlinkPropertiesForPath(paths[0]);
+            case HitKind::PreviewPropsBtn:
+                OpenPropertiesForActiveSelection();
                 return;
-            }
             case HitKind::HiddenToggle:
                 settings_.show_hidden = !settings_.show_hidden;
                 core::SaveSettings(settings_);
@@ -3061,7 +3067,8 @@ void BlinkWindow::OnRButtonUp(float x, float y) {
             const auto* e = pane.EntryAtVisible(h.param);
             const bool is_dir = e ? e->is_directory : false;
             if (IsPaneRemote(pane)) {
-                ctx_menu_.OpenForRemoteItem(h.param2, x, y, W, H, is_dir, clip_img, clip_txt, has_fclip);
+                ctx_menu_.OpenForRemoteItem(h.param2, x, y, W, H, is_dir, clip_img, clip_txt, has_fclip,
+                                            std::max<size_t>(1, pane.SelectedCount()));
             } else if (pane.IsRecycleBin()) {
                 ctx_menu_.OpenForRecycleBinItem(h.param2, x, y, W, H);
             } else {
@@ -4359,17 +4366,30 @@ void BlinkWindow::SyncShellSelectFolder(bool force_reregister) {
 
 void BlinkWindow::SaveTabSession() {
     if (opts_.measure_startup || !opts_.bench_dir.empty()) return;
+    auto serialize_pane_loc = [&](const FilePane& p) -> std::wstring {
+        if (p.is_search_view) {
+            if (p.saved_remote_idx_before_search >= 0 &&
+                p.saved_remote_idx_before_search < static_cast<int>(remotes_.size())) {
+                return remote::FormatRemoteLocationUri(
+                    remotes_[static_cast<size_t>(p.saved_remote_idx_before_search)],
+                    p.saved_remote_dir_before_search);
+            }
+            return p.current_path;
+        }
+        if (IsPaneRemote(p)) {
+            return remote::FormatRemoteLocationUri(remotes_[static_cast<size_t>(p.remote_idx)], p.remote_dir);
+        }
+        return p.current_path;
+    };
     settings_.session_tabs.clear();
     for (const auto& t : tabs_) {
-        settings_.session_tabs.push_back((t.panes[0].is_search_view || t.panes[0].IsRemote()) ? L"" : t.panes[0].current_path);
+        settings_.session_tabs.push_back(serialize_pane_loc(t.panes[0]));
     }
     settings_.session_active_tab = std::clamp(active_tab_, 0, std::max(0, static_cast<int>(tabs_.size()) - 1));
     if (active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
         const auto& ws = tabs_[static_cast<size_t>(active_tab_)];
         settings_.split_pane = ws.split_mode;
-        settings_.session_split_right_path = (ws.split_mode && !ws.panes[1].is_search_view && !ws.panes[1].IsRemote())
-            ? ws.panes[1].current_path
-            : L"";
+        settings_.session_split_right_path = ws.split_mode ? serialize_pane_loc(ws.panes[1]) : L"";
     }
     core::SaveSettings(settings_);
 }
@@ -4888,17 +4908,106 @@ void BlinkWindow::ReleaseDriveHandles(wchar_t drive_letter) {
     }
 }
 
+ops::ConflictResolution BlinkWindow::PromptTransferConflictFromWorker(const ops::TransferConflictInfo& info) {
+    if (shutting_down_.load(std::memory_order_relaxed) ||
+        transfer_cancel_.load(std::memory_order_relaxed) ||
+        !hwnd_ || !IsWindow(hwnd_)) {
+        return {ops::ConflictAction::Cancel, false};
+    }
+    const DWORD ui_tid = GetWindowThreadProcessId(hwnd_, nullptr);
+    if (GetCurrentThreadId() == ui_tid) {
+        return ShowBlinkConflictDialog(hwnd_, info, settings_.theme, palette_);
+    }
+
+    auto req = std::make_shared<TransferConflictUiReq>();
+    req->info = info;
+    auto* heap_ref = new std::shared_ptr<TransferConflictUiReq>(req);
+    if (!PostMessageW(hwnd_, kMsgTransferConflictPrompt, 0, reinterpret_cast<LPARAM>(heap_ref))) {
+        delete heap_ref;
+        return {ops::ConflictAction::Cancel, false};
+    }
+    std::unique_lock<std::mutex> lk(req->mu);
+    while (!req->done) {
+        if (shutting_down_.load(std::memory_order_relaxed) ||
+            transfer_cancel_.load(std::memory_order_relaxed) ||
+            !IsWindow(hwnd_)) {
+            return {ops::ConflictAction::Cancel, false};
+        }
+        req->cv.wait_for(lk, std::chrono::milliseconds(100));
+    }
+    return req->result;
+}
+
+void BlinkWindow::OpenSshTerminalForRemoteProfile(const remote::RemoteProfile& prof,
+                                                  const std::wstring& remote_dir,
+                                                  const std::wstring& preferred_shell) {
+    if (prof.protocol != remote::RemoteProtocol::Sftp) {
+        status_toast_ = L"WebDAV 存储不支持交互式远程终端（SFTP 连接可直接打开 SSH 终端）";
+        Render();
+        return;
+    }
+    if (!remote::IsSafeSshToken(prof.endpoint) ||
+        (!prof.username.empty() && !remote::IsSafeSshToken(prof.username))) {
+        status_toast_ = L"该 SFTP 服务器地址或用户名包含特殊字符，无法直接拼接 SSH 命令";
+        Render();
+        return;
+    }
+
+    const uint16_t port = prof.port ? prof.port : 22;
+    const std::wstring rdir = remote::NormalizeRemotePath(remote_dir);
+    std::wstring escaped_rdir;
+    escaped_rdir.reserve(rdir.size() + 8);
+    for (wchar_t ch : rdir) {
+        if (ch == L'\'') escaped_rdir += L"'\\''";
+        else if (ch >= 32 && ch != L'"' && ch != L'`' && ch != L'$') escaped_rdir.push_back(ch);
+    }
+    if (escaped_rdir.empty()) escaped_rdir = L"/";
+
+    std::wstring ssh_args = L"-t -p " + std::to_wstring(port);
+    if (!prof.key_path.empty() && prof.key_path.find(L'"') == std::wstring::npos) {
+        ssh_args += L" -i \"" + prof.key_path + L"\"";
+    }
+    const std::wstring target_host = prof.username.empty()
+        ? prof.endpoint
+        : (prof.username + L"@" + prof.endpoint);
+    ssh_args += L" " + target_host + L" \"cd '" + escaped_rdir + L"' 2>/dev/null; exec ${SHELL:-/bin/sh} -l\"";
+
+    bool launched = false;
+    if (preferred_shell.empty() || preferred_shell == L"wt") {
+        const std::wstring wt_args = L"ssh.exe " + ssh_args;
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd_, L"open", L"wt.exe", wt_args.c_str(), nullptr, SW_SHOWNORMAL)) > 32) {
+            launched = true;
+        }
+    }
+    if (!launched) {
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd_, L"open", L"ssh.exe", ssh_args.c_str(), nullptr, SW_SHOWNORMAL)) > 32) {
+            launched = true;
+        }
+    }
+    status_toast_ = launched
+        ? (L"已打开远程 SSH 终端：" + target_host + L":" + rdir)
+        : L"无法启动系统 OpenSSH 客户端 (ssh.exe)";
+    Render();
+}
+
 void BlinkWindow::OpenTerminalInActivePane(const std::wstring& shell_cmd) {
     auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
-    std::wstring dir = (!pane.IsRemote() && !pane.current_path.empty()) ? pane.current_path : L"";
-    if (dir.empty()) {
+    if (IsPaneRemote(pane)) {
+        OpenSshTerminalForRemoteProfile(remotes_[static_cast<size_t>(pane.remote_idx)], pane.remote_dir, shell_cmd);
+        return;
+    }
+    std::wstring dir = !pane.current_path.empty() ? pane.current_path : L"";
+    if (dir.empty() || pane.IsRecycleBin()) {
         wchar_t prof[MAX_PATH]{};
         if (GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH) > 0) dir = prof;
     }
     if (shell_cmd == L"wt") {
         const std::wstring args = dir.empty() ? std::wstring{} : (L"-d \"" + dir + L"\"");
-        ShellExecuteW(hwnd_, L"open", L"wt.exe", args.empty() ? nullptr : args.c_str(),
-                      dir.empty() ? nullptr : dir.c_str(), SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd_, L"open", L"wt.exe", args.empty() ? nullptr : args.c_str(),
+                                                    dir.empty() ? nullptr : dir.c_str(), SW_SHOWNORMAL)) <= 32) {
+            ShellExecuteW(hwnd_, L"open", L"powershell.exe", nullptr,
+                          dir.empty() ? nullptr : dir.c_str(), SW_SHOWNORMAL);
+        }
     } else {
         const std::wstring exe = (shell_cmd == L"cmd") ? L"cmd.exe"
                                : (shell_cmd == L"pwsh") ? L"pwsh.exe" : L"powershell.exe";

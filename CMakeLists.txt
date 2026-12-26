@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlinkV2 VERSION 2.9.20 LANGUAGES C CXX)
+project(BlinkV2 VERSION 2.9.21 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -204,6 +204,7 @@ add_executable(Blink WIN32
     src/Blink.App/src/SettingsDialog.cpp
     src/Blink.App/src/PropertiesDialog.cpp
     src/Blink.App/src/BatchRenameDialog.cpp
+    src/Blink.App/src/ConflictDialog.cpp
     src/Blink.App/src/DragDrop.cpp
     src/Blink.App/src/BlinkWindow.cpp
     src/Blink.App/src/BlinkNavigation.cpp

@@ -451,6 +451,11 @@ private:
     void ActivateFromSpare(StartupOptions child_opts);
     void ShowOrUpdateTabGhost(POINT screen_pt, const std::wstring& title, bool merge_ready);
     void HideTabGhost();
+    ops::ConflictResolution PromptTransferConflictFromWorker(const ops::TransferConflictInfo& info);
+    void OpenPropertiesForActiveSelection();
+    void OpenSshTerminalForRemoteProfile(const remote::RemoteProfile& prof,
+                                         const std::wstring& remote_dir,
+                                         const std::wstring& preferred_shell = L"");
     void OpenBlinkPropertiesForPath(const std::wstring& path,
                                     const std::wstring& display_name_override = L"",
                                     const std::wstring& display_location_override = L"");
@@ -513,6 +518,7 @@ private:
     static constexpr UINT kMsgFolderSizesReady = WM_APP + 24;
     static constexpr UINT kMsgDeferredShellLaunch = WM_APP + 25;
     static constexpr UINT kMsgShellLaunchToast = WM_APP + 26;
+    static constexpr UINT kMsgTransferConflictPrompt = WM_APP + 27;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr UINT_PTR kSpareWarmTimerId = 2;
     static constexpr UINT_PTR kClipDebounceTimerId = 3;

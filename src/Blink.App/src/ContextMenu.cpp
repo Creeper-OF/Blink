@@ -577,12 +577,12 @@ void CtxMenuState::OpenForSidebarTreeNode(int tree_row_idx, bool is_expanded, bo
     }
     items.push_back({L"", L"", L"", CtxAction::None, true});
     items.push_back({L"★", L"添加到固定收藏", L"", CtxAction::SidebarTreePin});
+    items.push_back({L">_", is_remote ? L"在终端中打开 (SSH)" : L"在终端中打开", L"", CtxAction::SidebarTreeTerminal});
     if (!is_remote) {
-        items.push_back({L">_", L"在终端中打开", L"", CtxAction::SidebarTreeTerminal});
         items.push_back({L"⇄", L"共享此文件夹…", L"", CtxAction::SidebarTreeShare});
-        items.push_back({L"", L"", L"", CtxAction::None, true});
-        items.push_back({L"ⓘ", L"属性", L"", CtxAction::SidebarTreeProperties});
     }
+    items.push_back({L"", L"", L"", CtxAction::None, true});
+    items.push_back({L"ⓘ", L"属性", L"", CtxAction::SidebarTreeProperties});
 
     LayoutPopup(x, y, win_w, win_h);
 }
@@ -621,7 +621,8 @@ void CtxMenuState::OpenForRemote(int remote_idx, float x, float y, float win_w, 
 }
 
 void CtxMenuState::OpenForRemoteItem(int pane_idx, float x, float y, float win_w, float win_h, bool is_dir,
-                                     bool can_paste_image, bool can_paste_text, bool has_file_clip) {
+                                     bool can_paste_image, bool can_paste_text, bool has_file_clip,
+                                     size_t selected_count) {
     open = true;
     for_items = true;
     target_pane = pane_idx;
@@ -634,22 +635,34 @@ void CtxMenuState::OpenForRemoteItem(int pane_idx, float x, float y, float win_w
     shell_ext_loaded = false;
     shell_ext_items.clear();
 
+    const bool multi = (selected_count >= 2);
     quick_bar = {
         {L"✂", L"剪切", L"Ctrl+X", CtxAction::Cut, false, false},
         {L"❐", L"复制", L"Ctrl+C", CtxAction::Copy, false, false},
-        {L"✎", L"重命名", L"F2", CtxAction::Rename, false, false},
-        {L"✕", L"删除", L"Del", CtxAction::DeleteRecycle, false, true},
+        {L"✎", multi ? L"批量重命名" : L"重命名", L"F2", CtxAction::Rename, false, false},
+        {L"✕", L"删除", L"Del", CtxAction::RemoteDeleteItem, false, true},
     };
 
     items.clear();
     items.push_back({L"▶", is_dir ? L"打开" : L"打开 / 播放", L"Enter", CtxAction::Open});
-    if (is_dir) {
+    if (is_dir && !multi) {
         items.push_back({L"⊞", L"在新标签页中打开", L"", CtxAction::OpenInNewTab});
+        items.push_back({L"❐", L"在新窗口中打开", L"", CtxAction::OpenInNewWindow});
+    }
+    items.push_back({L"👁", L"快速预览", L"Space", CtxAction::QuickPreview});
+    if (multi) {
+        items.push_back({L"✎", L"批量重命名…", L"F2", CtxAction::Rename});
     }
     items.push_back({L"⌘", L"复制文件地址", L"", CtxAction::CopyPath});
     items.push_back({L"⬇", is_dir ? L"下载到本地文件夹..." : L"另存到本地...", L"", CtxAction::RemoteDownloadTo});
     items.push_back({L"", L"", L"", CtxAction::None, true});
     items.push_back({L"📋", L"粘贴", L"Ctrl+V", CtxAction::Paste});
+    if (can_paste_image) {
+        items.push_back({L"🖼", L"粘贴截图为 PNG", has_file_clip ? L"" : L"Ctrl+V", CtxAction::PasteClipboardImage});
+    }
+    if (can_paste_text) {
+        items.push_back({L"📝", L"粘贴文本为 TXT", L"Ctrl+Shift+V", CtxAction::PasteClipboardText});
+    }
     items.push_back({L"＋", L"新建文件夹", L"Ctrl+Shift+N", CtxAction::NewFolder});
     items.push_back({L"📄", L"新建文本文档", L"", CtxAction::NewTextFile});
     items.push_back({L"⬆", L"上传本地文件到此处...", L"", CtxAction::RemoteUploadFiles});
@@ -657,6 +670,8 @@ void CtxMenuState::OpenForRemoteItem(int pane_idx, float x, float y, float win_w
     items.push_back({L"↻", L"刷新", L"F5", CtxAction::Refresh});
     items.push_back({L"☰", L"切换视图模式", L"", CtxAction::ToggleView});
     items.push_back({L"◫", L"切换左右分屏", L"F3", CtxAction::ToggleSplit});
+    items.push_back({L"", L"", L"", CtxAction::None, true});
+    items.push_back({L"ⓘ", L"属性", L"Alt+Enter", CtxAction::Properties});
 
     LayoutPopup(x, y, win_w, win_h);
 }
@@ -710,6 +725,9 @@ void CtxMenuState::OpenForRemoteEmpty(int pane_idx, float x, float y, float win_
     items.push_back(std::move(sort_root));
     items.push_back(std::move(grp_root));
     items.push_back({L"◫", L"切换左右分屏", L"F3", CtxAction::ToggleSplit});
+    items.push_back({L">_", L"在终端中打开 (SSH)", L"", CtxAction::OpenTerminal});
+    items.push_back({L"", L"", L"", CtxAction::None, true});
+    items.push_back({L"ⓘ", L"目录属性", L"Alt+Enter", CtxAction::Properties});
 
     LayoutPopup(x, y, win_w, win_h);
 }

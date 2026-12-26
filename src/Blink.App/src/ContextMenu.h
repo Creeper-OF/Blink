@@ -274,7 +274,8 @@ struct CtxMenuState {
     void OpenForRemote(int remote_idx, float x, float y, float win_w, float win_h,
                        bool can_mount = false, const std::wstring& mounted_drive = L"");
     void OpenForRemoteItem(int pane_idx, float x, float y, float win_w, float win_h, bool is_dir,
-                           bool can_paste_image = false, bool can_paste_text = false, bool has_file_clip = false);
+                           bool can_paste_image = false, bool can_paste_text = false, bool has_file_clip = false,
+                           size_t selected_count = 1);
     void OpenForRemoteEmpty(int pane_idx, float x, float y, float win_w, float win_h,
                             bool can_paste_image = false, bool can_paste_text = false, bool has_file_clip = false,
                             int group_by_mode = 0, bool has_collapsed_groups = false,

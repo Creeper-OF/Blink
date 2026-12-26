@@ -21,6 +21,9 @@ enum CtrlId : int {
 
 struct BatchDlgState {
     const std::vector<std::wstring>* paths = nullptr;
+    const remote::RemoteProfile* remote_prof = nullptr;
+    const std::vector<ops::BatchRenameInputItem>* remote_items = nullptr;
+    const std::vector<std::wstring>* remote_siblings = nullptr;
     ops::UndoManager* undo = nullptr;
     std::wstring* out_msg = nullptr;
     std::vector<ops::BatchRenamePreview> plan;
@@ -48,14 +51,22 @@ std::wstring GetEditText(HWND h) {
 }
 
 void RefreshPreview(BatchDlgState* st) {
-    if (!st || !st->paths || !st->lb_preview) return;
+    if (!st || (!st->paths && !st->remote_items) || !st->lb_preview) return;
     const std::wstring find_s = GetEditText(st->ed_find);
     const std::wstring rep_s = GetEditText(st->ed_replace);
     const std::wstring pre_s = GetEditText(st->ed_prefix);
     const std::wstring suf_s = GetEditText(st->ed_suffix);
     const bool num = (SendMessageW(st->chk_num, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
-    st->plan = ops::PreviewBatchRename(*st->paths, find_s, rep_s, pre_s, suf_s, num);
+    if (st->remote_prof && st->remote_items) {
+        const std::vector<std::wstring> empty_sibs;
+        const auto& sibs = st->remote_siblings ? *st->remote_siblings : empty_sibs;
+        const bool case_sens = (st->remote_prof->protocol == remote::RemoteProtocol::Sftp);
+        st->plan = ops::PreviewBatchRenameItems(*st->remote_items, sibs, find_s, rep_s, pre_s, suf_s,
+                                                num, true, case_sens);
+    } else {
+        st->plan = ops::PreviewBatchRename(*st->paths, find_s, rep_s, pre_s, suf_s, num);
+    }
     SendMessageW(st->lb_preview, LB_RESETCONTENT, 0, 0);
 
     int conflicts = 0;
@@ -141,12 +152,41 @@ LRESULT CALLBACK BatchDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (id == kIdOk && st && !st->has_conflict) {
-                const auto res = ops::ExecuteBatchRename(st->plan, st->undo);
-                st->accepted = res.ok;
-                if (st->out_msg) {
-                    *st->out_msg = res.ok
-                        ? (L"批量重命名完成（" + std::to_wstring(st->plan.size()) + L" 项，可 Ctrl+Z 撤销）")
-                        : res.message;
+                if (st->remote_prof) {
+                    int renamed = 0;
+                    std::wstring err;
+                    bool ok_all = true;
+                    for (const auto& item : st->plan) {
+                        if (item.old_name == item.new_name) continue;
+                        const std::wstring src_norm = remote::NormalizeRemotePath(item.full_old_path);
+                        const size_t sl = src_norm.find_last_of(L'/');
+                        const std::wstring parent = (sl == std::wstring::npos || sl == 0) ? L"/" : src_norm.substr(0, sl);
+                        const std::wstring dst_norm = (parent == L"/") ? (L"/" + item.new_name) : (parent + L"/" + item.new_name);
+                        const auto r = remote::RemoteMove(*st->remote_prof, src_norm, dst_norm, false);
+                        if (!r.ok) {
+                            err = L"远端重命名 " + item.old_name + L" 失败：" + r.message;
+                            ok_all = false;
+                            break;
+                        }
+                        remote::RemoveCachedRemoteDir(*st->remote_prof, src_norm);
+                        remote::RemoveCachedRemoteDir(*st->remote_prof, parent);
+                        remote::RenameSavedRemoteFile(*st->remote_prof, src_norm, dst_norm);
+                        ++renamed;
+                    }
+                    st->accepted = ok_all && renamed > 0;
+                    if (st->out_msg) {
+                        *st->out_msg = ok_all
+                            ? (L"远端批量重命名完成（已重命名 " + std::to_wstring(renamed) + L" 项）")
+                            : err;
+                    }
+                } else {
+                    const auto res = ops::ExecuteBatchRename(st->plan, st->undo);
+                    st->accepted = res.ok;
+                    if (st->out_msg) {
+                        *st->out_msg = res.ok
+                            ? (L"批量重命名完成（" + std::to_wstring(st->plan.size()) + L" 项，可 Ctrl+Z 撤销）")
+                            : res.message;
+                    }
                 }
                 st->done = true;
                 DestroyWindow(hwnd);
@@ -232,6 +272,69 @@ bool ShowBatchRenameDialog(HWND owner,
     }
     EnableWindow(owner, TRUE);
     SetForegroundWindow(owner);
+    return st.accepted;
+}
+
+bool ShowRemoteBatchRenameDialog(HWND owner,
+                                 const remote::RemoteProfile& profile,
+                                 const std::vector<ops::BatchRenameInputItem>& items,
+                                 const std::vector<std::wstring>& existing_sibling_names,
+                                 std::wstring* out_message) {
+    if (items.size() < 2) return false;
+
+    static bool registered_check = false;
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    const wchar_t* cls = L"BlinkBatchRenameDialogClass";
+    WNDCLASSEXW probe{sizeof(probe)};
+    if (!registered_check && !GetClassInfoExW(inst, cls, &probe)) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = &BatchDlgProc;
+        wc.hInstance = inst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.lpszClassName = cls;
+        RegisterClassExW(&wc);
+        registered_check = true;
+    }
+
+    BatchDlgState st;
+    st.remote_prof = &profile;
+    st.remote_items = &items;
+    st.remote_siblings = &existing_sibling_names;
+    st.out_msg = out_message;
+
+    RECT orc{};
+    if (owner && IsWindow(owner)) GetWindowRect(owner, &orc);
+    const int w = 568;
+    const int h = 432;
+    const int x = (owner && IsWindow(owner)) ? (orc.left + std::max(0, static_cast<int>((orc.right - orc.left - w) / 2))) : CW_USEDEFAULT;
+    const int y = (owner && IsWindow(owner)) ? (orc.top + std::max(0, static_cast<int>((orc.bottom - orc.top - h) / 2))) : CW_USEDEFAULT;
+
+    if (owner && IsWindow(owner)) EnableWindow(owner, FALSE);
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        cls,
+        L"Blink — 远端批量重命名",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        x, y, w, h,
+        owner, nullptr, inst, &st);
+
+    if (dlg) {
+        ShowWindow(dlg, SW_SHOW);
+        UpdateWindow(dlg);
+        MSG msg{};
+        while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            if (!IsDialogMessageW(dlg, &msg)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    if (owner && IsWindow(owner)) {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
     return st.accepted;
 }
 

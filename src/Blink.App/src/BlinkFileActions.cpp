@@ -1,5 +1,6 @@
 #include "BlinkWindow.h"
 #include "BatchRenameDialog.h"
+#include "ConflictDialog.h"
 #include "DragDrop.h"
 #include "PropertiesDialog.h"
 #include "RemoteDialog.h"
@@ -183,6 +184,11 @@ void BlinkWindow::StartRecycleToRemoteTransfer(std::vector<ops::RecycleBinItem> 
                                                std::wstring target_remote_dir,
                                                bool consume_from_recycle_bin) {
     if (items.empty() || target_remote_idx < 0 || target_remote_idx >= static_cast<int>(remotes_.size())) return;
+    if (transfer_active_) {
+        status_toast_ = L"当前已有传输任务正在进行，请稍候…";
+        Render();
+        return;
+    }
     ops::RecycleDragSession stage;
     if (!ops::PrepareRecycleBinDragSession(items, stage)) {
         status_toast_ = L"准备回收站上传文件失败";
@@ -191,74 +197,233 @@ void BlinkWindow::StartRecycleToRemoteTransfer(std::vector<ops::RecycleBinItem> 
     }
     const auto prof = remotes_[static_cast<size_t>(target_remote_idx)];
     const std::wstring base_rdir = remote::NormalizeRemotePath(target_remote_dir);
-    status_toast_ = L"正在将回收站中的 " + std::to_wstring(stage.staged_paths.size()) + L" 项上传到远端…";
+
+    transfer_active_ = true;
+    transfer_phase_ = 0.0f;
+    transfer_cancel_.store(false, std::memory_order_relaxed);
+    transfer_done_bytes_.store(0, std::memory_order_relaxed);
+    transfer_total_bytes_.store(0, std::memory_order_relaxed);
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    transfer_start_qpc_ = qpc.QuadPart;
+    transfer_label_ = L"正在将回收站中的 " + std::to_wstring(stage.staged_paths.size()) + L" 项上传到远端…";
+    status_toast_ = transfer_label_;
+    KickAnimation();
     Render();
 
     HWND target = hwnd_;
     pool_.Post(core::TaskLane::HeavyIo,
                [this, target, prof, base_rdir, consume_from_recycle_bin,
                 session = std::move(stage)]() mutable {
-                   std::function<bool(const std::wstring&, const std::wstring&, std::wstring&)> upload_node =
-                       [&](const std::wstring& local_p, const std::wstring& dst_r, std::wstring& err_out) -> bool {
-                           const DWORD attr = GetFileAttributesW(local_p.c_str());
-                           if (attr == INVALID_FILE_ATTRIBUTES) {
+                   enum class SubPolicy : uint8_t { Prompt = 0, OverwriteAll, SkipAll };
+                   const bool case_sens = (prof.protocol == remote::RemoteProtocol::Sftp);
+                   auto norm_key = [&](const std::wstring& s) {
+                       return case_sens ? s : core::ToLowerFast(s);
+                   };
+                   auto join_remote = [](const std::wstring& dir, const std::wstring& leaf) -> std::wstring {
+                       const std::wstring d = remote::NormalizeRemotePath(dir);
+                       return (d == L"/") ? (L"/" + leaf) : (d + L"/" + leaf);
+                   };
+
+                   std::unordered_map<std::wstring, std::unordered_map<std::wstring, remote::RemoteEntry>> dir_map;
+                   auto get_dir_entries = [&](const std::wstring& rdir) -> std::unordered_map<std::wstring, remote::RemoteEntry>& {
+                       const std::wstring nd = remote::NormalizeRemotePath(rdir);
+                       auto it = dir_map.find(nd);
+                       if (it != dir_map.end()) return it->second;
+                       auto& mp = dir_map[nd];
+                       const auto listed = remote::RemoteList(prof, nd, true);
+                       if (listed.ok) {
+                           for (const auto& re : listed.entries) {
+                               mp[norm_key(re.name)] = re;
+                           }
+                       }
+                       return mp;
+                   };
+
+                   bool has_sticky_file = false, has_sticky_dir = false, has_sticky_mm = false;
+                   ops::ConflictAction sticky_file = ops::ConflictAction::Cancel;
+                   ops::ConflictAction sticky_dir = ops::ConflictAction::Cancel;
+                   ops::ConflictAction sticky_mm = ops::ConflictAction::Cancel;
+                   size_t skipped_cnt = 0;
+
+                   std::function<bool(const std::wstring&, const std::wstring&, const std::wstring&, SubPolicy, std::wstring&)> upload_node =
+                       [&](const std::wstring& local_p, const std::wstring& r_parent, const std::wstring& leaf,
+                           SubPolicy fpol, std::wstring& err_out) -> bool {
+                           if (transfer_cancel_.load(std::memory_order_relaxed)) {
+                               err_out = L"操作已取消";
+                               return false;
+                           }
+                           WIN32_FILE_ATTRIBUTE_DATA fad{};
+                           if (!GetFileAttributesExW(local_p.c_str(), GetFileExInfoStandard, &fad)) {
                                err_out = L"待上传暂存文件不存在";
                                return false;
                            }
-                           if ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                               remote::RemoteMakeDir(prof, dst_r);
+                           const bool src_is_dir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                           const uint64_t src_sz = src_is_dir
+                               ? 0ULL
+                               : ((static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow);
+                           const uint64_t src_ft = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                                                   fad.ftLastWriteTime.dwLowDateTime;
+
+                           auto& siblings = get_dir_entries(r_parent);
+                           const std::wstring key = norm_key(leaf);
+                           const auto ex_it = siblings.find(key);
+                           std::wstring dst_r = join_remote(r_parent, leaf);
+                           SubPolicy next_pol = fpol;
+                           bool allow_ow = false;
+
+                           if (ex_it != siblings.end()) {
+                               const auto ex = ex_it->second;
+                               ops::ConflictKind ck = ops::ConflictKind::FileOverwrite;
+                               if (!src_is_dir && !ex.is_directory) ck = ops::ConflictKind::FileOverwrite;
+                               else if (src_is_dir && ex.is_directory) ck = ops::ConflictKind::FolderMerge;
+                               else if (!src_is_dir && ex.is_directory) ck = ops::ConflictKind::TypeMismatchFileOverDir;
+                               else ck = ops::ConflictKind::TypeMismatchDirOverFile;
+
+                               auto suggest_alt = [&]() {
+                                   return ops::ResolveUniqueChildItemName(leaf, src_is_dir, [&](const std::wstring& cand) {
+                                       return siblings.contains(norm_key(cand));
+                                   });
+                               };
+
+                               ops::ConflictAction act = ops::ConflictAction::Cancel;
+                               if (ck == ops::ConflictKind::FileOverwrite) {
+                                   if (fpol == SubPolicy::OverwriteAll) act = ops::ConflictAction::OverwriteOrMerge;
+                                   else if (fpol == SubPolicy::SkipAll) act = ops::ConflictAction::Skip;
+                                   else if (has_sticky_file) act = sticky_file;
+                                   else {
+                                       ops::TransferConflictInfo info{
+                                           ck, consume_from_recycle_bin, leaf, L"回收站\" + leaf,
+                                           remote::FormatRemoteLocationUri(prof, dst_r),
+                                           src_sz, ex.size_bytes, src_ft, ex.modified_ft, suggest_alt()
+                                       };
+                                       const auto cr = PromptTransferConflictFromWorker(info);
+                                       act = cr.action;
+                                       if (cr.apply_to_all && act != ops::ConflictAction::Cancel) {
+                                           has_sticky_file = true; sticky_file = act;
+                                       }
+                                   }
+                               } else if (ck == ops::ConflictKind::FolderMerge) {
+                                   if (fpol == SubPolicy::OverwriteAll) act = ops::ConflictAction::MergeAndOverwriteFiles;
+                                   else if (fpol == SubPolicy::SkipAll) act = ops::ConflictAction::MergeAndSkipFiles;
+                                   else if (has_sticky_dir) act = sticky_dir;
+                                   else {
+                                       ops::TransferConflictInfo info{
+                                           ck, consume_from_recycle_bin, leaf, L"回收站\" + leaf,
+                                           remote::FormatRemoteLocationUri(prof, dst_r),
+                                           0, 0, src_ft, ex.modified_ft, suggest_alt()
+                                       };
+                                       const auto cr = PromptTransferConflictFromWorker(info);
+                                       act = cr.action;
+                                       if (cr.apply_to_all && act != ops::ConflictAction::Cancel) {
+                                           has_sticky_dir = true; sticky_dir = act;
+                                           if (act == ops::ConflictAction::MergeAndOverwriteFiles) {
+                                               has_sticky_file = true; sticky_file = ops::ConflictAction::OverwriteOrMerge;
+                                           } else if (act == ops::ConflictAction::MergeAndSkipFiles) {
+                                               has_sticky_file = true; sticky_file = ops::ConflictAction::Skip;
+                                           }
+                                       }
+                                   }
+                               } else {
+                                   if (has_sticky_mm) act = sticky_mm;
+                                   else {
+                                       ops::TransferConflictInfo info{
+                                           ck, consume_from_recycle_bin, leaf, L"回收站\" + leaf,
+                                           remote::FormatRemoteLocationUri(prof, dst_r),
+                                           src_sz, ex.size_bytes, src_ft, ex.modified_ft, suggest_alt()
+                                       };
+                                       const auto cr = PromptTransferConflictFromWorker(info);
+                                       act = cr.action;
+                                       if (cr.apply_to_all && act != ops::ConflictAction::Cancel) {
+                                           has_sticky_mm = true; sticky_mm = act;
+                                       }
+                                   }
+                               }
+
+                               if (act == ops::ConflictAction::Cancel) { err_out = L"传输已取消"; return false; }
+                               if (act == ops::ConflictAction::Skip) { ++skipped_cnt; return true; }
+                               if (act == ops::ConflictAction::KeepBoth) {
+                                   const std::wstring alt = suggest_alt();
+                                   return upload_node(local_p, r_parent, alt, fpol, err_out);
+                               }
+                               if (ck == ops::ConflictKind::TypeMismatchFileOverDir ||
+                                   ck == ops::ConflictKind::TypeMismatchDirOverFile) {
+                                   const auto dr = remote::RemoteDeleteRecursive(prof, dst_r, ex.is_directory);
+                                   if (!dr.ok) { err_out = dr.message; return false; }
+                                   siblings.erase(key);
+                               } else if (ck == ops::ConflictKind::FolderMerge) {
+                                   if (act == ops::ConflictAction::MergeAndOverwriteFiles) next_pol = SubPolicy::OverwriteAll;
+                                   else if (act == ops::ConflictAction::MergeAndSkipFiles) next_pol = SubPolicy::SkipAll;
+                               } else {
+                                   allow_ow = true;
+                               }
+                           }
+
+                           if (src_is_dir) {
+                               if (!siblings.contains(norm_key(leaf))) {
+                                   remote::RemoteMakeDir(prof, dst_r);
+                                   siblings[norm_key(leaf)] = {leaf, dst_r, true, 0, L"", src_ft};
+                               }
                                WIN32_FIND_DATAW fd{};
                                HANDLE hf = FindFirstFileW((local_p + L"\\*").c_str(), &fd);
                                if (hf != INVALID_HANDLE_VALUE) {
+                                   std::vector<std::wstring> cnames;
                                    do {
                                        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
                                        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
-                                       const std::wstring child_l = core::JoinPath(local_p, fd.cFileName);
-                                       const std::wstring child_r = (dst_r == L"/")
-                                           ? (L"/" + std::wstring(fd.cFileName))
-                                           : (dst_r + L"/" + std::wstring(fd.cFileName));
-                                       if (!upload_node(child_l, child_r, err_out)) {
-                                           FindClose(hf);
-                                           return false;
-                                       }
+                                       cnames.emplace_back(fd.cFileName);
                                    } while (FindNextFileW(hf, &fd));
                                    FindClose(hf);
+                                   for (const auto& cn : cnames) {
+                                       if (!upload_node(core::JoinPath(local_p, cn), dst_r, cn, next_pol, err_out)) {
+                                           return false;
+                                       }
+                                   }
                                }
                                return true;
                            }
-                           const auto ur = remote::RemoteUpload(prof, local_p, dst_r);
+
+                           const auto ur = remote::RemoteUpload(prof, local_p, dst_r, nullptr, allow_ow);
                            if (!ur.ok) {
                                err_out = ur.message;
                                return false;
                            }
+                           if (allow_ow) remote::RemoveSavedRemoteFile(prof, dst_r);
+                           siblings[norm_key(leaf)] = {leaf, dst_r, false, src_sz, L"", src_ft};
                            return true;
                        };
 
                    size_t ok_cnt = 0;
                    std::wstring last_err;
+                   bool aborted = false;
                    for (const auto& e : session.entries) {
                        const size_t sl = e.staged_path.find_last_of(L"\\/");
                        const std::wstring leaf = (sl != std::wstring::npos) ? e.staged_path.substr(sl + 1) : e.staged_path;
-                       const std::wstring dst_r = (base_rdir == L"/") ? (L"/" + leaf) : (base_rdir + L"/" + leaf);
-                       if (upload_node(e.staged_path, dst_r, last_err)) {
-                           ++ok_cnt;
+                       const size_t sk_before = skipped_cnt;
+                       if (upload_node(e.staged_path, base_rdir, leaf, SubPolicy::Prompt, last_err)) {
+                           if (skipped_cnt == sk_before) ++ok_cnt;
                        } else {
+                           aborted = true;
                            break;
                        }
                    }
-                   const bool all_ok = (ok_cnt == session.entries.size() && ok_cnt > 0);
+                   const bool fully_uploaded = (!aborted && skipped_cnt == 0 && ok_cnt == session.entries.size() && ok_cnt > 0);
                    ops::FinalizeRecycleBinDragSession(
                        session,
-                       (all_ok && consume_from_recycle_bin)
+                       (fully_uploaded && consume_from_recycle_bin)
                            ? ops::RecycleDragDisposition::MovedUnoptimized
                            : ops::RecycleDragDisposition::Cancelled);
-                   remote::RemoveCachedRemoteDir(prof, base_rdir);
+                   remote::RemoveCachedProfileDirs(prof);
                    {
                        std::lock_guard<std::mutex> lock(data_mutex_);
-                       transfer_result_toast_ = all_ok
-                           ? ((consume_from_recycle_bin ? L"已从回收站还原并上传 " : L"已从回收站上传 ") +
-                              std::to_wstring(ok_cnt) + L" 项")
-                           : (last_err.empty() ? L"从回收站上传到远端失败" : last_err);
+                       if (!aborted) {
+                           transfer_result_toast_ = (fully_uploaded && consume_from_recycle_bin
+                               ? L"已从回收站还原并上传 "
+                               : L"已从回收站上传 ") + std::to_wstring(ok_cnt) + L" 项" +
+                               (skipped_cnt > 0 ? (L"（已跳过 " + std::to_wstring(skipped_cnt) + L" 项，源回收站项已保留）") : L"");
+                       } else {
+                           transfer_result_toast_ = last_err.empty() ? L"从回收站上传到远端已中止" : last_err;
+                       }
                    }
                    if (target && IsWindow(target)) PostMessageW(target, kMsgTransferDone, 0, 0);
                });
@@ -496,18 +661,30 @@ bool BlinkWindow::PasteClipboardDirectToActivePane(int mode) {
         pool_.Post(core::TaskLane::HeavyIo,
                    [this, target, ridx, prof, base_rdir, dst_rpath, chosen_name, byte_len, is_img,
                     payload = std::move(upload_bytes)]() {
-                       const auto r = remote::RemoteUploadBytes(prof, payload.data(), payload.size(), dst_rpath, true);
+                       std::wstring final_name = chosen_name;
+                       std::wstring final_rpath = dst_rpath;
+                       auto r = remote::RemoteUploadBytes(prof, payload.data(), payload.size(), final_rpath, false);
+                       if (!r.ok && !r.auth_failed && !r.disconnected) {
+                           for (int retry = 2; retry <= 20 && !r.ok; ++retry) {
+                               const size_t dot = base_name.find_last_of(L'.');
+                               final_name = (dot != std::wstring::npos && dot > 0)
+                                   ? (base_name.substr(0, dot) + L" (" + std::to_wstring(retry) + L")" + base_name.substr(dot))
+                                   : (base_name + L" (" + std::to_wstring(retry) + L")");
+                               final_rpath = (base_rdir == L"/") ? (L"/" + final_name) : (base_rdir + L"/" + final_name);
+                               r = remote::RemoteUploadBytes(prof, payload.data(), payload.size(), final_rpath, false);
+                           }
+                       }
                        if (r.ok) {
                            RemotePaneMutation mut;
                            mut.kind = RemoteMutationKind::AddFile;
                            mut.remote_idx = ridx;
                            mut.remote_dir = base_rdir;
-                           mut.new_path = dst_rpath;
-                           mut.new_name = chosen_name;
+                           mut.new_path = final_rpath;
+                           mut.new_name = final_name;
                            mut.new_size_bytes = byte_len;
                            mut.highlight_new_item = true;
                            mut.toast = std::wstring(is_img ? L"已将剪贴板截图上传为 " : L"已将剪贴板文本上传为 ") +
-                                       chosen_name + L" (" + core::FormatFileSize(byte_len) + L")";
+                                       final_name + L" (" + core::FormatFileSize(byte_len) + L")";
                            {
                                std::lock_guard<std::mutex> lk(data_mutex_);
                                remote_mutation_queue_.push(std::move(mut));
@@ -688,34 +865,46 @@ void BlinkWindow::StartAsyncTransfer(std::vector<std::wstring> sources, std::wst
     HWND target = hwnd_;
     pool_.Post(core::TaskLane::BackgroundUi,
                [this, target, sources = std::move(sources), dest_dir = std::move(dest_dir), is_move]() {
-                   const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-                   const auto res = ops::CopyOrMovePaths(nullptr, sources, dest_dir, is_move);
-                   if (SUCCEEDED(hr_com)) CoUninitialize();
+                   const auto stats = ops::CopyOrMovePathsWithConflictResolver(
+                       sources,
+                       dest_dir,
+                       is_move,
+                       [this](const ops::TransferConflictInfo& info) {
+                           return PromptTransferConflictFromWorker(info);
+                       },
+                       [this](uint64_t done, uint64_t total) -> bool {
+                           transfer_done_bytes_.store(done, std::memory_order_relaxed);
+                           if (total > 0) transfer_total_bytes_.store(total, std::memory_order_relaxed);
+                           return !transfer_cancel_.load(std::memory_order_relaxed);
+                       });
+
                    std::wstring toast;
-                   if (res.ok) {
-                       if (is_move && !sources.empty()) {
+                   if (stats.ok) {
+                       if (is_move && !stats.completed_top_moves.empty()) {
                            ops::UndoRecord urec;
                            urec.kind = ops::UndoKind::Move;
-                           if (sources.size() == 1) {
-                               const size_t sep = sources[0].find_last_of(L"\\/");
-                               const std::wstring leaf = (sep != std::wstring::npos) ? sources[0].substr(sep + 1) : sources[0];
-                               urec.before_path = sources[0];
-                               urec.after_path = core::JoinPath(dest_dir, leaf);
+                           if (stats.completed_top_moves.size() == 1) {
+                               urec.before_path = stats.completed_top_moves[0].first;
+                               urec.after_path = stats.completed_top_moves[0].second;
                            } else {
-                               urec.batch_moves.reserve(sources.size());
-                               for (const auto& sp : sources) {
-                                   const size_t sep = sp.find_last_of(L"\\/");
-                                   const std::wstring leaf = (sep != std::wstring::npos) ? sp.substr(sep + 1) : sp;
-                                   urec.batch_moves.emplace_back(sp, core::JoinPath(dest_dir, leaf));
-                               }
+                               urec.batch_moves = stats.completed_top_moves;
                            }
                            std::lock_guard<std::mutex> lock(data_mutex_);
                            undo_mgr_.Push(std::move(urec));
                        }
-                       toast = (is_move ? L"移动完成 (" : L"复制完成 (") +
-                               std::to_wstring(sources.size()) + L" 项)";
+                       if (stats.transferred_items == 0 && stats.skipped_items > 0) {
+                           toast = L"已跳过全部冲突项（共 " + std::to_wstring(stats.skipped_items) + L" 项）";
+                       } else {
+                           toast = (is_move ? L"移动完成 (" : L"复制完成 (") +
+                                   std::to_wstring(stats.transferred_items) + L" 项" +
+                                   (stats.skipped_items > 0
+                                       ? (L"，已跳过 " + std::to_wstring(stats.skipped_items) + L" 项)")
+                                       : L")");
+                       }
+                   } else if (stats.cancelled) {
+                       toast = is_move ? L"文件移动已取消" : L"文件复制已取消";
                    } else {
-                       toast = res.message.empty() ? L"文件传输失败" : res.message;
+                       toast = stats.message.empty() ? L"文件传输失败" : stats.message;
                    }
                    {
                        std::lock_guard<std::mutex> lock(data_mutex_);
@@ -911,7 +1100,16 @@ void BlinkWindow::CreateFileFromTemplateInActivePane(uint32_t tpl_idx) {
 
 void BlinkWindow::CompressSelectedToZipAsync() {
     const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
-    if (IsPaneRemote(pane) || pane.IsRecycleBin()) return;
+    if (IsPaneRemote(pane)) {
+        status_toast_ = L"远端存储暂不支持直接在远端打包 ZIP，请先下载到本地目录后再压缩";
+        Render();
+        return;
+    }
+    if (pane.IsRecycleBin()) {
+        status_toast_ = L"回收站项目请先还原后再打包为 ZIP";
+        Render();
+        return;
+    }
     auto sources = SelectedPathsOfActivePane();
     if (sources.empty()) return;
     if (transfer_active_) {
@@ -1083,6 +1281,17 @@ void BlinkWindow::CopySelectedPathText() {
             text += rb_sel[i].original_path;
         }
         if (text.empty()) text = L"回收站";
+    } else if (IsPaneRemote(active_pane)) {
+        const auto& prof = remotes_[static_cast<size_t>(active_pane.remote_idx)];
+        const auto paths = SelectedPathsOfActivePane();
+        if (!paths.empty()) {
+            for (size_t i = 0; i < paths.size(); ++i) {
+                if (i > 0) text += L"\r\n";
+                text += remote::FormatRemoteLocationUri(prof, paths[i]);
+            }
+        } else {
+            text = remote::FormatRemoteLocationUri(prof, active_pane.remote_dir);
+        }
     } else {
         const auto paths = SelectedPathsOfActivePane();
         if (!paths.empty()) {
@@ -1118,13 +1327,7 @@ void BlinkWindow::CopySelectedPathText() {
 }
 
 void BlinkWindow::OpenTerminalInActivePane() {
-    const std::wstring dir = tabs_[static_cast<size_t>(active_tab_)].Active().current_path;
-    if (dir.empty()) return;
-    const std::wstring args = L"-d \"" + dir + L"\"";
-    if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd_, L"open", L"wt.exe", args.c_str(),
-                                                dir.c_str(), SW_SHOWNORMAL)) <= 32) {
-        ShellExecuteW(hwnd_, L"open", L"powershell.exe", nullptr, dir.c_str(), SW_SHOWNORMAL);
-    }
+    OpenTerminalInActivePane(L"wt");
 }
 
 void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) {
@@ -1284,34 +1487,15 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
             SetSplitPaneEnabled(!ws.split_mode);
             break;
         case CtxAction::OpenTerminal: OpenTerminalInActivePane(); break;
-        case CtxAction::Properties: {
-            if (pane.IsRecycleBin()) {
-                const auto rb_sel = SelectedRecycleBinItemsOfPane(pane, true);
-                if (rb_sel.size() == 1) {
-                    OpenBlinkPropertiesForPath(rb_sel[0].data_r_path,
-                                               rb_sel[0].display_name,
-                                               L"回收站（原位置：" + rb_sel[0].original_path + L"）");
-                } else if (rb_sel.size() > 1) {
-                    std::vector<std::wstring> r_paths;
-                    for (const auto& it : rb_sel) r_paths.push_back(it.data_r_path);
-                    POINT pt{};
-                    GetCursorPos(&pt);
-                    LaunchShellHost(r_paths, true, pt);
-                }
+        case CtxAction::Properties:
+            OpenPropertiesForActiveSelection();
+            break;
+        case CtxAction::ShareItem: {
+            if (IsPaneRemote(pane)) {
+                status_toast_ = L"远端存储项目无法直接开启本机局域网共享，请先下载到本地目录";
+                Render();
                 break;
             }
-            auto paths = SelectedPathsOfActivePane();
-            if (paths.size() > 1) {
-                POINT pt{};
-                GetCursorPos(&pt);
-                LaunchShellHost(paths, true, pt);
-            } else {
-                const std::wstring target = !paths.empty() ? paths[0] : pane.current_path;
-                if (!target.empty()) OpenBlinkPropertiesForPath(target);
-            }
-            break;
-        }
-        case CtxAction::ShareItem: {
             auto paths = SelectedPathsOfActivePane();
             const std::wstring target = !paths.empty() ? paths[0] : pane.current_path;
             if (!target.empty()) {
@@ -1776,7 +1960,12 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
             break;
         }
         case CtxAction::SidebarTreeTerminal: {
-            if (ctx_tree_item_.remote_idx < 0 && !ctx_tree_item_.full_path.empty()) {
+            if (ctx_tree_item_.remote_idx >= 0 &&
+                ctx_tree_item_.remote_idx < static_cast<int>(remotes_.size())) {
+                OpenSshTerminalForRemoteProfile(
+                    remotes_[static_cast<size_t>(ctx_tree_item_.remote_idx)],
+                    ctx_tree_item_.full_path);
+            } else if (!ctx_tree_item_.full_path.empty()) {
                 const std::wstring dir = ctx_tree_item_.full_path;
                 const std::wstring args = L"-d \"" + dir + L"\"";
                 if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd_, L"open", L"wt.exe", args.c_str(),
@@ -1792,7 +1981,19 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
             }
             break;
         case CtxAction::SidebarTreeProperties:
-            if (ctx_tree_item_.remote_idx < 0 && !ctx_tree_item_.full_path.empty()) {
+            if (ctx_tree_item_.remote_idx >= 0 &&
+                ctx_tree_item_.remote_idx < static_cast<int>(remotes_.size()) &&
+                !ctx_tree_item_.full_path.empty()) {
+                const auto& prof = remotes_[static_cast<size_t>(ctx_tree_item_.remote_idx)];
+                std::vector<RemoteItemPropsSpec> specs{{
+                    ctx_tree_item_.name,
+                    remote::NormalizeRemotePath(ctx_tree_item_.full_path),
+                    true,
+                    0,
+                    0
+                }};
+                ShowBlinkRemotePropertiesDialog(hwnd_, prof, specs, settings_.theme, palette_);
+            } else if (ctx_tree_item_.remote_idx < 0 && !ctx_tree_item_.full_path.empty()) {
                 OpenBlinkPropertiesForPath(ctx_tree_item_.full_path);
             }
             break;
@@ -1814,6 +2015,30 @@ void BlinkWindow::BeginRenameSelected() {
     auto& pane = ws.panes[active_p];
     if (pane.IsRecycleBin()) return;
     if (IsPaneRemote(pane)) {
+        const auto sel_remote = SelectedRemoteItemsOfPane(pane);
+        if (sel_remote.size() >= 2) {
+            std::vector<ops::BatchRenameInputItem> batch_in;
+            batch_in.reserve(sel_remote.size());
+            for (const auto& ri : sel_remote) {
+                batch_in.push_back({ri.name, ri.remote_path, ri.is_directory});
+            }
+            std::vector<std::wstring> sibs;
+            sibs.reserve(pane.entries.size());
+            for (const auto& pe : pane.entries) {
+                sibs.push_back(pe.name);
+            }
+            std::wstring msg;
+            const auto prof = remotes_[static_cast<size_t>(pane.remote_idx)];
+            if (ShowRemoteBatchRenameDialog(hwnd_, prof, batch_in, sibs, &msg)) {
+                status_toast_ = msg;
+                RefreshExpandedSidebarNodesForRemoteDir(pane.remote_idx, pane.remote_dir);
+                BrowseRemoteProfileInPane(active_tab_, active_p, pane.remote_idx, pane.remote_dir, false);
+            } else if (!msg.empty()) {
+                status_toast_ = msg;
+                Render();
+            }
+            return;
+        }
         if (pane.focused_row < 0) return;
         const auto* e = pane.EntryAtVisible(pane.focused_row);
         if (!e) return;
@@ -1912,8 +2137,9 @@ void BlinkWindow::CommitRenameText(const std::wstring& raw_new_name) {
     if (target_ridx >= 0 && target_ridx < static_cast<int>(remotes_.size())) {
         const int ridx = target_ridx;
         const std::wstring src_path = remote::NormalizeRemotePath(target_path);
-        if (new_name.find_first_of(L"\\/") != std::wstring::npos) {
-            status_toast_ = L"名称不能包含斜杠";
+        if (new_name.find_first_of(L"\\/") != std::wstring::npos ||
+            new_name == L"." || new_name == L"..") {
+            status_toast_ = L"远端名称无效（不能为 . / .. 或包含斜杠）";
             Render();
             return;
         }
@@ -1922,6 +2148,24 @@ void BlinkWindow::CommitRenameText(const std::wstring& raw_new_name) {
         const std::wstring dst_path = (parent == L"/") ? (L"/" + new_name) : (parent + L"/" + new_name);
         if (dst_path == src_path) return;
         const auto prof = remotes_[static_cast<size_t>(ridx)];
+        if (active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
+            const auto& ap = tabs_[static_cast<size_t>(active_tab_)].Active();
+            if (ap.remote_idx == ridx && remote::NormalizeRemotePath(ap.remote_dir) == parent) {
+                const bool case_sens = (prof.protocol == remote::RemoteProtocol::Sftp);
+                const std::wstring nk = case_sens ? new_name : core::ToLowerFast(new_name);
+                const std::wstring ok = case_sens ? old_name : core::ToLowerFast(old_name);
+                if (nk != ok) {
+                    for (const auto& pe : ap.entries) {
+                        const std::wstring ek = case_sens ? pe.name : pe.name_lower;
+                        if (ek == nk) {
+                            status_toast_ = L"当前远端目录已存在同名项目：" + new_name;
+                            Render();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         HWND target = hwnd_;
         pool_.Post(core::TaskLane::HeavyIo, [this, target, ridx, parent, prof, src_path, dst_path, new_name]() {
             const auto r = remote::RemoteMove(prof, src_path, dst_path, false);
@@ -2193,6 +2437,55 @@ void BlinkWindow::HandleDebouncedLocalClipboard() {
         remote::NotifyLocalClipboardText(txt);
     } else if (kind == remote::LocalClipboardKind::Image && !img.encoded_bytes.empty()) {
         remote::NotifyLocalClipboardImage(std::move(img));
+    }
+}
+
+void BlinkWindow::OpenPropertiesForActiveSelection() {
+    if (active_tab_ < 0 || active_tab_ >= static_cast<int>(tabs_.size())) return;
+    const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (pane.IsRecycleBin()) {
+        const auto rb_sel = SelectedRecycleBinItemsOfPane(pane, true);
+        if (rb_sel.size() == 1) {
+            OpenBlinkPropertiesForPath(rb_sel[0].data_r_path,
+                                       rb_sel[0].display_name,
+                                       L"回收站（原位置：" + rb_sel[0].original_path + L"）");
+        } else if (rb_sel.size() > 1) {
+            std::vector<std::wstring> r_paths;
+            for (const auto& it : rb_sel) r_paths.push_back(it.data_r_path);
+            POINT pt{};
+            GetCursorPos(&pt);
+            LaunchShellHost(r_paths, true, pt);
+        }
+        return;
+    }
+    if (IsPaneRemote(pane)) {
+        const auto& prof = remotes_[static_cast<size_t>(pane.remote_idx)];
+        const auto sel_rem = SelectedRemoteItemsOfPane(pane);
+        std::vector<RemoteItemPropsSpec> specs;
+        if (!sel_rem.empty()) {
+            specs.reserve(sel_rem.size());
+            for (const auto& ri : sel_rem) {
+                specs.push_back({ri.name, ri.remote_path, ri.is_directory, ri.size_bytes, ri.modified_ft});
+            }
+        } else {
+            const std::wstring rdir = remote::NormalizeRemotePath(pane.remote_dir);
+            const size_t sl = rdir.find_last_of(L'/');
+            const std::wstring leaf = (rdir == L"/" || sl == std::wstring::npos)
+                ? (prof.name.empty() ? L"/" : prof.name)
+                : rdir.substr(sl + 1);
+            specs.push_back({leaf, rdir, true, 0, 0});
+        }
+        ShowBlinkRemotePropertiesDialog(hwnd_, prof, specs, settings_.theme, palette_);
+        return;
+    }
+    auto paths = SelectedPathsOfActivePane();
+    if (paths.size() > 1) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        LaunchShellHost(paths, true, pt);
+    } else {
+        const std::wstring target = !paths.empty() ? paths[0] : pane.current_path;
+        if (!target.empty()) OpenBlinkPropertiesForPath(target);
     }
 }
 
@@ -2555,14 +2848,66 @@ void BlinkWindow::RefreshPreviewForSelection() {
 }
 
 void BlinkWindow::ExtractSelectedArchive() {
+    const auto& pane = tabs_[static_cast<size_t>(active_tab_)].Active();
+    if (IsPaneRemote(pane)) {
+        status_toast_ = L"远端压缩包请先下载或另存到本地目录后再解压";
+        Render();
+        return;
+    }
     if (preview_data_.kind != PreviewKind::Archive || preview_data_.full_path.empty()) return;
     const std::wstring parent = core::ParentDirectoryPath(preview_data_.full_path);
+    if (parent.empty()) return;
     const size_t stem_len = core::ComputeRenameStemLength(preview_data_.name, false);
-    const std::wstring folder_name = (stem_len > 0 && stem_len < preview_data_.name.size())
+    std::wstring folder_name = (stem_len > 0 && stem_len < preview_data_.name.size())
         ? preview_data_.name.substr(0, stem_len)
         : (preview_data_.name + L"_extracted");
-    const std::wstring dest = core::JoinPath(parent, folder_name);
-    const auto res = ops::ExtractArchiveToDir(preview_data_.full_path, dest);
+    std::wstring dest = core::JoinPath(parent, folder_name);
+    bool skip_existing = false;
+
+    WIN32_FILE_ATTRIBUTE_DATA dst_fad{};
+    if (GetFileAttributesExW(dest.c_str(), GetFileExInfoStandard, &dst_fad)) {
+        const bool dst_is_dir = (dst_fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const std::wstring alt_folder = ops::ResolveUniqueChildItemName(
+            folder_name, true, [&](const std::wstring& cand) {
+                return GetFileAttributesW(core::JoinPath(parent, cand).c_str()) != INVALID_FILE_ATTRIBUTES;
+            });
+        ops::TransferConflictInfo info;
+        info.kind = dst_is_dir ? ops::ConflictKind::FolderMerge : ops::ConflictKind::TypeMismatchDirOverFile;
+        info.is_move = false;
+        info.item_name = folder_name;
+        info.source_display_path = preview_data_.full_path;
+        info.dest_display_path = dest;
+        info.source_size_bytes = preview_data_.size_bytes;
+        info.dest_size_bytes = dst_is_dir
+            ? 0ULL
+            : ((static_cast<uint64_t>(dst_fad.nFileSizeHigh) << 32) | dst_fad.nFileSizeLow);
+        info.source_modified_ft = preview_data_.modified_ft;
+        info.dest_modified_ft = (static_cast<uint64_t>(dst_fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                                dst_fad.ftLastWriteTime.dwLowDateTime;
+        info.suggested_keep_both_name = alt_folder;
+
+        const auto cr = ShowBlinkConflictDialog(hwnd_, info, settings_.theme, palette_);
+        if (cr.action == ops::ConflictAction::Cancel || cr.action == ops::ConflictAction::Skip) {
+            status_toast_ = L"已取消解压";
+            Render();
+            return;
+        }
+        if (cr.action == ops::ConflictAction::KeepBoth) {
+            folder_name = alt_folder;
+            dest = core::JoinPath(parent, folder_name);
+        } else if (cr.action == ops::ConflictAction::MergeAndSkipFiles) {
+            skip_existing = true;
+        } else if (!dst_is_dir && cr.action == ops::ConflictAction::OverwriteOrMerge) {
+            SetFileAttributesW(dest.c_str(), FILE_ATTRIBUTE_NORMAL);
+            if (!DeleteFileW(dest.c_str())) {
+                status_toast_ = L"无法删除目标同名文件：" + folder_name;
+                Render();
+                return;
+            }
+        }
+    }
+
+    const auto res = ops::ExtractArchiveToDir(preview_data_.full_path, dest, skip_existing);
     status_toast_ = res.ok ? (L"已解压到 " + folder_name) : res.message;
     RefreshActivePane();
 }

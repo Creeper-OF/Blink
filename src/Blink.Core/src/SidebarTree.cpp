@@ -20,13 +20,20 @@ bool IsSuperHiddenSystemVolumeFolder(const std::wstring& name_lower, DWORD attrs
 }
 
 std::wstring NormalizeRemoteKeyPath(const std::wstring& raw) {
-    std::wstring p = raw;
-    for (auto& ch : p) {
+    const std::wstring s = raw.empty() ? L"/" : raw;
+    std::wstring norm;
+    norm.reserve(s.size() + 1);
+    for (wchar_t ch : s) {
         if (ch == L'\\') ch = L'/';
+        if (ch == L'/' && !norm.empty() && norm.back() == L'/') continue;
+        norm.push_back(ch);
     }
-    while (p.size() > 1 && p.back() == L'/') p.pop_back();
-    if (p.empty() || p.front() != L'/') p.insert(p.begin(), L'/');
-    return p;
+    if (norm.empty() || norm.front() != L'/') {
+        if (norm == L"." || norm == L"./") return L"/";
+        norm.insert(norm.begin(), L'/');
+    }
+    while (norm.size() > 1 && norm.back() == L'/') norm.pop_back();
+    return norm;
 }
 
 } // namespace

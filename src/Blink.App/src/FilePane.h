@@ -49,6 +49,8 @@ struct FilePane {
     // Per-pane remote storage state (enables dual-pane Local <-> Remote drag/copy/paste)
     int remote_idx = -1;
     std::wstring remote_dir;
+    int saved_remote_idx_before_search = -1;
+    std::wstring saved_remote_dir_before_search;
     bool IsRemote() const noexcept { return remote_idx >= 0; }
     bool IsRecycleBin() const noexcept { return remote_idx < 0 && core::IsRecycleBinPath(current_path); }
     std::vector<uint32_t> visible_indices; // Indices into entries after filter (only expanded group items)
