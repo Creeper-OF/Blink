@@ -105,7 +105,21 @@ ThumbCacheStats MeasureDirFiles(const std::wstring& dir) {
     HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return st;
     do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            const std::wstring sub = dir + L"\\" + fd.cFileName;
+            WIN32_FIND_DATAW sfd{};
+            HANDLE sh = FindFirstFileW((sub + L"\\*").c_str(), &sfd);
+            if (sh != INVALID_HANDLE_VALUE) {
+                do {
+                    if (sfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    st.files++;
+                    st.bytes += (static_cast<uint64_t>(sfd.nFileSizeHigh) << 32) | sfd.nFileSizeLow;
+                } while (FindNextFileW(sh, &sfd));
+                FindClose(sh);
+            }
+            continue;
+        }
         st.files++;
         st.bytes += (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
     } while (FindNextFileW(h, &fd));
@@ -119,8 +133,27 @@ void ClearDirFiles(const std::wstring& dir) {
     HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        DeleteFileW((dir + L"\\" + fd.cFileName).c_str());
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        const std::wstring fp = dir + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            WIN32_FIND_DATAW sfd{};
+            HANDLE sh = FindFirstFileW((fp + L"\\*").c_str(), &sfd);
+            if (sh != INVALID_HANDLE_VALUE) {
+                do {
+                    if (sfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    const std::wstring sfp = fp + L"\\" + sfd.cFileName;
+                    if (!remote::IsActivelyWatchedRemoteEditFile(sfp)) {
+                        DeleteFileW(sfp.c_str());
+                    }
+                } while (FindNextFileW(sh, &sfd));
+                FindClose(sh);
+            }
+            RemoveDirectoryW(fp.c_str());
+            continue;
+        }
+        if (!remote::IsActivelyWatchedRemoteEditFile(fp)) {
+            DeleteFileW(fp.c_str());
+        }
     } while (FindNextFileW(h, &fd));
     FindClose(h);
 }

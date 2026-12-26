@@ -930,19 +930,45 @@ bool EnsureStagingFileLocked(MountedRemoteFs* mfs, MountOpenCtx* ctx, bool prelo
     return true;
 }
 
-void FlushStagingUploadLocked(MountedRemoteFs* mfs, MountOpenCtx* ctx) {
-    if (!ctx->dirty || ctx->uploaded || ctx->stage_path.empty()) return;
+void EmitMountedFileSyncNotification(const RemoteProfile& prof,
+                                     const std::wstring& remote_path,
+                                     uint64_t size_bytes,
+                                     uint64_t modified_ft) {
+    RemoteEditSyncEvent ev;
+    ev.remote_idx = -1;
+    ev.profile = prof;
+    ev.remote_path = NormalizeRemotePath(remote_path);
+    ev.file_name = MountedRemoteFs::LeafRemoteName(ev.remote_path);
+    ev.synced_size_bytes = size_bytes;
+    ev.synced_modified_ft = modified_ft;
+    ev.ok = true;
+    NotifyRemoteEditSyncedExternal(ev);
+}
+
+bool FlushStagingUploadLocked(MountedRemoteFs* mfs, MountOpenCtx* ctx, bool close_handle = true) {
+    if (!ctx->dirty || ctx->uploaded || ctx->stage_path.empty()) return true;
     if (ctx->stage_handle != INVALID_HANDLE_VALUE) {
         FlushFileBuffers(ctx->stage_handle);
-        ctx->CloseStageHandle();
+        if (close_handle) {
+            ctx->CloseStageHandle();
+        }
     }
     const auto up = RemoteUpload(mfs->profile, ctx->stage_path, ctx->remote_path);
     if (up.ok) {
         ctx->uploaded = true;
         ctx->dirty = false;
+        FILETIME ft{};
+        GetSystemTimeAsFileTime(&ft);
+        ctx->timestamp = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+        const std::wstring parent_rp = MountedRemoteFs::ParentRemotePath(ctx->remote_path);
         mfs->InvalidateFileNode(ctx->remote_path);
-        mfs->InvalidateDir(MountedRemoteFs::ParentRemotePath(ctx->remote_path));
+        mfs->InvalidateDir(parent_rp);
+        RemoveCachedRemoteDir(mfs->profile, parent_rp);
+        RemoveSavedRemoteFile(mfs->profile, ctx->remote_path);
+        EmitMountedFileSyncNotification(mfs->profile, ctx->remote_path, ctx->file_size, ctx->timestamp);
+        return true;
     }
+    return false;
 }
 
 void FillMountFileInfo(const MountOpenCtx* ctx, FSP_FSCTL_FILE_INFO* info) {
@@ -1096,15 +1122,21 @@ VOID NTAPI MntCleanup(FSP_FILE_SYSTEM* fs, PVOID file_ctx, PWSTR, ULONG flags) {
     auto* ctx = static_cast<MountOpenCtx*>(file_ctx);
     if (!mfs || !ctx) return;
     if (flags & FspCleanupDelete) {
+        const std::wstring parent_rp = MountedRemoteFs::ParentRemotePath(ctx->remote_path);
         RemoteDeleteRecursive(mfs->profile, ctx->remote_path, ctx->is_dir);
         mfs->InvalidateFileNode(ctx->remote_path);
-        mfs->InvalidateDir(MountedRemoteFs::ParentRemotePath(ctx->remote_path));
-        if (ctx->is_dir) mfs->InvalidateDir(ctx->remote_path);
+        mfs->InvalidateDir(parent_rp);
+        if (ctx->is_dir) {
+            mfs->InvalidateDir(ctx->remote_path);
+            RemoveCachedRemoteDir(mfs->profile, ctx->remote_path);
+        }
+        RemoveCachedRemoteDir(mfs->profile, parent_rp);
+        RemoveSavedRemoteFile(mfs->profile, ctx->remote_path);
         ctx->dirty = false;
         return;
     }
     std::lock_guard<std::mutex> lock(ctx->stage_mu);
-    FlushStagingUploadLocked(mfs, ctx);
+    FlushStagingUploadLocked(mfs, ctx, true);
 }
 
 VOID NTAPI MntClose(FSP_FILE_SYSTEM* fs, PVOID file_ctx) {
@@ -1189,9 +1221,16 @@ NTSTATUS NTAPI MntWrite(FSP_FILE_SYSTEM* fs, PVOID file_ctx, PVOID buffer,
 NTSTATUS NTAPI MntFlush(FSP_FILE_SYSTEM* fs, PVOID file_ctx, FSP_FSCTL_FILE_INFO* info) {
     auto* mfs = static_cast<MountedRemoteFs*>(fs->UserContext);
     auto* ctx = static_cast<MountOpenCtx*>(file_ctx);
-    if (mfs && ctx && ctx->stage_handle != INVALID_HANDLE_VALUE) {
+    if (mfs && ctx && !ctx->is_dir) {
         std::lock_guard<std::mutex> lock(ctx->stage_mu);
-        FlushFileBuffers(ctx->stage_handle);
+        if (ctx->stage_handle != INVALID_HANDLE_VALUE) {
+            FlushFileBuffers(ctx->stage_handle);
+        }
+        if (ctx->dirty && !ctx->uploaded) {
+            if (!FlushStagingUploadLocked(mfs, ctx, false)) {
+                return STATUS_ACCESS_DENIED;
+            }
+        }
     }
     if (ctx && info) FillMountFileInfo(ctx, info);
     return STATUS_SUCCESS;
@@ -1239,18 +1278,70 @@ NTSTATUS NTAPI MntCanDelete(FSP_FILE_SYSTEM*, PVOID file_ctx, PWSTR) {
     return file_ctx ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
 }
 
-NTSTATUS NTAPI MntRename(FSP_FILE_SYSTEM* fs, PVOID, PWSTR file_name,
+NTSTATUS NTAPI MntRename(FSP_FILE_SYSTEM* fs, PVOID file_ctx, PWSTR file_name,
                          PWSTR new_file_name, BOOLEAN replace_if_exists) {
     auto* mfs = static_cast<MountedRemoteFs*>(fs->UserContext);
     if (!mfs) return STATUS_INVALID_DEVICE_REQUEST;
+    auto* ctx = static_cast<MountOpenCtx*>(file_ctx);
     const std::wstring old_rp = mfs->WinPathToRemote(file_name);
     const std::wstring new_rp = mfs->WinPathToRemote(new_file_name);
+    const std::wstring old_parent = MountedRemoteFs::ParentRemotePath(old_rp);
+    const std::wstring new_parent = MountedRemoteFs::ParentRemotePath(new_rp);
+
+    // Atomic save-via-rename (e.g. VS Code / Notepad++ / Office / Rust / Go):
+    // When renaming an open handle whose staged bytes have not yet been uploaded to old_rp,
+    // upload directly to new_rp in one round-trip and clean up any prior old_rp!
+    if (ctx && !ctx->is_dir) {
+        std::lock_guard<std::mutex> lock(ctx->stage_mu);
+        if (ctx->dirty && !ctx->uploaded && !ctx->stage_path.empty()) {
+            if (!replace_if_exists) {
+                bool existing_dir = false;
+                RemoteEntry existing_entry;
+                std::wstring existing_rp;
+                if (mfs->ResolveRemote(new_file_name, existing_dir, existing_entry, existing_rp)) {
+                    return static_cast<NTSTATUS>(0xC0000035L); // STATUS_OBJECT_NAME_COLLISION
+                }
+            }
+            if (ctx->stage_handle != INVALID_HANDLE_VALUE) {
+                FlushFileBuffers(ctx->stage_handle);
+            }
+            const auto up = RemoteUpload(mfs->profile, ctx->stage_path, new_rp);
+            if (!up.ok) return STATUS_ACCESS_DENIED;
+            if (LowerWide(old_rp) != LowerWide(new_rp)) {
+                RemoteDelete(mfs->profile, old_rp, false);
+                RemoveSavedRemoteFile(mfs->profile, old_rp);
+            }
+            ctx->remote_path = new_rp;
+            ctx->uploaded = true;
+            ctx->dirty = false;
+            FILETIME ft{};
+            GetSystemTimeAsFileTime(&ft);
+            ctx->timestamp = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+            mfs->InvalidateFileNode(old_rp);
+            mfs->InvalidateFileNode(new_rp);
+            mfs->InvalidateDir(old_parent);
+            mfs->InvalidateDir(new_parent);
+            RemoveCachedRemoteDir(mfs->profile, old_parent);
+            RemoveCachedRemoteDir(mfs->profile, new_parent);
+            RemoveSavedRemoteFile(mfs->profile, new_rp);
+            EmitMountedFileSyncNotification(mfs->profile, new_rp, ctx->file_size, ctx->timestamp);
+            return STATUS_SUCCESS;
+        }
+    }
+
     const auto res = RemoteMove(mfs->profile, old_rp, new_rp, replace_if_exists != FALSE);
     if (!res.ok) return STATUS_ACCESS_DENIED;
+    if (ctx) {
+        std::lock_guard<std::mutex> lock(ctx->stage_mu);
+        ctx->remote_path = new_rp;
+    }
     mfs->InvalidateFileNode(old_rp);
     mfs->InvalidateFileNode(new_rp);
-    mfs->InvalidateDir(MountedRemoteFs::ParentRemotePath(old_rp));
-    mfs->InvalidateDir(MountedRemoteFs::ParentRemotePath(new_rp));
+    mfs->InvalidateDir(old_parent);
+    mfs->InvalidateDir(new_parent);
+    RemoveCachedRemoteDir(mfs->profile, old_parent);
+    RemoveCachedRemoteDir(mfs->profile, new_parent);
+    RenameSavedRemoteFile(mfs->profile, old_rp, new_rp);
     return STATUS_SUCCESS;
 }
 

@@ -139,7 +139,7 @@ RemoteOpResult SftpUpload(const RemoteProfile& prof, const std::wstring& local_f
 RemoteOpResult SftpMakeDir(const RemoteProfile& prof, const std::wstring& remote_dir);
 RemoteOpResult SftpDelete(const RemoteProfile& prof, const std::wstring& remote_path, bool is_dir);
 RemoteOpResult SftpRename(const RemoteProfile& prof, const std::wstring& src_remote_path,
-                          const std::wstring& dst_remote_path);
+                          const std::wstring& dst_remote_path, bool allow_overwrite = false);
 void ShutdownRemoteSessions();
 
 // In-memory & zero-%TEMP% 64 KB streaming pipeline transfers
@@ -205,6 +205,10 @@ std::wstring RemotePeerKey(const RemoteProfile& prof);
 void RegisterSavedRemoteFile(const RemoteProfile& prof, const std::wstring& remote_path,
                              uint64_t remote_size, uint64_t remote_modified_ft,
                              const std::wstring& local_path);
+void RegisterSavedRemoteFileSnapshot(const RemoteProfile& prof, const std::wstring& remote_path,
+                                     uint64_t remote_size, uint64_t remote_modified_ft,
+                                     const std::wstring& local_path,
+                                     uint64_t local_size, uint64_t local_write_ft);
 bool ResolveVerifiedSavedRemoteFile(const RemoteProfile& prof, const std::wstring& remote_path,
                                     uint64_t remote_size, uint64_t remote_modified_ft,
                                     std::wstring& out_local_path);
@@ -214,11 +218,53 @@ void RenameSavedRemoteFile(const RemoteProfile& prof, const std::wstring& old_re
 void MigrateSavedRemotePeer(const RemoteProfile& old_prof, const RemoteProfile& new_prof);
 void PruneInvalidSavedRemoteFiles();
 
+std::wstring BuildRemoteEditLocalPath(const std::wstring& cache_root_dir,
+                                      const RemoteProfile& prof,
+                                      const std::wstring& remote_path,
+                                      const std::wstring& file_name);
 std::wstring GetRemotePreviewCacheDir();
 std::wstring BuildRemotePreviewCachePath(const RemoteProfile& prof, const std::wstring& remote_path,
                                          const std::wstring& file_name, uint64_t size_bytes, uint64_t modified_ft);
 void PruneRemotePreviewCache(uint64_t max_bytes = 256ULL * 1024ULL * 1024ULL);
 void ClearRemotePreviewCache();
+
+// Live Remote File Edit Write-Back & Sync Engine (auto-uploads in-place Ctrl+S & atomic rename saves)
+struct RemoteEditSyncEvent {
+    int remote_idx = -1;
+    RemoteProfile profile;
+    std::wstring remote_path;
+    std::wstring file_name;
+    std::wstring local_path;
+    uint64_t synced_size_bytes = 0;
+    uint64_t synced_modified_ft = 0;
+    bool ok = false;
+    bool auth_failed = false;
+    std::wstring error_message;
+};
+using RemoteEditSyncCallback = std::function<void(const RemoteEditSyncEvent&)>;
+
+void SetRemoteEditSyncCallback(RemoteEditSyncCallback cb);
+void NotifyRemoteEditSyncedExternal(const RemoteEditSyncEvent& ev);
+void WatchOpenedRemoteFile(int remote_idx, const RemoteProfile& prof,
+                           const std::wstring& remote_path,
+                           const std::wstring& file_name,
+                           const std::wstring& local_path,
+                           uint32_t settle_ms = 220);
+bool TryGetActiveWatchedRemoteEditPath(const RemoteProfile& prof,
+                                       const std::wstring& remote_path,
+                                       std::wstring& out_local_path);
+bool IsActivelyWatchedRemoteEditFile(const std::wstring& local_path);
+void NotifyWatchedRemoteFileRenamed(const RemoteProfile& prof,
+                                    const std::wstring& old_remote_path,
+                                    const std::wstring& new_remote_path);
+void UnwatchRemoteFile(const RemoteProfile& prof, const std::wstring& remote_path);
+void ClearWatchedRemoteEditsForProfile(const RemoteProfile& prof);
+void MigrateWatchedRemoteEditsProfile(const RemoteProfile& old_prof,
+                                      const RemoteProfile& new_prof,
+                                      int new_remote_idx = -1);
+void TriggerImmediateRemoteEditSync();
+size_t FlushAllDirtyRemoteEditsSync();
+void ShutdownRemoteEditSync(bool flush_dirty = true);
 
 // Unified dispatchers
 RemoteOpResult RemoteList(const RemoteProfile& prof, const std::wstring& remote_dir, bool force_refresh = false);

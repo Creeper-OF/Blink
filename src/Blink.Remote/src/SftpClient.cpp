@@ -301,6 +301,7 @@ bool IsSafeSshToken(const std::wstring& token) {
 }
 
 void ShutdownRemoteSessions() {
+    ShutdownRemoteEditSync(true);
     ShutdownWinFspMount();
     ShutdownRemoteStreamProxy();
     detail::ShutdownWinHttpPool();
@@ -484,13 +485,21 @@ RemoteOpResult SftpUpload(const RemoteProfile& prof, const std::wstring& local_f
                           const std::wstring& remote_path, RemoteProgressCallback progress) {
     RemoteOpResult out;
     const auto t0 = std::chrono::steady_clock::now();
-    std::ifstream fin(local_file, std::ios::binary | std::ios::ate);
-    if (!fin) {
+    HANDLE hFile = CreateFileW(local_file.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
         out.message = L"无法打开待上传的本地文件";
         return out;
     }
-    const uint64_t total_bytes = static_cast<uint64_t>(fin.tellg());
-    fin.seekg(0, std::ios::beg);
+    LARGE_INTEGER fsz_li{};
+    if (!GetFileSizeEx(hFile, &fsz_li) || fsz_li.QuadPart < 0) {
+        CloseHandle(hFile);
+        out.message = L"无法获取待上传的本地文件大小";
+        return out;
+    }
+    const uint64_t total_bytes = static_cast<uint64_t>(fsz_li.QuadPart);
 
     const std::string rpath_utf8 = WideToUtf8(NormalizeRemotePath(remote_path));
     std::unique_lock<std::mutex> lock(g_sftp_mu);
@@ -498,6 +507,7 @@ RemoteOpResult SftpUpload(const RemoteProfile& prof, const std::wstring& local_f
     bool disc = false;
     bool auth_fail = false;
     if (!EnsureSftpSessionLocked(lock, prof, err, disc, auth_fail)) {
+        CloseHandle(hFile);
         out.message = err;
         out.disconnected = disc;
         out.auth_failed = auth_fail;
@@ -509,6 +519,7 @@ RemoteOpResult SftpUpload(const RemoteProfile& prof, const std::wstring& local_f
         LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_TRUNC,
         LIBSSH2_SFTP_S_IRUSR | LIBSSH2_SFTP_S_IWUSR | LIBSSH2_SFTP_S_IRGRP | LIBSSH2_SFTP_S_IROTH);
     if (!fh) {
+        CloseHandle(hFile);
         out.status_code = static_cast<uint32_t>(libssh2_sftp_last_error(g_sftp.sftp));
         out.message = L"无法在远端创建目标文件";
         return out;
@@ -517,14 +528,18 @@ RemoteOpResult SftpUpload(const RemoteProfile& prof, const std::wstring& local_f
     std::vector<char> buf(65536);
     uint64_t done = 0;
     bool write_ok = true;
-    while (fin) {
-        fin.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-        const std::streamsize got = fin.gcount();
-        if (got <= 0) break;
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(hFile, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr)) {
+            write_ok = false;
+            out.message = L"读取待上传本地文件失败";
+            break;
+        }
+        if (got == 0) break;
         const char* p = buf.data();
-        std::streamsize rem = got;
+        size_t rem = static_cast<size_t>(got);
         while (rem > 0) {
-            const ssize_t w = libssh2_sftp_write(fh, p, static_cast<size_t>(rem));
+            const ssize_t w = libssh2_sftp_write(fh, p, rem);
             if (w <= 0) {
                 write_ok = false;
                 out.disconnected = true;
@@ -533,7 +548,7 @@ RemoteOpResult SftpUpload(const RemoteProfile& prof, const std::wstring& local_f
                 break;
             }
             p += w;
-            rem -= w;
+            rem -= static_cast<size_t>(w);
             done += static_cast<uint64_t>(w);
         }
         if (!write_ok) break;
@@ -543,6 +558,7 @@ RemoteOpResult SftpUpload(const RemoteProfile& prof, const std::wstring& local_f
             break;
         }
     }
+    CloseHandle(hFile);
     libssh2_sftp_close(fh);
     out.ok = write_ok;
     if (out.ok) out.message = L"SFTP 上传完成";
@@ -595,7 +611,7 @@ RemoteOpResult SftpDelete(const RemoteProfile& prof, const std::wstring& remote_
 }
 
 RemoteOpResult SftpRename(const RemoteProfile& prof, const std::wstring& src_remote_path,
-                          const std::wstring& dst_remote_path) {
+                          const std::wstring& dst_remote_path, bool allow_overwrite) {
     RemoteOpResult out;
     const std::string src_utf8 = WideToUtf8(NormalizeRemotePath(src_remote_path));
     const std::string dst_utf8 = WideToUtf8(NormalizeRemotePath(dst_remote_path));
@@ -609,7 +625,25 @@ RemoteOpResult SftpRename(const RemoteProfile& prof, const std::wstring& src_rem
         out.auth_failed = auth_fail;
         return out;
     }
-    const int rc = libssh2_sftp_rename(g_sftp.sftp, src_utf8.c_str(), dst_utf8.c_str());
+    const long flags = allow_overwrite
+        ? (LIBSSH2_SFTP_RENAME_OVERWRITE | LIBSSH2_SFTP_RENAME_ATOMIC | LIBSSH2_SFTP_RENAME_NATIVE)
+        : 0L;
+    int rc = libssh2_sftp_rename_ex(g_sftp.sftp,
+                                    src_utf8.c_str(), static_cast<unsigned int>(src_utf8.size()),
+                                    dst_utf8.c_str(), static_cast<unsigned int>(dst_utf8.size()),
+                                    flags);
+    if (rc != 0 && allow_overwrite && src_utf8 != dst_utf8) {
+        // OpenSSH SFTP v3 rejects SSH_FXP_RENAME when destination already exists;
+        // verify source exists, unlink destination file, and retry atomic rename.
+        LIBSSH2_SFTP_ATTRIBUTES src_st{};
+        if (libssh2_sftp_lstat(g_sftp.sftp, src_utf8.c_str(), &src_st) == 0) {
+            libssh2_sftp_unlink(g_sftp.sftp, dst_utf8.c_str());
+            rc = libssh2_sftp_rename_ex(g_sftp.sftp,
+                                        src_utf8.c_str(), static_cast<unsigned int>(src_utf8.size()),
+                                        dst_utf8.c_str(), static_cast<unsigned int>(dst_utf8.size()),
+                                        0L);
+        }
+    }
     out.ok = (rc == 0);
     out.status_code = out.ok ? 0u : static_cast<uint32_t>(libssh2_sftp_last_error(g_sftp.sftp));
     out.message = out.ok ? L"SFTP 重命名/移动完成" : L"远端重命名/移动失败（目标可能已存在或无权限）";
@@ -1122,7 +1156,7 @@ RemoteOpResult RemoteMove(const RemoteProfile& prof, const std::wstring& src_rem
                           const std::wstring& dst_remote_path, bool allow_overwrite) {
     return (prof.protocol == RemoteProtocol::WebDav)
         ? WebDavMove(prof, src_remote_path, dst_remote_path, allow_overwrite)
-        : SftpRename(prof, src_remote_path, dst_remote_path);
+        : SftpRename(prof, src_remote_path, dst_remote_path, allow_overwrite);
 }
 
 RemoteOpResult RemoteCopy(const RemoteProfile& prof, const std::wstring& src_remote_path,

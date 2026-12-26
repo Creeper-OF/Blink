@@ -38,6 +38,8 @@ const wchar_t* kFolderColorKeys[] = {
 
 BlinkWindow* g_primary_window = nullptr;
 BlinkWindow* g_spare_window = nullptr;
+std::mutex g_live_windows_mu;
+std::vector<BlinkWindow*> g_live_windows;
 
 struct SshHostKeyUiReq {
     std::wstring msg;
@@ -72,6 +74,10 @@ BlinkWindow::BlinkWindow(StartupOptions opts)
     last_tick_qpc_ = opts_.start_qpc;
     is_spare_ = opts_.start_as_spare;
     if (opts_.is_primary_instance) g_primary_window = this;
+    {
+        std::lock_guard<std::mutex> lk(g_live_windows_mu);
+        g_live_windows.push_back(this);
+    }
     if (opts_.has_shared_state) {
         settings_ = opts_.shared_settings;
         remotes_ = opts_.shared_remotes;
@@ -120,11 +126,36 @@ BlinkWindow::BlinkWindow(StartupOptions opts)
     tabs_.push_back(std::move(initial));
 }
 
+void BlinkWindow::BroadcastRemoteEditSyncEvent(const remote::RemoteEditSyncEvent& ev) {
+    std::vector<HWND> targets;
+    {
+        std::lock_guard<std::mutex> lk(g_live_windows_mu);
+        for (BlinkWindow* w : g_live_windows) {
+            if (!w || w->is_spare_ || w->shutting_down_.load(std::memory_order_relaxed) || !w->hwnd_) continue;
+            {
+                std::lock_guard<std::mutex> dlk(w->data_mutex_);
+                w->remote_edit_sync_queue_.push(ev);
+            }
+            targets.push_back(w->hwnd_);
+        }
+    }
+    for (HWND hw : targets) {
+        if (IsWindow(hw)) PostMessageW(hw, kMsgRemoteMutated, 0, 0);
+    }
+}
+
 BlinkWindow::~BlinkWindow() {
     shutting_down_.store(true, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(g_live_windows_mu);
+        g_live_windows.erase(std::remove(g_live_windows.begin(), g_live_windows.end(), this),
+                             g_live_windows.end());
+    }
     CancelAllFolderSizeJobs();
     if (!opts_.is_inprocess_child || g_primary_window == this) {
+        remote::SetRemoteEditSyncCallback(nullptr);
         remote::SetSshHostKeyPromptCallback(nullptr);
+        remote::FlushAllDirtyRemoteEditsSync();
     }
     if (global_hotkey_registered_ && hwnd_) {
         UnregisterHotKey(hwnd_, kGlobalSummonHotkeyId);
@@ -376,6 +407,7 @@ bool BlinkWindow::Create(HINSTANCE instance, int cmd_show) {
     }
     if (opts_.is_primary_instance) {
         AddClipboardFormatListener(hwnd_);
+        remote::SetRemoteEditSyncCallback(&BlinkWindow::BroadcastRemoteEditSyncEvent);
         HWND target_hwnd = hwnd_;
         remote::SetSshHostKeyPromptCallback(
             [this, target_hwnd](const std::wstring& endpoint,
@@ -1155,12 +1187,26 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 remote::RemoveCachedProfileDirs(old_prof);
                 remote::RemoveCachedProfileDirs(edited);
+                remote::MigrateWatchedRemoteEditsProfile(old_prof, edited, ridx);
                 remotes_[static_cast<size_t>(ridx)] = edited;
                 remote::SaveRemoteProfiles(remotes_);
+                remote::TriggerImmediateRemoteEditSync();
                 status_toast_ = L"已更新凭据，正在重新连接：" + edited.name;
                 RefreshRemoteManagerDialogIfOpen(status_toast_);
-                if (t_idx >= 0 && t_idx < static_cast<int>(tabs_.size()) && (p_idx == 0 || p_idx == 1) &&
-                    tabs_[static_cast<size_t>(t_idx)].panes[p_idx].remote_idx == ridx) {
+                if (rdir == L"__BG_EDIT_SYNC__") {
+                    for (size_t ti = 0; ti < tabs_.size(); ++ti) {
+                        const int pane_cnt = tabs_[ti].split_mode ? 2 : 1;
+                        for (int pi = 0; pi < pane_cnt; ++pi) {
+                            if (tabs_[ti].panes[pi].remote_idx == ridx) {
+                                const std::wstring pdir = tabs_[ti].panes[pi].remote_dir;
+                                BrowseRemoteProfileInPane(static_cast<int>(ti), pi, ridx,
+                                                          pdir.empty() ? L"/" : pdir, false);
+                            }
+                        }
+                    }
+                    Render();
+                } else if (t_idx >= 0 && t_idx < static_cast<int>(tabs_.size()) && (p_idx == 0 || p_idx == 1) &&
+                           tabs_[static_cast<size_t>(t_idx)].panes[p_idx].remote_idx == ridx) {
                     const std::wstring target_dir = rdir.empty()
                         ? tabs_[static_cast<size_t>(t_idx)].panes[p_idx].remote_dir
                         : rdir;
@@ -1423,7 +1469,9 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             shutting_down_.store(true, std::memory_order_relaxed);
             CancelAllFolderSizeJobs();
             if (!opts_.is_inprocess_child || g_primary_window == this) {
+                remote::SetRemoteEditSyncCallback(nullptr);
                 remote::SetSshHostKeyPromptCallback(nullptr);
+                remote::FlushAllDirtyRemoteEditsSync();
             }
             if (global_hotkey_registered_ && hwnd_) {
                 UnregisterHotKey(hwnd_, kGlobalSummonHotkeyId);
@@ -4649,8 +4697,10 @@ void BlinkWindow::OpenRemoteManager() {
                 if (old_prof.endpoint != edited.endpoint || old_prof.username != edited.username) {
                     remote::DeleteRemoteCredential(remote::CredentialKeyForProfile(old_prof));
                 }
+                remote::MigrateWatchedRemoteEditsProfile(old_prof, edited, ridx);
                 remotes_[static_cast<size_t>(ridx)] = edited;
                 remote::SaveRemoteProfiles(remotes_);
+                remote::TriggerImmediateRemoteEditSync();
                 status_toast_ = L"已更新远端连接：" + edited.name;
                 RefreshRemoteManagerDialogIfOpen(status_toast_);
                 Render();
@@ -4660,6 +4710,7 @@ void BlinkWindow::OpenRemoteManager() {
     cbs.on_delete_remote = [this](int ridx) {
         if (ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
             const auto prof = remotes_[static_cast<size_t>(ridx)];
+            remote::ClearWatchedRemoteEditsForProfile(prof);
             remote::UnmountRemoteDrive(prof.name);
             remote::DeleteRemoteCredential(remote::CredentialKeyForProfile(prof));
             remotes_.erase(remotes_.begin() + ridx);
@@ -5523,10 +5574,31 @@ void BlinkWindow::RunPostFirstFrameInit() {
         const uint64_t now_100ns = (static_cast<uint64_t>(now_ft.dwHighDateTime) << 32) | now_ft.dwLowDateTime;
         const uint64_t max_age = static_cast<uint64_t>(rcache_days) * 86400ULL * 10000000ULL;
         do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            const std::wstring entry_p = rcache_dir + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                WIN32_FIND_DATAW sfd{};
+                HANDLE sh = FindFirstFileW((entry_p + L"\\*").c_str(), &sfd);
+                if (sh != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (sfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                        const std::wstring sfp = entry_p + L"\\" + sfd.cFileName;
+                        const uint64_t sf_100ns = (static_cast<uint64_t>(sfd.ftLastWriteTime.dwHighDateTime) << 32) |
+                                                  sfd.ftLastWriteTime.dwLowDateTime;
+                        if (now_100ns > sf_100ns && (now_100ns - sf_100ns) > max_age &&
+                            !remote::IsActivelyWatchedRemoteEditFile(sfp)) {
+                            DeleteFileW(sfp.c_str());
+                        }
+                    } while (FindNextFileW(sh, &sfd));
+                    FindClose(sh);
+                }
+                RemoveDirectoryW(entry_p.c_str());
+                continue;
+            }
             const uint64_t f_100ns = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime;
-            if (now_100ns > f_100ns && (now_100ns - f_100ns) > max_age) {
-                DeleteFileW((rcache_dir + L"\\" + fd.cFileName).c_str());
+            if (now_100ns > f_100ns && (now_100ns - f_100ns) > max_age &&
+                !remote::IsActivelyWatchedRemoteEditFile(entry_p)) {
+                DeleteFileW(entry_p.c_str());
             }
         } while (FindNextFileW(h, &fd));
         FindClose(h);

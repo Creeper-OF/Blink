@@ -1555,8 +1555,10 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
                     if (old_prof.endpoint != edited.endpoint || old_prof.username != edited.username) {
                         remote::DeleteRemoteCredential(remote::CredentialKeyForProfile(old_prof));
                     }
+                    remote::MigrateWatchedRemoteEditsProfile(old_prof, edited, ridx);
                     remotes_[static_cast<size_t>(ridx)] = edited;
                     remote::SaveRemoteProfiles(remotes_);
+                    remote::TriggerImmediateRemoteEditSync();
                     status_toast_ = L"已更新远端连接：" + edited.name;
                     BrowseRemoteProfile(ridx, edited.remote_root);
                 } else {
@@ -1569,6 +1571,7 @@ void BlinkWindow::ExecuteContextAction(CtxAction action, uint32_t shell_cmd_id) 
             const int ridx = ctx_menu_.target_pane;
             if (ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
                 const auto prof = remotes_[static_cast<size_t>(ridx)];
+                remote::ClearWatchedRemoteEditsForProfile(prof);
                 remote::UnmountRemoteDrive(prof.name);
                 if (settings_.auto_mount_remotes.erase(prof.name) > 0) {
                     core::SaveSettings(settings_);

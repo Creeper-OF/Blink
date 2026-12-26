@@ -314,6 +314,7 @@ private:
     void CancelAllFolderSizeJobs();
     void DrainFolderSizeResults();
     void ApplyRemoteMutations();
+    static void BroadcastRemoteEditSyncEvent(const remote::RemoteEditSyncEvent& ev);
     void LoadIndexAsync();
     void RebuildIndexAsync();
     void RunGlobalSearch(const std::wstring& query);
@@ -766,6 +767,7 @@ private:
     std::vector<core::KnownPlace> places_;
     std::queue<AsyncListingResult> listing_queue_;
     std::queue<RemotePaneMutation> remote_mutation_queue_;
+    std::queue<remote::RemoteEditSyncEvent> remote_edit_sync_queue_;
     std::queue<SidebarTreeLoadResult> sidebar_tree_queue_;
     std::queue<FolderSizeBatchResult> folder_size_queue_;
     std::queue<PendingShellLaunch> pending_shell_launches_;

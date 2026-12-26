@@ -169,24 +169,32 @@ std::wstring RemotePeerKey(const RemoteProfile& prof) {
     return L"sftp:" + LowerAscii(prof.endpoint) + L":" + std::to_wstring(port);
 }
 
+void RegisterSavedRemoteFileSnapshot(const RemoteProfile& prof, const std::wstring& remote_path,
+                                     uint64_t remote_size, uint64_t remote_modified_ft,
+                                     const std::wstring& local_path,
+                                     uint64_t local_size, uint64_t local_write_ft) {
+    if (local_path.empty()) return;
+    SavedRemoteRecord rec;
+    rec.remote_size = (remote_size > 0) ? remote_size : local_size;
+    rec.remote_modified_ft = remote_modified_ft;
+    rec.local_path = local_path;
+    rec.local_size = local_size;
+    rec.local_write_ft = local_write_ft;
+
+    std::lock_guard<std::mutex> lock(g_saved_mu);
+    EnsureSavedLoadedLocked();
+    g_saved_map[SavedMapKey(prof, remote_path)] = std::move(rec);
+    FlushSavedLocked();
+}
+
 void RegisterSavedRemoteFile(const RemoteProfile& prof, const std::wstring& remote_path,
                              uint64_t remote_size, uint64_t remote_modified_ft,
                              const std::wstring& local_path) {
     if (local_path.empty()) return;
     uint64_t disk_sz = 0, disk_ft = 0;
     if (!QueryLocalFileMeta(local_path, disk_sz, disk_ft)) return;
-
-    SavedRemoteRecord rec;
-    rec.remote_size = (remote_size > 0) ? remote_size : disk_sz;
-    rec.remote_modified_ft = remote_modified_ft;
-    rec.local_path = local_path;
-    rec.local_size = disk_sz;
-    rec.local_write_ft = disk_ft;
-
-    std::lock_guard<std::mutex> lock(g_saved_mu);
-    EnsureSavedLoadedLocked();
-    g_saved_map[SavedMapKey(prof, remote_path)] = std::move(rec);
-    FlushSavedLocked();
+    RegisterSavedRemoteFileSnapshot(prof, remote_path, remote_size, remote_modified_ft,
+                                    local_path, disk_sz, disk_ft);
 }
 
 bool ResolveVerifiedSavedRemoteFile(const RemoteProfile& prof, const std::wstring& remote_path,
@@ -259,18 +267,21 @@ void RemoveSavedRemoteFile(const RemoteProfile& prof, const std::wstring& remote
     const std::wstring prefix = SavedMapKey(prof, remote_path);
     const std::wstring dir_prefix = prefix + L"/";
 
-    std::lock_guard<std::mutex> lock(g_saved_mu);
-    EnsureSavedLoadedLocked();
-    bool removed = false;
-    for (auto it = g_saved_map.begin(); it != g_saved_map.end(); ) {
-        if (it->first == prefix || it->first.starts_with(dir_prefix)) {
-            it = g_saved_map.erase(it);
-            removed = true;
-        } else {
-            ++it;
+    {
+        std::lock_guard<std::mutex> lock(g_saved_mu);
+        EnsureSavedLoadedLocked();
+        bool removed = false;
+        for (auto it = g_saved_map.begin(); it != g_saved_map.end(); ) {
+            if (it->first == prefix || it->first.starts_with(dir_prefix)) {
+                it = g_saved_map.erase(it);
+                removed = true;
+            } else {
+                ++it;
+            }
         }
+        if (removed) FlushSavedLocked();
     }
-    if (removed) FlushSavedLocked();
+    UnwatchRemoteFile(prof, remote_path);
 }
 
 void RenameSavedRemoteFile(const RemoteProfile& prof, const std::wstring& old_remote_path,
@@ -281,26 +292,29 @@ void RenameSavedRemoteFile(const RemoteProfile& prof, const std::wstring& old_re
     const std::wstring old_dir_prefix = old_key + L"/";
     const std::wstring new_dir_prefix = new_key + L"/";
 
-    std::lock_guard<std::mutex> lock(g_saved_mu);
-    EnsureSavedLoadedLocked();
-    std::vector<std::pair<std::wstring, SavedRemoteRecord>> moved;
-    for (auto it = g_saved_map.begin(); it != g_saved_map.end(); ) {
-        if (it->first == old_key) {
-            moved.emplace_back(new_key, std::move(it->second));
-            it = g_saved_map.erase(it);
-        } else if (it->first.starts_with(old_dir_prefix)) {
-            moved.emplace_back(new_dir_prefix + it->first.substr(old_dir_prefix.size()), std::move(it->second));
-            it = g_saved_map.erase(it);
-        } else {
-            ++it;
+    {
+        std::lock_guard<std::mutex> lock(g_saved_mu);
+        EnsureSavedLoadedLocked();
+        std::vector<std::pair<std::wstring, SavedRemoteRecord>> moved;
+        for (auto it = g_saved_map.begin(); it != g_saved_map.end(); ) {
+            if (it->first == old_key) {
+                moved.emplace_back(new_key, std::move(it->second));
+                it = g_saved_map.erase(it);
+            } else if (it->first.starts_with(old_dir_prefix)) {
+                moved.emplace_back(new_dir_prefix + it->first.substr(old_dir_prefix.size()), std::move(it->second));
+                it = g_saved_map.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (!moved.empty()) {
+            for (auto& kv : moved) {
+                g_saved_map[std::move(kv.first)] = std::move(kv.second);
+            }
+            FlushSavedLocked();
         }
     }
-    if (!moved.empty()) {
-        for (auto& kv : moved) {
-            g_saved_map[std::move(kv.first)] = std::move(kv.second);
-        }
-        FlushSavedLocked();
-    }
+    NotifyWatchedRemoteFileRenamed(prof, old_remote_path, new_remote_path);
 }
 
 void MigrateSavedRemotePeer(const RemoteProfile& old_prof, const RemoteProfile& new_prof) {
@@ -308,23 +322,26 @@ void MigrateSavedRemotePeer(const RemoteProfile& old_prof, const RemoteProfile& 
     const std::wstring new_pk = RemotePeerKey(new_prof) + L"|";
     if (old_pk == new_pk) return;
 
-    std::lock_guard<std::mutex> lock(g_saved_mu);
-    EnsureSavedLoadedLocked();
-    std::vector<std::pair<std::wstring, SavedRemoteRecord>> migrated;
-    for (auto it = g_saved_map.begin(); it != g_saved_map.end(); ) {
-        if (it->first.starts_with(old_pk)) {
-            migrated.emplace_back(new_pk + it->first.substr(old_pk.size()), std::move(it->second));
-            it = g_saved_map.erase(it);
-        } else {
-            ++it;
+    {
+        std::lock_guard<std::mutex> lock(g_saved_mu);
+        EnsureSavedLoadedLocked();
+        std::vector<std::pair<std::wstring, SavedRemoteRecord>> migrated;
+        for (auto it = g_saved_map.begin(); it != g_saved_map.end(); ) {
+            if (it->first.starts_with(old_pk)) {
+                migrated.emplace_back(new_pk + it->first.substr(old_pk.size()), std::move(it->second));
+                it = g_saved_map.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (!migrated.empty()) {
+            for (auto& kv : migrated) {
+                g_saved_map[std::move(kv.first)] = std::move(kv.second);
+            }
+            FlushSavedLocked();
         }
     }
-    if (!migrated.empty()) {
-        for (auto& kv : migrated) {
-            g_saved_map[std::move(kv.first)] = std::move(kv.second);
-        }
-        FlushSavedLocked();
-    }
+    MigrateWatchedRemoteEditsProfile(old_prof, new_prof);
 }
 
 void PruneInvalidSavedRemoteFiles() {
@@ -351,20 +368,75 @@ std::wstring GetRemotePreviewCacheDir() {
     return dir;
 }
 
+namespace {
+
+void EnsureDirectoryChain(const std::wstring& dir_path) {
+    if (dir_path.empty()) return;
+    std::wstring norm = dir_path;
+    for (wchar_t& ch : norm) {
+        if (ch == L'/') ch = L'\\';
+    }
+    while (norm.size() > 3 && norm.back() == L'\\') norm.pop_back();
+    size_t pos = 0;
+    if (norm.size() >= 2 && norm[1] == L':') pos = 3;
+    else if (norm.starts_with(L"\\\\")) {
+        pos = norm.find(L'\\', 2);
+        if (pos != std::wstring::npos) pos = norm.find(L'\\', pos + 1);
+        if (pos != std::wstring::npos) ++pos;
+    }
+    while (pos != std::wstring::npos && pos < norm.size()) {
+        const size_t next = norm.find(L'\\', pos);
+        const std::wstring sub = (next == std::wstring::npos) ? norm : norm.substr(0, next);
+        if (!sub.empty()) CreateDirectoryW(sub.c_str(), nullptr);
+        if (next == std::wstring::npos) break;
+        pos = next + 1;
+    }
+}
+
+std::wstring SanitizeRealLeafFileName(const std::wstring& file_name, const wchar_t* fallback) {
+    std::wstring safe = file_name;
+    for (wchar_t& ch : safe) {
+        if (ch < 0x20 || ch == L'\\' || ch == L'/' || ch == L':' || ch == L'*' ||
+            ch == L'?' || ch == L'"' || ch == L'<' || ch == L'>' || ch == L'|') {
+            ch = L'_';
+        }
+    }
+    while (!safe.empty() && (safe.back() == L' ' || safe.back() == L'.')) {
+        safe.pop_back();
+    }
+    if (safe.empty() || safe == L"." || safe == L"..") {
+        safe = fallback ? fallback : L"remote_file";
+    }
+    return safe;
+}
+
+} // namespace
+
+std::wstring BuildRemoteEditLocalPath(const std::wstring& cache_root_dir,
+                                      const RemoteProfile& prof,
+                                      const std::wstring& remote_path,
+                                      const std::wstring& file_name) {
+    std::wstring root = cache_root_dir.empty() ? GetRemotePreviewCacheDir() : cache_root_dir;
+    while (root.size() > 3 && (root.back() == L'\\' || root.back() == L'/')) root.pop_back();
+    EnsureDirectoryChain(root);
+
+    const std::wstring key = RemotePeerKey(prof) + L"|" + NormalizeRemotePath(remote_path);
+    wchar_t hex[24]{};
+    swprintf_s(hex, L"%016llx", static_cast<unsigned long long>(Fnv1a64Wide(key)));
+    const std::wstring bucket_dir = root + L"\\" + hex;
+    CreateDirectoryW(bucket_dir.c_str(), nullptr);
+
+    const std::wstring safe_leaf = SanitizeRealLeafFileName(file_name, L"remote_file");
+    return bucket_dir + L"\\" + safe_leaf;
+}
+
 std::wstring BuildRemotePreviewCachePath(const RemoteProfile& prof, const std::wstring& remote_path,
                                          const std::wstring& file_name, uint64_t size_bytes, uint64_t modified_ft) {
     const std::wstring key = RemotePeerKey(prof) + L"|" + NormalizeRemotePath(remote_path) + L"|" +
                              std::to_wstring(size_bytes) + L"|" + std::to_wstring(modified_ft);
     wchar_t hex[24]{};
     swprintf_s(hex, L"%016llx_", static_cast<unsigned long long>(Fnv1a64Wide(key)));
-    std::wstring safe_leaf = file_name;
-    for (wchar_t& ch : safe_leaf) {
-        if (ch == L'\\' || ch == L'/' || ch == L':' || ch == L'*' || ch == L'?' ||
-            ch == L'"' || ch == L'<' || ch == L'>' || ch == L'|') {
-            ch = L'_';
-        }
-    }
-    if (safe_leaf.empty()) safe_leaf = L"preview.bin";
+    const std::wstring safe_leaf = SanitizeRealLeafFileName(file_name, L"preview.bin");
     return GetRemotePreviewCacheDir() + L"\\" + hex + safe_leaf;
 }
 
@@ -374,26 +446,56 @@ void PruneRemotePreviewCache(uint64_t max_bytes) {
 
     struct DiskItem {
         std::wstring path;
+        std::wstring parent_subdir;
         uint64_t size = 0;
         uint64_t last_access_ft = 0;
     };
     std::vector<DiskItem> files;
     uint64_t total = 0;
 
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        const uint64_t sz = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
-        const uint64_t wft = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
-                             fd.ftLastWriteTime.dwLowDateTime;
-        const uint64_t aft = (static_cast<uint64_t>(fd.ftLastAccessTime.dwHighDateTime) << 32) |
-                             fd.ftLastAccessTime.dwLowDateTime;
-        files.push_back({dir + L"\\" + fd.cFileName, sz, std::max(wft, aft)});
-        total += sz;
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
+    auto collect_dir = [&](const std::wstring& scan_dir, const std::wstring& subdir_tag) {
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((scan_dir + L"\\*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return;
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            const std::wstring full = scan_dir + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (subdir_tag.empty()) {
+                    WIN32_FIND_DATAW sfd{};
+                    HANDLE sh = FindFirstFileW((full + L"\\*").c_str(), &sfd);
+                    if (sh != INVALID_HANDLE_VALUE) {
+                        do {
+                            if (sfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                            const std::wstring sfull = full + L"\\" + sfd.cFileName;
+                            const uint64_t sz = (static_cast<uint64_t>(sfd.nFileSizeHigh) << 32) | sfd.nFileSizeLow;
+                            const uint64_t wft = (static_cast<uint64_t>(sfd.ftLastWriteTime.dwHighDateTime) << 32) |
+                                                 sfd.ftLastWriteTime.dwLowDateTime;
+                            const uint64_t aft = (static_cast<uint64_t>(sfd.ftLastAccessTime.dwHighDateTime) << 32) |
+                                                 sfd.ftLastAccessTime.dwLowDateTime;
+                            total += sz;
+                            if (!IsActivelyWatchedRemoteEditFile(sfull)) {
+                                files.push_back({sfull, full, sz, std::max(wft, aft)});
+                            }
+                        } while (FindNextFileW(sh, &sfd));
+                        FindClose(sh);
+                    }
+                }
+                continue;
+            }
+            const uint64_t sz = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+            const uint64_t wft = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                                 fd.ftLastWriteTime.dwLowDateTime;
+            const uint64_t aft = (static_cast<uint64_t>(fd.ftLastAccessTime.dwHighDateTime) << 32) |
+                                 fd.ftLastAccessTime.dwLowDateTime;
+            total += sz;
+            if (!IsActivelyWatchedRemoteEditFile(full)) {
+                files.push_back({full, subdir_tag, sz, std::max(wft, aft)});
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    };
+    collect_dir(dir, L"");
 
     if (total <= max_bytes) return;
     std::sort(files.begin(), files.end(), [](const DiskItem& a, const DiskItem& b) {
@@ -404,6 +506,9 @@ void PruneRemotePreviewCache(uint64_t max_bytes) {
         if (total <= target) break;
         if (DeleteFileW(f.path.c_str())) {
             total = (total > f.size) ? (total - f.size) : 0;
+            if (!f.parent_subdir.empty()) {
+                RemoveDirectoryW(f.parent_subdir.c_str());
+            }
         }
     }
 }
@@ -415,9 +520,25 @@ void ClearRemotePreviewCache() {
     HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
         const std::wstring fp = dir + L"\\" + fd.cFileName;
-        DeleteFileW(fp.c_str());
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            WIN32_FIND_DATAW sfd{};
+            HANDLE sh = FindFirstFileW((fp + L"\\*").c_str(), &sfd);
+            if (sh != INVALID_HANDLE_VALUE) {
+                do {
+                    if (sfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    const std::wstring sfp = fp + L"\\" + sfd.cFileName;
+                    if (!IsActivelyWatchedRemoteEditFile(sfp)) {
+                        DeleteFileW(sfp.c_str());
+                    }
+                } while (FindNextFileW(sh, &sfd));
+                FindClose(sh);
+            }
+            RemoveDirectoryW(fp.c_str());
+        } else if (!IsActivelyWatchedRemoteEditFile(fp)) {
+            DeleteFileW(fp.c_str());
+        }
     } while (FindNextFileW(h, &fd));
     FindClose(h);
 }

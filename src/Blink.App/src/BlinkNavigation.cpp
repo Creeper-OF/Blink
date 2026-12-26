@@ -741,11 +741,129 @@ void BlinkWindow::DrainListingResults() {
 
 void BlinkWindow::ApplyRemoteMutations() {
     std::queue<RemotePaneMutation> q;
+    std::queue<remote::RemoteEditSyncEvent> sync_q;
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
         std::swap(q, remote_mutation_queue_);
+        std::swap(sync_q, remote_edit_sync_queue_);
     }
     bool changed = false;
+
+    while (!sync_q.empty()) {
+        auto ev = std::move(sync_q.front());
+        sync_q.pop();
+
+        int ridx = ev.remote_idx;
+        const std::wstring want_peer = remote::RemotePeerKey(ev.profile);
+        if (ridx < 0 || ridx >= static_cast<int>(remotes_.size()) ||
+            remote::RemotePeerKey(remotes_[static_cast<size_t>(ridx)]) != want_peer) {
+            ridx = -1;
+            for (size_t i = 0; i < remotes_.size(); ++i) {
+                if (remote::RemotePeerKey(remotes_[i]) == want_peer) {
+                    ridx = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+
+        if (!ev.ok) {
+            status_toast_ = L"远端文件修改回写失败（" + ev.file_name + L"）：" + ev.error_message;
+            if (ev.auth_failed && ridx >= 0 && opts_.is_primary_instance) {
+                RequestRemoteAuthPrompt(ridx, active_tab_, -1, L"__BG_EDIT_SYNC__", ev.error_message);
+            }
+            changed = true;
+            continue;
+        }
+
+        status_toast_ = L"已自动同步修改到远端：" + ev.file_name;
+        const std::wstring full_norm = remote::NormalizeRemotePath(ev.remote_path);
+        const size_t slash = full_norm.find_last_of(L'/');
+        const std::wstring target_dir = (slash == std::wstring::npos || slash == 0)
+            ? L"/"
+            : full_norm.substr(0, slash);
+
+        if (ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
+            bool synced_cache = false;
+            for (auto& ws : tabs_) {
+                for (int p = 0; p < 2; ++p) {
+                    auto& pane = ws.panes[p];
+                    if (!IsPaneRemote(pane) || pane.remote_idx != ridx) continue;
+                    if (remote::NormalizeRemotePath(pane.remote_dir) != target_dir) continue;
+
+                    bool entry_updated = false;
+                    std::wstring focused_name_lower;
+                    if (pane.focused_row >= 0 &&
+                        static_cast<size_t>(pane.focused_row) < pane.visible_indices.size()) {
+                        focused_name_lower = pane.entries[pane.visible_indices[static_cast<size_t>(pane.focused_row)]].name_lower;
+                    }
+                    const float saved_scroll = pane.scroll_y.target;
+
+                    for (size_t i = 0; i < pane.entries.size(); ++i) {
+                        const std::wstring ep = (i < pane.entry_full_paths.size())
+                            ? remote::NormalizeRemotePath(pane.entry_full_paths[i])
+                            : remote::NormalizeRemotePath((target_dir == L"/" ? L"/" : target_dir + L"/") + pane.entries[i].name);
+                        if (ep == full_norm) {
+                            pane.entries[i].size_bytes = ev.synced_size_bytes;
+                            if (ev.synced_modified_ft != 0) {
+                                pane.entries[i].modified_ft = ev.synced_modified_ft;
+                            }
+                            if (!ev.local_path.empty()) {
+                                pane.entries[i].is_saved_locally = true;
+                            }
+                            entry_updated = true;
+                            break;
+                        }
+                    }
+
+                    if (entry_updated) {
+                        if (pane.sort_field == core::SortField::Size ||
+                            pane.sort_field == core::SortField::Modified) {
+                            core::SortEntries(pane.entries, pane.sort_field, pane.sort_asc);
+                            pane.entry_full_paths.clear();
+                            pane.entry_full_paths.reserve(pane.entries.size());
+                            const std::wstring base = (target_dir == L"/") ? L"/" : (target_dir + L"/");
+                            for (const auto& en : pane.entries) pane.entry_full_paths.push_back(base + en.name);
+                        }
+                        pane.RecomputeMaxEntrySize();
+                        if (pane.sort_field == core::SortField::Size ||
+                            pane.sort_field == core::SortField::Modified ||
+                            pane.group_by == core::GroupByMode::FileSize ||
+                            pane.group_by == core::GroupByMode::ModifiedDate) {
+                            pane.RebuildVisible();
+                            pane.scroll_y.Snap(std::max(0.0f, saved_scroll));
+                            if (!focused_name_lower.empty()) {
+                                for (size_t vi = 0; vi < pane.visible_indices.size(); ++vi) {
+                                    if (pane.entries[pane.visible_indices[vi]].name_lower == focused_name_lower) {
+                                        pane.focused_row = static_cast<int>(vi);
+                                        pane.anchor_row = static_cast<int>(vi);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (!synced_cache) {
+                            std::vector<remote::RemoteEntry> cache_list;
+                            cache_list.reserve(pane.entries.size());
+                            const std::wstring base = (target_dir == L"/") ? L"/" : (target_dir + L"/");
+                            for (const auto& e : pane.entries) {
+                                cache_list.push_back({e.name, base + e.name, e.is_directory, e.size_bytes, L"", e.modified_ft});
+                            }
+                            remote::SaveCachedRemoteDir(remotes_[static_cast<size_t>(ridx)], target_dir, cache_list);
+                            synced_cache = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (show_preview_pane_ && IsActivePaneRemote() &&
+            remote::NormalizeRemotePath(preview_data_.full_path) == full_norm) {
+            preview_data_.full_path.clear();
+            preview_data_.kind = PreviewKind::Empty;
+            RefreshPreviewForSelection();
+        }
+        changed = true;
+    }
     while (!q.empty()) {
         auto m = std::move(q.front());
         q.pop();
@@ -1474,23 +1592,53 @@ void BlinkWindow::DownloadRemoteItem(int remote_idx, const std::wstring& remote_
                                      uint64_t known_modified_ft) {
     if (remote_idx < 0 || remote_idx >= static_cast<int>(remotes_.size())) return;
     const auto prof = remotes_[static_cast<size_t>(remote_idx)];
+    const std::wstring cache_dir = core::ResolveRemoteFileCacheDir(settings_);
 
-    // Tier 1: Verified local saved copy in RemoteSavedRegistry -> 0-network instant open!
-    std::wstring verified_local;
-    if (remote::ResolveVerifiedSavedRemoteFile(prof, remote_path, known_size, known_modified_ft, verified_local)) {
+    // Tier 0: Already actively watched remote edit session -> never overwrite in-flight user edits!
+    std::wstring active_edit_local;
+    if (remote::TryGetActiveWatchedRemoteEditPath(prof, remote_path, active_edit_local)) {
         MarkRemoteFileSavedInOpenPanes(remote_idx, remote_path);
-        const std::wstring work_dir = core::ParentDirectoryPath(verified_local);
-        RequestLaunchLocalFile(verified_local, work_dir, false);
+        remote::WatchOpenedRemoteFile(remote_idx, prof, remote_path, file_name, active_edit_local);
+        remote::TriggerImmediateRemoteEditSync();
+        RequestLaunchLocalFile(active_edit_local, core::ParentDirectoryPath(active_edit_local), false);
         return;
     }
 
-    // Tier 2: Unsaved small files (<= 20 MB, including short clips/audio/photos/docs) -> save locally, register badge & open
-    constexpr uint64_t kAutoSaveMaxBytes = 20ULL * 1024ULL * 1024ULL;
+    // Tier 1: Verified local saved copy in RemoteSavedRegistry -> 0-network instant open + live write-back watch!
+    std::wstring verified_local;
+    if (remote::ResolveVerifiedSavedRemoteFile(prof, remote_path, known_size, known_modified_ft, verified_local)) {
+        std::wstring launch_local = verified_local;
+        const std::wstring ver_low = core::ToLowerFast(core::NormalizeDirectoryPath(verified_local));
+        const std::wstring cdir_low = core::ToLowerFast(core::NormalizeDirectoryPath(cache_dir));
+        const std::wstring pdir_low = core::ToLowerFast(core::NormalizeDirectoryPath(remote::GetRemotePreviewCacheDir()));
+        const bool inside_blink_workspace =
+            (!cdir_low.empty() && ver_low.starts_with(cdir_low + L"\\")) ||
+            (!pdir_low.empty() && ver_low.starts_with(pdir_low + L"\\"));
+        if (!inside_blink_workspace) {
+            // Verified copy came from explicit "Save As / Download To" in a user folder (e.g. Desktop):
+            // stage an isolated 0-network working copy with authentic filename so remote edits never
+            // mutate the user's separate local backup copy (and vice versa).
+            const std::wstring staged = remote::BuildRemoteEditLocalPath(cache_dir, prof, remote_path, file_name);
+            if (CopyFileW(verified_local.c_str(), staged.c_str(), FALSE)) {
+                remote::RegisterSavedRemoteFile(prof, remote_path, known_size, known_modified_ft, staged);
+                launch_local = staged;
+            }
+        }
+        MarkRemoteFileSavedInOpenPanes(remote_idx, remote_path);
+        remote::WatchOpenedRemoteFile(remote_idx, prof, remote_path, file_name, launch_local);
+        const std::wstring work_dir = core::ParentDirectoryPath(launch_local);
+        RequestLaunchLocalFile(launch_local, work_dir, false);
+        return;
+    }
+
+    // Tier 2: Unsaved small files (<= remote_cache_max_mb, default 20 MB) -> stage with real filename, watch & open
+    const uint64_t auto_save_max_bytes =
+        static_cast<uint64_t>(std::clamp(settings_.remote_cache_max_mb, 1, 500)) * 1024ULL * 1024ULL;
     const bool is_stream_media = remote::IsStreamableMediaExtension(file_name);
-    const bool should_auto_save = (known_size > 0 && known_size <= kAutoSaveMaxBytes) ||
+    const bool should_auto_save = (known_size > 0 && known_size <= auto_save_max_bytes) ||
                                   (known_size == 0 && !is_stream_media);
 
-    // Tier 3: Unsaved large audio/video (> 20 MB) -> instant chunk-streaming via WinFsp or local HTTP Range proxy
+    // Tier 3: Unsaved large audio/video (> max_mb) -> instant chunk-streaming via WinFsp or local HTTP Range proxy
     if (!should_auto_save && is_stream_media) {
         if (remote::IsWinFspAvailable()) {
             const std::wstring vfs_path = remote::RegisterWinFspVirtualFile(prof, remote_path, file_name, known_size);
@@ -1522,25 +1670,22 @@ void BlinkWindow::DownloadRemoteItem(int remote_idx, const std::wstring& remote_
 
     std::wstring local_path;
     if (should_auto_save) {
-        const std::wstring cache_dir = core::ResolveRemoteFileCacheDir(settings_);
-        SHCreateDirectoryExW(nullptr, cache_dir.c_str(), nullptr);
-        const std::wstring key = remote::RemotePeerKey(prof) + L"|" + remote::NormalizeRemotePath(remote_path);
-        uint64_t h = 14695981039346656037ULL;
-        for (wchar_t ch : key) {
-            h ^= static_cast<uint64_t>(ch);
-            h *= 1099511628211ULL;
-        }
-        wchar_t hex[24]{};
-        swprintf_s(hex, L"%016llx_", static_cast<unsigned long long>(h));
-        local_path = core::JoinPath(cache_dir, std::wstring(hex) + file_name);
+        local_path = remote::BuildRemoteEditLocalPath(cache_dir, prof, remote_path, file_name);
     } else {
-        // Tier 4: Unsaved large non-streaming files (> 20 MB) -> 256 MB LRU preview cache (not marked as saved)
-        local_path = remote::BuildRemotePreviewCachePath(prof, remote_path, file_name, known_size, known_modified_ft);
+        // Tier 4: Unsaved large non-streaming files (> max_mb) -> stage in preview workspace with authentic filename
+        // and still attach live write-back watcher so editing large PSD/PPTX/DOCX/ZIP files syncs back too!
+        local_path = remote::BuildRemoteEditLocalPath(
+            remote::GetRemotePreviewCacheDir(), prof, remote_path, file_name);
         WIN32_FILE_ATTRIBUTE_DATA fad{};
         if (GetFileAttributesExW(local_path.c_str(), GetFileExInfoStandard, &fad) &&
             (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
             const uint64_t disk_sz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-            if (known_size > 0 && disk_sz == known_size) {
+            const uint64_t disk_ft = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                                     fad.ftLastWriteTime.dwLowDateTime;
+            if (known_size > 0 && disk_sz == known_size &&
+                (known_modified_ft == 0 ||
+                 (disk_ft >= known_modified_ft ? (disk_ft - known_modified_ft) : (known_modified_ft - disk_ft)) <= 20000000ULL)) {
+                remote::WatchOpenedRemoteFile(remote_idx, prof, remote_path, file_name, local_path);
                 RequestLaunchLocalFile(local_path, core::ParentDirectoryPath(local_path), false);
                 return;
             }
@@ -1555,7 +1700,7 @@ void BlinkWindow::DownloadRemoteItem(int remote_idx, const std::wstring& remote_
     LARGE_INTEGER qpc{};
     QueryPerformanceCounter(&qpc);
     transfer_start_qpc_ = qpc.QuadPart;
-    transfer_label_ = (should_auto_save ? L"正在保存并打开 " : L"正在拉取预览 ") + file_name + L"…";
+    transfer_label_ = (should_auto_save ? L"正在保存并打开 " : L"正在拉取打开 ") + file_name + L"…";
     status_toast_ = transfer_label_;
     KickAnimation();
     Render();
@@ -1577,6 +1722,8 @@ void BlinkWindow::DownloadRemoteItem(int remote_idx, const std::wstring& remote_
             } else {
                 remote::PruneRemotePreviewCache(256ULL * 1024ULL * 1024ULL);
             }
+            // Attach live write-back watcher BEFORE launching editor so every Ctrl+S & atomic rename syncs back!
+            remote::WatchOpenedRemoteFile(remote_idx, prof, remote_path, file_name, local_path);
             const std::wstring work_dir = core::ParentDirectoryPath(local_path);
             if (target && IsWindow(target) && ops::TryAcquireSingleFlightLaunch(local_path, 8000)) {
                 {
@@ -1585,7 +1732,9 @@ void BlinkWindow::DownloadRemoteItem(int remote_idx, const std::wstring& remote_
                 }
                 PostMessageW(target, kMsgDeferredShellLaunch, 0, 0);
             }
-            toast = should_auto_save ? (L"已保存并打开：" + file_name) : (L"已打开远端文件：" + file_name);
+            toast = should_auto_save
+                ? (L"已打开远端文件（保存后将自动同步回远端）：" + file_name)
+                : (L"已打开远端大文件（保存后将自动同步回远端）：" + file_name);
         } else {
             if (r.auth_failed) RequestRemoteAuthPrompt(remote_idx, active_tab_, -1, L"", r.message);
             toast = r.message.empty() ? L"远端文件下载失败" : r.message;

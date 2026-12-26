@@ -1795,8 +1795,8 @@ int wmain(int argc, wchar_t** argv) {
 
     // 14. v2.9.7 Cross-Process SHOpenFolderAndSelectItems Protocol (SWC_BROWSER + get_Document + Alias PIDLs + Non-Blocking STA)
     {
-        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.19",
-              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.19 across build targets");
+        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.20",
+              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.20 across build targets");
 
         const std::wstring rev_dir = blink::core::JoinPath(root, L"v297_shell_select");
         CreateDirectoryW(rev_dir.c_str(), nullptr);
@@ -4384,6 +4384,218 @@ int wmain(int argc, wchar_t** argv) {
             Check(geom_ok && reload_sel_preserved,
                   "Inline edit rects stay strictly inside FilePane viewport (never in AddressBar) across List/Grid/PhotoWall and preserve selection across reloads");
         }
+    }
+
+    // 27. v2.9.20 Remote Storage File Edit Live Write-Back & Sync Engine
+    //     (Authentic real-filename staging, in-place Ctrl+S & same-size edits, atomic .tmp MoveFileExW replace,
+    //      live remote-rename path redirection, mid-write lock protection & shutdown synchronous dirty flush)
+    {
+        const std::wstring edit_suite_dir = blink::core::JoinPath(root, L"v2920_remote_edit_sync_suite");
+        const std::wstring nas_dir = blink::core::JoinPath(edit_suite_dir, L"nas_storage");
+        const std::wstring stage_root = blink::core::JoinPath(edit_suite_dir, L"local_edit_cache");
+        CreateDirectoryW(edit_suite_dir.c_str(), nullptr);
+        CreateDirectoryW(nas_dir.c_str(), nullptr);
+        CreateDirectoryW(stage_root.c_str(), nullptr);
+
+        blink::remote::RemoteProfile prof;
+        prof.name = L"EditSyncNAS";
+        prof.protocol = blink::remote::RemoteProtocol::WebDav;
+        prof.endpoint = L"http://127.0.0.1:52498/dav";
+        prof.allow_http = true;
+        prof.username = L"editor_u";
+        prof.password = L"editor_p_2920";
+
+        // 27a. BuildRemoteEditLocalPath preserves exact leaf filenames (no hex prefix) while isolating distinct remote folders
+        {
+            const std::wstring p_dir_a = blink::remote::BuildRemoteEditLocalPath(
+                stage_root, prof, L"/EditNAS/DirA/config.yaml", L"config.yaml");
+            const std::wstring p_dir_b = blink::remote::BuildRemoteEditLocalPath(
+                stage_root, prof, L"/EditNAS/DirB/config.yaml", L"config.yaml");
+            const std::wstring p_comp = blink::remote::BuildRemoteEditLocalPath(
+                stage_root, prof, L"/EditNAS/架构说明.tar.gz", L"架构说明.tar.gz");
+
+            auto leaf_of = [](const std::wstring& p) {
+                const size_t pos = p.find_last_of(L"\\/");
+                return (pos == std::wstring::npos) ? p : p.substr(pos + 1);
+            };
+            Check(leaf_of(p_dir_a) == L"config.yaml" &&
+                  leaf_of(p_dir_b) == L"config.yaml" &&
+                  leaf_of(p_comp) == L"架构说明.tar.gz" &&
+                  blink::core::ToLowerFast(p_dir_a) != blink::core::ToLowerFast(p_dir_b) &&
+                  GetFileAttributesW(blink::core::ParentDirectoryPath(p_dir_a).c_str()) != INVALID_FILE_ATTRIBUTES,
+                  "BuildRemoteEditLocalPath preserves exact authentic filenames (zero hex prefix) in isolated per-target buckets");
+        }
+
+        // Start live loopback WebDAV ShareServer for real end-to-end remote file editing & write-back tests
+        const std::wstring srv_sol_file = blink::core::JoinPath(nas_dir, L"www.sol");
+        TouchFile(srv_sol_file, "pragma solidity ^0.8.20;");
+
+        blink::remote::ShareConfig scfg;
+        scfg.enabled = true;
+        scfg.port = 52498;
+        scfg.enable_webdav = true;
+        scfg.webdav_http_enabled = true;
+        scfg.require_auth = true;
+        scfg.username = prof.username;
+        scfg.password = prof.password;
+        scfg.device_name = L"BlinkEditSyncTestNAS";
+        scfg.device_id = L"fedcba9876543210";
+        scfg.shares.push_back({L"EditNAS", nas_dir, false, true});
+
+        std::wstring srv_err;
+        const bool srv_ok = blink::remote::StartOrUpdateShareServer(scfg, &srv_err);
+
+        std::mutex ev_mu;
+        std::vector<blink::remote::RemoteEditSyncEvent> sync_events;
+        blink::remote::SetRemoteEditSyncCallback([&](const blink::remote::RemoteEditSyncEvent& ev) {
+            std::lock_guard<std::mutex> lk(ev_mu);
+            sync_events.push_back(ev);
+        });
+
+        auto wait_for_sync_count = [&](size_t target_count, DWORD max_wait_ms = 3500) -> bool {
+            const ULONGLONG t0 = GetTickCount64();
+            while (GetTickCount64() - t0 < max_wait_ms) {
+                {
+                    std::lock_guard<std::mutex> lk(ev_mu);
+                    if (sync_events.size() >= target_count) return true;
+                }
+                Sleep(25);
+            }
+            std::lock_guard<std::mutex> lk(ev_mu);
+            return sync_events.size() >= target_count;
+        };
+
+        // 27b. In-place Ctrl+S edit + same-byte-length edit auto-upload to live WebDAV server & keep RemoteSavedStore valid
+        const std::wstring local_sol = blink::remote::BuildRemoteEditLocalPath(
+            stage_root, prof, L"/EditNAS/www.sol", L"www.sol");
+        const auto dl_init = blink::remote::RemoteDownload(prof, L"/EditNAS/www.sol", local_sol);
+        blink::remote::RegisterSavedRemoteFile(prof, L"/EditNAS/www.sol", 24, 0, local_sol);
+        blink::remote::WatchOpenedRemoteFile(0, prof, L"/EditNAS/www.sol", L"www.sol", local_sol, 50);
+
+        std::wstring active_watched;
+        const bool active_hit =
+            blink::remote::TryGetActiveWatchedRemoteEditPath(prof, L"/EditNAS/www.sol", active_watched) &&
+            blink::core::ToLowerFast(active_watched) == blink::core::ToLowerFast(local_sol) &&
+            blink::remote::IsActivelyWatchedRemoteEditFile(local_sol);
+
+        const std::string edit_v1 = "pragma solidity ^0.8.26;\ncontract BlinkSync {}";
+        TouchFile(local_sol, edit_v1);
+        const bool synced_v1 = srv_ok && dl_init.ok && wait_for_sync_count(1);
+
+        std::string dav_got_v1;
+        blink::remote::RemoteDownloadToMemory(prof, L"/EditNAS/www.sol", dav_got_v1);
+        std::wstring verified_after_v1;
+        const bool saved_store_coherent_v1 = blink::remote::ResolveVerifiedSavedRemoteFile(
+            prof, L"/EditNAS/www.sol", edit_v1.size(), 0, verified_after_v1);
+
+        // Immediate same-byte-length edit (46 bytes -> 46 bytes) to verify 64-bit content fingerprint catches sub-tick edits
+        const std::string edit_v2 = "pragma solidity ^0.8.28;\ncontract BlinkSync {}";
+        TouchFile(local_sol, edit_v2);
+        const bool synced_v2 = synced_v1 && wait_for_sync_count(2);
+        std::string dav_got_v2;
+        blink::remote::RemoteDownloadToMemory(prof, L"/EditNAS/www.sol", dav_got_v2);
+
+        Check(active_hit && synced_v1 && synced_v2 &&
+              ReadAllBytes(srv_sol_file) == edit_v2 &&
+              dav_got_v1 == edit_v1 && dav_got_v2 == edit_v2 &&
+              saved_store_coherent_v1 &&
+              blink::core::ToLowerFast(verified_after_v1) == blink::core::ToLowerFast(local_sol),
+              "RemoteEditSync auto-uploads in-place & same-size edits to live remote storage and keeps RemoteSavedStore coherent");
+
+        // 27c. Atomic save-via-rename (write sibling .tmp -> MoveFileExW MOVEFILE_REPLACE_EXISTING)
+        {
+            const size_t base_ev_cnt = [&]() {
+                std::lock_guard<std::mutex> lk(ev_mu);
+                return sync_events.size();
+            }();
+            const std::wstring tmp_atomic = local_sol + L".~atomic_tmp";
+            const std::string edit_atomic = "// atomic replace save (VS Code / Notepad++ / Office)\ncontract AtomicV3 {}";
+            TouchFile(tmp_atomic, edit_atomic);
+            Sleep(90); // Sibling temp file creation alone must NOT pollute remote server
+            const bool no_tmp_pollute_before =
+                (GetFileAttributesW(blink::core::JoinPath(nas_dir, L"www.sol.~atomic_tmp").c_str()) == INVALID_FILE_ATTRIBUTES);
+
+            const BOOL mv_ok = MoveFileExW(tmp_atomic.c_str(), local_sol.c_str(), MOVEFILE_REPLACE_EXISTING);
+            const bool synced_atomic = (mv_ok != FALSE) && wait_for_sync_count(base_ev_cnt + 1);
+            std::string dav_got_atomic;
+            blink::remote::RemoteDownloadToMemory(prof, L"/EditNAS/www.sol", dav_got_atomic);
+
+            Check(no_tmp_pollute_before && synced_atomic &&
+                  dav_got_atomic == edit_atomic &&
+                  ReadAllBytes(srv_sol_file) == edit_atomic,
+                  "RemoteEditSync detects atomic temp-file MoveFileExW replacement saves without uploading .tmp siblings");
+        }
+
+        // 27d. Remote rename while local editor stays open redirects subsequent Ctrl+S saves to the new remote path
+        {
+            const size_t base_ev_cnt = [&]() {
+                std::lock_guard<std::mutex> lk(ev_mu);
+                return sync_events.size();
+            }();
+            const auto mv_remote = blink::remote::RemoteMove(
+                prof, L"/EditNAS/www.sol", L"/EditNAS/main_contract.sol", true);
+            blink::remote::RenameSavedRemoteFile(prof, L"/EditNAS/www.sol", L"/EditNAS/main_contract.sol");
+
+            const std::string edit_after_ren = "// saved in open editor after remote rename!";
+            TouchFile(local_sol, edit_after_ren);
+            const bool synced_ren = mv_remote.ok && wait_for_sync_count(base_ev_cnt + 1);
+
+            std::string dav_new_got;
+            const auto dl_new = blink::remote::RemoteDownloadToMemory(prof, L"/EditNAS/main_contract.sol", dav_new_got);
+            const bool old_not_resurrected =
+                (GetFileAttributesW(srv_sol_file.c_str()) == INVALID_FILE_ATTRIBUTES);
+
+            blink::remote::RemoveSavedRemoteFile(prof, L"/EditNAS/main_contract.sol");
+            const bool unwatched_on_delete = !blink::remote::IsActivelyWatchedRemoteEditFile(local_sol);
+
+            Check(synced_ren && dl_new.ok && dav_new_got == edit_after_ren &&
+                  old_not_resurrected && unwatched_on_delete,
+                  "RenameSavedRemoteFile redirects open editor write-backs to renamed remote path and RemoveSavedRemoteFile unwatches cleanly");
+        }
+
+        // 27e. Exclusive write-handle partial-flush guard + synchronous Flush/Shutdown dirty upload
+        {
+            const std::wstring srv_shut_file = blink::core::JoinPath(nas_dir, L"shutdown_flush.txt");
+            const std::string init_clean = "INITIAL_CLEAN_STATE";
+            TouchFile(srv_shut_file, init_clean);
+
+            const std::wstring local_shut = blink::remote::BuildRemoteEditLocalPath(
+                stage_root, prof, L"/EditNAS/shutdown_flush.txt", L"shutdown_flush.txt");
+            const auto dl_sh = blink::remote::RemoteDownload(prof, L"/EditNAS/shutdown_flush.txt", local_shut);
+            blink::remote::WatchOpenedRemoteFile(0, prof, L"/EditNAS/shutdown_flush.txt", L"shutdown_flush.txt", local_shut, 50);
+
+            // Hold GENERIC_WRITE handle open (simulating slow multi-chunk save in progress) for 130ms (> 50ms normal settle, < 480ms persistent-lock threshold)
+            HANDLE hWrite = CreateFileW(local_shut.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                        nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            const std::string part1 = "PARTIAL_";
+            const std::string part2 = "COMPLETE_PAYLOAD_ON_EXIT";
+            DWORD wr1 = 0, wr2 = 0;
+            if (hWrite != INVALID_HANDLE_VALUE) {
+                WriteFile(hWrite, part1.data(), static_cast<DWORD>(part1.size()), &wr1, nullptr);
+                FlushFileBuffers(hWrite);
+            }
+            Sleep(130);
+            // Server must NOT have received half-written "PARTIAL_" while writer holds active write lock!
+            const std::string mid_server_bytes = ReadAllBytes(srv_shut_file);
+
+            if (hWrite != INVALID_HANDLE_VALUE) {
+                WriteFile(hWrite, part2.data(), static_cast<DWORD>(part2.size()), &wr2, nullptr);
+                FlushFileBuffers(hWrite);
+                CloseHandle(hWrite);
+            }
+            // Immediately shut down sync engine BEFORE 50ms debounce expires: must synchronously flush dirty edit!
+            blink::remote::ShutdownRemoteEditSync(true);
+            const std::string final_server_bytes = ReadAllBytes(srv_shut_file);
+
+            Check(dl_sh.ok &&
+                  mid_server_bytes == init_clean &&
+                  final_server_bytes == (part1 + part2),
+                  "RemoteEditSync guards against mid-write partial uploads while write-locked and flushes dirty edits synchronously on shutdown");
+        }
+
+        blink::remote::SetRemoteEditSyncCallback(nullptr);
+        blink::remote::ShutdownRemoteEditSync(false);
+        blink::remote::StopShareServer();
     }
 
     // Clean up temp folder
