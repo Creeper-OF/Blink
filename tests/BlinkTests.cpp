@@ -4892,7 +4892,7 @@ int wmain(int argc, wchar_t** argv) {
             cm_re.OpenForRemoteEmpty(0, 100.0f, 100.0f, 1280.0f, 800.0f, true, true, false);
 
             const std::wstring k1 = blink::core::SidebarTreeState::MakeNodeKey(L"rem:0", L"/Work//Blink/", true);
-            const std::wstring k2 = blink::core::SidebarTreeState::MakeNodeKey(L"rem:0", L"Work\Blink", true);
+            const std::wstring k2 = blink::core::SidebarTreeState::MakeNodeKey(L"rem:0", L"Work\\Blink", true);
             const std::wstring kr1 = blink::core::SidebarTreeState::MakeNodeKey(L"rem:0", L"./", true);
             const std::wstring kr2 = blink::core::SidebarTreeState::MakeNodeKey(L"rem:0", L"/", true);
 
@@ -4916,9 +4916,9 @@ int wmain(int argc, wchar_t** argv) {
             CreateDirectoryW(loc_dir.c_str(), nullptr);
 
             const std::wstring srv_f = blink::core::JoinPath(dav_dir, L"config.json");
-            TouchFile(srv_f, "{"ver":1}");
+            TouchFile(srv_f, "{\"ver\":1}");
             const std::wstring up_src = blink::core::JoinPath(loc_dir, L"new_config.json");
-            TouchFile(up_src, "{"ver":2}");
+            TouchFile(up_src, "{\"ver\":2}");
 
             const uint16_t port = 47821;
             blink::remote::ShareConfig scfg;
@@ -4960,10 +4960,10 @@ int wmain(int argc, wchar_t** argv) {
             blink::remote::StopShareServer();
 
             Check(started &&
-                  !up_denied.ok && srv_after_denied == "{"ver":1}" &&
-                  up_allowed.ok && srv_after_allowed == "{"ver":2}" &&
+                  !up_denied.ok && srv_after_denied == "{\"ver\":1}" &&
+                  up_allowed.ok && srv_after_allowed == "{\"ver\":2}" &&
                   !dl_denied.ok && loc_after_denied == "LOCAL_PROTECTED" &&
-                  dl_allowed.ok && loc_after_allowed == "{"ver":2}",
+                  dl_allowed.ok && loc_after_allowed == "{\"ver\":2}",
                   "RemoteUpload and RemoteDownload strictly enforce allow_overwrite=false and allow_overwrite=true");
         }
     }

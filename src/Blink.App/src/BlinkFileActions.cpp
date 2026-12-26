@@ -659,7 +659,7 @@ bool BlinkWindow::PasteClipboardDirectToActivePane(int mode) {
 
         HWND target = hwnd_;
         pool_.Post(core::TaskLane::HeavyIo,
-                   [this, target, ridx, prof, base_rdir, dst_rpath, chosen_name, byte_len, is_img,
+                   [this, target, ridx, prof, base_rdir, dst_rpath, base_name, chosen_name, byte_len, is_img,
                     payload = std::move(upload_bytes)]() {
                        std::wstring final_name = chosen_name;
                        std::wstring final_rpath = dst_rpath;
