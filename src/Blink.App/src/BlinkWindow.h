@@ -4,6 +4,7 @@
 #include "DragDrop.h"
 #include "FilePane.h"
 #include "PreviewPane.h"
+#include "Updater.h"
 #include "Blink/Core/BlkIndex.h"
 #include "Blink/Core/DirWatcher.h"
 #include "Blink/Core/FileBrowser.h"

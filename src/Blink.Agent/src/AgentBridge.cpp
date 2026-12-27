@@ -1010,7 +1010,7 @@ bool InvokeAgentTool(const std::string& tool_name,
                 const std::wstring fp = core::JoinPath(root, e.name);
                 uint64_t sz = e.size_bytes;
                 if (e.is_directory && !e.is_reparse) {
-                    sz = core::ComputeFolderSizeRecursive(fp, nullptr, 30000);
+                    sz = core::ComputeDirectoryTreeBytes(fp, nullptr, 30000);
                 }
                 rows.push_back({e.name, fp, sz, e.is_directory});
             }
