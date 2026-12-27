@@ -360,6 +360,8 @@ private:
     void ApplyCustomRemoteOrder();
     void CommitHomeCardReorder(int group, int src_slot, int dst_slot);
     void CheckForUpdatesAsync(bool manual);
+    void PromptInstallUpdate(const UpdateCheckResult& info);
+    bool WriteWorkspaceSnapshotJson(const std::wstring& dst_path) const;
     bool PromptCreateDesktopShortcutAndRelocate();
     void PickWallpaperFile();
     void ReloadWallpaperBitmap();
@@ -519,6 +521,7 @@ private:
     static constexpr UINT kMsgDeferredShellLaunch = WM_APP + 25;
     static constexpr UINT kMsgShellLaunchToast = WM_APP + 26;
     static constexpr UINT kMsgTransferConflictPrompt = WM_APP + 27;
+    static constexpr UINT kMsgMultiUpdateReady = WM_APP + 28;
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr UINT_PTR kSpareWarmTimerId = 2;
     static constexpr UINT_PTR kClipDebounceTimerId = 3;

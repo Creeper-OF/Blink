@@ -88,6 +88,15 @@ std::wstring VkToDisplayName(uint32_t vk) {
 
 } // namespace
 
+const wchar_t* UpdateChannelDisplayName(UpdateChannel ch) noexcept {
+    switch (ch) {
+        case UpdateChannel::GitHub: return L"GitHub 官方";
+        case UpdateChannel::GitHubMirror: return L"GitHub 镜像站";
+        case UpdateChannel::OfficialSite: return L"官方网站";
+        default: return L"GitHub 镜像站";
+    }
+}
+
 const std::vector<ShortcutActionMeta>& AllShortcutActions() {
     static const std::vector<ShortcutActionMeta> kActions = {
         {"address_bar",   L"聚焦地址栏",       {'L', true, false, false}},
@@ -512,6 +521,9 @@ AppSettings LoadSettings() {
                 if (!rv.empty()) s.remote_order.push_back(rv);
             } else if (k == "auto_check_update") {
                 s.auto_check_update = (v != "0");
+            } else if (k == "update_channel") {
+                const int val = std::clamp(std::stoi(v), 0, 2);
+                s.update_channel = static_cast<UpdateChannel>(val);
             } else if (k == "full_debug_log") {
                 s.full_debug_log = (v != "0");
             } else if (k == "ignored_update_version") {
@@ -611,6 +623,7 @@ bool SaveSettings(const AppSettings& s) {
     out << "sidebar_width=" << s.sidebar_width << "\n";
     out << "detail_columns_mask=" << s.detail_columns_mask << "\n";
     out << "auto_check_update=" << (s.auto_check_update ? 1 : 0) << "\n";
+    out << "update_channel=" << static_cast<int>(s.update_channel) << "\n";
     out << "full_debug_log=" << (s.full_debug_log ? 1 : 0) << "\n";
     out << "ignored_update_version=" << WideToUtf8(s.ignored_update_version) << "\n";
     out << "update_feed_url=" << WideToUtf8(s.update_feed_url) << "\n";

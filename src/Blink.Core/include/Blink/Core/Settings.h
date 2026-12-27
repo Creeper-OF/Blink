@@ -62,6 +62,15 @@ enum class WallpaperPauseMode : uint8_t {
     PauseOnUnfocused = 3
 };
 
+// Selectable update source channel (persisted in settings.ini as update_channel=0|1|2)
+enum class UpdateChannel : uint8_t {
+    GitHub = 0,       // GitHub 官方直连 (api.github.com / github.com)
+    GitHubMirror = 1, // GitHub 镜像站（免代理加速多节点回退）
+    OfficialSite = 2  // 官方网站 (cyucloud.cn 或自定义 update_feed_url)
+};
+
+const wchar_t* UpdateChannelDisplayName(UpdateChannel ch) noexcept;
+
 struct ShortcutBinding {
     uint32_t vk = 0;
     bool ctrl = false;
@@ -121,9 +130,10 @@ struct AppSettings {
     std::vector<std::wstring> drive_order;
     std::vector<std::wstring> remote_order;
     bool auto_check_update = true;
+    UpdateChannel update_channel = UpdateChannel::GitHubMirror;
     bool full_debug_log = false;
     std::wstring ignored_update_version;
-    std::wstring update_feed_url; // Optional custom Nginx latest.json URL (empty = GitHub Releases)
+    std::wstring update_feed_url; // Optional custom Official Site URL (empty = https://www.cyucloud.cn/OFEOFAGF/Project/Blink/)
     std::unordered_map<std::string, ShortcutBinding> shortcuts;
 };
 

@@ -23,6 +23,8 @@
 #include "DragDrop.h"
 #include "ContextMenu.h"
 #include "FilePane.h"
+#include "Updater.h"
+#include "Blink/Agent/AgentBridge.h"
 
 #include <libssh2.h>
 #include <libssh2_sftp.h>
@@ -1795,8 +1797,8 @@ int wmain(int argc, wchar_t** argv) {
 
     // 14. v2.9.7 Cross-Process SHOpenFolderAndSelectItems Protocol (SWC_BROWSER + get_Document + Alias PIDLs + Non-Blocking STA)
     {
-        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.21",
-              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.21 across build targets");
+        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.22",
+              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.22 across build targets");
 
         const std::wstring rev_dir = blink::core::JoinPath(root, L"v297_shell_select");
         CreateDirectoryW(rev_dir.c_str(), nullptr);
@@ -4966,6 +4968,528 @@ int wmain(int argc, wchar_t** argv) {
                   !dl_denied.ok && loc_after_denied == "LOCAL_PROTECTED" &&
                   dl_allowed.ok && loc_after_allowed == "{\"ver\":2}",
                   "RemoteUpload and RemoteDownload strictly enforce allow_overwrite=false and allow_overwrite=true");
+        }
+    }
+
+    // 29. v2.9.22 Selectable Multi-Channel Update Engine (GitHub / GitHub Mirror / Official Site) & Enhanced Agent MCP/CLI Suite
+    {
+        // 29a. UpdateChannel persistence roundtrip, version/build freshness comparator, mirror URL rewrite & PE signature guard
+        {
+            const std::wstring settings_file = blink::core::SettingsFilePath();
+            std::string backup_ini;
+            const bool had_existing_ini = (GetFileAttributesW(settings_file.c_str()) != INVALID_FILE_ATTRIBUTES);
+            if (had_existing_ini) backup_ini = ReadAllBytes(settings_file);
+
+            blink::core::AppSettings s_save = blink::core::LoadSettings();
+            s_save.update_channel = blink::core::UpdateChannel::OfficialSite;
+            const bool saved_off = blink::core::SaveSettings(s_save);
+            const auto s_loaded_off = blink::core::LoadSettings();
+
+            s_save.update_channel = blink::core::UpdateChannel::GitHub;
+            const bool saved_gh = blink::core::SaveSettings(s_save);
+            const auto s_loaded_gh = blink::core::LoadSettings();
+
+            if (had_existing_ini) {
+                TouchFile(settings_file, backup_ini);
+            } else {
+                DeleteFileW(settings_file.c_str());
+            }
+
+            const bool persist_ok =
+                saved_off && s_loaded_off.update_channel == blink::core::UpdateChannel::OfficialSite &&
+                saved_gh && s_loaded_gh.update_channel == blink::core::UpdateChannel::GitHub &&
+                std::wstring(blink::core::UpdateChannelDisplayName(blink::core::UpdateChannel::GitHubMirror)) == L"GitHub 镜像站";
+
+            const bool semver_ok =
+                blink::app::IsValidSemVerString(L"2.9.22") &&
+                blink::app::IsValidSemVerString(L"v2.9.22") &&
+                !blink::app::IsValidSemVerString(L"<!DOCTYPE html>") &&
+                !blink::app::IsValidSemVerString(L"") &&
+                blink::app::CompareBlinkVersionAndBuild(L"2.9.23", L"", L"2.9.22", L"202612262100") > 0 &&
+                blink::app::CompareBlinkVersionAndBuild(L"2.9.22", L"202612262100", L"2.9.22", L"202612262100") == 0 &&
+                blink::app::CompareBlinkVersionAndBuild(L"2.9.22", L"202612270900", L"2.9.22", L"202612262100") > 0 &&
+                blink::app::CompareBlinkVersionAndBuild(L"2.9.9", L"202612130400", L"2.9.22", L"202612262100") < 0;
+
+            const std::wstring norm_m = blink::app::NormalizeMirrorBaseUrl(L"  edgeone.gh-proxy.org/// ");
+            const std::wstring wrapped_u = blink::app::BuildMirroredAssetUrl(
+                L"https://github.com/Creeper-OF/Blink/releases/download/v2.9.22/Blink-2.9.22-202612262100.exe",
+                L"edgeone.gh-proxy.org/");
+            const std::wstring idemp_u = blink::app::BuildMirroredAssetUrl(wrapped_u, L"https://edgeone.gh-proxy.org");
+
+            wchar_t self_test_exe[MAX_PATH]{};
+            GetModuleFileNameW(nullptr, self_test_exe, MAX_PATH);
+            const std::wstring pe_dir = blink::core::JoinPath(root, L"v2922_pe_guard");
+            CreateDirectoryW(pe_dir.c_str(), nullptr);
+            const std::wstring fake_zip = blink::core::JoinPath(pe_dir, L"fake_zip_as_exe.exe");
+            const std::wstring fake_html = blink::core::JoinPath(pe_dir, L"captive_portal.exe");
+            TouchFile(fake_zip, std::string("PK\x03\x04", 4) + std::string(8192, 'Z'));
+            TouchFile(fake_html, "<!DOCTYPE html><html><body>Mirror Error</body></html>" + std::string(8192, ' '));
+
+            const bool pe_guard_ok =
+                blink::app::VerifyDownloadedPeFile(self_test_exe) &&
+                !blink::app::VerifyDownloadedPeFile(fake_zip) &&
+                !blink::app::VerifyDownloadedPeFile(fake_html);
+
+            Check(persist_ok && semver_ok &&
+                  norm_m == L"https://edgeone.gh-proxy.org" &&
+                  wrapped_u == L"https://edgeone.gh-proxy.org/https://github.com/Creeper-OF/Blink/releases/download/v2.9.22/Blink-2.9.22-202612262100.exe" &&
+                  idemp_u == wrapped_u &&
+                  pe_guard_ok,
+                  "UpdateChannel persists cleanly, classifies Newer/UpToDate/Older versions, rewrites mirror URLs, and verifies PE headers");
+        }
+
+        // 29b. ParseUpdateFeedJsonText selects Blink-<ver>-<ts>.exe over .patch/.zip/companion exes & decodes \uXXXX CJK notes
+        {
+            const std::string gh_json = R"({
+                "tag_name": "v2.9.25",
+                "body": "### \u66f4\u65b0\u8bf4\u660e\n- \u4e09\u6e20\u9053\u5e76\u53d1\u68c0\u6d4b",
+                "assets": [
+                    { "name": "Blink-v2.9.25.patch", "browser_download_url": "https://github.com/Creeper-OF/Blink/releases/download/v2.9.25/Blink-v2.9.25.patch" },
+                    { "name": "Blink-v2.9.25-win64-portable.zip", "browser_download_url": "https://github.com/Creeper-OF/Blink/releases/download/v2.9.25/Blink-v2.9.25-win64-portable.zip" },
+                    { "name": "BlinkRay.exe", "browser_download_url": "https://github.com/Creeper-OF/Blink/releases/download/v2.9.25/BlinkRay.exe" },
+                    { "name": "blinkctl.exe", "browser_download_url": "https://github.com/Creeper-OF/Blink/releases/download/v2.9.25/blinkctl.exe" },
+                    { "name": "Blink-2.9.25-202612281530.exe", "browser_download_url": "https://github.com/Creeper-OF/Blink/releases/download/v2.9.25/Blink-2.9.25-202612281530.exe" }
+                ]
+            })";
+            const auto parsed = blink::app::ParseUpdateFeedJsonText(gh_json, L"2.9.22", L"202612262100");
+
+            const std::string zip_only_json = R"({
+                "tag_name": "v2.9.25",
+                "assets": [
+                    { "browser_download_url": "https://github.com/Creeper-OF/Blink/releases/download/v2.9.25/Blink-v2.9.25-win64-portable.zip" }
+                ]
+            })";
+            const auto rejected_zip = blink::app::ParseUpdateFeedJsonText(zip_only_json, L"2.9.22", L"202612262100");
+            const auto rejected_html = blink::app::ParseUpdateFeedJsonText("<!DOCTYPE html><html>Proxy Landing</html>", L"2.9.22", L"202612262100");
+
+            Check(parsed.ok && parsed.has_update &&
+                  parsed.latest_version == L"2.9.25" &&
+                  parsed.build_timestamp == L"202612281530" &&
+                  parsed.download_url == L"https://github.com/Creeper-OF/Blink/releases/download/v2.9.25/Blink-2.9.25-202612281530.exe" &&
+                  parsed.release_notes.find(L"更新说明") != std::wstring::npos &&
+                  parsed.release_notes.find(L"三渠道并发检测") != std::wstring::npos &&
+                  !rejected_zip.ok && !rejected_html.ok,
+                  "ParseUpdateFeedJsonText strictly picks Blink-<ver>-<ts>.exe over .patch/.zip/BlinkRay/blinkctl and decodes \\uXXXX CJK notes");
+        }
+
+        // 29c. Live loopback multi-route HTTP server: concurrent 3-channel probe (Newer / UpToDate / Older) + poisoned mirror failover + 403 Atom fallback
+        {
+            SOCKET upd_ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            uint16_t upd_port = 0;
+            if (upd_ls != INVALID_SOCKET) {
+                sockaddr_in usa{};
+                usa.sin_family = AF_INET;
+                usa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                usa.sin_port = 0;
+                if (bind(upd_ls, reinterpret_cast<const sockaddr*>(&usa), sizeof(usa)) == 0 &&
+                    listen(upd_ls, 16) == 0) {
+                    int alen = sizeof(usa);
+                    if (getsockname(upd_ls, reinterpret_cast<sockaddr*>(&usa), &alen) == 0) {
+                        upd_port = ntohs(usa.sin_port);
+                    }
+                }
+            }
+
+            std::atomic<bool> upd_stop{false};
+            std::thread upd_srv([&]() {
+                while (!upd_stop.load()) {
+                    fd_set rfds{};
+                    FD_ZERO(&rfds);
+                    FD_SET(upd_ls, &rfds);
+                    timeval tv{0, 60000};
+                    if (select(0, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                    SOCKET cs = accept(upd_ls, nullptr, nullptr);
+                    if (cs == INVALID_SOCKET) break;
+                    std::thread([cs]() {
+                        char rbuf[4096]{};
+                        const int rn = recv(cs, rbuf, sizeof(rbuf) - 1, 0);
+                        std::string req(rbuf, rn > 0 ? static_cast<size_t>(rn) : 0);
+                        std::string path = "/";
+                        const size_t sp1 = req.find(' ');
+                        const size_t sp2 = (sp1 != std::string::npos) ? req.find(' ', sp1 + 1) : std::string::npos;
+                        if (sp1 != std::string::npos && sp2 != std::string::npos) {
+                            path = req.substr(sp1 + 1, sp2 - sp1 - 1);
+                        }
+
+                        int code = 200;
+                        std::string ctype = "application/json; charset=utf-8";
+                        std::string body;
+
+                        if (path.rfind("/bad_mirror/", 0) == 0) {
+                            ctype = "text/html; charset=utf-8";
+                            body = "<!DOCTYPE html><html><body>Welcome to Broken Mirror Proxy</body></html>";
+                        } else if (path.rfind("/good_mirror/", 0) == 0) {
+                            // Mirror returns current running version (UpToDate!)
+                            body = std::string("{\"tag_name\":\"v") + "2.9.22" +
+                                   "\",\"body\":\"Mirror Synced\",\"assets\":[{\"browser_download_url\":\"https://github.com/Creeper-OF/Blink/releases/download/v2.9.22/Blink-2.9.22-202612262100.exe\"}]}";
+                        } else if (path == "/gh_direct/releases/latest") {
+                            // Direct GitHub returns newer version v2.9.26 (NewerAvailable!)
+                            body = "{\"tag_name\":\"v2.9.26\",\"body\":\"Direct GitHub Newer\",\"assets\":["
+                                   "{\"browser_download_url\":\"https://github.com/Creeper-OF/Blink/releases/download/v2.9.26/Blink-v2.9.26.patch\"},"
+                                   "{\"browser_download_url\":\"https://github.com/Creeper-OF/Blink/releases/download/v2.9.26/Blink-2.9.26-202612291200.exe\"}]}";
+                        } else if (path == "/official/") {
+                            // Official website Nginx JSON autoindex returns older version v2.9.9 (OlderThanCurrent!)
+                            body = "[{\"name\":\"Blink-2.9.8-202612112250.exe\",\"type\":\"file\"},"
+                                   "{\"name\":\"Blink-2.9.9-202612130400.exe\",\"type\":\"file\"}]";
+                        } else if (path == "/gh_ratelimited") {
+                            code = 403;
+                            body = "{\"message\":\"API rate limit exceeded\"}";
+                        } else if (path == "/gh_atom") {
+                            ctype = "application/atom+xml";
+                            body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><feed><entry>"
+                                   "<link rel=\"alternate\" type=\"text/html\" href=\"https://github.com/Creeper-OF/Blink/releases/tag/v2.9.24\"/>"
+                                   "</entry></feed>";
+                        } else if (path == "/gh_raw/v2.9.24/src/Blink.App/src/Updater.h") {
+                            ctype = "text/plain";
+                            body = "inline constexpr const wchar_t* kAppBuildTimestamp = L\"202612271845\";\n";
+                        } else {
+                            code = 404;
+                            body = "not found";
+                        }
+
+                        std::ostringstream resp;
+                        resp << "HTTP/1.1 " << code << (code == 200 ? " OK" : " Error") << "\r\n"
+                             << "Content-Type: " << ctype << "\r\n"
+                             << "Content-Length: " << body.size() << "\r\n"
+                             << "Connection: close\r\n\r\n"
+                             << body;
+                        const std::string out = resp.str();
+                        send(cs, out.data(), static_cast<int>(out.size()), 0);
+                        closesocket(cs);
+                    }).detach();
+                }
+            });
+
+            const std::wstring base_u = L"http://127.0.0.1:" + std::to_wstring(upd_port);
+            blink::app::UpdateEndpointOverrides ov;
+            ov.github_api_url = base_u + L"/gh_direct/releases/latest";
+            ov.mirror_nodes = {
+                {L"PoisonedMirror", base_u + L"/bad_mirror"},
+                {L"HealthyEdgeOne", base_u + L"/good_mirror"}
+            };
+            ov.official_base_url = base_u + L"/official/";
+
+            const auto report = blink::app::CheckAllUpdateChannelsSync(
+                blink::core::UpdateChannel::GitHubMirror, L"", &ov);
+
+            const auto& st_gh  = report.ForChannel(blink::core::UpdateChannel::GitHub);
+            const auto& st_mir = report.ForChannel(blink::core::UpdateChannel::GitHubMirror);
+            const auto& st_off = report.ForChannel(blink::core::UpdateChannel::OfficialSite);
+            blink::core::UpdateChannel best_new_ch = blink::core::UpdateChannel::OfficialSite;
+            const bool found_any_new = report.AnyChannelHasUpdate(&best_new_ch);
+
+            // Also test HTTP 403 GitHub API rate-limit fallback via Atom XML + raw Updater.h
+            blink::app::UpdateEndpointOverrides ov403;
+            ov403.github_api_url = base_u + L"/gh_ratelimited";
+            ov403.github_atom_url = base_u + L"/gh_atom";
+            ov403.github_raw_base_url = base_u + L"/gh_raw";
+            const auto st_403_rescued = blink::app::CheckSingleChannelUpdateSync(
+                blink::core::UpdateChannel::GitHub, L"", &ov403);
+
+            upd_stop.store(true);
+            if (upd_ls != INVALID_SOCKET) closesocket(upd_ls);
+            if (upd_srv.joinable()) upd_srv.join();
+            Sleep(30);
+
+            Check(upd_port > 0 &&
+                  st_gh.relation == blink::app::UpdateVersionRelation::NewerAvailable &&
+                  st_gh.result.latest_version == L"2.9.26" &&
+                  st_mir.relation == blink::app::UpdateVersionRelation::UpToDate &&
+                  st_mir.result.latest_version == L"2.9.22" &&
+                  st_mir.result.resolved_node == L"HealthyEdgeOne" &&
+                  st_mir.result.download_url == base_u + L"/good_mirror/https://github.com/Creeper-OF/Blink/releases/download/v2.9.22/Blink-2.9.22-202612262100.exe" &&
+                  st_off.relation == blink::app::UpdateVersionRelation::OlderThanCurrent &&
+                  st_off.result.latest_version == L"2.9.9" &&
+                  found_any_new && best_new_ch == blink::core::UpdateChannel::GitHub &&
+                  st_403_rescued.relation == blink::app::UpdateVersionRelation::NewerAvailable &&
+                  st_403_rescued.result.latest_version == L"2.9.24" &&
+                  st_403_rescued.result.build_timestamp == L"202612271845",
+                  "CheckAllUpdateChannelsSync probes GitHub/Mirror/Official concurrently (Newer/UpToDate/Older), fails over poisoned mirrors, and rescues HTTP 403 via Atom");
+        }
+
+        // 29d. Blink.Agent RFC 8259 JSON parser (\uXXXX CJK + UTF-16 surrogate pairs + strict error rejection)
+        {
+            const std::string sample = R"({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "blink_find",
+                    "arguments": {
+                        "query": "\u9879\u76ee\u5468\u62a5_\uD83D\uDE80",
+                        "limit": 25,
+                        "dirs_only": false,
+                        "tags": ["a", "b"]
+                    }
+                }
+            })";
+            blink::agent::JsonValue root_v, bad1, bad2;
+            const bool parse_ok = blink::agent::ParseJson(sample, root_v);
+            const auto* params_v = root_v.Find("params");
+            const auto* args_v = params_v ? params_v->Find("arguments") : nullptr;
+            const std::string q_utf8 = args_v ? args_v->GetString("query") : "";
+            // UTF-8 for "项目周报_🚀": E9 A1 B9 E7 9B AE E5 91 A8 E6 8A A5 5F F0 9F 9A 80
+            const std::string expected_q = "\xE9\xA1\xB9\xE7\x9B\xAE\xE5\x91\xA8\xE6\x8A\xA5_\xF0\x9F\x9A\x80";
+
+            const bool reject_bad =
+                !blink::agent::ParseJson("{\"k\":\"\\u12\"}", bad1) &&
+                !blink::agent::ParseJson("{\"k\":\"unterminated}", bad2);
+
+            Check(parse_ok &&
+                  root_v.GetInt("id") == 42 &&
+                  q_utf8 == expected_q &&
+                  args_v && args_v->GetInt("limit") == 25 &&
+                  !args_v->GetBool("dirs_only", true) &&
+                  reject_bad,
+                  "Blink.Agent RFC 8259 parser decodes \\uXXXX CJK + UTF-16 surrogate pairs and rejects malformed JSON");
+        }
+
+        // 29e. Blink.Agent MCP dual-framing session (JSONL + Content-Length headers, notifications, ping, tools/list, error codes)
+        {
+            const std::wstring ag_dir = blink::core::JoinPath(root, L"v2922_agent_mcp");
+            CreateDirectoryW(ag_dir.c_str(), nullptr);
+            blink::agent::AgentContext actx(blink::core::JoinPath(ag_dir, L"nonexistent.blk6"));
+
+            // 1) JSONL session: initialize (2025-03-26) -> notifications/initialized (silent!) -> ping -> tools/list -> unknown method -> unknown tool
+            std::ostringstream jsonl_in;
+            jsonl_in << "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}\n"
+                     << "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+                     << "{\"jsonrpc\":\"2.0\",\"id\":\"hb-2\",\"method\":\"ping\"}\n"
+                     << "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n"
+                     << "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"no_such_method\"}\n"
+                     << "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}}}\n";
+
+            std::istringstream in1(jsonl_in.str());
+            std::ostringstream out1;
+            blink::agent::ProcessMcpStream(in1, out1, actx);
+
+            std::vector<blink::agent::JsonValue> replies;
+            std::istringstream lines1(out1.str());
+            std::string ln;
+            while (std::getline(lines1, ln)) {
+                if (!ln.empty()) {
+                    blink::agent::JsonValue rv;
+                    if (blink::agent::ParseJson(ln, rv)) replies.push_back(std::move(rv));
+                }
+            }
+
+            size_t tool_cnt = 0;
+            if (replies.size() >= 3) {
+                if (const auto* res3 = replies[2].Find("result")) {
+                    if (const auto* tarr = res3->Find("tools"); tarr && tarr->kind == blink::agent::JsonKind::Array) {
+                        tool_cnt = tarr->arr_val.size();
+                    }
+                }
+            }
+
+            // 2) Content-Length LSP/MCP framed request
+            const std::string cl_req = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}";
+            std::ostringstream cl_in_s;
+            cl_in_s << "Content-Length: " << cl_req.size() << "\r\n\r\n" << cl_req;
+            std::istringstream cl_in(cl_in_s.str());
+            std::ostringstream cl_out;
+            blink::agent::ProcessMcpStream(cl_in, cl_out, actx);
+            const std::string cl_raw = cl_out.str();
+            const bool cl_framed_ok =
+                cl_raw.rfind("Content-Length: ", 0) == 0 &&
+                cl_raw.find("\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}") != std::string::npos;
+
+            const bool err_codes_ok =
+                replies.size() == 5 && // notification emitted ZERO lines!
+                replies[0].Find("result") && replies[0].Find("result")->GetString("protocolVersion") == "2025-03-26" &&
+                replies[1].GetString("id") == "hb-2" &&
+                tool_cnt == 9 &&
+                replies[3].Find("error") && replies[3].Find("error")->GetInt("code") == -32601 &&
+                replies[4].Find("error") && replies[4].Find("error")->GetInt("code") == -32602;
+
+            Check(err_codes_ok && cl_framed_ok,
+                  "ProcessMcpStream supports JSONL & Content-Length framing, silent notifications, 9 MCP tools, and standard JSON-RPC errors");
+        }
+
+        // 29f. Live Agent Tools (BLK6 Pinyin + Live-Walk Fallback + Local/Remote WebDAV ls/stat/SHA-256/read_text) & Real Pipe Subprocess Check
+        {
+            const std::wstring ws_dir = blink::core::JoinPath(root, L"v2922_agent_live");
+            const std::wstring loc_dir = blink::core::JoinPath(ws_dir, L"local_proj");
+            const std::wstring dav_dir = blink::core::JoinPath(ws_dir, L"remote_nas");
+            CreateDirectoryW(ws_dir.c_str(), nullptr);
+            CreateDirectoryW(loc_dir.c_str(), nullptr);
+            CreateDirectoryW(dav_dir.c_str(), nullptr);
+
+            const std::wstring cjk_md = blink::core::JoinPath(loc_dir, L"项目周报.md");
+            TouchFile(cjk_md, "Line1_Alpha\nLine2_Beta\nLine3_Gamma\nLine4_Delta");
+
+            const std::wstring utf16_f = blink::core::JoinPath(loc_dir, L"utf16_hello.txt");
+            {
+                const wchar_t wtxt[] = L"UTF16_第一行\r\nUTF16_第二行";
+                std::string bytes("\xFF\xFE", 2);
+                bytes.append(reinterpret_cast<const char*>(wtxt), (std::wcslen(wtxt)) * sizeof(wchar_t));
+                TouchFile(utf16_f, bytes);
+            }
+            const std::wstring bin_f = blink::core::JoinPath(loc_dir, L"image.bin");
+            TouchFile(bin_f, std::string("\x89PNG\r\n\x1A\n\x00\x00\x00\rIHDR", 16));
+
+            TouchFile(blink::core::JoinPath(dav_dir, L"remote_cfg.yaml"), "env: production\nport: 8080\n");
+
+            // Build BLK6 index over loc_dir
+            const std::wstring idx_file = blink::core::JoinPath(ws_dir, L"agent_test.blk6");
+            blink::core::ThreadPool bpool;
+            const auto bst = blink::core::BuildBlkIndex({loc_dir}, idx_file, &bpool, false);
+
+            // Spin up loopback WebDAV ShareServer for remote Agent tools
+            const uint16_t ag_port = 47829;
+            blink::remote::ShareConfig scfg;
+            scfg.enabled = true;
+            scfg.enable_webdav = true;
+            scfg.webdav_http_enabled = true;
+            scfg.require_auth = true;
+            scfg.enable_ftp = false;
+            scfg.enable_sftp = false;
+            scfg.port = ag_port;
+            scfg.username = L"agent_u";
+            scfg.password = L"TOP_SECRET_NEVER_LEAK_2922";
+            scfg.shares.push_back({L"AgentShare", dav_dir, true, true});
+            const bool dav_started = blink::remote::StartOrUpdateShareServer(scfg);
+
+            blink::remote::RemoteProfile rprof;
+            rprof.name = L"AgentNAS";
+            rprof.protocol = blink::remote::RemoteProtocol::WebDav;
+            rprof.endpoint = L"http://127.0.0.1:" + std::to_wstring(ag_port);
+            rprof.port = ag_port;
+            rprof.username = scfg.username;
+            rprof.password = scfg.password;
+            rprof.remote_root = L"/AgentShare";
+            rprof.allow_http = true;
+
+            blink::agent::AgentContext ctx(idx_file);
+            ctx.has_remotes_override = true;
+            ctx.remotes_override = {rprof};
+
+            auto call_tool = [&](const std::string& tname, const std::string& args_json, blink::agent::JsonValue& out_parsed, bool& out_err) -> std::string {
+                blink::agent::JsonValue aobj;
+                blink::agent::ParseJson(args_json, aobj);
+                std::string txt;
+                blink::agent::InvokeAgentTool(tname, aobj, ctx, txt, out_err);
+                blink::agent::ParseJson(txt, out_parsed);
+                return txt;
+            };
+
+            auto w2json = [](const std::wstring& w) -> std::string {
+                const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+                std::string u(static_cast<size_t>(std::max(0, n)), '\0');
+                if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), u.data(), n, nullptr, nullptr);
+                return blink::agent::JsonEscape(u);
+            };
+
+            bool e1 = false, e2 = false, e3 = false, e4 = false, e5 = false, e6 = false, e7 = false;
+            blink::agent::JsonValue v_find, v_stat, v_read_slice, v_read_u16, v_read_bin, v_rem_list, v_rem_dir, v_rem_read;
+
+            // 1) BLK6 Pinyin search: "xmzb" -> matches "项目周报.md"!
+            call_tool("blink_find", "{\"query\":\"xmzb\"}", v_find, e1);
+
+            // 2) Live-walk fallback when BLK6 index is absent + ext:md filter
+            blink::agent::AgentContext no_idx_ctx(blink::core::JoinPath(ws_dir, L"missing.blk6"));
+            blink::agent::JsonValue v_walk, a_walk;
+            bool e_walk = false;
+            std::string walk_raw;
+            blink::agent::ParseJson("{\"query\":\"ext:md\",\"root\":\"" + w2json(loc_dir) + "\"}", a_walk);
+            blink::agent::InvokeAgentTool("blink_find", a_walk, no_idx_ctx, walk_raw, e_walk);
+            blink::agent::ParseJson(walk_raw, v_walk);
+
+            // 3) blink_stat with WinCNG SHA-256
+            call_tool("blink_stat", "{\"path\":\"" + w2json(cjk_md) + "\",\"compute_sha256\":true}", v_stat, e2);
+
+            // 4) blink_read_text line slicing (lines 2..3), UTF-16LE BOM decoding, and binary detection
+            call_tool("blink_read_text", "{\"path\":\"" + w2json(cjk_md) + "\",\"start_line\":2,\"max_lines\":2}", v_read_slice, e3);
+            call_tool("blink_read_text", "{\"path\":\"" + w2json(utf16_f) + "\"}", v_read_u16, e4);
+            call_tool("blink_read_text", "{\"path\":\"" + w2json(bin_f) + "\"}", v_read_bin, e5);
+
+            // 5) blink_list_remotes (zero password leak!) + remote://AgentNAS/AgentShare listing & file reading
+            const std::string rem_profiles_raw = call_tool("blink_list_remotes", "{}", v_rem_list, e6);
+            call_tool("blink_list_dir", "{\"path\":\"remote://AgentNAS/AgentShare\"}", v_rem_dir, e7);
+            bool e8 = false;
+            call_tool("blink_read_text", "{\"path\":\"remote://AgentNAS/AgentShare/remote_cfg.yaml\"}", v_rem_read, e8);
+
+            blink::remote::StopShareServer();
+
+            // 6) Real Win32 anonymous pipe subprocess test on BOTH blinkctl.exe mcp AND standalone Blink.exe --mcp!
+            wchar_t self_exe[MAX_PATH]{};
+            GetModuleFileNameW(nullptr, self_exe, MAX_PATH);
+            const std::wstring bin_dir = blink::core::ParentDirectoryPath(self_exe);
+            const std::wstring blinkctl_exe = blink::core::JoinPath(bin_dir, L"blinkctl.exe");
+            const std::wstring blink_gui_exe = blink::core::JoinPath(bin_dir, L"Blink.exe");
+
+            auto probe_mcp_binary = [&](const std::wstring& exe_p, const std::wstring& cli_tail) -> bool {
+                if (GetFileAttributesW(exe_p.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+                SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+                HANDLE child_in_r = nullptr, child_in_w = nullptr;
+                HANDLE child_out_r = nullptr, child_out_w = nullptr;
+                if (!CreatePipe(&child_in_r, &child_in_w, &sa, 0)) return false;
+                if (!CreatePipe(&child_out_r, &child_out_w, &sa, 0)) {
+                    CloseHandle(child_in_r); CloseHandle(child_in_w);
+                    return false;
+                }
+                SetHandleInformation(child_in_w, HANDLE_FLAG_INHERIT, 0);
+                SetHandleInformation(child_out_r, HANDLE_FLAG_INHERIT, 0);
+
+                STARTUPINFOW si{sizeof(si)};
+                si.dwFlags = STARTF_USESTDHANDLES;
+                si.hStdInput = child_in_r;
+                si.hStdOutput = child_out_w;
+                si.hStdError = child_out_w;
+                PROCESS_INFORMATION pi{};
+                std::wstring cmd = L"\"" + exe_p + L"\" " + cli_tail;
+                const bool spawned = CreateProcessW(exe_p.c_str(), cmd.data(), nullptr, nullptr, TRUE,
+                                                    CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi) != FALSE;
+                CloseHandle(child_in_r);
+                CloseHandle(child_out_w);
+                if (!spawned) {
+                    CloseHandle(child_in_w);
+                    CloseHandle(child_out_r);
+                    return false;
+                }
+
+                // Send initialize + \uXXXX CJK blink_stat request, then close stdin so MCP server exits cleanly
+                const std::string req_lines =
+                    std::string(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}})") + "\n" +
+                    std::string(R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"blink_stat","arguments":{"path":")") +
+                    w2json(loc_dir) + std::string(R"(\\\u9879\u76ee\u5468\u62a5.md"}}})") + "\n";
+                DWORD wr = 0;
+                WriteFile(child_in_w, req_lines.data(), static_cast<DWORD>(req_lines.size()), &wr, nullptr);
+                CloseHandle(child_in_w);
+
+                std::string captured;
+                char buf[4096];
+                DWORD got = 0;
+                while (ReadFile(child_out_r, buf, sizeof(buf), &got, nullptr) && got > 0) {
+                    captured.append(buf, got);
+                }
+                CloseHandle(child_out_r);
+                WaitForSingleObject(pi.hProcess, 5000);
+                DWORD exit_c = 99;
+                GetExitCodeProcess(pi.hProcess, &exit_c);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+
+                return exit_c == 0 &&
+                       captured.find("\"serverInfo\":{\"name\":\"blink-agent\"") != std::string::npos &&
+                       captured.find("\\\"exists\\\":true") != std::string::npos;
+            };
+
+            const bool pipe_blinkctl_ok = probe_mcp_binary(blinkctl_exe, L"mcp --index \"" + idx_file + L"\"");
+            const bool pipe_blink_exe_ok = probe_mcp_binary(blink_gui_exe, L"--mcp --index \"" + idx_file + L"\"");
+
+            Check(bst.error.empty() && dav_started &&
+                  !e1 && v_find.GetString("source") == "blk6_index" && v_find.GetInt("total_matches") == 1 &&
+                  !e_walk && v_walk.GetString("source") == "live_walk" && v_walk.GetInt("total_matches") == 1 &&
+                  !e2 && v_stat.GetBool("exists") && v_stat.GetString("sha256").size() == 64 &&
+                  !e3 && v_read_slice.GetString("text") == "Line2_Beta\nLine3_Gamma" &&
+                  !e4 && v_read_u16.GetString("encoding") == "utf-16le" && v_read_u16.GetString("text").find("UTF16_") != std::string::npos &&
+                  !e5 && v_read_bin.GetBool("is_binary") &&
+                  !e6 && rem_profiles_raw.find("TOP_SECRET_NEVER_LEAK_2922") == std::string::npos &&
+                  !e7 && v_rem_dir.GetBool("is_remote") && v_rem_dir.GetInt("total_count") == 1 &&
+                  !e8 && v_rem_read.GetString("text").find("port: 8080") != std::string::npos &&
+                  pipe_blinkctl_ok && pipe_blink_exe_ok,
+                  "Agent tools (BLK6 Pinyin, live walk, SHA-256 stat, UTF-8/UTF-16/binary read, WebDAV remote) & both blinkctl.exe mcp / Blink.exe --mcp pipes succeed");
         }
     }
 

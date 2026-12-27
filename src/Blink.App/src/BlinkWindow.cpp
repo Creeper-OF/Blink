@@ -1,4 +1,5 @@
 #include "BlinkWindow.h"
+#include "Blink/Agent/AgentBridge.h"
 #include "Blink/Core/Logger.h"
 #include <commdlg.h>
 #include <dbt.h>
@@ -1379,17 +1380,9 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             const bool manual = (wp != 0);
             if (res) {
                 if (res->ok && res->has_update) {
-                    if (manual) SetSettingsDialogToast(L"发现新版本 Blink v" + res->latest_version);
                     if (manual || (IsWindowVisible(hwnd_) && settings_.auto_check_update &&
                                    settings_.ignored_update_version != res->latest_version)) {
-                        const auto choice = ShowUpdateAvailableDialog(
-                            hwnd_, *res, settings_.theme, core::ResolvePalette(settings_.theme),
-                            [this]() { CloseAllBlinkInstances(); });
-                        if (choice == UpdatePromptChoice::DisableAutoCheck) {
-                            settings_.auto_check_update = false;
-                            settings_.ignored_update_version = res->latest_version;
-                            core::SaveSettings(settings_);
-                        }
+                        PromptInstallUpdate(*res);
                     }
                 } else if (manual) {
                     const std::wstring msg = res->ok
@@ -1400,6 +1393,45 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                     Render();
                 }
                 delete res;
+            }
+            return 0;
+        }
+        case kMsgMultiUpdateReady: {
+            auto* rep = reinterpret_cast<MultiChannelUpdateReport*>(lp);
+            if (rep) {
+                SetSettingsDialogUpdateReport(*rep);
+                const auto pref_ch = settings_.update_channel;
+                const auto& pref_st = rep->ForChannel(pref_ch);
+                const std::wstring ch_name = core::UpdateChannelDisplayName(pref_ch);
+
+                core::UpdateChannel any_new_ch = pref_ch;
+                const bool any_new = rep->AnyChannelHasUpdate(&any_new_ch);
+
+                std::wstring msg;
+                if (pref_st.relation == UpdateVersionRelation::NewerAvailable && pref_st.result.ok) {
+                    msg = ch_name + L" 发现新版本 v" + pref_st.result.latest_version;
+                    status_toast_ = msg;
+                    SetSettingsDialogToast(msg);
+                    Render();
+                    PromptInstallUpdate(pref_st.result);
+                } else {
+                    if (pref_st.relation == UpdateVersionRelation::UpToDate) {
+                        msg = ch_name + L" 当前已是最新版本 v" + pref_st.result.latest_version;
+                    } else if (pref_st.relation == UpdateVersionRelation::OlderThanCurrent) {
+                        msg = ch_name + L" 当前版本为 v" + pref_st.result.latest_version + L"（旧于当前运行版本）";
+                    } else {
+                        msg = ch_name + L" 检测失败：" + (pref_st.result.error.empty() ? L"无法连接" : pref_st.result.error);
+                    }
+                    if (any_new) {
+                        const auto& alt_st = rep->ForChannel(any_new_ch);
+                        msg += L"；" + std::wstring(core::UpdateChannelDisplayName(any_new_ch)) +
+                               L" 发现新版 v" + alt_st.result.latest_version + L"（点击该行「立即更新」即可升级）";
+                    }
+                    status_toast_ = msg;
+                    SetSettingsDialogToast(msg);
+                    Render();
+                }
+                delete rep;
             }
             return 0;
         }
@@ -1461,10 +1493,24 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                     }
                 } else if (payload.size() >= 2 && payload[0] == L'L' && payload[1] == L'|') {
                     NavigatePane(active_tab_, 0, payload.substr(2), true);
+                } else if (!payload.empty()) {
+                    NavigatePane(active_tab_, 0, payload, true);
                 }
                 WakeWindowToFront();
                 SyncPaneWatchers();
                 KickAnimation();
+                Render();
+                return TRUE;
+            }
+            if (cds && cds->dwData == agent::kCopyDataDumpWorkspaceJson) {
+                std::wstring dst_path;
+                if (cds->lpData && cds->cbData >= sizeof(wchar_t)) {
+                    dst_path.assign(static_cast<const wchar_t*>(cds->lpData));
+                }
+                return WriteWorkspaceSnapshotJson(dst_path) ? TRUE : FALSE;
+            }
+            if (cds && cds->dwData == agent::kCopyDataRefreshActivePane) {
+                RefreshActivePane();
                 Render();
                 return TRUE;
             }
@@ -4636,6 +4682,9 @@ void BlinkWindow::OpenSettingsCenter() {
     cbs.on_check_update = [this]() {
         CheckForUpdatesAsync(true);
     };
+    cbs.on_install_channel_update = [this](const UpdateCheckResult& info) {
+        PromptInstallUpdate(info);
+    };
     cbs.on_create_desktop_shortcut = [this]() {
         PromptCreateDesktopShortcutAndRelocate();
     };
@@ -5214,16 +5263,128 @@ void BlinkWindow::CommitHomeCardReorder(int group, int src_slot, int dst_slot) {
     }
 }
 
+void BlinkWindow::PromptInstallUpdate(const UpdateCheckResult& info) {
+    const auto choice = ShowUpdateAvailableDialog(
+        hwnd_, info, settings_.theme, core::ResolvePalette(settings_.theme),
+        [this]() { CloseAllBlinkInstances(); });
+    if (choice == UpdatePromptChoice::DisableAutoCheck) {
+        settings_.auto_check_update = false;
+        settings_.ignored_update_version = info.latest_version;
+        core::SaveSettings(settings_);
+    }
+}
+
 void BlinkWindow::CheckForUpdatesAsync(bool manual) {
     HWND target = hwnd_;
     const std::wstring feed = settings_.update_feed_url;
-    pool_.Post(core::TaskLane::BackgroundUi, [target, feed, manual]() {
-        if (!manual) Sleep(1800);
-        auto* res = new UpdateCheckResult(CheckForUpdateSync(feed));
-        if (!PostMessageW(target, kMsgUpdateReady, manual ? 1 : 0, reinterpret_cast<LPARAM>(res))) {
-            delete res;
+    const core::UpdateChannel pref_ch = settings_.update_channel;
+    pool_.Post(core::TaskLane::BackgroundUi, [target, feed, pref_ch, manual]() {
+        if (manual) {
+            auto* rep = new MultiChannelUpdateReport(CheckAllUpdateChannelsSync(pref_ch, feed, nullptr));
+            if (!PostMessageW(target, kMsgMultiUpdateReady, 0, reinterpret_cast<LPARAM>(rep))) {
+                delete rep;
+            }
+        } else {
+            Sleep(1800);
+            auto* res = new UpdateCheckResult(CheckForUpdateSync(feed, pref_ch));
+            if (!PostMessageW(target, kMsgUpdateReady, 0, reinterpret_cast<LPARAM>(res))) {
+                delete res;
+            }
         }
     });
+}
+
+bool BlinkWindow::WriteWorkspaceSnapshotJson(const std::wstring& dst_path) const {
+    if (!agent::IsSafeAgentWorkspaceSnapshotPath(dst_path)) return false;
+
+    auto w2u = [](const std::wstring& w) -> std::string {
+        if (w.empty()) return {};
+        const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                          nullptr, 0, nullptr, nullptr);
+        if (n <= 0) return {};
+        std::string out(static_cast<size_t>(n), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                            out.data(), n, nullptr, nullptr);
+        return out;
+    };
+
+    std::ostringstream s;
+    s << "{\"window_running\":true"
+      << ",\"window_pid\":" << GetCurrentProcessId()
+      << ",\"window_visible\":" << (IsWindowVisible(hwnd_) ? "true" : "false")
+      << ",\"version\":\"" << agent::JsonEscape(w2u(kAppVersion)) << "\""
+      << ",\"active_tab\":" << active_tab_
+      << ",\"tab_count\":" << tabs_.size()
+      << ",\"global_search_mode\":" << (global_search_mode_ ? "true" : "false")
+      << ",\"show_hidden\":" << (settings_.show_hidden ? "true" : "false")
+      << ",\"tabs\":[";
+
+    for (size_t ti = 0; ti < tabs_.size(); ++ti) {
+        const auto& tab = tabs_[ti];
+        if (ti > 0) s << ",";
+        s << "{\"index\":" << ti
+          << ",\"active\":" << (static_cast<int>(ti) == active_tab_ ? "true" : "false")
+          << ",\"split_mode\":" << (tab.split_mode ? "true" : "false")
+          << ",\"active_pane\":" << (tab.split_mode ? tab.active_pane : 0)
+          << ",\"panes\":[";
+        const int pane_cnt = tab.split_mode ? 2 : 1;
+        for (int pi = 0; pi < pane_cnt; ++pi) {
+            const auto& pane = tab.panes[pi];
+            if (pi > 0) s << ",";
+            const bool is_rem = IsPaneRemote(pane);
+            std::string mode = "local";
+            std::wstring loc = pane.current_path;
+            if (is_rem) {
+                mode = "remote";
+                loc = remote::FormatRemoteLocationUri(remotes_[static_cast<size_t>(pane.remote_idx)], pane.remote_dir);
+            } else if (pane.is_search_view) {
+                mode = "search";
+            } else if (pane.IsRecycleBin()) {
+                mode = "recycle_bin";
+            } else if (loc.empty()) {
+                mode = "home";
+            }
+
+            std::vector<std::wstring> sel_items;
+            const size_t vis_n = std::min(pane.visible_indices.size(), pane.selected.size());
+            for (size_t vi = 0; vi < vis_n && sel_items.size() < 200; ++vi) {
+                if (pane.selected[vi]) {
+                    std::wstring fp = pane.FullPathAtVisible(static_cast<int>(vi));
+                    if (is_rem && !fp.empty() && !remote::IsRemoteLocationUri(fp)) {
+                        fp = remote::FormatRemoteLocationUri(remotes_[static_cast<size_t>(pane.remote_idx)], fp);
+                    }
+                    if (!fp.empty()) sel_items.push_back(std::move(fp));
+                }
+            }
+
+            s << "{\"pane_index\":" << pi
+              << ",\"focused\":" << ((tab.split_mode ? tab.active_pane : 0) == pi ? "true" : "false")
+              << ",\"mode\":\"" << mode << "\""
+              << ",\"location\":\"" << agent::JsonEscape(w2u(loc)) << "\""
+              << ",\"filter\":\"" << agent::JsonEscape(w2u(pane.filter_text)) << "\""
+              << ",\"total_entries\":" << pane.entries.size()
+              << ",\"visible_entries\":" << pane.visible_indices.size()
+              << ",\"selected_count\":" << pane.SelectedCount()
+              << ",\"selected_items\":[";
+            for (size_t si = 0; si < sel_items.size(); ++si) {
+                if (si > 0) s << ",";
+                s << "\"" << agent::JsonEscape(w2u(sel_items[si])) << "\"";
+            }
+            s << "]}";
+        }
+        s << "]}";
+    }
+    s << "]}";
+
+    const std::string payload = s.str();
+    const std::wstring tmp_path = dst_path + L".tmp";
+    {
+        std::ofstream fout(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!fout) return false;
+        fout.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        if (!fout.good()) return false;
+    }
+    return MoveFileExW(tmp_path.c_str(), dst_path.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
 }
 
 bool BlinkWindow::PromptCreateDesktopShortcutAndRelocate() {

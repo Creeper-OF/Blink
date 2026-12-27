@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlinkV2 VERSION 2.9.21 LANGUAGES C CXX)
+project(BlinkV2 VERSION 2.9.22 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -175,6 +175,24 @@ target_link_libraries(Blink.Remote PUBLIC
 )
 
 # ---------------------------------------------------------------------------
+# Blink.Agent (RFC 8259 JSON-RPC 2.0 / MCP dual-framing server + CLI + GUI IPC)
+# ---------------------------------------------------------------------------
+add_library(Blink.Agent STATIC
+    src/Blink.Agent/src/AgentBridge.cpp
+)
+target_include_directories(Blink.Agent PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.Agent/include
+)
+target_link_libraries(Blink.Agent PUBLIC
+    Blink.Core
+    Blink.Remote
+    bcrypt
+    shell32
+    ole32
+    user32
+)
+
+# ---------------------------------------------------------------------------
 # Blink.QuickSearch (Wox-inspired pure native C++20/D2D1/DComp instant launcher)
 # ---------------------------------------------------------------------------
 add_library(Blink.QuickSearch STATIC
@@ -217,7 +235,7 @@ add_executable(Blink WIN32
 target_include_directories(Blink PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.App/src
 )
-target_link_libraries(Blink PRIVATE Blink.UI Blink.Core Blink.FileOps Blink.Remote Blink.QuickSearch psapi comdlg32 advapi32 winhttp bcrypt delayimp)
+target_link_libraries(Blink PRIVATE Blink.UI Blink.Core Blink.FileOps Blink.Remote Blink.Agent Blink.QuickSearch psapi comdlg32 advapi32 winhttp bcrypt delayimp)
 if(MSVC)
     target_link_options(Blink PRIVATE
         /DELAYLOAD:d3d11.dll
@@ -266,7 +284,7 @@ set_target_properties(BlinkIndexService PROPERTIES
 add_executable(blinkctl
     src/Blink.AgentCtl/src/main.cpp
 )
-target_link_libraries(blinkctl PRIVATE Blink.Core shell32 ole32)
+target_link_libraries(blinkctl PRIVATE Blink.Agent Blink.Remote Blink.Core bcrypt shell32 ole32 user32)
 set_target_properties(blinkctl PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
@@ -303,11 +321,12 @@ add_executable(BlinkTests
     src/Blink.App/src/DragDrop.cpp
     src/Blink.App/src/ContextMenu.cpp
     src/Blink.App/src/FilePane.cpp
+    src/Blink.App/src/Updater.cpp
 )
 target_include_directories(BlinkTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/Blink.App/src
 )
-target_link_libraries(BlinkTests PRIVATE Blink.UI Blink.Core Blink.FileOps Blink.Remote ole32 shell32 shlwapi dwmapi advapi32)
+target_link_libraries(BlinkTests PRIVATE Blink.UI Blink.Core Blink.FileOps Blink.Remote Blink.Agent winhttp bcrypt ole32 shell32 shlwapi dwmapi advapi32)
 set_target_properties(BlinkTests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )

@@ -43,6 +43,8 @@ enum class SetHitKind : uint8_t {
     BtnCopyQq,
     BtnOpenBilibili,
     BtnCheckUpdate,
+    SelectUpdateChannel,
+    BtnUpdateFromChannel,
     ToggleFullDebugLog,
     BtnOpenLogDir,
     BtnCopyLogPath,
@@ -196,15 +198,20 @@ struct SettingsDlgState {
     int capturing_shortcut_idx = -1;
     bool capturing_global_summon = false;
     bool capturing_quick_search = false;
+    MultiChannelUpdateReport upd_report;
+    bool upd_checking = false;
+    bool upd_has_probed = false;
     std::vector<SetHit> hits;
 
     HWND hwnd = nullptr;
     ui::DCompHost host;
     ui::ComPtr<ID2D1Bitmap1> logo_bmp;
-    ui::ComPtr<IDWriteTextFormat> f_title, f_h2, f_body, f_small, f_center;
+    ui::ComPtr<IDWriteTextFormat> f_title, f_h2, f_body, f_small, f_center, f_right, f_badge;
 };
 
 HWND g_settings_hwnd = nullptr;
+MultiChannelUpdateReport g_last_upd_report;
+bool g_has_last_upd_report = false;
 constexpr UINT_PTR kTimerSettingsUpdTimeout = 92;
 
 void ApplyLive(SettingsDlgState* st) {
@@ -545,50 +552,146 @@ void RenderSettingsDlg(SettingsDlgState* st) {
         txt(rbuf, D2D1::RectF(c3.left + 16, c3.top + 144, c3.right - 120, c3.top + 166), st->f_small.Get(), b_mut.Get());
         pill({c3.right - 110, c3.top + 140, c3.right - 14, c3.top + 166}, L"立即清理", SetHitKind::BtnClearRemoteFileCache, 0, false);
     } else {
-        txt(L"关于 Blink", D2D1::RectF(cx, 16, cx + cw - 40, 42), st->f_title.Get(), b_txt.Get());
+        txt(L"关于 Blink", D2D1::RectF(cx, 14, cx + cw - 40, 40), st->f_title.Get(), b_txt.Get());
 
-        // Brand & Version Card
-        const D2D1_RECT_F c1{cx, 54, cx + cw, 162};
+        // Semantic brushes for version freshness badges
+        auto b_new_bg  = st->host.CreateBrush(p.is_dark ? core::ColorRgba{0.10f, 0.42f, 0.25f, 0.36f}
+                                                        : core::ColorRgba{0.08f, 0.62f, 0.34f, 0.16f});
+        auto b_new_fg  = st->host.CreateBrush(p.is_dark ? core::ColorRgba{0.34f, 0.92f, 0.60f, 1.0f}
+                                                        : core::ColorRgba{0.06f, 0.50f, 0.26f, 1.0f});
+        auto b_ok_bg   = st->host.CreateBrush(p.is_dark ? core::ColorRgba{0.16f, 0.38f, 0.56f, 0.30f}
+                                                        : core::ColorRgba{0.12f, 0.48f, 0.78f, 0.14f});
+        auto b_old_bg  = st->host.CreateBrush(p.is_dark ? core::ColorRgba{0.52f, 0.36f, 0.08f, 0.32f}
+                                                        : core::ColorRgba{0.82f, 0.52f, 0.06f, 0.15f});
+        auto b_old_fg  = st->host.CreateBrush(p.is_dark ? core::ColorRgba{0.96f, 0.76f, 0.34f, 1.0f}
+                                                        : core::ColorRgba{0.68f, 0.40f, 0.04f, 1.0f});
+        auto b_err_bg  = st->host.CreateBrush(p.is_dark ? core::ColorRgba{0.52f, 0.16f, 0.18f, 0.30f}
+                                                        : core::ColorRgba{0.84f, 0.20f, 0.22f, 0.14f});
+
+        // Brand, Selectable Update Channels & Simultaneous 3-Channel Version Comparison Card
+        const D2D1_RECT_F c1{cx, 46, cx + cw, 250};
         card(c1);
         if (st->logo_bmp) {
             if (!p.is_dark) {
                 auto b_badge = st->host.CreateBrush({0.09f, 0.11f, 0.16f, 0.90f});
-                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(c1.left + 16, c1.top + 18, c1.left + 84, c1.top + 86), 14, 14), b_badge.Get());
+                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(c1.left + 14, c1.top + 10, c1.left + 62, c1.top + 58), 11, 11), b_badge.Get());
             }
-            dc->DrawBitmap(st->logo_bmp.Get(), D2D1::RectF(c1.left + 20, c1.top + 22, c1.left + 80, c1.top + 82),
+            dc->DrawBitmap(st->logo_bmp.Get(), D2D1::RectF(c1.left + 17, c1.top + 13, c1.left + 59, c1.top + 55),
                            1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
         }
-        txt(L"Blink 文件管理器", D2D1::RectF(c1.left + 98, c1.top + 18, c1.right - 16, c1.top + 44), st->f_title.Get(), b_txt.Get());
-        txt(L"版本：v" + std::wstring(kAppVersion) + L"（x64 原生单文件版）", D2D1::RectF(c1.left + 98, c1.top + 46, c1.right - 134, c1.top + 68), st->f_body.Get(), b_acc.Get());
-        pill({c1.right - 124, c1.top + 38, c1.right - 16, c1.top + 68}, L"↻ 检查更新", SetHitKind::BtnCheckUpdate, 0, true);
-        txt(L"C++20 · Win32 · Direct2D 1.1 · DirectComposition · 零运行库依赖",
-            D2D1::RectF(c1.left + 98, c1.top + 72, c1.right - 16, c1.top + 92), st->f_small.Get(), b_mut.Get());
+        txt(L"Blink 文件管理器", D2D1::RectF(c1.left + 74, c1.top + 10, c1.right - 134, c1.top + 34), st->f_h2.Get(), b_txt.Get());
+        txt(L"当前版本：v" + std::wstring(kAppVersion) + L"（C++20 · Direct2D · 零依赖单文件版）",
+            D2D1::RectF(c1.left + 74, c1.top + 34, c1.right - 134, c1.top + 56), st->f_small.Get(), b_acc.Get());
+        pill({c1.right - 122, c1.top + 18, c1.right - 14, c1.top + 48},
+             st->upd_checking ? L"正在检测…" : L"↻ 检查更新", SetHitKind::BtnCheckUpdate, 0, true);
+
+        dc->DrawLine(D2D1::Point2F(c1.left + 14, c1.top + 64), D2D1::Point2F(c1.right - 14, c1.top + 64), b_bdr.Get(), 0.8f);
+        txt(L"可选更新渠道（点击切换默认渠道，点击检查更新同步探测三渠道当前最新版本与新旧）",
+            D2D1::RectF(c1.left + 14, c1.top + 69, c1.right - 14, c1.top + 88), st->f_small.Get(), b_mut.Get());
+
+        static constexpr const wchar_t* kChNames[3] = {L"GitHub", L"GitHub 镜像站", L"官网"};
+        for (int ch = 0; ch < 3; ++ch) {
+            const float ry = c1.top + 92.0f + ch * 36.0f;
+            const D2D1_RECT_F row_r{c1.left + 12.0f, ry, c1.right - 12.0f, ry + 32.0f};
+            const bool is_sel = (static_cast<int>(st->work.update_channel) == ch);
+            const auto& cst = st->upd_report.channels[ch];
+            const bool has_new = (!st->upd_checking && st->upd_has_probed &&
+                                  cst.relation == UpdateVersionRelation::NewerAvailable && cst.result.ok);
+
+            // Hit rect for channel selection excludes the trailing "立即更新" button when present
+            const D2D1_RECT_F sel_hit_r{row_r.left, row_r.top, has_new ? (row_r.right - 78.0f) : row_r.right, row_r.bottom};
+            const bool row_hov = hit(sel_hit_r, SetHitKind::SelectUpdateChannel, ch);
+
+            if (is_sel) {
+                dc->FillRoundedRectangle(D2D1::RoundedRect(row_r, 7, 7), b_asub.Get());
+                dc->DrawRoundedRectangle(D2D1::RoundedRect(row_r, 7, 7), b_acc.Get(), 1.0f);
+            } else {
+                if (row_hov) dc->FillRoundedRectangle(D2D1::RoundedRect(row_r, 7, 7), b_hov.Get());
+                dc->DrawRoundedRectangle(D2D1::RoundedRect(row_r, 7, 7), b_bdr.Get(), 0.7f);
+            }
+
+            // Radio button
+            const float rad_cx = row_r.left + 16.0f;
+            const float rad_cy = ry + 16.0f;
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(rad_cx, rad_cy), 6.5f, 6.5f),
+                            is_sel ? b_acc.Get() : b_mut.Get(), 1.3f);
+            if (is_sel) {
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rad_cx, rad_cy), 3.6f, 3.6f), b_acc.Get());
+            }
+
+            std::wstring ch_lbl = kChNames[ch];
+            if (is_sel) ch_lbl += L" · 默认";
+            txt(ch_lbl, D2D1::RectF(row_r.left + 30.0f, ry + 5.0f, row_r.left + 176.0f, ry + 27.0f),
+                st->f_body.Get(), is_sel ? b_acc.Get() : b_txt.Get());
+
+            // Trailing version & new/old freshness status right behind each channel
+            IDWriteTextFormat* fmt_r = st->f_right ? st->f_right.Get() : st->f_small.Get();
+            IDWriteTextFormat* fmt_b = st->f_badge ? st->f_badge.Get() : st->f_center.Get();
+            if (st->upd_checking || cst.relation == UpdateVersionRelation::Checking) {
+                txt(L"正在检测…", D2D1::RectF(row_r.left + 180.0f, ry + 6.0f, row_r.right - 12.0f, ry + 26.0f),
+                    fmt_r, b_acc.Get());
+            } else if (!st->upd_has_probed || cst.relation == UpdateVersionRelation::Unknown) {
+                txt(L"点击上方检查更新", D2D1::RectF(row_r.left + 180.0f, ry + 6.0f, row_r.right - 12.0f, ry + 26.0f),
+                    fmt_r, b_mut.Get());
+            } else if (cst.relation == UpdateVersionRelation::NewerAvailable && cst.result.ok) {
+                const std::wstring ver_txt = L"最新 v" + cst.result.latest_version;
+                txt(ver_txt, D2D1::RectF(row_r.left + 176.0f, ry + 6.0f, row_r.right - 152.0f, ry + 26.0f),
+                    fmt_r, b_new_fg.Get());
+                const D2D1_RECT_F badge_r{row_r.right - 146.0f, ry + 5.5f, row_r.right - 80.0f, ry + 26.5f};
+                dc->FillRoundedRectangle(D2D1::RoundedRect(badge_r, 5, 5), b_new_bg.Get());
+                txt(L"发现新版", badge_r, fmt_b, b_new_fg.Get());
+                pill({row_r.right - 74.0f, ry + 4.5f, row_r.right - 8.0f, ry + 27.5f},
+                     L"立即更新", SetHitKind::BtnUpdateFromChannel, ch, true);
+            } else if (cst.relation == UpdateVersionRelation::UpToDate && cst.result.ok) {
+                const std::wstring ver_txt = L"最新 v" + cst.result.latest_version;
+                txt(ver_txt, D2D1::RectF(row_r.left + 176.0f, ry + 6.0f, row_r.right - 84.0f, ry + 26.0f),
+                    fmt_r, b_txt.Get());
+                const D2D1_RECT_F badge_r{row_r.right - 78.0f, ry + 5.5f, row_r.right - 8.0f, ry + 26.5f};
+                dc->FillRoundedRectangle(D2D1::RoundedRect(badge_r, 5, 5), b_ok_bg.Get());
+                txt(L"已是最新", badge_r, fmt_b, b_acc.Get());
+            } else if (cst.relation == UpdateVersionRelation::OlderThanCurrent && cst.result.ok) {
+                const std::wstring ver_txt = L"最新 v" + cst.result.latest_version;
+                txt(ver_txt, D2D1::RectF(row_r.left + 176.0f, ry + 6.0f, row_r.right - 84.0f, ry + 26.0f),
+                    fmt_r, b_mut.Get());
+                const D2D1_RECT_F badge_r{row_r.right - 78.0f, ry + 5.5f, row_r.right - 8.0f, ry + 26.5f};
+                dc->FillRoundedRectangle(D2D1::RoundedRect(badge_r, 5, 5), b_old_bg.Get());
+                txt(L"旧于当前", badge_r, fmt_b, b_old_fg.Get());
+            } else {
+                std::wstring err_s = cst.result.error.empty() ? L"无法连接" : cst.result.error;
+                if (err_s.size() > 16) err_s = err_s.substr(0, 16) + L"…";
+                txt(err_s, D2D1::RectF(row_r.left + 176.0f, ry + 6.0f, row_r.right - 84.0f, ry + 26.0f),
+                    fmt_r, b_mut.Get());
+                const D2D1_RECT_F badge_r{row_r.right - 78.0f, ry + 5.5f, row_r.right - 8.0f, ry + 26.5f};
+                dc->FillRoundedRectangle(D2D1::RoundedRect(badge_r, 5, 5), b_err_bg.Get());
+                txt(L"暂不可用", badge_r, fmt_b, b_red.Get());
+            }
+        }
 
         // Author & Contact Card
-        const D2D1_RECT_F c2{cx, 176, cx + cw, 344};
+        const D2D1_RECT_F c2{cx, 258, cx + cw, 382};
         card(c2);
-        txt(L"开发者信息", D2D1::RectF(c2.left + 16, c2.top + 14, c2.right - 16, c2.top + 36), st->f_h2.Get(), b_txt.Get());
-        txt(L"网名", D2D1::RectF(c2.left + 16, c2.top + 46, c2.left + 88, c2.top + 68), st->f_small.Get(), b_mut.Get());
-        txt(L"CreeperOF / OFEOFAGF", D2D1::RectF(c2.left + 92, c2.top + 44, c2.right - 16, c2.top + 68), st->f_body.Get(), b_txt.Get());
+        txt(L"开发者信息", D2D1::RectF(c2.left + 16, c2.top + 10, c2.right - 16, c2.top + 32), st->f_h2.Get(), b_txt.Get());
+        txt(L"网名", D2D1::RectF(c2.left + 16, c2.top + 38, c2.left + 88, c2.top + 58), st->f_small.Get(), b_mut.Get());
+        txt(L"CreeperOF / OFEOFAGF", D2D1::RectF(c2.left + 92, c2.top + 36, c2.right - 16, c2.top + 58), st->f_body.Get(), b_txt.Get());
 
-        txt(L"QQ", D2D1::RectF(c2.left + 16, c2.top + 82, c2.left + 88, c2.top + 104), st->f_small.Get(), b_mut.Get());
-        txt(L"3477349297", D2D1::RectF(c2.left + 92, c2.top + 80, c2.right - 110, c2.top + 104), st->f_body.Get(), b_txt.Get());
-        pill({c2.right - 102, c2.top + 78, c2.right - 16, c2.top + 106}, L"复制 QQ", SetHitKind::BtnCopyQq, 0, false);
+        txt(L"QQ", D2D1::RectF(c2.left + 16, c2.top + 66, c2.left + 88, c2.top + 88), st->f_small.Get(), b_mut.Get());
+        txt(L"3477349297", D2D1::RectF(c2.left + 92, c2.top + 64, c2.right - 110, c2.top + 88), st->f_body.Get(), b_txt.Get());
+        pill({c2.right - 102, c2.top + 62, c2.right - 16, c2.top + 88}, L"复制 QQ", SetHitKind::BtnCopyQq, 0, false);
 
-        txt(L"Bilibili", D2D1::RectF(c2.left + 16, c2.top + 122, c2.left + 88, c2.top + 144), st->f_small.Get(), b_mut.Get());
-        txt(L"https://space.bilibili.com/326214", D2D1::RectF(c2.left + 92, c2.top + 120, c2.right - 118, c2.top + 144), st->f_small.Get(), b_acc.Get());
-        pill({c2.right - 110, c2.top + 118, c2.right - 16, c2.top + 146}, L"访问主页 ↗", SetHitKind::BtnOpenBilibili, 0, true);
+        txt(L"Bilibili", D2D1::RectF(c2.left + 16, c2.top + 96, c2.left + 88, c2.top + 118), st->f_small.Get(), b_mut.Get());
+        txt(L"https://space.bilibili.com/326214", D2D1::RectF(c2.left + 92, c2.top + 95, c2.right - 118, c2.top + 118), st->f_small.Get(), b_acc.Get());
+        pill({c2.right - 110, c2.top + 92, c2.right - 16, c2.top + 118}, L"访问主页 ↗", SetHitKind::BtnOpenBilibili, 0, true);
 
         // Full Diagnostic Logger & UI Freeze Watchdog Card
-        const D2D1_RECT_F c3{cx, 356, cx + cw, 468};
+        const D2D1_RECT_F c3{cx, 390, cx + cw, 482};
         card(c3);
         txt(L"全量运行与网络诊断日志（含 500ms 卡死看门狗）",
-            D2D1::RectF(c3.left + 16, c3.top + 14, c3.right - 72, c3.top + 36), st->f_h2.Get(), b_txt.Get());
-        toggle(c3.right - 58, c3.top + 14, st->work.full_debug_log, SetHitKind::ToggleFullDebugLog);
+            D2D1::RectF(c3.left + 16, c3.top + 10, c3.right - 72, c3.top + 32), st->f_h2.Get(), b_txt.Get());
+        toggle(c3.right - 58, c3.top + 10, st->work.full_debug_log, SetHitKind::ToggleFullDebugLog);
         txt(L"开启后完整记录每步 UI / SFTP / WebDAV / WinFsp 调用与返回耗时，卡死时自动落盘精确现场",
-            D2D1::RectF(c3.left + 16, c3.top + 42, c3.right - 16, c3.top + 64), st->f_small.Get(), b_mut.Get());
-        pill({c3.left + 16, c3.top + 72, c3.left + 148, c3.top + 100}, L"打开日志目录 ↗", SetHitKind::BtnOpenLogDir, 0, false);
-        pill({c3.left + 158, c3.top + 72, c3.left + 298, c3.top + 100}, L"复制最新日志路径", SetHitKind::BtnCopyLogPath, 0, false);
+            D2D1::RectF(c3.left + 16, c3.top + 34, c3.right - 16, c3.top + 54), st->f_small.Get(), b_mut.Get());
+        pill({c3.left + 16, c3.top + 58, c3.left + 148, c3.top + 84}, L"打开日志目录 ↗", SetHitKind::BtnOpenLogDir, 0, false);
+        pill({c3.left + 158, c3.top + 58, c3.left + 298, c3.top + 84}, L"复制最新日志路径", SetHitKind::BtnCopyLogPath, 0, false);
     }
 
     // Bottom footer
@@ -903,11 +1006,38 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             }
                             break;
                         }
+                        case SetHitKind::SelectUpdateChannel:
+                            if (h.param >= 0 && h.param <= 2) {
+                                st->work.update_channel = static_cast<core::UpdateChannel>(h.param);
+                                st->upd_report.preferred_channel = st->work.update_channel;
+                                ApplyLive(st);
+                                st->toast = std::wstring(L"已切换默认更新渠道为：") +
+                                            core::UpdateChannelDisplayName(st->work.update_channel);
+                                RenderSettingsDlg(st);
+                            }
+                            return 0;
+                        case SetHitKind::BtnUpdateFromChannel:
+                            if (h.param >= 0 && h.param <= 2) {
+                                const auto& cst = st->upd_report.channels[h.param];
+                                if (cst.result.ok && st->cbs.on_install_channel_update) {
+                                    auto cb = st->cbs.on_install_channel_update;
+                                    const UpdateCheckResult info = cst.result;
+                                    cb(info);
+                                }
+                            }
+                            return 0;
                         case SetHitKind::BtnCheckUpdate:
-                            st->toast = L"正在检查最新版本…";
-                            SetTimer(hwnd, kTimerSettingsUpdTimeout, 10000, nullptr);
-                            RenderSettingsDlg(st);
-                            if (st->cbs.on_check_update) st->cbs.on_check_update();
+                            if (!st->upd_checking) {
+                                st->upd_checking = true;
+                                for (int ch = 0; ch < 3; ++ch) {
+                                    st->upd_report.channels[ch].channel = static_cast<core::UpdateChannel>(ch);
+                                    st->upd_report.channels[ch].relation = UpdateVersionRelation::Checking;
+                                }
+                                st->toast = L"正在同步检测 GitHub / GitHub 镜像站 / 官网 三个渠道的最新版本…";
+                                SetTimer(hwnd, kTimerSettingsUpdTimeout, 12000, nullptr);
+                                RenderSettingsDlg(st);
+                                if (st->cbs.on_check_update) st->cbs.on_check_update();
+                            }
                             return 0;
                         case SetHitKind::BtnCreateDesktopShortcut:
                             if (st->cbs.on_create_desktop_shortcut) st->cbs.on_create_desktop_shortcut();
@@ -995,7 +1125,16 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TIMER:
             if (wp == kTimerSettingsUpdTimeout && st) {
                 KillTimer(hwnd, kTimerSettingsUpdTimeout);
-                st->toast = L"更新失败（10 秒内未收到服务器响应）";
+                st->upd_checking = false;
+                st->upd_has_probed = true;
+                for (int ch = 0; ch < 3; ++ch) {
+                    if (st->upd_report.channels[ch].relation == UpdateVersionRelation::Checking) {
+                        st->upd_report.channels[ch].relation = UpdateVersionRelation::CheckFailed;
+                        st->upd_report.channels[ch].result.ok = false;
+                        st->upd_report.channels[ch].result.error = L"响应超时";
+                    }
+                }
+                st->toast = L"检查更新超时（12 秒内未收到部分服务器响应）";
                 RenderSettingsDlg(st);
                 return 0;
             }
@@ -1039,7 +1178,21 @@ void SetSettingsDialogToast(const std::wstring& msg) {
     if (!g_settings_hwnd || !IsWindow(g_settings_hwnd)) return;
     KillTimer(g_settings_hwnd, kTimerSettingsUpdTimeout);
     if (auto* st = reinterpret_cast<SettingsDlgState*>(GetWindowLongPtrW(g_settings_hwnd, GWLP_USERDATA))) {
+        st->upd_checking = false;
         st->toast = msg;
+        RenderSettingsDlg(st);
+    }
+}
+
+void SetSettingsDialogUpdateReport(const MultiChannelUpdateReport& report) {
+    g_last_upd_report = report;
+    g_has_last_upd_report = true;
+    if (!g_settings_hwnd || !IsWindow(g_settings_hwnd)) return;
+    KillTimer(g_settings_hwnd, kTimerSettingsUpdTimeout);
+    if (auto* st = reinterpret_cast<SettingsDlgState*>(GetWindowLongPtrW(g_settings_hwnd, GWLP_USERDATA))) {
+        st->upd_report = report;
+        st->upd_checking = false;
+        st->upd_has_probed = true;
         RenderSettingsDlg(st);
     }
 }
@@ -1085,6 +1238,10 @@ void OpenModelessSettingsDialog(
     st->is_default_fm = cbs.is_default_fm;
     st->is_autostart = cbs.is_autostart;
     st->thumb_stats = MeasureThumbCache();
+    if (g_has_last_upd_report) {
+        st->upd_report = g_last_upd_report;
+        st->upd_has_probed = true;
+    }
 
     const UINT dpi_u = owner ? GetDpiForWindow(owner) : 96u;
     const float sc = static_cast<float>(dpi_u) / 96.0f;
@@ -1128,6 +1285,10 @@ void OpenModelessSettingsDialog(
     st->f_small = st->host.CreateTextFormat(L"Segoe UI Variable Text", 11.0f, DWRITE_FONT_WEIGHT_NORMAL);
     st->f_center = st->host.CreateTextFormat(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    st->f_right = st->host.CreateTextFormat(L"Segoe UI Variable Text", 11.2f, DWRITE_FONT_WEIGHT_MEDIUM,
+                                            DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    st->f_badge = st->host.CreateTextFormat(L"Segoe UI Variable Text", 10.6f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
     {

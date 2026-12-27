@@ -1,4 +1,5 @@
 #include "BlinkWindow.h"
+#include "Blink/Agent/AgentBridge.h"
 #include "Blink/Core/Logger.h"
 #include "DragDrop.h"
 #include "EmbeddedModes.h"
@@ -32,6 +33,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int cmd_show) {
                 const int rc = blink::app::RunEmbeddedIndexBuild(argc, argv);
                 LocalFree(argv);
                 return rc;
+            }
+            if (a == L"--mcp") {
+                std::wstring idx_path;
+                for (int j = i + 1; j + 1 < argc; ++j) {
+                    if (std::wstring(argv[j]) == L"--index") {
+                        idx_path = argv[j + 1];
+                        break;
+                    }
+                }
+                LocalFree(argv);
+                return blink::agent::RunMcpStdioServer(idx_path);
+            }
+            if (a == L"--agent" || a == L"--agent-cli") {
+                std::vector<std::wstring> agent_args;
+                for (int j = i + 1; j < argc; ++j) {
+                    agent_args.emplace_back(argv[j]);
+                }
+                LocalFree(argv);
+                return blink::agent::RunAgentCli(agent_args);
             }
         }
     }
