@@ -1,5 +1,7 @@
 #include "BlinkWindow.h"
 #include "Blink/Agent/AgentBridge.h"
+#include <fstream>
+#include <sstream>
 #include "Blink/Core/Logger.h"
 #include <commdlg.h>
 #include <dbt.h>
@@ -1407,28 +1409,28 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 core::UpdateChannel any_new_ch = pref_ch;
                 const bool any_new = rep->AnyChannelHasUpdate(&any_new_ch);
 
-                std::wstring msg;
+                std::wstring toast_msg;
                 if (pref_st.relation == UpdateVersionRelation::NewerAvailable && pref_st.result.ok) {
-                    msg = ch_name + L" 发现新版本 v" + pref_st.result.latest_version;
-                    status_toast_ = msg;
-                    SetSettingsDialogToast(msg);
+                    toast_msg = ch_name + L" 发现新版本 v" + pref_st.result.latest_version;
+                    status_toast_ = toast_msg;
+                    SetSettingsDialogToast(toast_msg);
                     Render();
                     PromptInstallUpdate(pref_st.result);
                 } else {
                     if (pref_st.relation == UpdateVersionRelation::UpToDate) {
-                        msg = ch_name + L" 当前已是最新版本 v" + pref_st.result.latest_version;
+                        toast_msg = ch_name + L" 当前已是最新版本 v" + pref_st.result.latest_version;
                     } else if (pref_st.relation == UpdateVersionRelation::OlderThanCurrent) {
-                        msg = ch_name + L" 当前版本为 v" + pref_st.result.latest_version + L"（旧于当前运行版本）";
+                        toast_msg = ch_name + L" 当前版本为 v" + pref_st.result.latest_version + L"（旧于当前运行版本）";
                     } else {
-                        msg = ch_name + L" 检测失败：" + (pref_st.result.error.empty() ? L"无法连接" : pref_st.result.error);
+                        toast_msg = ch_name + L" 检测失败：" + (pref_st.result.error.empty() ? L"无法连接" : pref_st.result.error);
                     }
                     if (any_new) {
                         const auto& alt_st = rep->ForChannel(any_new_ch);
-                        msg += L"；" + std::wstring(core::UpdateChannelDisplayName(any_new_ch)) +
+                        toast_msg += L"；" + std::wstring(core::UpdateChannelDisplayName(any_new_ch)) +
                                L" 发现新版 v" + alt_st.result.latest_version + L"（点击该行「立即更新」即可升级）";
                     }
-                    status_toast_ = msg;
-                    SetSettingsDialogToast(msg);
+                    status_toast_ = toast_msg;
+                    SetSettingsDialogToast(toast_msg);
                     Render();
                 }
                 delete rep;
