@@ -1798,8 +1798,8 @@ int wmain(int argc, wchar_t** argv) {
 
     // 14. v2.9.7 Cross-Process SHOpenFolderAndSelectItems Protocol (SWC_BROWSER + get_Document + Alias PIDLs + Non-Blocking STA)
     {
-        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.22",
-              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.22 across build targets");
+        Check(std::wstring(BLINK_VERSION_WSTR) == L"2.9.23",
+              "CMake single-source BLINK_VERSION_WSTR macro propagates 2.9.23 across build targets");
 
         const std::wstring rev_dir = blink::core::JoinPath(root, L"v297_shell_select");
         CreateDirectoryW(rev_dir.c_str(), nullptr);
@@ -5135,9 +5135,13 @@ int wmain(int argc, wchar_t** argv) {
                             ctype = "text/html; charset=utf-8";
                             body = "<!DOCTYPE html><html><body>Welcome to Broken Mirror Proxy</body></html>";
                         } else if (path.rfind("/good_mirror/", 0) == 0) {
-                            // Mirror returns current running version (UpToDate!)
-                            body = std::string("{\"tag_name\":\"v") + "2.9.22" +
-                                   "\",\"body\":\"Mirror Synced\",\"assets\":[{\"browser_download_url\":\"https://github.com/Creeper-OF/Blink/releases/download/v2.9.22/Blink-2.9.22-202612262100.exe\"}]}";
+                            // Mirror returns current running version (UpToDate!) dynamically tied to kAppVersion & kAppBuildTimestamp
+                            std::string cur_v8, cur_ts8;
+                            for (const wchar_t* p = blink::app::kAppVersion; p && *p; ++p) cur_v8.push_back(static_cast<char>(*p));
+                            for (const wchar_t* p = blink::app::kAppBuildTimestamp; p && *p; ++p) cur_ts8.push_back(static_cast<char>(*p));
+                            body = "{\"tag_name\":\"v" + cur_v8 +
+                                   "\",\"body\":\"Mirror Synced\",\"assets\":[{\"browser_download_url\":\"https://github.com/Creeper-OF/Blink/releases/download/v" +
+                                   cur_v8 + "/Blink-" + cur_v8 + "-" + cur_ts8 + ".exe\"}]}";
                         } else if (path == "/gh_direct/releases/latest") {
                             // Direct GitHub returns newer version v2.9.26 (NewerAvailable!)
                             body = "{\"tag_name\":\"v2.9.26\",\"body\":\"Direct GitHub Newer\",\"assets\":["
@@ -5207,13 +5211,19 @@ int wmain(int argc, wchar_t** argv) {
             if (upd_srv.joinable()) upd_srv.join();
             Sleep(30);
 
+            const std::wstring expected_mir_asset =
+                base_u + L"/good_mirror/https://github.com/Creeper-OF/Blink/releases/download/v" +
+                std::wstring(blink::app::kAppVersion) + L"/Blink-" +
+                std::wstring(blink::app::kAppVersion) + L"-" +
+                std::wstring(blink::app::kAppBuildTimestamp) + L".exe";
+
             Check(upd_port > 0 &&
                   st_gh.relation == blink::app::UpdateVersionRelation::NewerAvailable &&
                   st_gh.result.latest_version == L"2.9.26" &&
                   st_mir.relation == blink::app::UpdateVersionRelation::UpToDate &&
-                  st_mir.result.latest_version == L"2.9.22" &&
+                  st_mir.result.latest_version == blink::app::kAppVersion &&
                   st_mir.result.resolved_node == L"HealthyEdgeOne" &&
-                  st_mir.result.download_url == base_u + L"/good_mirror/https://github.com/Creeper-OF/Blink/releases/download/v2.9.22/Blink-2.9.22-202612262100.exe" &&
+                  st_mir.result.download_url == expected_mir_asset &&
                   st_off.relation == blink::app::UpdateVersionRelation::OlderThanCurrent &&
                   st_off.result.latest_version == L"2.9.9" &&
                   found_any_new && best_new_ch == blink::core::UpdateChannel::GitHub &&

@@ -23,7 +23,7 @@ namespace blink::agent {
 namespace {
 
 #ifndef BLINK_VERSION_WSTR
-#define BLINK_VERSION_WSTR L"2.9.22"
+#define BLINK_VERSION_WSTR L"2.9.23"
 #endif
 
 std::string WideToUtf8(std::wstring_view w) {

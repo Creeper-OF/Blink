@@ -14,10 +14,10 @@
 namespace blink::app {
 
 #ifndef BLINK_VERSION_WSTR
-#define BLINK_VERSION_WSTR L"2.9.22"
+#define BLINK_VERSION_WSTR L"2.9.23"
 #endif
 inline constexpr const wchar_t* kAppVersion = BLINK_VERSION_WSTR;
-inline constexpr const wchar_t* kAppBuildTimestamp = L"202612262100";
+inline constexpr const wchar_t* kAppBuildTimestamp = L"202701010518";
 
 enum class UpdateVersionRelation : uint8_t {
     Unknown = 0,          // 未检测
