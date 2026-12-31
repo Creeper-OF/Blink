@@ -1572,9 +1572,19 @@ void HandleClientConnection(SOCKET s) {
                         DWORD put_rto = 120000;
                         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&put_rto), sizeof(put_rto));
 
-                        HANDLE hf = CreateFileW(local.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        HANDLE hf = INVALID_HANDLE_VALUE;
+                        DWORD err = 0;
+                        for (int open_try = 0; open_try < 5; ++open_try) {
+                            hf = CreateFileW(local.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                             nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                            if (hf != INVALID_HANDLE_VALUE) break;
+                            err = GetLastError();
+                            if (err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION && err != ERROR_ACCESS_DENIED) {
+                                break;
+                            }
+                            Sleep(15);
+                        }
                         if (hf == INVALID_HANDLE_VALUE) {
-                            const DWORD err = GetLastError();
                             SendHttpText(s, (err == ERROR_PATH_NOT_FOUND) ? 409 : 500,
                                          (err == ERROR_PATH_NOT_FOUND) ? "Conflict" : "Internal Server Error",
                                          "text/plain", "Cannot create file", {}, false);

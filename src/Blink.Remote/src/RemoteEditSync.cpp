@@ -419,6 +419,7 @@ struct WatchedRemoteSession {
     LocalFileSignature synced_sig;
     LocalFileSignature observed_sig;
     uint64_t observed_since_ms = 0;
+    bool observed_write_locked = false;
 
     bool upload_in_flight = false;
     int retry_count = 0;
@@ -570,11 +571,16 @@ size_t RunSyncSweepPass(bool force_immediate) {
             if (!IsSameObservedState(out.sig, s.observed_sig)) {
                 s.observed_sig = out.sig;
                 s.observed_since_ms = now_ms;
+                s.observed_write_locked = out.write_locked;
                 if (s.has_failed_sig && !IsSameObservedState(out.sig, s.last_failed_sig)) {
                     s.has_failed_sig = false;
                     s.retry_count = 0;
                     s.next_retry_ms = 0;
                 }
+            } else if (s.observed_write_locked && !out.write_locked) {
+                // Writer just closed its handle: restart normal settle window cleanly from unlock instant
+                s.observed_write_locked = false;
+                s.observed_since_ms = now_ms;
             }
 
             if (!force_immediate) {
@@ -615,7 +621,17 @@ size_t RunSyncSweepPass(bool force_immediate) {
     size_t uploaded_ok_count = 0;
     for (const auto& job : jobs) {
         std::wstring snap_path;
-        if (!CreateVerifiedUploadSnapshot(job.local_path, job.target_sig, snap_path)) {
+        LocalFileSignature snap_sig = job.target_sig;
+        bool snap_ok = CreateVerifiedUploadSnapshot(job.local_path, snap_sig, snap_path);
+        if (!snap_ok && force_immediate) {
+            Sleep(20);
+            bool relocked = false;
+            snap_sig = ProbeLocalFileSignature(job.local_path, true, relocked);
+            if (snap_sig.exists) {
+                snap_ok = CreateVerifiedUploadSnapshot(job.local_path, snap_sig, snap_path);
+            }
+        }
+        if (!snap_ok) {
             // File changed mid-snapshot; clear upload_in_flight so the next settle beat picks up the newer save.
             std::lock_guard<std::mutex> lk(g_sync_mu);
             for (auto& [k, s] : g_sessions) {
@@ -652,7 +668,11 @@ size_t RunSyncSweepPass(bool force_immediate) {
             continue;
         }
 
-        const RemoteOpResult up = RemoteUpload(eff_prof, snap_path, eff_rpath);
+        RemoteOpResult up = RemoteUpload(eff_prof, snap_path, eff_rpath);
+        if (!up.ok && !up.auth_failed) {
+            Sleep(35);
+            up = RemoteUpload(eff_prof, snap_path, eff_rpath);
+        }
         DeleteFileW(snap_path.c_str());
 
         bool emit_event = false;
@@ -669,8 +689,8 @@ size_t RunSyncSweepPass(bool force_immediate) {
             if (sess) {
                 sess->upload_in_flight = false;
                 if (up.ok) {
-                    sess->synced_sig = job.target_sig;
-                    sess->observed_sig = job.target_sig;
+                    sess->synced_sig = snap_sig;
+                    sess->observed_sig = snap_sig;
                     sess->retry_count = 0;
                     sess->next_retry_ms = 0;
                     sess->has_failed_sig = false;
@@ -696,21 +716,21 @@ size_t RunSyncSweepPass(bool force_immediate) {
         if (up.ok && emit_event) {
             ++uploaded_ok_count;
             RegisterSavedRemoteFileSnapshot(eff_prof, eff_rpath,
-                                            job.target_sig.size_bytes, 0,
+                                            snap_sig.size_bytes, 0,
                                             job.local_path,
-                                            job.target_sig.size_bytes,
-                                            job.target_sig.write_ft);
+                                            snap_sig.size_bytes,
+                                            snap_sig.write_ft);
             RemoveCachedRemoteDir(eff_prof, ParentRemoteDir(eff_rpath));
             core::LogLine(L"REMOTE_SYNC", L"Auto-synced edited local file back to remote: " + eff_rpath +
-                          L" (" + std::to_wstring(job.target_sig.size_bytes) + L" B)");
+                          L" (" + std::to_wstring(snap_sig.size_bytes) + L" B)");
 
             ev.remote_idx = eff_ridx;
             ev.profile = eff_prof;
             ev.remote_path = eff_rpath;
             ev.file_name = eff_fname;
             ev.local_path = job.local_path;
-            ev.synced_size_bytes = job.target_sig.size_bytes;
-            ev.synced_modified_ft = job.target_sig.write_ft;
+            ev.synced_size_bytes = snap_sig.size_bytes;
+            ev.synced_modified_ft = snap_sig.write_ft;
             ev.ok = true;
             EmitSyncEvent(ev);
         } else if (!up.ok && emit_event) {

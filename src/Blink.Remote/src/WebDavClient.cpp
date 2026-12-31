@@ -276,16 +276,23 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
         if (use_chunked_up) {
             hdrs += L"Transfer-Encoding: chunked\r\n";
         }
+        if (_wcsicmp(verb, L"PUT") == 0) {
+            hdrs += L"Connection: close\r\n";
+        }
         if (!hdrs.empty()) {
             WinHttpAddRequestHeaders(hReq, hdrs.c_str(), static_cast<DWORD>(-1),
                                      WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
         }
 
+        DWORD write_err = 0;
         auto write_all_winhttp = [&](const char* ptr, DWORD len) -> bool {
             DWORD off = 0;
             while (off < len) {
                 DWORD written = 0;
-                if (!WinHttpWriteData(hReq, ptr + off, len - off, &written)) return false;
+                if (!WinHttpWriteData(hReq, ptr + off, len - off, &written)) {
+                    write_err = GetLastError();
+                    return false;
+                }
                 off += written;
             }
             return true;
@@ -374,10 +381,11 @@ HttpResponse ExecuteWinHttp(const RemoteProfile& prof, const wchar_t* verb,
         }
 
         if (!sent || !stream_write_ok || !WinHttpReceiveResponse(hReq, nullptr)) {
-            const DWORD err = GetLastError();
+            const DWORD err = (write_err != 0) ? write_err : GetLastError();
             WinHttpCloseHandle(hReq);
             if (!retried_stale_conn && upload_source == nullptr &&
-                (err == ERROR_WINHTTP_CONNECTION_ERROR || err == ERROR_WINHTTP_RESEND_REQUEST)) {
+                (err == ERROR_WINHTTP_CONNECTION_ERROR || err == ERROR_WINHTTP_RESEND_REQUEST ||
+                 err == ERROR_WINHTTP_INVALID_SERVER_RESPONSE)) {
                 retried_stale_conn = true;
                 --hop;
                 continue;
