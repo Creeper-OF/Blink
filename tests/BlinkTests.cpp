@@ -4400,10 +4400,25 @@ int wmain(int argc, wchar_t** argv) {
         CreateDirectoryW(nas_dir.c_str(), nullptr);
         CreateDirectoryW(stage_root.c_str(), nullptr);
 
+        uint16_t edit_srv_port = 52498;
+        for (uint16_t cand = 52498; cand < 52620; ++cand) {
+            SOCKET ts = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (ts == INVALID_SOCKET) break;
+            BOOL excl = TRUE;
+            setsockopt(ts, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl), sizeof(excl));
+            sockaddr_in sa{};
+            sa.sin_family = AF_INET;
+            sa.sin_addr.s_addr = htonl(INADDR_ANY);
+            sa.sin_port = htons(cand);
+            const bool free_any = (bind(ts, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0);
+            closesocket(ts);
+            if (free_any) { edit_srv_port = cand; break; }
+        }
+
         blink::remote::RemoteProfile prof;
         prof.name = L"EditSyncNAS";
         prof.protocol = blink::remote::RemoteProtocol::WebDav;
-        prof.endpoint = L"http://127.0.0.1:52498/dav";
+        prof.endpoint = L"http://127.0.0.1:" + std::to_wstring(edit_srv_port) + L"/dav";
         prof.allow_http = true;
         prof.username = L"editor_u";
         prof.password = L"editor_p_2920";
@@ -4435,7 +4450,7 @@ int wmain(int argc, wchar_t** argv) {
 
         blink::remote::ShareConfig scfg;
         scfg.enabled = true;
-        scfg.port = 52498;
+        scfg.port = edit_srv_port;
         scfg.enable_webdav = true;
         scfg.webdav_http_enabled = true;
         scfg.require_auth = true;
@@ -5722,6 +5737,58 @@ int wmain(int argc, wchar_t** argv) {
         const std::string camera_6mb = build_camera_exif_jpeg(emb_jpg_360x240, 6 /*Rotate90CW*/, true, 6 * 1024 * 1024);
         const std::string small_png_str(reinterpret_cast<const char*>(small_png_200x150.data()), small_png_200x150.size());
 
+        // > 128 KB valid non-EXIF JPEG (6 x 32 KB COM segments placed BEFORE SOF0/SOS so WIC 320x240 decode
+        // strictly verifies byte-exact splice across [0..131072) + [131072..EOF)!)
+        std::string noexif_big_jpg;
+        {
+            const std::vector<uint8_t> base_j = encode_wic_test_image(800, 600, true);
+            if (base_j.size() > 2) {
+                noexif_big_jpg.append(reinterpret_cast<const char*>(base_j.data()), 2); // FF D8
+                for (int seg = 0; seg < 6; ++seg) {
+                    constexpr uint16_t kPayloadLen = 32768;
+                    const uint16_t seg_len = kPayloadLen + 2;
+                    noexif_big_jpg.push_back('\xFF');
+                    noexif_big_jpg.push_back('\xFE'); // COM
+                    noexif_big_jpg.push_back(static_cast<char>((seg_len >> 8) & 0xFFu));
+                    noexif_big_jpg.push_back(static_cast<char>(seg_len & 0xFFu));
+                    noexif_big_jpg.append(kPayloadLen, static_cast<char>('A' + seg));
+                }
+                noexif_big_jpg.append(reinterpret_cast<const char*>(base_j.data() + 2), base_j.size() - 2);
+            }
+        }
+
+        // > 128 KB RFC 2083 valid PNG (200 KB tEXt ancillary chunk with IEEE CRC-32 inserted before IEND)
+        std::string big_png_str;
+        if (small_png_str.size() > 12) {
+            auto png_crc32 = [](const uint8_t* data, size_t n) -> uint32_t {
+                uint32_t c = 0xFFFFFFFFu;
+                for (size_t i = 0; i < n; ++i) {
+                    c ^= data[i];
+                    for (int b = 0; b < 8; ++b) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                }
+                return c ^ 0xFFFFFFFFu;
+            };
+            std::string chunk_type_and_data = "tEXtComment";
+            chunk_type_and_data.push_back('\0');
+            chunk_type_and_data.append(200000, 'P');
+            const uint32_t dlen = static_cast<uint32_t>(chunk_type_and_data.size() - 4);
+            const uint32_t crc = png_crc32(reinterpret_cast<const uint8_t*>(chunk_type_and_data.data()),
+                                           chunk_type_and_data.size());
+            big_png_str.append(small_png_str.data(), small_png_str.size() - 12);
+            const char len_be[4] = {
+                static_cast<char>((dlen >> 24) & 0xFFu), static_cast<char>((dlen >> 16) & 0xFFu),
+                static_cast<char>((dlen >> 8) & 0xFFu),  static_cast<char>(dlen & 0xFFu)
+            };
+            const char crc_be[4] = {
+                static_cast<char>((crc >> 24) & 0xFFu), static_cast<char>((crc >> 16) & 0xFFu),
+                static_cast<char>((crc >> 8) & 0xFFu),  static_cast<char>(crc & 0xFFu)
+            };
+            big_png_str.append(len_be, 4);
+            big_png_str.append(chunk_type_and_data);
+            big_png_str.append(crc_be, 4);
+            big_png_str.append(small_png_str.data() + small_png_str.size() - 12, 12);
+        }
+
         // 30c. 3rd-Party WebDAV NAS Partial Range Fast-Path (12+ MiB media resolved in < 550 KB total wire payload!)
         {
             blink::remote::ResetWebDavThumbCapabilityCache();
@@ -5787,6 +5854,8 @@ int wmain(int argc, wchar_t** argv) {
                     if (path_only == "/dav/camera_6mb.jpg") { payload = &camera_6mb; ctype = "image/jpeg"; }
                     else if (path_only == "/dav/small_icon.png") { payload = &small_png_str; ctype = "image/png"; }
                     else if (path_only == "/dav/album_6mb.mp3") { payload = &large_mp3_6mb; ctype = "audio/mpeg"; }
+                    else if (path_only == "/dav/noexif_big.jpg") { payload = &noexif_big_jpg; ctype = "image/jpeg"; }
+                    else if (path_only == "/dav/big_image.png") { payload = &big_png_str; ctype = "image/png"; }
 
                     if (!payload) {
                         const char nf[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -5798,11 +5867,22 @@ int wmain(int argc, wchar_t** argv) {
                     const size_t total_sz = payload->size();
                     size_t r_start = 0, r_end = total_sz - 1;
                     bool is_partial = false;
-                    if (range_val.rfind("bytes=0-", 0) == 0) {
-                        const size_t req_end = static_cast<size_t>(std::stoull(range_val.substr(8)));
-                        r_end = std::min(req_end, total_sz - 1);
-                        is_partial = true;
-                        nas_range_hits.fetch_add(1);
+                    if (range_val.rfind("bytes=", 0) == 0) {
+                        const std::string spec = range_val.substr(6);
+                        const size_t dash = spec.find('-');
+                        if (dash != std::string::npos && dash > 0) {
+                            r_start = std::min<size_t>(static_cast<size_t>(std::stoull(spec.substr(0, dash))), total_sz - 1);
+                            if (dash + 1 < spec.size()) {
+                                const size_t req_end = static_cast<size_t>(std::stoull(spec.substr(dash + 1)));
+                                r_end = std::min(req_end, total_sz - 1);
+                            } else {
+                                r_end = total_sz - 1;
+                            }
+                            if (r_start <= r_end) {
+                                is_partial = true;
+                                nas_range_hits.fetch_add(1);
+                            }
+                        }
                     }
 
                     const size_t slice_len = r_end - r_start + 1;
@@ -5851,6 +5931,21 @@ int wmain(int argc, wchar_t** argv) {
                 nas_prof, L"/album_6mb.mp3", L"album_6mb.mp3", blink::core::FileCategory::Audio,
                 large_mp3_6mb.size(), 0, 256, aud_w, aud_h, aud_bgra);
 
+            const uint64_t fast_phase_bytes = nas_body_bytes_sent.load();
+            const int fast_phase_ranges = nas_range_hits.load();
+
+            uint32_t nj_w = 0, nj_h = 0, bp_w = 0, bp_h = 0;
+            std::vector<uint8_t> nj_bgra, bp_bgra;
+            uint64_t dav_nj_wire = 0, dav_bp_wire = 0;
+            bool dav_nj_hdr = true, dav_bp_hdr = true;
+            const bool ok_dav_nj = blink::app::FetchRemoteEntryThumbnail(
+                nas_prof, L"/noexif_big.jpg", L"noexif_big.jpg", blink::core::FileCategory::Image,
+                noexif_big_jpg.size(), 0, 256, nj_w, nj_h, nj_bgra, &dav_nj_wire, &dav_nj_hdr);
+            const bool ok_dav_bp = blink::app::FetchRemoteEntryThumbnail(
+                nas_prof, L"/big_image.png", L"big_image.png", blink::core::FileCategory::Image,
+                big_png_str.size(), 0, 256, bp_w, bp_h, bp_bgra, &dav_bp_wire, &dav_bp_hdr);
+            const uint64_t zero_red_dav_server_bytes = nas_body_bytes_sent.load() - fast_phase_bytes;
+
             nas_stop.store(true);
             if (nas_ls != INVALID_SOCKET) closesocket(nas_ls);
             if (nas_thr.joinable()) nas_thr.join();
@@ -5859,9 +5954,15 @@ int wmain(int argc, wchar_t** argv) {
                   ok_cam && cam_w == 213 && cam_h == 320 &&
                   ok_ico && ico_w == 200 && ico_h == 150 &&
                   ok_aud && aud_w == 320 && aud_h == 240 &&
-                  nas_range_hits.load() == 3 &&
-                  nas_body_bytes_sent.load() < 600ULL * 1024ULL,
-                  "3rd-party WebDAV NAS resolves 12+ MiB camera JPEG + small PNG + MP3 cover via HTTP Range in < 600 KB total");
+                  fast_phase_ranges == 3 &&
+                  fast_phase_bytes < 600ULL * 1024ULL &&
+                  noexif_big_jpg.size() > 131072 && big_png_str.size() > 131072 &&
+                  ok_dav_nj && nj_w == 320 && nj_h == 240 && !dav_nj_hdr &&
+                  ok_dav_bp && bp_w == 200 && bp_h == 150 && !dav_bp_hdr &&
+                  dav_nj_wire == noexif_big_jpg.size() &&
+                  dav_bp_wire == big_png_str.size() &&
+                  zero_red_dav_server_bytes == (noexif_big_jpg.size() + big_png_str.size()),
+                  "3rd-party WebDAV NAS resolves EXIF/MP3 via HTTP Range and streams >128KB non-EXIF JPG & PNG with 0 redundant bytes");
         }
 
         // 30d. ShareServer HTTP/1.1 Persistent Keep-Alive Connection Reuse + 4-Lane Parallel SFTP Pool
@@ -5872,6 +5973,8 @@ int wmain(int argc, wchar_t** argv) {
             TouchFile(blink::core::JoinPath(srv_media_dir, L"icon.png"), small_png_str);
             TouchFile(blink::core::JoinPath(srv_media_dir, L"song_6mb.mp3"), large_mp3_6mb);
             TouchFile(blink::core::JoinPath(srv_media_dir, L"readme.txt"), "no thumb");
+            TouchFile(blink::core::JoinPath(srv_media_dir, L"noexif_big.jpg"), noexif_big_jpg);
+            TouchFile(blink::core::JoinPath(srv_media_dir, L"big_image.png"), big_png_str);
 
             auto pick_free_port = [](uint16_t start_p) -> uint16_t {
                 for (uint16_t cand = start_p; cand < start_p + 80; ++cand) {
@@ -6023,11 +6126,36 @@ int wmain(int argc, wchar_t** argv) {
             }
             for (int li = 0; li < 2; ++li) {
                 const auto ls = blink::remote::SftpList(sftp_prof, L"/Gallery", true);
-                if (ls.ok && ls.entries.size() == 4) sftp_list_ok.fetch_add(1);
+                if (ls.ok && ls.entries.size() == 6) sftp_list_ok.fetch_add(1);
             }
             for (auto& t : sftp_workers) {
                 if (t.joinable()) t.join();
             }
+
+            // Verify 0-redundancy single-handle SFTP tail resume (>128KB non-EXIF JPG) + direct >128KB PNG bypass
+            // against actual server-emitted SSH_FXP_DATA payload byte counter, plus adaptive LAN(4)/WAN(2) lane routing!
+            blink::remote::ResetSftpServerReadPayloadBytes();
+            uint32_t snj_w = 0, snj_h = 0, sbp_w = 0, sbp_h = 0;
+            std::vector<uint8_t> snj_bgra, sbp_bgra;
+            uint64_t sftp_nj_wire = 0, sftp_bp_wire = 0;
+            bool sftp_nj_hdr = true, sftp_bp_hdr = true;
+            const bool ok_sftp_nj = blink::app::FetchRemoteEntryThumbnail(
+                sftp_prof, L"/Gallery/noexif_big.jpg", L"noexif_big.jpg",
+                blink::core::FileCategory::Image, noexif_big_jpg.size(), 0, 256,
+                snj_w, snj_h, snj_bgra, &sftp_nj_wire, &sftp_nj_hdr);
+            const bool ok_sftp_bp = blink::app::FetchRemoteEntryThumbnail(
+                sftp_prof, L"/Gallery/big_image.png", L"big_image.png",
+                blink::core::FileCategory::Image, big_png_str.size(), 0, 256,
+                sbp_w, sbp_h, sbp_bgra, &sftp_bp_wire, &sftp_bp_hdr);
+            const uint64_t sftp_srv_payload_bytes = blink::remote::GetSftpServerReadPayloadBytes();
+            const bool lane_routing_ok =
+                blink::remote::EffectiveSftpReadPoolLaneLimit(L"192.168.1.40") == 4 &&
+                blink::remote::EffectiveSftpReadPoolLaneLimit(L"127.0.0.1") == 4 &&
+                blink::remote::EffectiveSftpReadPoolLaneLimit(L"10.0.0.237") == 4 &&
+                blink::remote::EffectiveSftpReadPoolLaneLimit(L"nas.local") == 4 &&
+                blink::remote::EffectiveSftpReadPoolLaneLimit(L"www.cyucloud.cn") == 2 &&
+                blink::remote::EffectiveSftpReadPoolLaneLimit(L"8.8.8.8") == 2 &&
+                blink::remote::EffectiveSftpReadPoolLaneLimit(L"172.32.0.1") == 2;
 
             if (had_hk_env > 0) SetEnvironmentVariableW(L"BLINK_SKIP_HOSTKEY_PROMPT", prev_hk_env);
             else SetEnvironmentVariableW(L"BLINK_SKIP_HOSTKEY_PROMPT", nullptr);
@@ -6038,6 +6166,13 @@ int wmain(int argc, wchar_t** argv) {
             Check(ka_started && single_sock_3reqs_ok &&
                   sftp_thumb_ok.load() == 6 && sftp_list_ok.load() == 2,
                   "ShareServer reuses HTTP/1.1 Keep-Alive sockets across PROPFIND/?blink_thumb and 4-lane SFTP pool serves concurrent EXIF/MP3 thumbnails without blocking SftpList");
+            Check(ok_sftp_nj && snj_w == 320 && snj_h == 240 && !sftp_nj_hdr &&
+                  ok_sftp_bp && sbp_w == 200 && sbp_h == 150 && !sftp_bp_hdr &&
+                  sftp_nj_wire == noexif_big_jpg.size() &&
+                  sftp_bp_wire == big_png_str.size() &&
+                  sftp_srv_payload_bytes == (noexif_big_jpg.size() + big_png_str.size()) &&
+                  lane_routing_ok,
+                  "SFTP single-handle tail resume & non-EXIF large PNG direct stream emit 0 redundant server bytes and route LAN(4)/WAN(2) lanes accurately");
         }
 
         // 30e. Fast-Image/Audio (6 workers) vs Heavy-Video (2 workers) Lane Isolation

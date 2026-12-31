@@ -95,9 +95,9 @@ struct NativeSftpSession {
 std::mutex g_sftp_mu;
 NativeSftpSession g_sftp;
 
-// 4-Lane Parallel Read-Only SFTP Pool (dedicated to concurrent thumbnails, RemoteReadHeaderBytes & video stream proxy
-// so bulk media fetching NEVER serializes on g_sftp_mu or blocks directory navigation!)
+// Adaptive 4-Lane (LAN) / 2-Lane (WAN) Parallel Read-Only SFTP Pool
 constexpr size_t kSftpReadPoolSize = 4;
+constexpr size_t kSftpWanReadPoolSize = 2;
 struct PooledSftpReadSlot {
     std::mutex mu;
     std::atomic<uint64_t> active_key_hash{0};
@@ -105,6 +105,7 @@ struct PooledSftpReadSlot {
 };
 std::array<PooledSftpReadSlot, kSftpReadPoolSize> g_sftp_read_pool;
 std::atomic<size_t> g_sftp_pool_rr{0};
+std::array<std::mutex, 16> g_wan_handshake_stripes;
 
 std::wstring SessionKey(const RemoteProfile& prof) {
     const uint16_t port = prof.port == 0 ? 22 : prof.port;
@@ -150,12 +151,22 @@ bool OpenNamedSftpSessionLocked(NativeSftpSession& target_sess,
     target_sess.Close();
     if (opt_key_hash) opt_key_hash->store(0, std::memory_order_relaxed);
 
+    const bool is_lan = detail::IsPrivateLanOrLoopbackHost(prof.endpoint);
+    // Serialize cold-start TCP + SSH KEX + Auth + sftp_init per WAN SessionKey stripe
+    // (strict lock hierarchy: slot_lock -> hs_lock; zero lock contention once Connected()!).
+    std::unique_lock<std::mutex> hs_lock(
+        g_wan_handshake_stripes[khash % g_wan_handshake_stripes.size()],
+        std::defer_lock);
+    if (!is_lan) {
+        hs_lock.lock();
+    }
+
     const std::string host_utf8 = WideToUtf8(prof.endpoint);
     const uint16_t port = prof.port == 0 ? 22 : prof.port;
     const ULONGLONG t_conn = GetTickCount64();
     core::SetLastRemoteOp(L"SFTP TCP connect " + prof.endpoint + L":" + std::to_wstring(port));
     core::LogLine(L"SFTP", L"-> ConnectTcp " + prof.endpoint + L":" + std::to_wstring(port));
-    SOCKET sock = ConnectTcpWithTimeout(host_utf8, port, 4000);
+    SOCKET sock = ConnectTcpWithTimeout(host_utf8, port, is_lan ? 4000 : 10000);
     core::LogLine(L"SFTP", L"<- ConnectTcp " + std::wstring(sock != INVALID_SOCKET ? L"OK" : L"FAIL") +
                            L" (" + std::to_wstring(GetTickCount64() - t_conn) + L"ms)");
     if (sock == INVALID_SOCKET) {
@@ -172,7 +183,7 @@ bool OpenNamedSftpSessionLocked(NativeSftpSession& target_sess,
         return false;
     }
     libssh2_session_set_blocking(sess, 1);
-    libssh2_session_set_timeout(sess, 8000);
+    libssh2_session_set_timeout(sess, is_lan ? 15000 : 30000);
 
     const ULONGLONG t_hs = GetTickCount64();
     core::SetLastRemoteOp(L"SFTP SSH handshake " + prof.endpoint);
@@ -189,9 +200,11 @@ bool OpenNamedSftpSessionLocked(NativeSftpSession& target_sess,
         return false;
     }
 
+    if (hs_lock.owns_lock()) hs_lock.unlock();
     slot_lock.unlock();
     const bool hk_ok = detail::VerifySshHostKey(sess, prof, err_out);
     slot_lock.lock();
+    if (!is_lan) hs_lock.lock();
 
     if (!hk_ok) {
         libssh2_session_disconnect(sess, "Host key rejected");
@@ -251,9 +264,13 @@ bool EnsureSftpSessionLocked(std::unique_lock<std::mutex>& sftp_lock,
 
 PooledSftpReadSlot& AcquirePooledReadSlot(const RemoteProfile& prof, std::unique_lock<std::mutex>& out_lock) {
     const uint64_t want_hash = HashSessionKey64(SessionKey(prof));
+    const size_t lane_limit = detail::IsPrivateLanOrLoopbackHost(prof.endpoint)
+        ? kSftpReadPoolSize
+        : kSftpWanReadPoolSize;
 
-    // 1. Prefer an idle slot already warm-connected to this exact SFTP profile
-    for (auto& slot : g_sftp_read_pool) {
+    // 1. Prefer an idle slot within [0, lane_limit) already warm-connected to this exact SFTP profile
+    for (size_t i = 0; i < lane_limit; ++i) {
+        auto& slot = g_sftp_read_pool[i];
         if (slot.active_key_hash.load(std::memory_order_relaxed) == want_hash) {
             std::unique_lock<std::mutex> try_lk(slot.mu, std::try_to_lock);
             if (try_lk.owns_lock()) {
@@ -263,8 +280,9 @@ PooledSftpReadSlot& AcquirePooledReadSlot(const RemoteProfile& prof, std::unique
         }
     }
 
-    // 2. Otherwise claim any idle slot immediately without waiting
-    for (auto& slot : g_sftp_read_pool) {
+    // 2. Otherwise claim any idle slot within [0, lane_limit) immediately without waiting
+    for (size_t i = 0; i < lane_limit; ++i) {
+        auto& slot = g_sftp_read_pool[i];
         std::unique_lock<std::mutex> try_lk(slot.mu, std::try_to_lock);
         if (try_lk.owns_lock()) {
             out_lock = std::move(try_lk);
@@ -272,8 +290,8 @@ PooledSftpReadSlot& AcquirePooledReadSlot(const RemoteProfile& prof, std::unique
         }
     }
 
-    // 3. All 4 read lanes active: round-robin evenly across lanes
-    const size_t idx = g_sftp_pool_rr.fetch_add(1, std::memory_order_relaxed) % kSftpReadPoolSize;
+    // 3. All permitted read lanes active: round-robin evenly across [0, lane_limit)
+    const size_t idx = g_sftp_pool_rr.fetch_add(1, std::memory_order_relaxed) % lane_limit;
     auto& chosen = g_sftp_read_pool[idx];
     out_lock = std::unique_lock<std::mutex>(chosen.mu);
     return chosen;
@@ -366,6 +384,10 @@ bool IsSafeSshToken(const std::wstring& token) {
         }
     }
     return true;
+}
+
+size_t EffectiveSftpReadPoolLaneLimit(const std::wstring& endpoint) {
+    return detail::IsPrivateLanOrLoopbackHost(endpoint) ? kSftpReadPoolSize : kSftpWanReadPoolSize;
 }
 
 void ShutdownRemoteSessions() {
@@ -845,11 +867,27 @@ RemoteOpResult SftpRename(const RemoteProfile& prof, const std::wstring& src_rem
     return out;
 }
 
+namespace {
+
+size_t ComputeAntiOvershootSftpChunk(size_t rem_to_cap, bool cap_is_file_eof) noexcept {
+    if (rem_to_cap == 0) return 0;
+    if (cap_is_file_eof) {
+        if (rem_to_cap >= 524288) return 131072;
+        return std::min<size_t>(131072, std::max<size_t>(1, (rem_to_cap + 3) / 4));
+    }
+    // Strict prefix probe (file continues past cap): keep libssh2's 4x read-ahead + 1 chunk <= rem_to_cap
+    if (rem_to_cap >= 25) return std::min<size_t>(26214, rem_to_cap / 5);
+    return 1;
+}
+
+} // namespace
+
 RemotePartialReadResult RemoteReadHeaderBytes(const RemoteProfile& prof,
                                               const std::wstring& remote_path,
-                                              size_t max_bytes) {
+                                              size_t max_bytes,
+                                              uint64_t known_file_size) {
     if (prof.protocol == RemoteProtocol::WebDav) {
-        return detail::WebDavReadHeaderBytes(prof, remote_path, max_bytes);
+        return detail::WebDavReadHeaderBytes(prof, remote_path, max_bytes, known_file_size);
     }
 
     RemotePartialReadResult out;
@@ -890,19 +928,25 @@ RemotePartialReadResult RemoteReadHeaderBytes(const RemoteProfile& prof,
         if (libssh2_sftp_fstat(fh, &st) == 0 && (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
             out.total_file_size = st.filesize;
             has_size = true;
+        } else if (known_file_size > 0) {
+            out.total_file_size = known_file_size;
         }
 
-        const size_t reserve_n = has_size
+        const bool have_exact_eof = has_size || (known_file_size > 0);
+        const size_t eff_cap = have_exact_eof
             ? static_cast<size_t>(std::min<uint64_t>(out.total_file_size, cap))
-            : std::min<size_t>(cap, 131072);
-        out.bytes.clear();
-        out.bytes.reserve(reserve_n);
+            : cap;
+        const bool cap_reaches_eof = have_exact_eof && (eff_cap >= out.total_file_size);
 
-        std::vector<char> buf(std::min<size_t>(cap, 131072));
-        bool eof_reached = false;
+        out.bytes.clear();
+        out.bytes.reserve(std::min<size_t>(eff_cap, 131072));
+
+        std::vector<char> buf(std::max<size_t>(1, std::min<size_t>(eff_cap, 131072)));
+        bool eof_reached = (has_size && out.total_file_size == 0);
         bool read_err = false;
-        while (out.bytes.size() < cap) {
-            const size_t want = std::min<size_t>(buf.size(), cap - out.bytes.size());
+        while (out.bytes.size() < eff_cap) {
+            const size_t rem = eff_cap - out.bytes.size();
+            const size_t want = std::min<size_t>(buf.size(), ComputeAntiOvershootSftpChunk(rem, cap_reaches_eof));
             const ssize_t n = libssh2_sftp_read(fh, buf.data(), want);
             if (n > 0) {
                 out.bytes.append(buf.data(), static_cast<size_t>(n));
@@ -936,6 +980,177 @@ RemotePartialReadResult RemoteReadHeaderBytes(const RemoteProfile& prof,
         return out;
     }
     return out;
+}
+
+RemoteHeaderOrFullResult RemoteReadHeaderOrResumeFull(
+    const RemoteProfile& prof,
+    const std::wstring& remote_path,
+    size_t header_bytes,
+    uint64_t max_full_bytes,
+    uint64_t known_file_size,
+    const RemoteHeaderInspectCallback& should_resume_full) {
+    if (prof.protocol == RemoteProtocol::WebDav) {
+        return detail::WebDavReadHeaderOrResumeFull(
+            prof, remote_path, header_bytes, max_full_bytes, known_file_size, should_resume_full);
+    }
+
+    RemoteHeaderOrFullResult res;
+    const size_t cap = std::clamp<size_t>(header_bytes, 1, 16ULL * 1024ULL * 1024ULL);
+    const std::string rpath_utf8 = WideToUtf8(NormalizeRemotePath(remote_path));
+
+    std::unique_lock<std::mutex> lock;
+    auto& slot = AcquirePooledReadSlot(prof, lock);
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        res.bytes.clear();
+        std::wstring err;
+        bool disc = false, auth_fail = false;
+        if (!OpenNamedSftpSessionLocked(slot.sess, lock, &slot.active_key_hash, prof, err, disc, auth_fail)) {
+            res.disconnected = disc;
+            res.auth_failed = auth_fail;
+            return res;
+        }
+
+        LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(slot.sess.sftp, rpath_utf8.c_str(), LIBSSH2_FXF_READ, 0);
+        if (!fh) {
+            const int ssh_err = libssh2_session_last_errno(slot.sess.session);
+            const unsigned long sftp_err = libssh2_sftp_last_error(slot.sess.sftp);
+            if (ssh_err == LIBSSH2_ERROR_SFTP_PROTOCOL &&
+                (sftp_err == LIBSSH2_FX_NO_SUCH_FILE || sftp_err == LIBSSH2_FX_PERMISSION_DENIED)) {
+                res.not_found = (sftp_err == LIBSSH2_FX_NO_SUCH_FILE);
+                res.status_code = static_cast<uint32_t>(sftp_err);
+                return res;
+            }
+            slot.active_key_hash.store(0, std::memory_order_relaxed);
+            slot.sess.Close();
+            if (attempt == 0) continue;
+            res.disconnected = true;
+            return res;
+        }
+
+        LIBSSH2_SFTP_ATTRIBUTES st{};
+        bool has_size = false;
+        if (libssh2_sftp_fstat(fh, &st) == 0 && (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
+            res.total_file_size = st.filesize;
+            has_size = true;
+        } else if (known_file_size > 0) {
+            res.total_file_size = known_file_size;
+        }
+
+        const bool have_exact_eof = has_size || (known_file_size > 0);
+        const size_t eff_cap = have_exact_eof
+            ? static_cast<size_t>(std::min<uint64_t>(res.total_file_size, cap))
+            : cap;
+        const bool cap_reaches_eof = have_exact_eof && (eff_cap >= res.total_file_size);
+
+        res.bytes.reserve(std::min<size_t>(eff_cap, 131072));
+        std::vector<char> buf(131072);
+        bool eof_reached = (has_size && res.total_file_size == 0);
+        bool read_err = false;
+
+        while (res.bytes.size() < eff_cap) {
+            const size_t rem = eff_cap - res.bytes.size();
+            const size_t want = std::min<size_t>(buf.size(), ComputeAntiOvershootSftpChunk(rem, cap_reaches_eof));
+            const ssize_t n = libssh2_sftp_read(fh, buf.data(), want);
+            if (n > 0) {
+                res.bytes.append(buf.data(), static_cast<size_t>(n));
+                res.wire_bytes_transferred += static_cast<uint64_t>(n);
+            } else if (n == 0) {
+                eof_reached = true;
+                break;
+            } else {
+                read_err = true;
+                break;
+            }
+        }
+
+        if (read_err) {
+            slot.active_key_hash.store(0, std::memory_order_relaxed);
+            libssh2_sftp_close(fh);
+            slot.sess.Close();
+            if (attempt == 0) continue;
+            res.bytes.clear();
+            res.disconnected = true;
+            return res;
+        }
+
+        const bool head_complete = has_size
+            ? (res.bytes.size() >= res.total_file_size)
+            : (eof_reached && res.bytes.size() < cap);
+        if (head_complete) {
+            libssh2_sftp_close(fh);
+            if (!has_size) res.total_file_size = res.bytes.size();
+            res.is_complete_file = true;
+            res.stopped_after_header = true;
+            res.ok = true;
+            return res;
+        }
+
+        const bool want_tail = should_resume_full && should_resume_full(res.bytes, false, res.total_file_size);
+        if (!want_tail) {
+            libssh2_sftp_close(fh);
+            res.is_complete_file = false;
+            res.stopped_after_header = true;
+            res.ok = true;
+            return res;
+        }
+
+        if ((have_exact_eof && res.total_file_size > max_full_bytes) || res.bytes.size() > max_full_bytes) {
+            libssh2_sftp_close(fh);
+            return res;
+        }
+        if (have_exact_eof) {
+            res.bytes.reserve(static_cast<size_t>(res.total_file_size));
+        }
+
+        // Seamlessly continue reading [res.bytes.size() .. EOF) on the SAME open fh!
+        bool exceeded_max = false;
+        for (;;) {
+            if (has_size && res.bytes.size() >= res.total_file_size) {
+                eof_reached = true;
+                break;
+            }
+            const size_t want = (have_exact_eof && res.total_file_size > res.bytes.size())
+                ? std::min<size_t>(buf.size(), ComputeAntiOvershootSftpChunk(
+                    static_cast<size_t>(res.total_file_size - res.bytes.size()), true))
+                : buf.size();
+            const ssize_t n = libssh2_sftp_read(fh, buf.data(), want);
+            if (n > 0) {
+                res.wire_bytes_transferred += static_cast<uint64_t>(n);
+                if (res.bytes.size() + static_cast<size_t>(n) > max_full_bytes) {
+                    exceeded_max = true;
+                    break;
+                }
+                res.bytes.append(buf.data(), static_cast<size_t>(n));
+            } else if (n == 0) {
+                eof_reached = true;
+                break;
+            } else {
+                read_err = true;
+                break;
+            }
+        }
+
+        libssh2_sftp_close(fh);
+        if (read_err) {
+            slot.active_key_hash.store(0, std::memory_order_relaxed);
+            slot.sess.Close();
+            if (attempt == 0) continue;
+            res.bytes.clear();
+            res.disconnected = true;
+            return res;
+        }
+        if (exceeded_max) {
+            res.bytes.clear();
+            return res;
+        }
+        res.total_file_size = res.bytes.size();
+        res.is_complete_file = true;
+        res.stopped_after_header = false;
+        res.ok = true;
+        return res;
+    }
+    return res;
 }
 
 RemoteOpResult RemoteDownloadToMemory(const RemoteProfile& prof, const std::wstring& remote_path,
@@ -993,7 +1208,9 @@ RemoteOpResult RemoteDownloadToMemory(const RemoteProfile& prof, const std::wstr
 
         LIBSSH2_SFTP_ATTRIBUTES st{};
         uint64_t total_bytes = 0;
+        bool has_fstat_size = false;
         if (libssh2_sftp_fstat(fh, &st) == 0 && (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
+            has_fstat_size = true;
             total_bytes = st.filesize;
             if (total_bytes > max_bytes) {
                 libssh2_sftp_close(fh);
@@ -1006,7 +1223,15 @@ RemoteOpResult RemoteDownloadToMemory(const RemoteProfile& prof, const std::wstr
         std::vector<char> buf(131072);
         bool retry_conn = false;
         for (;;) {
-            const ssize_t n = libssh2_sftp_read(fh, buf.data(), buf.size());
+            if (has_fstat_size && out_bytes.size() >= total_bytes) {
+                out.ok = true;
+                out.message = L"读取完成";
+                break;
+            }
+            const size_t want = has_fstat_size
+                ? std::min<size_t>(buf.size(), ComputeAntiOvershootSftpChunk(static_cast<size_t>(total_bytes - out_bytes.size()), true))
+                : buf.size();
+            const ssize_t n = libssh2_sftp_read(fh, buf.data(), want);
             if (n > 0) {
                 if (out_bytes.size() + static_cast<size_t>(n) > max_bytes) {
                     out.message = L"文件体积超出内存快读上限";

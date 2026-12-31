@@ -596,9 +596,13 @@ void ShutdownWinHttpPool() {
 RemotePartialReadResult WebDavReadHeaderBytes(
     const RemoteProfile& prof,
     const std::wstring& remote_path,
-    size_t max_bytes) {
+    size_t max_bytes,
+    uint64_t known_file_size) {
     RemotePartialReadResult out;
-    const size_t cap = std::clamp<size_t>(max_bytes, 1, 16ULL * 1024ULL * 1024ULL);
+    const uint64_t desired = (known_file_size > 0)
+        ? std::min<uint64_t>(max_bytes, known_file_size)
+        : static_cast<uint64_t>(max_bytes);
+    const size_t cap = std::clamp<size_t>(static_cast<size_t>(desired), 1, 16ULL * 1024ULL * 1024ULL);
     const auto base = ResolveWebDavEndpoint(prof);
     if (!base.ok) return out;
     if (!base.is_https && !prof.allow_http) return out;
@@ -778,6 +782,91 @@ RemotePartialReadResult WebDavReadHeaderBytes(
         return out;
     }
     return out;
+}
+
+RemoteHeaderOrFullResult WebDavReadHeaderOrResumeFull(
+    const RemoteProfile& prof,
+    const std::wstring& remote_path,
+    size_t header_bytes,
+    uint64_t max_full_bytes,
+    uint64_t known_file_size,
+    const RemoteHeaderInspectCallback& should_resume_full) {
+    RemoteHeaderOrFullResult res;
+    const RemotePartialReadResult hdr = WebDavReadHeaderBytes(prof, remote_path, header_bytes, known_file_size);
+    res.wire_bytes_transferred += hdr.bytes.size();
+    res.status_code = hdr.status_code;
+    res.not_found = hdr.not_found;
+    res.disconnected = hdr.disconnected;
+    res.auth_failed = hdr.auth_failed;
+    if (!hdr.ok) {
+        return res;
+    }
+
+    res.total_file_size = (hdr.total_file_size > 0) ? hdr.total_file_size : known_file_size;
+    res.is_complete_file = hdr.is_complete_file;
+    res.bytes = std::move(hdr.bytes);
+
+    if (res.is_complete_file) {
+        res.ok = true;
+        res.stopped_after_header = true;
+        return res;
+    }
+
+    const bool want_tail = should_resume_full && should_resume_full(res.bytes, false, res.total_file_size);
+    if (!want_tail) {
+        res.ok = true;
+        res.stopped_after_header = true;
+        return res;
+    }
+
+    if ((res.total_file_size > 0 && res.total_file_size > max_full_bytes) ||
+        res.bytes.size() >= max_full_bytes) {
+        return res;
+    }
+
+    const auto base = ResolveWebDavEndpoint(prof);
+    if (!base.ok) return res;
+    const std::wstring url = BuildTargetUrl(base, remote_path);
+    const size_t resume_off = res.bytes.size();
+    const std::wstring range_hdr = L"Range: bytes=" + std::to_wstring(resume_off) + L"-\r\n";
+
+    std::string tail_buf;
+    if (res.total_file_size > resume_off) {
+        tail_buf.reserve(static_cast<size_t>(res.total_file_size - resume_off));
+    }
+    const std::function<bool(const void*, size_t, uint64_t)> tail_sink =
+        [&](const void* data, size_t len, uint64_t /*total_hint*/) -> bool {
+            if (tail_buf.size() + len > max_full_bytes) return false;
+            tail_buf.append(static_cast<const char*>(data), len);
+            return true;
+        };
+
+    const auto http = ExecuteWinHttp(prof, L"GET", url, range_hdr, nullptr, 0, nullptr, nullptr, &tail_sink);
+    res.wire_bytes_transferred += tail_buf.size();
+    res.status_code = http.status;
+
+    if (http.ok && http.status == 206) {
+        if (res.bytes.size() + tail_buf.size() > max_full_bytes) return res;
+        res.bytes.append(tail_buf);
+        res.total_file_size = res.bytes.size();
+        res.is_complete_file = true;
+        res.ok = true;
+    } else if (http.ok && http.status == 200) {
+        // Server ignored Range and returned the full entity: replace prefix instead of duplicating it
+        res.bytes = std::move(tail_buf);
+        res.total_file_size = res.bytes.size();
+        res.is_complete_file = true;
+        res.ok = true;
+    } else if (http.status == 416) {
+        res.total_file_size = res.bytes.size();
+        res.is_complete_file = true;
+        res.ok = true;
+    } else {
+        res.auth_failed = (http.status == 401);
+        res.not_found = (http.status == 404);
+        res.disconnected = (http.status == 0);
+    }
+    return res;
 }
 
 RemoteOpResult WebDavDownloadStream(

@@ -32,7 +32,16 @@ void ShutdownWinHttpPool();
 RemotePartialReadResult WebDavReadHeaderBytes(
     const RemoteProfile& prof,
     const std::wstring& remote_path,
-    size_t max_bytes);
+    size_t max_bytes,
+    uint64_t known_file_size = 0);
+
+RemoteHeaderOrFullResult WebDavReadHeaderOrResumeFull(
+    const RemoteProfile& prof,
+    const std::wstring& remote_path,
+    size_t header_bytes,
+    uint64_t max_full_bytes,
+    uint64_t known_file_size,
+    const RemoteHeaderInspectCallback& should_resume_full);
 
 RemoteOpResult WebDavDownloadStream(
     const RemoteProfile& prof,
@@ -169,7 +178,10 @@ inline SOCKET ConnectTcpWithTimeout(const std::string& host, uint16_t port, int 
         if (connected) {
             nonblock = 0;
             ioctlsocket(s, FIONBIO, &nonblock);
-            DWORD rw_timeout = 20000;
+            int sock_buf_sz = 1048576;
+            setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&sock_buf_sz), sizeof(sock_buf_sz));
+            setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sock_buf_sz), sizeof(sock_buf_sz));
+            DWORD rw_timeout = 30000;
             setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rw_timeout), sizeof(rw_timeout));
             setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rw_timeout), sizeof(rw_timeout));
             BOOL keepalive = TRUE;

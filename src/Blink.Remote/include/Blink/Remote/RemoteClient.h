@@ -76,6 +76,25 @@ struct RemotePartialReadResult {
     std::string bytes;
 };
 
+struct RemoteHeaderOrFullResult {
+    bool ok = false;
+    bool not_found = false;
+    bool disconnected = false;
+    bool auth_failed = false;
+    bool stopped_after_header = false;
+    bool is_complete_file = false;
+    uint32_t status_code = 0;
+    uint64_t total_file_size = 0;
+    uint64_t wire_bytes_transferred = 0;
+    std::string bytes;
+};
+
+// Return true to continue reading the remaining tail [header_bytes.size()..EOF) with zero re-download;
+// return false when the header prefix already satisfied decoding (e.g. EXIF APP1 IFD1 hit).
+using RemoteHeaderInspectCallback = std::function<bool(const std::string& header_bytes,
+                                                       bool is_complete_file,
+                                                       uint64_t total_file_size)>;
+
 // Optional streaming transfer progress callback (bytes_done, bytes_total). Return false to cancel.
 using RemoteProgressCallback = std::function<bool(uint64_t bytes_done, uint64_t bytes_total)>;
 
@@ -131,8 +150,9 @@ RemoteOpResult WebDavMove(const RemoteProfile& prof, const std::wstring& src_rem
 RemoteOpResult WebDavCopy(const RemoteProfile& prof, const std::wstring& src_remote_path,
                           const std::wstring& dst_remote_path, bool allow_overwrite = true);
 
-// Native Persistent libssh2 (WinCNG) SFTP Engine (zero subprocesses, 15-40ms readdir, 4-lane bulk read pool)
+// Native Persistent libssh2 (WinCNG) SFTP Engine (zero subprocesses, 15-40ms readdir, adaptive 4-LAN / 2-WAN read pool)
 bool IsSafeSshToken(const std::wstring& token);
+size_t EffectiveSftpReadPoolLaneLimit(const std::wstring& endpoint);
 std::wstring NormalizeRemotePath(const std::wstring& raw);
 bool IsRemoteLocationUri(const std::wstring& raw_input);
 std::wstring FormatRemoteLocationUri(const RemoteProfile& prof, const std::wstring& remote_dir);
@@ -159,7 +179,17 @@ void ShutdownRemoteSessions();
 // Aborts immediately after `max_bytes` even if a naive HTTP server ignores `Range` and replies 200 OK!
 RemotePartialReadResult RemoteReadHeaderBytes(const RemoteProfile& prof,
                                               const std::wstring& remote_path,
-                                              size_t max_bytes = 131072);
+                                              size_t max_bytes = 131072,
+                                              uint64_t known_file_size = 0);
+
+// Zero-redundancy header probe + seamless in-place tail resume (single SFTP handle / HTTP Range: bytes=<off>-).
+RemoteHeaderOrFullResult RemoteReadHeaderOrResumeFull(
+    const RemoteProfile& prof,
+    const std::wstring& remote_path,
+    size_t header_bytes,
+    uint64_t max_full_bytes,
+    uint64_t known_file_size,
+    const RemoteHeaderInspectCallback& should_resume_full);
 
 // In-memory & zero-%TEMP% 64-128 KB streaming pipeline transfers
 RemoteOpResult RemoteDownloadToMemory(const RemoteProfile& prof, const std::wstring& remote_path,

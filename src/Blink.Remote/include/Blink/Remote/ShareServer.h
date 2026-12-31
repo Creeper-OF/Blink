@@ -105,6 +105,8 @@ bool IsShareServerRunning();
 uint16_t ActiveShareServerPort();
 void ClearShareServerThumbCache();
 size_t ShareServerThumbCacheCount();
+void ResetSftpServerReadPayloadBytes();
+uint64_t GetSftpServerReadPayloadBytes();
 
 // LAN Peer Discovery (UDP candidate ports 52441, 52451, 52461; only replies when ShareConfig::enabled == true)
 std::vector<uint16_t> LanDiscoveryCandidatePorts();

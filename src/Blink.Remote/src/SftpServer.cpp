@@ -92,6 +92,8 @@ constexpr uint32_t kAttrSize = 0x00000001u;
 constexpr uint32_t kAttrPermissions = 0x00000004u;
 constexpr uint32_t kAttrAcmodtime = 0x00000008u;
 
+std::atomic<uint64_t> g_sftp_srv_read_payload_bytes{0};
+
 // ---------------------------------------------------------------------------
 // Binary Wire Buffer Helpers (Big-Endian)
 // ---------------------------------------------------------------------------
@@ -1676,6 +1678,7 @@ private:
                 BuildStatus(out, req_id, kFxEof, "eof");
                 return;
             }
+            g_sftp_srv_read_payload_bytes.fetch_add(got, std::memory_order_relaxed);
             WireWriter w;
             w.PutU8(kSftpData);
             w.PutU32(req_id);
@@ -1927,3 +1930,15 @@ bool IsSftpServerRunning() {
 }
 
 } // namespace blink::remote::detail
+
+namespace blink::remote {
+
+void ResetSftpServerReadPayloadBytes() {
+    detail::g_sftp_srv_read_payload_bytes.store(0, std::memory_order_relaxed);
+}
+
+uint64_t GetSftpServerReadPayloadBytes() {
+    return detail::g_sftp_srv_read_payload_bytes.load(std::memory_order_relaxed);
+}
+
+} // namespace blink::remote
