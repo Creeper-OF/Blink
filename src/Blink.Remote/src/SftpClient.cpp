@@ -7,6 +7,8 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -89,8 +91,20 @@ struct NativeSftpSession {
     ~NativeSftpSession() { Close(); }
 };
 
+// Primary interactive control session (dedicated to fast SftpList / MakeDir / Rename / Delete / Upload)
 std::mutex g_sftp_mu;
 NativeSftpSession g_sftp;
+
+// 4-Lane Parallel Read-Only SFTP Pool (dedicated to concurrent thumbnails, RemoteReadHeaderBytes & video stream proxy
+// so bulk media fetching NEVER serializes on g_sftp_mu or blocks directory navigation!)
+constexpr size_t kSftpReadPoolSize = 4;
+struct PooledSftpReadSlot {
+    std::mutex mu;
+    std::atomic<uint64_t> active_key_hash{0};
+    NativeSftpSession sess;
+};
+std::array<PooledSftpReadSlot, kSftpReadPoolSize> g_sftp_read_pool;
+std::atomic<size_t> g_sftp_pool_rr{0};
 
 std::wstring SessionKey(const RemoteProfile& prof) {
     const uint16_t port = prof.port == 0 ? 22 : prof.port;
@@ -99,11 +113,22 @@ std::wstring SessionKey(const RemoteProfile& prof) {
            prof.key_path + L"|" + std::to_wstring(pw_tag);
 }
 
-bool EnsureSftpSessionLocked(std::unique_lock<std::mutex>& sftp_lock,
-                             const RemoteProfile& prof,
-                             std::wstring& err_out,
-                             bool& out_disconnected,
-                             bool& out_auth_failed) {
+uint64_t HashSessionKey64(const std::wstring& skey) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (wchar_t ch : skey) {
+        h ^= static_cast<uint64_t>(ch);
+        h *= 1099511628211ULL;
+    }
+    return h == 0 ? 1ULL : h;
+}
+
+bool OpenNamedSftpSessionLocked(NativeSftpSession& target_sess,
+                                std::unique_lock<std::mutex>& slot_lock,
+                                std::atomic<uint64_t>* opt_key_hash,
+                                const RemoteProfile& prof,
+                                std::wstring& err_out,
+                                bool& out_disconnected,
+                                bool& out_auth_failed) {
     out_disconnected = false;
     out_auth_failed = false;
     if (!IsSafeSshToken(prof.endpoint) || (!prof.username.empty() && !IsSafeSshToken(prof.username))) {
@@ -117,10 +142,13 @@ bool EnsureSftpSessionLocked(std::unique_lock<std::mutex>& sftp_lock,
     }
 
     const std::wstring skey = SessionKey(prof);
-    if (g_sftp.key == skey && g_sftp.Connected()) {
+    const uint64_t khash = HashSessionKey64(skey);
+    if (target_sess.key == skey && target_sess.Connected()) {
+        if (opt_key_hash) opt_key_hash->store(khash, std::memory_order_relaxed);
         return true;
     }
-    g_sftp.Close();
+    target_sess.Close();
+    if (opt_key_hash) opt_key_hash->store(0, std::memory_order_relaxed);
 
     const std::string host_utf8 = WideToUtf8(prof.endpoint);
     const uint16_t port = prof.port == 0 ? 22 : prof.port;
@@ -144,7 +172,7 @@ bool EnsureSftpSessionLocked(std::unique_lock<std::mutex>& sftp_lock,
         return false;
     }
     libssh2_session_set_blocking(sess, 1);
-    libssh2_session_set_timeout(sess, 6000);
+    libssh2_session_set_timeout(sess, 8000);
 
     const ULONGLONG t_hs = GetTickCount64();
     core::SetLastRemoteOp(L"SFTP SSH handshake " + prof.endpoint);
@@ -161,9 +189,9 @@ bool EnsureSftpSessionLocked(std::unique_lock<std::mutex>& sftp_lock,
         return false;
     }
 
-    sftp_lock.unlock();
+    slot_lock.unlock();
     const bool hk_ok = detail::VerifySshHostKey(sess, prof, err_out);
-    sftp_lock.lock();
+    slot_lock.lock();
 
     if (!hk_ok) {
         libssh2_session_disconnect(sess, "Host key rejected");
@@ -173,13 +201,14 @@ bool EnsureSftpSessionLocked(std::unique_lock<std::mutex>& sftp_lock,
         return false;
     }
 
-    if (g_sftp.key == skey && g_sftp.Connected()) {
+    if (target_sess.key == skey && target_sess.Connected()) {
         libssh2_session_disconnect(sess, "Duplicate session");
         libssh2_session_free(sess);
         closesocket(sock);
+        if (opt_key_hash) opt_key_hash->store(khash, std::memory_order_relaxed);
         return true;
     }
-    g_sftp.Close();
+    target_sess.Close();
 
     if (!AuthenticateSshSession(sess, prof)) {
         err_out = L"SFTP 身份认证失败（请检查用户名、密码或 SSH 私钥）";
@@ -204,11 +233,50 @@ bool EnsureSftpSessionLocked(std::unique_lock<std::mutex>& sftp_lock,
         return false;
     }
 
-    g_sftp.key = skey;
-    g_sftp.sock = sock;
-    g_sftp.session = sess;
-    g_sftp.sftp = sftp;
+    target_sess.key = skey;
+    target_sess.sock = sock;
+    target_sess.session = sess;
+    target_sess.sftp = sftp;
+    if (opt_key_hash) opt_key_hash->store(khash, std::memory_order_relaxed);
     return true;
+}
+
+bool EnsureSftpSessionLocked(std::unique_lock<std::mutex>& sftp_lock,
+                             const RemoteProfile& prof,
+                             std::wstring& err_out,
+                             bool& out_disconnected,
+                             bool& out_auth_failed) {
+    return OpenNamedSftpSessionLocked(g_sftp, sftp_lock, nullptr, prof, err_out, out_disconnected, out_auth_failed);
+}
+
+PooledSftpReadSlot& AcquirePooledReadSlot(const RemoteProfile& prof, std::unique_lock<std::mutex>& out_lock) {
+    const uint64_t want_hash = HashSessionKey64(SessionKey(prof));
+
+    // 1. Prefer an idle slot already warm-connected to this exact SFTP profile
+    for (auto& slot : g_sftp_read_pool) {
+        if (slot.active_key_hash.load(std::memory_order_relaxed) == want_hash) {
+            std::unique_lock<std::mutex> try_lk(slot.mu, std::try_to_lock);
+            if (try_lk.owns_lock()) {
+                out_lock = std::move(try_lk);
+                return slot;
+            }
+        }
+    }
+
+    // 2. Otherwise claim any idle slot immediately without waiting
+    for (auto& slot : g_sftp_read_pool) {
+        std::unique_lock<std::mutex> try_lk(slot.mu, std::try_to_lock);
+        if (try_lk.owns_lock()) {
+            out_lock = std::move(try_lk);
+            return slot;
+        }
+    }
+
+    // 3. All 4 read lanes active: round-robin evenly across lanes
+    const size_t idx = g_sftp_pool_rr.fetch_add(1, std::memory_order_relaxed) % kSftpReadPoolSize;
+    auto& chosen = g_sftp_read_pool[idx];
+    out_lock = std::unique_lock<std::mutex>(chosen.mu);
+    return chosen;
 }
 
 // Dedicated transient SFTP connection used for cross-server bridge streaming without holding g_sftp_mu
@@ -305,9 +373,96 @@ void ShutdownRemoteSessions() {
     ShutdownWinFspMount();
     ShutdownRemoteStreamProxy();
     detail::ShutdownWinHttpPool();
+    for (auto& slot : g_sftp_read_pool) {
+        std::lock_guard<std::mutex> slk(slot.mu);
+        slot.active_key_hash.store(0, std::memory_order_relaxed);
+        slot.sess.Close();
+    }
     std::lock_guard<std::mutex> lock(g_sftp_mu);
     g_sftp.Close();
 }
+
+namespace detail {
+
+SftpRangeStreamStatus SftpStreamRangeFromPool(
+    const RemoteProfile& prof,
+    const std::wstring& remote_path,
+    uint64_t known_total_size,
+    const std::function<bool(uint64_t resolved_total, uint64_t& out_offset, uint64_t& out_length, bool& out_head_only)>& prepare_fn,
+    const std::function<bool(const char* chunk, size_t len, uint64_t chunk_file_offset)>& chunk_sink) {
+    const std::string rpath_utf8 = WideToUtf8(NormalizeRemotePath(remote_path));
+    std::unique_lock<std::mutex> lock;
+    auto& slot = AcquirePooledReadSlot(prof, lock);
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::wstring err;
+        bool disc = false, auth_fail = false;
+        if (!OpenNamedSftpSessionLocked(slot.sess, lock, &slot.active_key_hash, prof, err, disc, auth_fail)) {
+            return SftpRangeStreamStatus::GatewayError;
+        }
+
+        LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(slot.sess.sftp, rpath_utf8.c_str(), LIBSSH2_FXF_READ, 0);
+        if (!fh) {
+            const int ssh_err = libssh2_session_last_errno(slot.sess.session);
+            const unsigned long sftp_err = libssh2_sftp_last_error(slot.sess.sftp);
+            if (ssh_err == LIBSSH2_ERROR_SFTP_PROTOCOL &&
+                (sftp_err == LIBSSH2_FX_NO_SUCH_FILE || sftp_err == LIBSSH2_FX_PERMISSION_DENIED)) {
+                return SftpRangeStreamStatus::NotFound;
+            }
+            slot.active_key_hash.store(0, std::memory_order_relaxed);
+            slot.sess.Close();
+            if (attempt == 0) continue;
+            return SftpRangeStreamStatus::GatewayError;
+        }
+
+        uint64_t total = known_total_size;
+        if (total == 0) {
+            LIBSSH2_SFTP_ATTRIBUTES st{};
+            if (libssh2_sftp_fstat(fh, &st) == 0 && (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
+                total = st.filesize;
+            }
+        }
+
+        uint64_t start_off = 0;
+        uint64_t read_len = 0;
+        bool head_only = false;
+        if (!prepare_fn(total, start_off, read_len, head_only) || head_only || read_len == 0) {
+            libssh2_sftp_close(fh);
+            return SftpRangeStreamStatus::Ok;
+        }
+
+        if (start_off > 0) {
+            libssh2_sftp_seek64(fh, start_off);
+        }
+
+        std::vector<char> buf(131072);
+        uint64_t cur_off = start_off;
+        uint64_t remaining = read_len;
+        while (remaining > 0) {
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(buf.size(), remaining));
+            const ssize_t n = libssh2_sftp_read(fh, buf.data(), want);
+            if (n > 0) {
+                if (!chunk_sink(buf.data(), static_cast<size_t>(n), cur_off)) {
+                    break; // Client closed socket (e.g. Media Foundation finished keyframe probe)
+                }
+                cur_off += static_cast<uint64_t>(n);
+                remaining -= static_cast<uint64_t>(n);
+            } else if (n == 0) {
+                break;
+            } else {
+                slot.active_key_hash.store(0, std::memory_order_relaxed);
+                libssh2_sftp_close(fh);
+                slot.sess.Close();
+                return SftpRangeStreamStatus::Ok;
+            }
+        }
+        libssh2_sftp_close(fh);
+        return SftpRangeStreamStatus::Ok;
+    }
+    return SftpRangeStreamStatus::GatewayError;
+}
+
+} // namespace detail
 
 namespace {
 RemoteOpResult SftpListImpl(const RemoteProfile& prof, const std::wstring& remote_dir, bool persist_cache);
@@ -426,31 +581,31 @@ RemoteOpResult SftpDownload(const RemoteProfile& prof, const std::wstring& remot
     const auto t0 = std::chrono::steady_clock::now();
     const std::string rpath_utf8 = WideToUtf8(NormalizeRemotePath(remote_path));
 
-    std::unique_lock<std::mutex> lock(g_sftp_mu);
+    std::unique_lock<std::mutex> lock;
+    auto& slot = AcquirePooledReadSlot(prof, lock);
     std::wstring err;
     bool disc = false;
     bool auth_fail = false;
-    if (!EnsureSftpSessionLocked(lock, prof, err, disc, auth_fail)) {
+    if (!OpenNamedSftpSessionLocked(slot.sess, lock, &slot.active_key_hash, prof, err, disc, auth_fail)) {
         out.message = err;
         out.disconnected = disc;
         out.auth_failed = auth_fail;
         return out;
     }
 
-    LIBSSH2_SFTP_ATTRIBUTES st{};
-    uint64_t total_bytes = 0;
-    if (libssh2_sftp_stat(g_sftp.sftp, rpath_utf8.c_str(), &st) == 0 &&
-        (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
-        total_bytes = st.filesize;
-    }
-
-    LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(g_sftp.sftp, rpath_utf8.c_str(), LIBSSH2_FXF_READ, 0);
+    LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(slot.sess.sftp, rpath_utf8.c_str(), LIBSSH2_FXF_READ, 0);
     if (!fh) {
-        const unsigned long sftp_err = libssh2_sftp_last_error(g_sftp.sftp);
+        const unsigned long sftp_err = libssh2_sftp_last_error(slot.sess.sftp);
         out.not_found = (sftp_err == LIBSSH2_FX_NO_SUCH_FILE);
         out.status_code = static_cast<uint32_t>(sftp_err);
         out.message = out.not_found ? L"远端文件不存在" : L"无法打开远端文件进行下载";
         return out;
+    }
+
+    LIBSSH2_SFTP_ATTRIBUTES st{};
+    uint64_t total_bytes = 0;
+    if (libssh2_sftp_fstat(fh, &st) == 0 && (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
+        total_bytes = st.filesize;
     }
 
     std::ofstream fout(local_file, std::ios::binary | std::ios::trunc);
@@ -460,7 +615,7 @@ RemoteOpResult SftpDownload(const RemoteProfile& prof, const std::wstring& remot
         return out;
     }
 
-    std::vector<char> buf(65536);
+    std::vector<char> buf(131072);
     uint64_t done = 0;
     bool cancelled = false;
     for (;;) {
@@ -484,11 +639,14 @@ RemoteOpResult SftpDownload(const RemoteProfile& prof, const std::wstring& remot
         } else {
             out.disconnected = true;
             out.message = L"SFTP 下载中断";
-            g_sftp.Close();
+            slot.active_key_hash.store(0, std::memory_order_relaxed);
+            libssh2_sftp_close(fh);
+            fh = nullptr;
+            slot.sess.Close();
             break;
         }
     }
-    libssh2_sftp_close(fh);
+    if (fh) libssh2_sftp_close(fh);
     fout.close();
     if (!out.ok || cancelled) {
         DeleteFileW(local_file.c_str());
@@ -566,6 +724,8 @@ RemoteOpResult SftpUpload(const RemoteProfile& prof, const std::wstring& local_f
                 write_ok = false;
                 out.disconnected = true;
                 out.message = L"SFTP 上传中断";
+                libssh2_sftp_close(fh);
+                fh = nullptr;
                 g_sftp.Close();
                 break;
             }
@@ -581,7 +741,7 @@ RemoteOpResult SftpUpload(const RemoteProfile& prof, const std::wstring& local_f
         }
     }
     CloseHandle(hFile);
-    libssh2_sftp_close(fh);
+    if (fh) libssh2_sftp_close(fh);
     out.ok = write_ok;
     if (out.ok) out.message = L"SFTP 上传完成";
     out.elapsed_ms = std::chrono::duration<double, std::milli>(
@@ -655,9 +815,6 @@ RemoteOpResult SftpRename(const RemoteProfile& prof, const std::wstring& src_rem
                                     dst_utf8.c_str(), static_cast<unsigned int>(dst_utf8.size()),
                                     flags);
     if (rc != 0 && allow_overwrite && src_utf8 != dst_utf8) {
-        // OpenSSH SFTP v3 rejects SSH_FXP_RENAME when destination already exists.
-        // Safely park destination file to a temporary sibling backup first so destination data
-        // is never lost if rename_ex fails, and refuse clobbering a directory with unlink!
         LIBSSH2_SFTP_ATTRIBUTES src_st{}, dst_st{};
         if (libssh2_sftp_lstat(g_sftp.sftp, src_utf8.c_str(), &src_st) == 0 &&
             libssh2_sftp_lstat(g_sftp.sftp, dst_utf8.c_str(), &dst_st) == 0 &&
@@ -688,6 +845,99 @@ RemoteOpResult SftpRename(const RemoteProfile& prof, const std::wstring& src_rem
     return out;
 }
 
+RemotePartialReadResult RemoteReadHeaderBytes(const RemoteProfile& prof,
+                                              const std::wstring& remote_path,
+                                              size_t max_bytes) {
+    if (prof.protocol == RemoteProtocol::WebDav) {
+        return detail::WebDavReadHeaderBytes(prof, remote_path, max_bytes);
+    }
+
+    RemotePartialReadResult out;
+    const size_t cap = std::clamp<size_t>(max_bytes, 1, 16ULL * 1024ULL * 1024ULL);
+    const std::string rpath_utf8 = WideToUtf8(NormalizeRemotePath(remote_path));
+
+    std::unique_lock<std::mutex> lock;
+    auto& slot = AcquirePooledReadSlot(prof, lock);
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::wstring err;
+        bool disc = false, auth_fail = false;
+        if (!OpenNamedSftpSessionLocked(slot.sess, lock, &slot.active_key_hash, prof, err, disc, auth_fail)) {
+            out.disconnected = disc;
+            out.auth_failed = auth_fail;
+            return out;
+        }
+
+        LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(slot.sess.sftp, rpath_utf8.c_str(), LIBSSH2_FXF_READ, 0);
+        if (!fh) {
+            const int ssh_err = libssh2_session_last_errno(slot.sess.session);
+            const unsigned long sftp_err = libssh2_sftp_last_error(slot.sess.sftp);
+            if (ssh_err == LIBSSH2_ERROR_SFTP_PROTOCOL &&
+                (sftp_err == LIBSSH2_FX_NO_SUCH_FILE || sftp_err == LIBSSH2_FX_PERMISSION_DENIED)) {
+                out.not_found = (sftp_err == LIBSSH2_FX_NO_SUCH_FILE);
+                out.status_code = static_cast<uint32_t>(sftp_err);
+                return out;
+            }
+            slot.active_key_hash.store(0, std::memory_order_relaxed);
+            slot.sess.Close();
+            if (attempt == 0) continue;
+            out.disconnected = true;
+            return out;
+        }
+
+        LIBSSH2_SFTP_ATTRIBUTES st{};
+        bool has_size = false;
+        if (libssh2_sftp_fstat(fh, &st) == 0 && (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
+            out.total_file_size = st.filesize;
+            has_size = true;
+        }
+
+        const size_t reserve_n = has_size
+            ? static_cast<size_t>(std::min<uint64_t>(out.total_file_size, cap))
+            : std::min<size_t>(cap, 131072);
+        out.bytes.clear();
+        out.bytes.reserve(reserve_n);
+
+        std::vector<char> buf(std::min<size_t>(cap, 131072));
+        bool eof_reached = false;
+        bool read_err = false;
+        while (out.bytes.size() < cap) {
+            const size_t want = std::min<size_t>(buf.size(), cap - out.bytes.size());
+            const ssize_t n = libssh2_sftp_read(fh, buf.data(), want);
+            if (n > 0) {
+                out.bytes.append(buf.data(), static_cast<size_t>(n));
+            } else if (n == 0) {
+                eof_reached = true;
+                break;
+            } else {
+                read_err = true;
+                break;
+            }
+        }
+
+        if (read_err) {
+            slot.active_key_hash.store(0, std::memory_order_relaxed);
+            libssh2_sftp_close(fh);
+            slot.sess.Close();
+            if (attempt == 0) continue;
+            out.bytes.clear();
+            out.disconnected = true;
+            return out;
+        }
+
+        libssh2_sftp_close(fh);
+        out.ok = true;
+        if (has_size) {
+            out.is_complete_file = (out.bytes.size() >= out.total_file_size);
+        } else {
+            out.is_complete_file = (eof_reached && out.bytes.size() < cap);
+            if (out.is_complete_file) out.total_file_size = out.bytes.size();
+        }
+        return out;
+    }
+    return out;
+}
+
 RemoteOpResult RemoteDownloadToMemory(const RemoteProfile& prof, const std::wstring& remote_path,
                                       std::string& out_bytes, uint64_t max_bytes,
                                       RemoteProgressCallback progress) {
@@ -708,63 +958,88 @@ RemoteOpResult RemoteDownloadToMemory(const RemoteProfile& prof, const std::wstr
 
     RemoteOpResult out;
     const std::string rpath_utf8 = WideToUtf8(NormalizeRemotePath(remote_path));
-    std::unique_lock<std::mutex> lock(g_sftp_mu);
-    std::wstring err;
-    bool disc = false, auth_fail = false;
-    if (!EnsureSftpSessionLocked(lock, prof, err, disc, auth_fail)) {
-        out.message = err;
-        out.disconnected = disc;
-        out.auth_failed = auth_fail;
-        return out;
-    }
+    std::unique_lock<std::mutex> lock;
+    auto& slot = AcquirePooledReadSlot(prof, lock);
 
-    LIBSSH2_SFTP_ATTRIBUTES st{};
-    uint64_t total_bytes = 0;
-    if (libssh2_sftp_stat(g_sftp.sftp, rpath_utf8.c_str(), &st) == 0 &&
-        (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
-        total_bytes = st.filesize;
-        if (total_bytes > max_bytes) {
-            out.message = L"文件体积超出内存快读上限";
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        out_bytes.clear();
+        std::wstring err;
+        bool disc = false, auth_fail = false;
+        if (!OpenNamedSftpSessionLocked(slot.sess, lock, &slot.active_key_hash, prof, err, disc, auth_fail)) {
+            out.message = err;
+            out.disconnected = disc;
+            out.auth_failed = auth_fail;
             return out;
         }
-        out_bytes.reserve(static_cast<size_t>(total_bytes));
-    }
 
-    LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(g_sftp.sftp, rpath_utf8.c_str(), LIBSSH2_FXF_READ, 0);
-    if (!fh) {
-        const unsigned long sftp_err = libssh2_sftp_last_error(g_sftp.sftp);
-        out.not_found = (sftp_err == LIBSSH2_FX_NO_SUCH_FILE);
-        out.status_code = static_cast<uint32_t>(sftp_err);
-        out.message = out.not_found ? L"远端文件不存在" : L"无法打开远端文件";
+        LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(slot.sess.sftp, rpath_utf8.c_str(), LIBSSH2_FXF_READ, 0);
+        if (!fh) {
+            const int ssh_err = libssh2_session_last_errno(slot.sess.session);
+            const unsigned long sftp_err = libssh2_sftp_last_error(slot.sess.sftp);
+            if (ssh_err == LIBSSH2_ERROR_SFTP_PROTOCOL &&
+                (sftp_err == LIBSSH2_FX_NO_SUCH_FILE || sftp_err == LIBSSH2_FX_PERMISSION_DENIED)) {
+                out.not_found = (sftp_err == LIBSSH2_FX_NO_SUCH_FILE);
+                out.status_code = static_cast<uint32_t>(sftp_err);
+                out.message = out.not_found ? L"远端文件不存在" : L"无法打开远端文件";
+                return out;
+            }
+            slot.active_key_hash.store(0, std::memory_order_relaxed);
+            slot.sess.Close();
+            if (attempt == 0) continue;
+            out.disconnected = true;
+            out.message = L"SFTP 连接已断开";
+            return out;
+        }
+
+        LIBSSH2_SFTP_ATTRIBUTES st{};
+        uint64_t total_bytes = 0;
+        if (libssh2_sftp_fstat(fh, &st) == 0 && (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
+            total_bytes = st.filesize;
+            if (total_bytes > max_bytes) {
+                libssh2_sftp_close(fh);
+                out.message = L"文件体积超出内存快读上限";
+                return out;
+            }
+            out_bytes.reserve(static_cast<size_t>(total_bytes));
+        }
+
+        std::vector<char> buf(131072);
+        bool retry_conn = false;
+        for (;;) {
+            const ssize_t n = libssh2_sftp_read(fh, buf.data(), buf.size());
+            if (n > 0) {
+                if (out_bytes.size() + static_cast<size_t>(n) > max_bytes) {
+                    out.message = L"文件体积超出内存快读上限";
+                    break;
+                }
+                out_bytes.append(buf.data(), static_cast<size_t>(n));
+                if (progress && !progress(out_bytes.size(), total_bytes)) {
+                    out.message = L"读取已取消";
+                    break;
+                }
+            } else if (n == 0) {
+                out.ok = true;
+                out.message = L"读取完成";
+                break;
+            } else {
+                slot.active_key_hash.store(0, std::memory_order_relaxed);
+                libssh2_sftp_close(fh);
+                fh = nullptr;
+                slot.sess.Close();
+                if (attempt == 0) {
+                    retry_conn = true;
+                } else {
+                    out.disconnected = true;
+                    out.message = L"SFTP 读取中断";
+                }
+                break;
+            }
+        }
+        if (fh) libssh2_sftp_close(fh);
+        if (retry_conn) continue;
+        if (!out.ok) out_bytes.clear();
         return out;
     }
-
-    char buf[65536];
-    for (;;) {
-        const ssize_t n = libssh2_sftp_read(fh, buf, sizeof(buf));
-        if (n > 0) {
-            if (out_bytes.size() + static_cast<size_t>(n) > max_bytes) {
-                out.message = L"文件体积超出内存快读上限";
-                break;
-            }
-            out_bytes.append(buf, static_cast<size_t>(n));
-            if (progress && !progress(out_bytes.size(), total_bytes)) {
-                out.message = L"读取已取消";
-                break;
-            }
-        } else if (n == 0) {
-            out.ok = true;
-            out.message = L"读取完成";
-            break;
-        } else {
-            out.disconnected = true;
-            out.message = L"SFTP 读取中断";
-            g_sftp.Close();
-            break;
-        }
-    }
-    libssh2_sftp_close(fh);
-    if (!out.ok) out_bytes.clear();
     return out;
 }
 
@@ -823,13 +1098,15 @@ RemoteOpResult RemoteUploadBytes(const RemoteProfile& prof, const void* data, si
             write_ok = false;
             out.disconnected = true;
             out.message = L"SFTP 写入中断";
+            libssh2_sftp_close(fh);
+            fh = nullptr;
             g_sftp.Close();
             break;
         }
         p += w;
         rem -= static_cast<size_t>(w);
     }
-    libssh2_sftp_close(fh);
+    if (fh) libssh2_sftp_close(fh);
     out.ok = write_ok;
     if (out.ok) out.message = L"远端文件已创建";
     return out;

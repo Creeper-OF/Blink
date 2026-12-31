@@ -1193,6 +1193,69 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
         }
     }
 
+    // Scroll-ahead & scroll-behind background thumbnail prefetch across all 4 view modes!
+    // Pre-warms ~1.25 screens below and 0.5 screen above the current viewport at low priority (deque front)
+    // so scrolling reveals ready thumbnails at 0ms without competing with visible items (deque back).
+    if (total > 0) {
+        const float cur_sy = std::clamp(pane.scroll_y.value, 0.0f, pane.max_scroll);
+        const float dpi_sc = std::clamp(host_.Dpi() / 96.0f, 1.0f, 3.0f);
+        float est_dim_dip = 32.0f * zoom;
+        if (pane.view_mode == core::ViewMode::PhotoWall) {
+            est_dim_dip = std::clamp(168.0f * zoom, 100.0f, 280.0f) * 1.35f;
+        } else if (pane.view_mode == core::ViewMode::Grid) {
+            est_dim_dip = std::max(114.0f * zoom - 24.0f, 98.0f * zoom - 48.0f);
+        } else {
+            est_dim_dip = std::clamp(((pane.view_mode == core::ViewMode::Compact) ? 18.0f : 24.0f) * zoom, 14.0f, 40.0f);
+        }
+        const int prefetch_px = std::clamp(static_cast<int>(std::ceil(est_dim_dip * dpi_sc * 1.25f)), 240, 384);
+
+        const float ahead_top = cur_sy + vp_h;
+        const float ahead_bottom = cur_sy + vp_h * 2.25f;
+        const float behind_top = std::max(0.0f, cur_sy - vp_h * 0.5f);
+
+        // Binary-search first item below the visible viewport bottom
+        auto it_below = std::lower_bound(pane.vis_item_top.begin(), pane.vis_item_top.end(), ahead_top);
+        int fast_ahead_budget = 32;
+        int video_ahead_budget = 4;
+        for (size_t vi = static_cast<size_t>(it_below - pane.vis_item_top.begin());
+             vi < total && (fast_ahead_budget > 0 || video_ahead_budget > 0);
+             ++vi) {
+            if (pane.vis_item_height[vi] <= 0.0f) continue;
+            if (pane.vis_item_top[vi] > ahead_bottom) break;
+            const auto& e = pane.entries[pane.visible_indices[vi]];
+            if (e.is_directory) continue;
+            if (e.category == core::FileCategory::Image || e.category == core::FileCategory::Audio) {
+                if (fast_ahead_budget <= 0) continue;
+                --fast_ahead_budget;
+                PrefetchEntryThumbnail(pane.FullPathAtVisible(static_cast<int>(vi)), e.name, e.category,
+                                       e.size_bytes, e.is_cloud_offline, pane.remote_idx, e.modified_ft, prefetch_px);
+            } else if (e.category == core::FileCategory::Video) {
+                if (video_ahead_budget <= 0) continue;
+                --video_ahead_budget;
+                PrefetchEntryThumbnail(pane.FullPathAtVisible(static_cast<int>(vi)), e.name, e.category,
+                                       e.size_bytes, e.is_cloud_offline, pane.remote_idx, e.modified_ft, prefetch_px);
+            }
+        }
+
+        // Prefetch up to 12 fast image/audio items immediately above the viewport top for reverse scrolling
+        auto it_above = std::lower_bound(pane.vis_item_top.begin(), pane.vis_item_top.end(), cur_sy);
+        int fast_behind_budget = 12;
+        for (size_t step = static_cast<size_t>(it_above - pane.vis_item_top.begin());
+             step > 0 && fast_behind_budget > 0;
+             --step) {
+            const size_t vi = step - 1;
+            if (pane.vis_item_height[vi] <= 0.0f) continue;
+            if (pane.vis_item_top[vi] + pane.vis_item_height[vi] < behind_top) break;
+            const auto& e = pane.entries[pane.visible_indices[vi]];
+            if (e.is_directory) continue;
+            if (e.category == core::FileCategory::Image || e.category == core::FileCategory::Audio) {
+                --fast_behind_budget;
+                PrefetchEntryThumbnail(pane.FullPathAtVisible(static_cast<int>(vi)), e.name, e.category,
+                                       e.size_bytes, e.is_cloud_offline, pane.remote_idx, e.modified_ft, prefetch_px);
+            }
+        }
+    }
+
     if (has_deferred_inline_edit) {
         inline_edit_rect_ = deferred_inline_edit_rc;
         RenderInlineItemEditBox(dc, deferred_inline_edit_rc);

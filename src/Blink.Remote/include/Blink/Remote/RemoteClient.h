@@ -65,6 +65,17 @@ struct RemoteOpResult {
     std::vector<RemoteEntry> entries;
 };
 
+struct RemotePartialReadResult {
+    bool ok = false;
+    bool not_found = false;
+    bool disconnected = false;
+    bool auth_failed = false;
+    bool is_complete_file = false;   // True when `bytes` holds the entire remote file (0..EOF)
+    uint32_t status_code = 0;
+    uint64_t total_file_size = 0;    // Total remote file size when reported by Content-Range / SFTP fstat
+    std::string bytes;
+};
+
 // Optional streaming transfer progress callback (bytes_done, bytes_total). Return false to cancel.
 using RemoteProgressCallback = std::function<bool(uint64_t bytes_done, uint64_t bytes_total)>;
 
@@ -120,7 +131,7 @@ RemoteOpResult WebDavMove(const RemoteProfile& prof, const std::wstring& src_rem
 RemoteOpResult WebDavCopy(const RemoteProfile& prof, const std::wstring& src_remote_path,
                           const std::wstring& dst_remote_path, bool allow_overwrite = true);
 
-// Native Persistent libssh2 (WinCNG) SFTP Engine (zero subprocesses, 15-40ms readdir, streaming progress)
+// Native Persistent libssh2 (WinCNG) SFTP Engine (zero subprocesses, 15-40ms readdir, 4-lane bulk read pool)
 bool IsSafeSshToken(const std::wstring& token);
 std::wstring NormalizeRemotePath(const std::wstring& raw);
 bool IsRemoteLocationUri(const std::wstring& raw_input);
@@ -144,7 +155,13 @@ RemoteOpResult SftpRename(const RemoteProfile& prof, const std::wstring& src_rem
                           const std::wstring& dst_remote_path, bool allow_overwrite = false);
 void ShutdownRemoteSessions();
 
-// In-memory & zero-%TEMP% 64 KB streaming pipeline transfers
+// Fast partial prefix read (HTTP Range: bytes=0-<max_bytes-1> on WebDAV, pooled partial SFTP read on SFTP).
+// Aborts immediately after `max_bytes` even if a naive HTTP server ignores `Range` and replies 200 OK!
+RemotePartialReadResult RemoteReadHeaderBytes(const RemoteProfile& prof,
+                                              const std::wstring& remote_path,
+                                              size_t max_bytes = 131072);
+
+// In-memory & zero-%TEMP% 64-128 KB streaming pipeline transfers
 RemoteOpResult RemoteDownloadToMemory(const RemoteProfile& prof, const std::wstring& remote_path,
                                       std::string& out_bytes, uint64_t max_bytes = 32ULL * 1024 * 1024,
                                       RemoteProgressCallback progress = nullptr);

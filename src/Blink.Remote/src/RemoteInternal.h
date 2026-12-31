@@ -28,7 +28,12 @@ bool IsPrivateLanOrLoopbackHost(const std::wstring& host);
 HINTERNET AcquirePooledWinHttpConnect(const std::wstring& host, INTERNET_PORT port, bool is_https);
 void ShutdownWinHttpPool();
 
-// Internal streaming WebDAV hooks (64 KB RAM pipeline, zero %TEMP% files)
+// Internal streaming & partial-range WebDAV hooks (64-128 KB RAM pipeline, zero %TEMP% files)
+RemotePartialReadResult WebDavReadHeaderBytes(
+    const RemoteProfile& prof,
+    const std::wstring& remote_path,
+    size_t max_bytes);
+
 RemoteOpResult WebDavDownloadStream(
     const RemoteProfile& prof,
     const std::wstring& remote_path,
@@ -41,6 +46,20 @@ RemoteOpResult WebDavUploadStream(
     bool known_total,
     bool allow_overwrite,
     const std::function<bool(void* buf, size_t max_len, size_t& out_read)>& source);
+
+// Pooled persistent SFTP byte-range streaming (eliminates per-Range SSH handshakes in RemoteStreamProxy!)
+enum class SftpRangeStreamStatus : uint8_t {
+    Ok = 0,
+    NotFound = 1,
+    GatewayError = 2
+};
+
+SftpRangeStreamStatus SftpStreamRangeFromPool(
+    const RemoteProfile& prof,
+    const std::wstring& remote_path,
+    uint64_t known_total_size,
+    const std::function<bool(uint64_t resolved_total, uint64_t& out_offset, uint64_t& out_length, bool& out_head_only)>& prepare_fn,
+    const std::function<bool(const char* chunk, size_t len, uint64_t chunk_file_offset)>& chunk_sink);
 
 inline bool EnsureNetStackInit() {
     static std::once_flag once;
@@ -155,6 +174,8 @@ inline SOCKET ConnectTcpWithTimeout(const std::string& host, uint16_t port, int 
             setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rw_timeout), sizeof(rw_timeout));
             BOOL keepalive = TRUE;
             setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
+            BOOL nodelay = TRUE;
+            setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
             sock = s;
             break;
         }

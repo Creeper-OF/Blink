@@ -477,6 +477,10 @@ private:
                                core::FileCategory category, uint64_t size_bytes,
                                bool is_cloud_offline, float corner_radius = 6.0f,
                                int pane_remote_idx = -1, uint64_t modified_ft = 0);
+    void PrefetchEntryThumbnail(const std::wstring& full_path, const std::wstring& file_name,
+                                core::FileCategory category, uint64_t size_bytes,
+                                bool is_cloud_offline, int pane_remote_idx,
+                                uint64_t modified_ft, int target_px);
 
     // Theme & Animation
     void RefreshTheme(bool persist = false);

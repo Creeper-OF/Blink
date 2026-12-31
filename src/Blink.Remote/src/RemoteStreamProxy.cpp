@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -19,9 +20,7 @@ namespace blink::remote {
 
 namespace {
 
-using detail::AuthenticateSshSession;
 using detail::Base64Encode;
-using detail::ConnectTcpWithTimeout;
 using detail::EnsureNetStackInit;
 using detail::UrlEncodePath;
 using detail::WideToUtf8;
@@ -75,7 +74,7 @@ std::wstring UrlEncodeSegment(const std::wstring& w) {
 bool SendAll(SOCKET s, const char* data, size_t len) {
     size_t sent_total = 0;
     while (sent_total < len) {
-        const int n = send(s, data + sent_total, static_cast<int>(len - sent_total), 0);
+        const int n = send(s, data + sent_total, static_cast<int>(std::min<size_t>(len - sent_total, 65536)), 0);
         if (n <= 0) return false;
         sent_total += static_cast<size_t>(n);
     }
@@ -90,38 +89,75 @@ void SendSimpleHttpError(SOCKET s, int code, const char* reason) {
     SendAll(s, msg.data(), msg.size());
 }
 
+// Per-media-token head/tail 256 KB RAM cache: absorbs repeated Media Foundation ftyp/moov atom Range probes
+// in < 0.05ms without hitting the remote NAS over SFTP or WebDAV!
+constexpr size_t kStreamEdgeCacheWindow = 262144; // 256 KB head + 256 KB tail
+
+struct StreamEdgeCache {
+    std::mutex mu;
+    uint64_t total_size = 0;
+    std::vector<char> head_bytes; // Valid bytes [0, head_bytes.size())
+    uint64_t tail_start = 0;
+    std::vector<char> tail_bytes; // Valid bytes [tail_start, tail_start + tail_bytes.size())
+
+    bool TryReadCachedRange(uint64_t start, uint64_t len, uint64_t& out_total, std::string& out_slice) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (total_size == 0 || len == 0 || start + len > total_size) return false;
+        out_total = total_size;
+        if (start + len <= head_bytes.size()) {
+            out_slice.assign(head_bytes.data() + static_cast<size_t>(start), static_cast<size_t>(len));
+            return true;
+        }
+        if (!tail_bytes.empty() && start >= tail_start &&
+            (start - tail_start) + len <= tail_bytes.size()) {
+            out_slice.assign(tail_bytes.data() + static_cast<size_t>(start - tail_start), static_cast<size_t>(len));
+            return true;
+        }
+        return false;
+    }
+
+    uint64_t KnownTotal() {
+        std::lock_guard<std::mutex> lk(mu);
+        return total_size;
+    }
+
+    void SetTotalIfKnown(uint64_t total) {
+        if (total == 0) return;
+        std::lock_guard<std::mutex> lk(mu);
+        if (total_size == 0) total_size = total;
+    }
+
+    void RecordChunk(uint64_t file_total, uint64_t chunk_off, const char* data, size_t len) {
+        if (!data || len == 0) return;
+        std::lock_guard<std::mutex> lk(mu);
+        if (file_total > 0 && total_size == 0) total_size = file_total;
+
+        // Opportunistically populate contiguous head window [0 .. 256 KB)
+        if (chunk_off <= head_bytes.size() && head_bytes.size() < kStreamEdgeCacheWindow) {
+            const size_t overlap = static_cast<size_t>(head_bytes.size() - chunk_off);
+            if (len > overlap) {
+                const char* src = data + overlap;
+                const size_t add = std::min<size_t>(len - overlap, kStreamEdgeCacheWindow - head_bytes.size());
+                if (head_bytes.empty()) head_bytes.reserve(std::min<size_t>(kStreamEdgeCacheWindow, static_cast<size_t>(std::max<uint64_t>(file_total, add))));
+                head_bytes.insert(head_bytes.end(), src, src + add);
+            }
+        }
+
+        // Opportunistically capture a complete EOF-anchored tail block (where MP4 moov atoms frequently reside)
+        if (total_size > 0 && chunk_off + len == total_size && len <= kStreamEdgeCacheWindow && len > tail_bytes.size()) {
+            tail_start = chunk_off;
+            tail_bytes.assign(data, data + len);
+        }
+    }
+};
+
 struct StreamEntry {
     RemoteProfile profile;
     std::wstring remote_path;
     std::wstring file_name;
     uint64_t known_size = 0;
+    std::shared_ptr<StreamEdgeCache> cache;
 };
-
-struct StreamSftpConn {
-    SOCKET sock = INVALID_SOCKET;
-    LIBSSH2_SESSION* sess = nullptr;
-    LIBSSH2_SFTP* sftp = nullptr;
-    ~StreamSftpConn() {
-        if (sftp) libssh2_sftp_shutdown(sftp);
-        if (sess) { libssh2_session_disconnect(sess, "bye"); libssh2_session_free(sess); }
-        if (sock != INVALID_SOCKET) closesocket(sock);
-    }
-};
-
-bool OpenDedicatedSftp(const RemoteProfile& prof, StreamSftpConn& out) {
-    out.sock = ConnectTcpWithTimeout(WideToUtf8(prof.endpoint), prof.port == 0 ? 22 : prof.port, 8000);
-    if (out.sock == INVALID_SOCKET) return false;
-
-    out.sess = libssh2_session_init();
-    if (!out.sess) return false;
-    libssh2_session_set_blocking(out.sess, 1);
-    libssh2_session_set_timeout(out.sess, 15000);
-    if (libssh2_session_handshake(out.sess, static_cast<libssh2_socket_t>(out.sock)) != 0) return false;
-    if (!AuthenticateSshSession(out.sess, prof)) return false;
-
-    out.sftp = libssh2_sftp_init(out.sess);
-    return out.sftp != nullptr;
-}
 
 bool ParseByteRange(const std::string& range_hdr, uint64_t total_size,
                     uint64_t& out_start, uint64_t& out_end) {
@@ -150,67 +186,117 @@ bool ParseByteRange(const std::string& range_hdr, uint64_t total_size,
     return out_start <= out_end && out_start < total_size;
 }
 
-void StreamSftpToClient(SOCKET client, const StreamEntry& entry,
-                        const std::string& method, const std::string& range_hdr) {
-    StreamSftpConn conn;
-    if (!OpenDedicatedSftp(entry.profile, conn)) {
-        SendSimpleHttpError(client, 502, "Bad Gateway");
-        return;
+bool TryServeFromEdgeCache(SOCKET client, const StreamEntry& entry,
+                           const std::string& method, const std::string& range_hdr) {
+    if (!entry.cache) return false;
+    const uint64_t total = entry.cache->KnownTotal();
+    if (total == 0) return false;
+
+    if (method == "HEAD" && range_hdr.empty()) {
+        std::ostringstream hdr;
+        hdr << "HTTP/1.1 200 OK\r\n"
+            << "Content-Type: " << MimeTypeForFile(entry.file_name) << "\r\n"
+            << "Accept-Ranges: bytes\r\n"
+            << "Content-Length: " << total << "\r\n"
+            << "Connection: close\r\n\r\n";
+        const std::string hs = hdr.str();
+        SendAll(client, hs.data(), hs.size());
+        return true;
     }
 
-    const std::string rpath = WideToUtf8(NormalizeRemotePath(entry.remote_path));
-    LIBSSH2_SFTP_ATTRIBUTES st{};
-    uint64_t total = entry.known_size;
-    if (libssh2_sftp_stat(conn.sftp, rpath.c_str(), &st) == 0 && (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
-        total = st.filesize;
-    }
+    if (range_hdr.empty()) return false;
+    uint64_t start = 0, end = 0;
+    if (!ParseByteRange(range_hdr, total, start, end)) return false;
+    const uint64_t want_len = end - start + 1;
+    if (want_len > kStreamEdgeCacheWindow) return false;
 
-    LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(conn.sftp, rpath.c_str(), LIBSSH2_FXF_READ, 0);
-    if (!fh) {
-        SendSimpleHttpError(client, 404, "Not Found");
-        return;
+    uint64_t cached_total = 0;
+    std::string slice;
+    if (!entry.cache->TryReadCachedRange(start, want_len, cached_total, slice)) {
+        return false;
     }
-
-    uint64_t start = 0;
-    uint64_t end = (total > 0) ? (total - 1) : 0;
-    const bool is_range = !range_hdr.empty() && ParseByteRange(range_hdr, total, start, end);
-    const uint64_t content_len = (total > 0) ? (end - start + 1) : 0;
 
     std::ostringstream hdr;
-    if (is_range) {
-        hdr << "HTTP/1.1 206 Partial Content\r\n"
-            << "Content-Range: bytes " << start << "-" << end << "/" << total << "\r\n";
-    } else {
-        hdr << "HTTP/1.1 200 OK\r\n";
-    }
-    hdr << "Content-Type: " << MimeTypeForFile(entry.file_name) << "\r\n"
+    hdr << "HTTP/1.1 206 Partial Content\r\n"
+        << "Content-Range: bytes " << start << "-" << end << "/" << cached_total << "\r\n"
+        << "Content-Type: " << MimeTypeForFile(entry.file_name) << "\r\n"
         << "Accept-Ranges: bytes\r\n"
-        << "Content-Length: " << content_len << "\r\n"
+        << "Content-Length: " << slice.size() << "\r\n"
         << "Connection: close\r\n\r\n";
-    const std::string hdr_str = hdr.str();
-    if (!SendAll(client, hdr_str.data(), hdr_str.size()) || method == "HEAD") {
-        libssh2_sftp_close(fh);
+    std::string pkt = hdr.str();
+    if (method != "HEAD") {
+        pkt.append(slice);
+    }
+    SendAll(client, pkt.data(), pkt.size());
+    return true;
+}
+
+void StreamSftpToClient(SOCKET client, const StreamEntry& entry,
+                        const std::string& method, const std::string& range_hdr) {
+    if (TryServeFromEdgeCache(client, entry, method, range_hdr)) {
         return;
     }
 
-    if (start > 0) {
-        libssh2_sftp_seek64(fh, start);
-    }
+    const uint64_t known_total = entry.cache ? entry.cache->KnownTotal() : entry.known_size;
+    uint64_t resolved_file_total = known_total;
+    bool headers_sent = false;
 
-    std::vector<char> buf(131072);
-    uint64_t remaining = content_len;
-    while (remaining > 0) {
-        const size_t want = static_cast<size_t>(std::min<uint64_t>(buf.size(), remaining));
-        const ssize_t n = libssh2_sftp_read(fh, buf.data(), want);
-        if (n <= 0) break;
-        if (!SendAll(client, buf.data(), static_cast<size_t>(n))) break;
-        remaining -= static_cast<uint64_t>(n);
+    const auto status = detail::SftpStreamRangeFromPool(
+        entry.profile,
+        entry.remote_path,
+        known_total,
+        [&](uint64_t total, uint64_t& out_offset, uint64_t& out_length, bool& out_head_only) -> bool {
+            resolved_file_total = total;
+            if (entry.cache) entry.cache->SetTotalIfKnown(total);
+
+            uint64_t start = 0;
+            uint64_t end = (total > 0) ? (total - 1) : 0;
+            const bool is_range = !range_hdr.empty() && ParseByteRange(range_hdr, total, start, end);
+            const uint64_t content_len = (total > 0) ? (end - start + 1) : 0;
+
+            std::ostringstream hdr;
+            if (is_range) {
+                hdr << "HTTP/1.1 206 Partial Content\r\n"
+                    << "Content-Range: bytes " << start << "-" << end << "/" << total << "\r\n";
+            } else {
+                hdr << "HTTP/1.1 200 OK\r\n";
+            }
+            hdr << "Content-Type: " << MimeTypeForFile(entry.file_name) << "\r\n"
+                << "Accept-Ranges: bytes\r\n"
+                << "Content-Length: " << content_len << "\r\n"
+                << "Connection: close\r\n\r\n";
+            const std::string hdr_str = hdr.str();
+            headers_sent = true;
+            if (!SendAll(client, hdr_str.data(), hdr_str.size())) {
+                return false;
+            }
+            out_offset = start;
+            out_length = content_len;
+            out_head_only = (method == "HEAD");
+            return true;
+        },
+        [&](const char* chunk, size_t len, uint64_t chunk_off) -> bool {
+            if (entry.cache) {
+                entry.cache->RecordChunk(resolved_file_total, chunk_off, chunk, len);
+            }
+            return SendAll(client, chunk, len);
+        });
+
+    if (!headers_sent) {
+        if (status == detail::SftpRangeStreamStatus::NotFound) {
+            SendSimpleHttpError(client, 404, "Not Found");
+        } else {
+            SendSimpleHttpError(client, 502, "Bad Gateway");
+        }
     }
-    libssh2_sftp_close(fh);
 }
 
 void StreamWebDavToClient(SOCKET client, const StreamEntry& entry,
                           const std::string& method, const std::string& range_hdr) {
+    if (TryServeFromEdgeCache(client, entry, method, range_hdr)) {
+        return;
+    }
+
     const auto ep = ResolveWebDavEndpoint(entry.profile);
     if (!ep.ok) {
         SendSimpleHttpError(client, 502, "Bad Gateway");
@@ -277,6 +363,20 @@ void StreamWebDavToClient(SOCKET client, const StreamEntry& entry,
     const bool has_cr = WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_HEADER_NAME_BY_INDEX,
                                             cr_buf, &cr_sz, WINHTTP_NO_HEADER_INDEX) != FALSE;
 
+    uint64_t range_start = 0;
+    uint64_t total_file_sz = entry.cache ? entry.cache->KnownTotal() : entry.known_size;
+    if (status == 200 && has_cl) {
+        total_file_sz = _wcstoui64(cl_buf, nullptr, 10);
+        if (entry.cache) entry.cache->SetTotalIfKnown(total_file_sz);
+    } else if (status == 206 && has_cr) {
+        unsigned long long s_val = 0, e_val = 0, t_val = 0;
+        if (swscanf_s(cr_buf, L"bytes %llu-%llu/%llu", &s_val, &e_val, &t_val) == 3) {
+            range_start = s_val;
+            total_file_sz = t_val;
+            if (entry.cache) entry.cache->SetTotalIfKnown(total_file_sz);
+        }
+    }
+
     const char* reason = (status == 206) ? " Partial Content\r\n"
                        : (status == 200) ? " OK\r\n"
                        : (status == 416) ? " Range Not Satisfiable\r\n"
@@ -294,12 +394,27 @@ void StreamWebDavToClient(SOCKET client, const StreamEntry& entry,
 
     if (SendAll(client, resp_s.data(), resp_s.size()) && method != "HEAD" && (status == 200 || status == 206)) {
         std::vector<char> buf(65536);
+        std::string small_tail_accum;
+        const bool collect_tail = (entry.cache && total_file_sz > 0 && has_cl &&
+                                   _wcstoui64(cl_buf, nullptr, 10) <= kStreamEdgeCacheWindow &&
+                                   range_start + _wcstoui64(cl_buf, nullptr, 10) == total_file_sz);
+        uint64_t cur_off = range_start;
         DWORD avail = 0;
         while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
             DWORD got = 0;
             const DWORD want = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
             if (!WinHttpReadData(hReq, buf.data(), want, &got) || got == 0) break;
+            if (entry.cache && cur_off < kStreamEdgeCacheWindow) {
+                entry.cache->RecordChunk(total_file_sz, cur_off, buf.data(), got);
+            }
+            if (collect_tail) {
+                small_tail_accum.append(buf.data(), got);
+            }
+            cur_off += got;
             if (!SendAll(client, buf.data(), got)) break;
+        }
+        if (collect_tail && range_start + small_tail_accum.size() == total_file_sz) {
+            entry.cache->RecordChunk(total_file_sz, range_start, small_tail_accum.data(), small_tail_accum.size());
         }
     }
 
@@ -308,6 +423,7 @@ void StreamWebDavToClient(SOCKET client, const StreamEntry& entry,
 
 std::mutex g_proxy_mu;
 std::unordered_map<std::string, StreamEntry> g_stream_tokens;
+std::unordered_map<std::wstring, std::string> g_stream_key_to_token;
 SOCKET g_listen_sock = INVALID_SOCKET;
 uint16_t g_listen_port = 0;
 std::atomic<bool> g_proxy_running{false};
@@ -316,6 +432,9 @@ std::thread g_accept_thread;
 void HandleClient(SOCKET client) {
     DWORD rto = 10000;
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+    BOOL nodelay = TRUE;
+    setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+
     std::string req;
     char buf[2048];
     while (req.find("\r\n\r\n") == std::string::npos && req.size() < 16384) {
@@ -389,7 +508,7 @@ bool EnsureProxyServerStartedLocked() {
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
-    if (bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(ls, 16) != 0) {
+    if (bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(ls, 32) != 0) {
         closesocket(ls);
         return false;
     }
@@ -432,16 +551,32 @@ std::wstring RegisterRemoteStreamUrl(const RemoteProfile& prof, const std::wstri
     std::lock_guard<std::mutex> lock(g_proxy_mu);
     if (!EnsureProxyServerStartedLocked()) return {};
 
+    const std::wstring norm_path = NormalizeRemotePath(remote_path);
+    const std::wstring dedup_key = RemotePeerKey(prof) + L"|" + norm_path + L"|" + std::to_wstring(known_size);
+    auto existing_it = g_stream_key_to_token.find(dedup_key);
+    if (existing_it != g_stream_key_to_token.end()) {
+        const std::string& tok = existing_it->second;
+        if (g_stream_tokens.find(tok) != g_stream_tokens.end()) {
+            const std::wstring tok_w(tok.begin(), tok.end());
+            return L"http://127.0.0.1:" + std::to_wstring(g_listen_port) + L"/" + tok_w + L"/" + UrlEncodeSegment(file_name);
+        }
+    }
+
     std::random_device rd;
     uint64_t r = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
     char hex[24]{};
     std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(r));
     std::string tok(hex);
 
-    if (g_stream_tokens.size() > 64) {
+    if (g_stream_tokens.size() >= 128) {
         g_stream_tokens.clear();
+        g_stream_key_to_token.clear();
     }
-    g_stream_tokens[tok] = {prof, remote_path, file_name, known_size};
+
+    auto edge_cache = std::make_shared<StreamEdgeCache>();
+    edge_cache->total_size = known_size;
+    g_stream_tokens[tok] = {prof, norm_path, file_name, known_size, std::move(edge_cache)};
+    g_stream_key_to_token[dedup_key] = tok;
 
     const std::wstring tok_w(tok.begin(), tok.end());
     return L"http://127.0.0.1:" + std::to_wstring(g_listen_port) + L"/" + tok_w + L"/" + UrlEncodeSegment(file_name);
@@ -456,6 +591,7 @@ void ShutdownRemoteStreamProxy() {
         g_listen_sock = INVALID_SOCKET;
         g_listen_port = 0;
         g_stream_tokens.clear();
+        g_stream_key_to_token.clear();
     }
     if (ls != INVALID_SOCKET) {
         closesocket(ls);

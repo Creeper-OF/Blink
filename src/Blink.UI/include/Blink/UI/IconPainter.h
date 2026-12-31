@@ -130,8 +130,16 @@ inline constexpr uint8_t kMaxCloudThumbnailRetries = 12;
 ShellThumbExtractStatus ClassifyShellThumbnailHResult(HRESULT hr) noexcept;
 uint32_t ComputeCloudThumbnailRetryDelayMs(uint8_t retry_attempt) noexcept;
 
+struct ThumbnailSchedulerStats {
+    size_t local_workers = 0;
+    size_t remote_fast_workers = 0;
+    size_t remote_video_workers = 0;
+    size_t cached_entries = 0;
+};
+ThumbnailSchedulerStats GetThumbnailSchedulerStats() noexcept;
+
 // Initializes, registers/unregisters multi-window notification targets, and shuts down the
-// background STA worker pool for native Windows Shell & WIC/MF thumbnails.
+// background worker pools for local/SMB Shell & WIC/MF thumbnails and multi-lane remote thumbnails.
 void InitThumbnailCache(HWND notify_hwnd, UINT notify_msg);
 void UnregisterThumbnailNotifyWindow(HWND notify_hwnd);
 void ShutdownThumbnailCache();
@@ -153,14 +161,43 @@ bool TryDrawMediaThumbnail(
 
 using RemoteThumbJobFn = std::function<bool(uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_bgra)>;
 
-// Draws a cached remote video/image thumbnail (WebDAV / SFTP) fetched on a dedicated
-// background remote worker thread with persistent disk cache (%LOCALAPPDATA%\BlinkV2\thumb_cache).
+// Zero-allocation fast lookup/draw for already-queued or cached remote thumbnails.
+// Sets out_known = true if cache_key is already Pending (promoting it to top viewport priority),
+// Ready (drawing it immediately and returning true), or Failed (returning false).
+// Sets out_known = false ONLY on the first frame an unseen item needs a fetch closure constructed.
+bool TryDrawCachedRemoteThumbnail(
+    ID2D1DeviceContext* dc,
+    const RectF& bounds,
+    const std::wstring& cache_key,
+    core::FileCategory category,
+    float corner_radius,
+    bool& out_known);
+
+// Draws a cached remote video/image/audio thumbnail (WebDAV / SFTP) fetched on dedicated
+// Fast-Image/Audio vs. Heavy-Video worker lanes with persistent SSD cache (%LOCALAPPDATA%\BlinkV2\thumb_cache).
 bool TryDrawRemoteThumbnail(
     ID2D1DeviceContext* dc,
     const RectF& bounds,
     const std::wstring& cache_key,
     core::FileCategory category,
     float corner_radius,
+    RemoteThumbJobFn fetch_fn);
+
+// O(1) non-allocating cache membership queries & low-priority scroll-ahead prefetchers.
+// Prefetched jobs sit behind visible viewport items (pushed to deque front while workers pop LIFO from back)
+// and are automatically promoted to top priority the moment they scroll into view.
+bool IsMediaThumbnailKnown(const std::wstring& full_path, uint64_t modified_ft = 0);
+bool IsRemoteThumbnailKnown(const std::wstring& cache_key);
+
+void PrefetchMediaThumbnail(
+    const std::wstring& full_path,
+    core::FileCategory category,
+    bool is_cloud_offline,
+    uint64_t modified_ft = 0);
+
+void PrefetchRemoteThumbnail(
+    const std::wstring& cache_key,
+    core::FileCategory category,
     RemoteThumbJobFn fetch_fn);
 
 // Decodes a single video keyframe via Windows Media Foundation from a local path or HTTP Range URL
@@ -172,8 +209,9 @@ bool ExtractVideoThumbnailFromUrl(
     uint32_t& out_h,
     std::vector<uint8_t>& out_bgra);
 
-// Extracts a thumbnail from a local hydrated image file (using FILE_SHARE_READ | WRITE | DELETE +
-// long-path support + EXIF orientation, and strictly refusing offline/recall cloud placeholders)
+// Extracts a thumbnail from a local or SMB/UNC hydrated image file (using FILE_SHARE_READ | WRITE | DELETE +
+// long-path support + EXIF orientation + native JPEG DCT scaling, with a 128 KB single-read EXIF fast-path
+// on slow/UNC/virtual network mounts, and strictly refusing offline/recall cloud placeholders)
 // or from in-memory encoded image bytes (up to 320px) into premultiplied BGRA.
 bool ExtractImageThumbnailFromFile(
     const std::wstring& file_path,
@@ -184,6 +222,17 @@ bool ExtractImageThumbnailFromFile(
 bool ExtractImageThumbnailFromMemory(
     const void* data,
     size_t len,
+    uint32_t& out_w,
+    uint32_t& out_h,
+    std::vector<uint8_t>& out_bgra);
+
+// Extracts a thumbnail from a partial prefix buffer (e.g. first 128 KB via HTTP Range / SFTP / SMB partial read).
+// - Extracts EXIF APP1 IFD1 embedded JPEG preview (tags 0x0201 / 0x0202) while preserving outer IFD0 Orientation (0x0112)!
+// - If is_complete_file == true (file <= prefix buffer), decodes any WIC-supported format (PNG/WebP/JPEG/GIF/BMP/ICO) directly.
+bool ExtractImageThumbnailFromHeaderBytes(
+    const void* data,
+    size_t len,
+    bool is_complete_file,
     uint32_t& out_w,
     uint32_t& out_h,
     std::vector<uint8_t>& out_bgra);

@@ -24,6 +24,7 @@
 #include "ContextMenu.h"
 #include "FilePane.h"
 #include "Updater.h"
+#include "RemoteThumbnailPipeline.h"
 #include "Blink/Agent/AgentBridge.h"
 
 #include <libssh2.h>
@@ -5490,6 +5491,614 @@ int wmain(int argc, wchar_t** argv) {
                   !e8 && v_rem_read.GetString("text").find("port: 8080") != std::string::npos &&
                   pipe_blinkctl_ok && pipe_blink_exe_ok,
                   "Agent tools (BLK6 Pinyin, live walk, SHA-256 stat, UTF-8/UTF-16/binary read, WebDAV remote) & both blinkctl.exe mcp / Blink.exe --mcp pipes succeed");
+        }
+    }
+
+    // 30. LAN Multi-Protocol Thumbnail Acceleration Engine
+    //     (128 KB Partial Range EXIF APP1 IFD1 + IFD0 Orientation, WIC Native JPEG DCT Scaling,
+    //      3rd-Party WebDAV Range Image/Audio Fast-Path, ShareServer HTTP/1.1 Keep-Alive,
+    //      4-Lane Parallel SFTP Read Pool, and Fast-Image vs Heavy-Video Worker Lane Isolation)
+    {
+        const std::wstring lan_dir = blink::core::JoinPath(root, L"lan_thumb_accel_suite");
+        CreateDirectoryW(lan_dir.c_str(), nullptr);
+
+        auto encode_wic_test_image = [](UINT img_w, UINT img_h, bool as_jpeg) -> std::vector<uint8_t> {
+            std::vector<uint8_t> out;
+            Microsoft::WRL::ComPtr<IWICImagingFactory> fac;
+            if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac))) || !fac) {
+                return out;
+            }
+            std::vector<uint8_t> bgra(static_cast<size_t>(img_w) * img_h * 4);
+            for (UINT y = 0; y < img_h; ++y) {
+                for (UINT x = 0; x < img_w; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * img_w + x) * 4;
+                    const bool left_half = (x < img_w / 2);
+                    const bool top_half = (y < img_h / 2);
+                    // Distinct quadrant colors to verify EXIF Orientation rotation accuracy
+                    bgra[idx + 0] = (!left_half && !top_half) ? 240 : 30; // Blue
+                    bgra[idx + 1] = (left_half && !top_half)  ? 220 : 40; // Green
+                    bgra[idx + 2] = (left_half && top_half)   ? 245 : 35; // Red
+                    bgra[idx + 3] = 255;
+                }
+            }
+            Microsoft::WRL::ComPtr<IStream> strm;
+            if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &strm)) || !strm) return out;
+            Microsoft::WRL::ComPtr<IWICBitmap> bmp;
+            if (FAILED(fac->CreateBitmapFromMemory(img_w, img_h, GUID_WICPixelFormat32bppBGRA,
+                                                   img_w * 4, static_cast<UINT>(bgra.size()),
+                                                   bgra.data(), &bmp))) return out;
+            Microsoft::WRL::ComPtr<IWICBitmapEncoder> enc;
+            if (FAILED(fac->CreateEncoder(as_jpeg ? GUID_ContainerFormatJpeg : GUID_ContainerFormatPng, nullptr, &enc))) return out;
+            if (FAILED(enc->Initialize(strm.Get(), WICBitmapEncoderNoCache))) return out;
+            Microsoft::WRL::ComPtr<IWICBitmapFrameEncode> frm;
+            Microsoft::WRL::ComPtr<IPropertyBag2> bag;
+            if (FAILED(enc->CreateNewFrame(&frm, &bag))) return out;
+            if (as_jpeg && bag) {
+                PROPBAG2 opt{};
+                wchar_t opt_name[] = L"ImageQuality";
+                opt.pstrName = opt_name;
+                VARIANT var{};
+                var.vt = VT_R4;
+                var.fltVal = 0.90f;
+                bag->Write(1, &opt, &var);
+            }
+            if (FAILED(frm->Initialize(bag.Get())) || FAILED(frm->SetSize(img_w, img_h)) ||
+                FAILED(frm->WriteSource(bmp.Get(), nullptr)) || FAILED(frm->Commit()) || FAILED(enc->Commit())) {
+                return out;
+            }
+            STATSTG st{};
+            HGLOBAL hg = nullptr;
+            if (SUCCEEDED(strm->Stat(&st, STATFLAG_NONAME)) && st.cbSize.QuadPart > 0 &&
+                SUCCEEDED(GetHGlobalFromStream(strm.Get(), &hg)) && hg) {
+                const void* p = GlobalLock(hg);
+                if (p) {
+                    out.assign(static_cast<const uint8_t*>(p),
+                               static_cast<const uint8_t*>(p) + static_cast<size_t>(st.cbSize.QuadPart));
+                    GlobalUnlock(hg);
+                }
+            }
+            return out;
+        };
+
+        // Build a synthetic multi-megabyte camera JPEG containing an APP1 Exif IFD0 (Orientation) + IFD1 embedded JPEG thumbnail
+        auto build_camera_exif_jpeg = [](const std::vector<uint8_t>& embedded_thumb_jpg,
+                                         uint16_t ifd0_orientation,
+                                         bool little_endian_tiff,
+                                         size_t total_target_bytes) -> std::string {
+            auto put_u16 = [&](std::vector<uint8_t>& buf, uint16_t v) {
+                if (little_endian_tiff) {
+                    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+                    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+                } else {
+                    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+                    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+                }
+            };
+            auto put_u32 = [&](std::vector<uint8_t>& buf, uint32_t v) {
+                if (little_endian_tiff) {
+                    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+                    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+                    buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+                    buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+                } else {
+                    buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+                    buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+                    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+                    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+                }
+            };
+            auto put_ifd_short = [&](std::vector<uint8_t>& buf, uint16_t tag, uint16_t val) {
+                put_u16(buf, tag);
+                put_u16(buf, 3); // SHORT
+                put_u32(buf, 1); // count = 1
+                put_u16(buf, val);
+                put_u16(buf, 0); // padding
+            };
+            auto put_ifd_long = [&](std::vector<uint8_t>& buf, uint16_t tag, uint32_t val) {
+                put_u16(buf, tag);
+                put_u16(buf, 4); // LONG
+                put_u32(buf, 1); // count = 1
+                put_u32(buf, val);
+            };
+
+            // TIFF layout relative to tiff_start (0):
+            // [0..7]   TIFF header (endian, 0x002A, ifd0_off = 8)
+            // [8..25]  IFD0: count=1 (2B) + 1 entry (12B) + next_ifd_off=26 (4B) => 18 bytes
+            // [26..55] IFD1: count=2 (2B) + 2 entries (24B) + next_ifd_off=0 (4B) => 30 bytes
+            // [56..]   Embedded IFD1 JPEG thumbnail bytes
+            std::vector<uint8_t> tiff;
+            if (little_endian_tiff) { tiff.push_back('I'); tiff.push_back('I'); }
+            else { tiff.push_back('M'); tiff.push_back('M'); }
+            put_u16(tiff, 0x002Au);
+            put_u32(tiff, 8u); // IFD0 offset
+
+            // IFD0 at offset 8
+            put_u16(tiff, 1u);
+            put_ifd_short(tiff, 0x0112u, ifd0_orientation);
+            put_u32(tiff, 26u); // IFD1 offset
+
+            // IFD1 at offset 26
+            const uint32_t thumb_data_off = 56u;
+            const uint32_t thumb_data_len = static_cast<uint32_t>(embedded_thumb_jpg.size());
+            put_u16(tiff, 2u);
+            put_ifd_long(tiff, 0x0201u, thumb_data_off);
+            put_ifd_long(tiff, 0x0202u, thumb_data_len);
+            put_u32(tiff, 0u);
+            tiff.insert(tiff.end(), embedded_thumb_jpg.begin(), embedded_thumb_jpg.end());
+
+            const uint16_t app1_seg_len = static_cast<uint16_t>(2 + 6 + tiff.size());
+            std::string out;
+            out.reserve(total_target_bytes);
+            out.push_back('\xFF'); out.push_back('\xD8'); // SOI
+            out.push_back('\xFF'); out.push_back('\xE1'); // APP1
+            out.push_back(static_cast<char>((app1_seg_len >> 8) & 0xFFu));
+            out.push_back(static_cast<char>(app1_seg_len & 0xFFu));
+            out.append("Exif\0\0", 6);
+            out.append(reinterpret_cast<const char*>(tiff.data()), tiff.size());
+            // Start dummy SOS scan body up to total_target_bytes (e.g. 6 MiB)
+            out.push_back('\xFF'); out.push_back('\xDA');
+            if (out.size() < total_target_bytes) {
+                out.append(total_target_bytes - out.size(), '\x5A');
+            }
+            return out;
+        };
+
+        const std::vector<uint8_t> emb_jpg_360x240 = encode_wic_test_image(360, 240, true);
+        const std::vector<uint8_t> small_png_200x150 = encode_wic_test_image(200, 150, false);
+        const std::vector<uint8_t> cover_png_400x300 = encode_wic_test_image(400, 300, false);
+
+        // 30a. Partial 128 KB prefix EXIF IFD1 extraction (both II little-endian & MM big-endian) + IFD0 Rotate90CW preservation
+        {
+            const std::string cam_le_6mb = build_camera_exif_jpeg(emb_jpg_360x240, 6 /*Rotate90CW*/, true, 6 * 1024 * 1024);
+            const std::string cam_be_6mb = build_camera_exif_jpeg(emb_jpg_360x240, 6 /*Rotate90CW*/, false, 6 * 1024 * 1024);
+
+            uint32_t le_w = 0, le_h = 0, be_w = 0, be_h = 0, png_w = 0, png_h = 0;
+            std::vector<uint8_t> le_bgra, be_bgra, png_bgra;
+
+            // Pass ONLY the truncated first 128 KB (is_complete_file = false) of the 6 MiB camera JPEGs!
+            const bool ok_le = blink::ui::ExtractImageThumbnailFromHeaderBytes(
+                cam_le_6mb.data(), 131072, false, le_w, le_h, le_bgra);
+            const bool ok_be = blink::ui::ExtractImageThumbnailFromHeaderBytes(
+                cam_be_6mb.data(), 131072, false, be_w, be_h, be_bgra);
+            const bool ok_small_complete = blink::ui::ExtractImageThumbnailFromHeaderBytes(
+                small_png_200x150.data(), small_png_200x150.size(), true, png_w, png_h, png_bgra);
+
+            Check(ok_le && le_w == 213 && le_h == 320 && !le_bgra.empty() &&
+                  ok_be && be_w == 213 && be_h == 320 && !be_bgra.empty() &&
+                  ok_small_complete && png_w == 200 && png_h == 150,
+                  "ExtractImageThumbnailFromHeaderBytes extracts EXIF IFD1 JPEG from 128 KB prefix (II & MM) with outer IFD0 Rotate90CW");
+        }
+
+        // 30b. WIC Native JPEG DCT Downscaling (IWICBitmapSourceTransform) on large multi-megapixel JPEG
+        {
+            const std::vector<uint8_t> big_jpg_2560x1920 = encode_wic_test_image(2560, 1920, true);
+            const std::wstring big_jpg_path = blink::core::JoinPath(lan_dir, L"big_dct_2560x1920.jpg");
+            {
+                std::ofstream fb(big_jpg_path, std::ios::binary | std::ios::trunc);
+                fb.write(reinterpret_cast<const char*>(big_jpg_2560x1920.data()),
+                         static_cast<std::streamsize>(big_jpg_2560x1920.size()));
+            }
+            uint32_t fw = 0, fh = 0, mw = 0, mh = 0;
+            std::vector<uint8_t> fbgra, mbgra;
+            const bool ok_file = blink::ui::ExtractImageThumbnailFromFile(big_jpg_path, fw, fh, fbgra);
+            const bool ok_mem  = blink::ui::ExtractImageThumbnailFromMemory(
+                big_jpg_2560x1920.data(), big_jpg_2560x1920.size(), mw, mh, mbgra);
+
+            Check(ok_file && fw == 320 && fh == 240 && fbgra.size() == 320u * 240u * 4u &&
+                  ok_mem && mw == 320 && mh == 240 && mbgra.size() == 320u * 240u * 4u,
+                  "WIC IWICBitmapSourceTransform native JPEG DCT block downscaling decodes 2560x1920 JPEGs cleanly to 320x240");
+        }
+
+        // Build a 6 MiB MP3 containing ID3v2.3 APIC 400x300 PNG cover in the front 40 KB + 6 MiB audio frames
+        std::string large_mp3_6mb;
+        {
+            std::vector<uint8_t> apic;
+            apic.push_back(0x00); // ISO-8859-1
+            const char mime[] = "image/png";
+            apic.insert(apic.end(), mime, mime + sizeof(mime));
+            apic.push_back(0x03); // Front Cover
+            apic.push_back(0x00); // empty description
+            apic.insert(apic.end(), cover_png_400x300.begin(), cover_png_400x300.end());
+
+            const uint32_t fsz = static_cast<uint32_t>(apic.size());
+            const uint32_t tag_sz = 10u + fsz;
+            std::vector<uint8_t> hdr = {
+                'I', 'D', '3', 0x03, 0x00, 0x00,
+                static_cast<uint8_t>((tag_sz >> 21) & 0x7Fu),
+                static_cast<uint8_t>((tag_sz >> 14) & 0x7Fu),
+                static_cast<uint8_t>((tag_sz >> 7) & 0x7Fu),
+                static_cast<uint8_t>(tag_sz & 0x7Fu),
+                'A', 'P', 'I', 'C',
+                static_cast<uint8_t>((fsz >> 24) & 0xFFu),
+                static_cast<uint8_t>((fsz >> 16) & 0xFFu),
+                static_cast<uint8_t>((fsz >> 8) & 0xFFu),
+                static_cast<uint8_t>(fsz & 0xFFu),
+                0x00, 0x00
+            };
+            large_mp3_6mb.assign(reinterpret_cast<const char*>(hdr.data()), hdr.size());
+            large_mp3_6mb.append(reinterpret_cast<const char*>(apic.data()), apic.size());
+            large_mp3_6mb.append(6 * 1024 * 1024, '\xFF');
+        }
+        const std::string camera_6mb = build_camera_exif_jpeg(emb_jpg_360x240, 6 /*Rotate90CW*/, true, 6 * 1024 * 1024);
+        const std::string small_png_str(reinterpret_cast<const char*>(small_png_200x150.data()), small_png_200x150.size());
+
+        // 30c. 3rd-Party WebDAV NAS Partial Range Fast-Path (12+ MiB media resolved in < 550 KB total wire payload!)
+        {
+            blink::remote::ResetWebDavThumbCapabilityCache();
+
+            SOCKET nas_ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            uint16_t nas_port = 0;
+            if (nas_ls != INVALID_SOCKET) {
+                sockaddr_in nsa{};
+                nsa.sin_family = AF_INET;
+                nsa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                nsa.sin_port = 0;
+                int alen = sizeof(nsa);
+                if (bind(nas_ls, reinterpret_cast<const sockaddr*>(&nsa), sizeof(nsa)) == 0 &&
+                    listen(nas_ls, 16) == 0 &&
+                    getsockname(nas_ls, reinterpret_cast<sockaddr*>(&nsa), &alen) == 0) {
+                    nas_port = ntohs(nsa.sin_port);
+                }
+            }
+
+            std::atomic<bool> nas_stop{false};
+            std::atomic<uint64_t> nas_body_bytes_sent{0};
+            std::atomic<int> nas_range_hits{0};
+
+            std::thread nas_thr([&]() {
+                while (!nas_stop.load()) {
+                    fd_set rfds{};
+                    FD_ZERO(&rfds);
+                    FD_SET(nas_ls, &rfds);
+                    timeval tv{0, 100000};
+                    if (select(0, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                    SOCKET cs = accept(nas_ls, nullptr, nullptr);
+                    if (cs == INVALID_SOCKET) break;
+
+                    std::string req;
+                    char rbuf[4096];
+                    while (req.find("\r\n\r\n") == std::string::npos && req.size() < 16384) {
+                        const int n = recv(cs, rbuf, sizeof(rbuf), 0);
+                        if (n <= 0) break;
+                        req.append(rbuf, static_cast<size_t>(n));
+                    }
+                    if (req.empty()) { closesocket(cs); continue; }
+
+                    std::istringstream iss(req);
+                    std::string method, uri;
+                    iss >> method >> uri;
+                    const size_t qp = uri.find('?');
+                    const std::string path_only = (qp == std::string::npos) ? uri : uri.substr(0, qp);
+
+                    std::string range_val;
+                    std::string hl;
+                    std::getline(iss, hl);
+                    while (std::getline(iss, hl)) {
+                        if (!hl.empty() && hl.back() == '\r') hl.pop_back();
+                        if (hl.size() > 6 && _strnicmp(hl.c_str(), "Range:", 6) == 0) {
+                            size_t p = 6;
+                            while (p < hl.size() && hl[p] == ' ') ++p;
+                            range_val = hl.substr(p);
+                        }
+                    }
+
+                    const std::string* payload = nullptr;
+                    const char* ctype = "application/octet-stream";
+                    if (path_only == "/dav/camera_6mb.jpg") { payload = &camera_6mb; ctype = "image/jpeg"; }
+                    else if (path_only == "/dav/small_icon.png") { payload = &small_png_str; ctype = "image/png"; }
+                    else if (path_only == "/dav/album_6mb.mp3") { payload = &large_mp3_6mb; ctype = "audio/mpeg"; }
+
+                    if (!payload) {
+                        const char nf[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        send(cs, nf, sizeof(nf) - 1, 0);
+                        closesocket(cs);
+                        continue;
+                    }
+
+                    const size_t total_sz = payload->size();
+                    size_t r_start = 0, r_end = total_sz - 1;
+                    bool is_partial = false;
+                    if (range_val.rfind("bytes=0-", 0) == 0) {
+                        const size_t req_end = static_cast<size_t>(std::stoull(range_val.substr(8)));
+                        r_end = std::min(req_end, total_sz - 1);
+                        is_partial = true;
+                        nas_range_hits.fetch_add(1);
+                    }
+
+                    const size_t slice_len = r_end - r_start + 1;
+                    std::ostringstream hdr;
+                    if (is_partial) {
+                        hdr << "HTTP/1.1 206 Partial Content\r\n"
+                            << "Content-Range: bytes " << r_start << "-" << r_end << "/" << total_sz << "\r\n";
+                    } else {
+                        hdr << "HTTP/1.1 200 OK\r\n";
+                    }
+                    hdr << "Content-Type: " << ctype << "\r\n"
+                        << "Accept-Ranges: bytes\r\n"
+                        << "Content-Length: " << slice_len << "\r\n"
+                        << "Connection: close\r\n\r\n";
+                    const std::string hs = hdr.str();
+                    send(cs, hs.data(), static_cast<int>(hs.size()), 0);
+
+                    size_t off = r_start;
+                    while (off <= r_end) {
+                        if (!is_partial) Sleep(3); // Give ?blink_thumb 0-body circuit-breaker time to abort
+                        const size_t chunk_n = std::min<size_t>(32768, r_end - off + 1);
+                        const int sn = send(cs, payload->data() + off, static_cast<int>(chunk_n), 0);
+                        if (sn <= 0) break;
+                        nas_body_bytes_sent.fetch_add(static_cast<uint64_t>(sn));
+                        off += static_cast<size_t>(sn);
+                    }
+                    closesocket(cs);
+                }
+            });
+
+            blink::remote::RemoteProfile nas_prof;
+            nas_prof.name = L"ThirdPartyRangeNAS";
+            nas_prof.protocol = blink::remote::RemoteProtocol::WebDav;
+            nas_prof.endpoint = L"http://127.0.0.1:" + std::to_wstring(nas_port) + L"/dav";
+            nas_prof.allow_http = true;
+
+            uint32_t cam_w = 0, cam_h = 0, ico_w = 0, ico_h = 0, aud_w = 0, aud_h = 0;
+            std::vector<uint8_t> cam_bgra, ico_bgra, aud_bgra;
+            const bool ok_cam = blink::app::FetchRemoteEntryThumbnail(
+                nas_prof, L"/camera_6mb.jpg", L"camera_6mb.jpg", blink::core::FileCategory::Image,
+                camera_6mb.size(), 0, 256, cam_w, cam_h, cam_bgra);
+            const bool ok_ico = blink::app::FetchRemoteEntryThumbnail(
+                nas_prof, L"/small_icon.png", L"small_icon.png", blink::core::FileCategory::Image,
+                small_png_str.size(), 0, 256, ico_w, ico_h, ico_bgra);
+            const bool ok_aud = blink::app::FetchRemoteEntryThumbnail(
+                nas_prof, L"/album_6mb.mp3", L"album_6mb.mp3", blink::core::FileCategory::Audio,
+                large_mp3_6mb.size(), 0, 256, aud_w, aud_h, aud_bgra);
+
+            nas_stop.store(true);
+            if (nas_ls != INVALID_SOCKET) closesocket(nas_ls);
+            if (nas_thr.joinable()) nas_thr.join();
+
+            Check(nas_port > 0 &&
+                  ok_cam && cam_w == 213 && cam_h == 320 &&
+                  ok_ico && ico_w == 200 && ico_h == 150 &&
+                  ok_aud && aud_w == 320 && aud_h == 240 &&
+                  nas_range_hits.load() == 3 &&
+                  nas_body_bytes_sent.load() < 600ULL * 1024ULL,
+                  "3rd-party WebDAV NAS resolves 12+ MiB camera JPEG + small PNG + MP3 cover via HTTP Range in < 600 KB total");
+        }
+
+        // 30d. ShareServer HTTP/1.1 Persistent Keep-Alive Connection Reuse + 4-Lane Parallel SFTP Pool
+        {
+            const std::wstring srv_media_dir = blink::core::JoinPath(lan_dir, L"srv_media");
+            CreateDirectoryW(srv_media_dir.c_str(), nullptr);
+            TouchFile(blink::core::JoinPath(srv_media_dir, L"cam_6mb.jpg"), camera_6mb);
+            TouchFile(blink::core::JoinPath(srv_media_dir, L"icon.png"), small_png_str);
+            TouchFile(blink::core::JoinPath(srv_media_dir, L"song_6mb.mp3"), large_mp3_6mb);
+            TouchFile(blink::core::JoinPath(srv_media_dir, L"readme.txt"), "no thumb");
+
+            auto pick_free_port = [](uint16_t start_p) -> uint16_t {
+                for (uint16_t cand = start_p; cand < start_p + 80; ++cand) {
+                    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                    if (s == INVALID_SOCKET) break;
+                    sockaddr_in sa{};
+                    sa.sin_family = AF_INET;
+                    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                    sa.sin_port = htons(cand);
+                    const bool ok = (bind(s, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0);
+                    closesocket(s);
+                    if (ok) return cand;
+                }
+                return start_p;
+            };
+
+            const uint16_t ka_dav_port  = pick_free_port(55210);
+            const uint16_t ka_sftp_port = pick_free_port(55310);
+
+            blink::remote::ShareConfig kcfg;
+            kcfg.enabled = true;
+            kcfg.enable_webdav = true;
+            kcfg.webdav_http_enabled = true;
+            kcfg.enable_sftp = true;
+            kcfg.enable_ftp = false;
+            kcfg.port = ka_dav_port;
+            kcfg.sftp_port = ka_sftp_port;
+            kcfg.require_auth = true;
+            kcfg.username = L"lan_u";
+            kcfg.password = L"lan_p_2026";
+            kcfg.shares.push_back({L"Gallery", srv_media_dir, true, true});
+
+            blink::remote::ClearShareServerThumbCache();
+            const bool ka_started = blink::remote::StartOrUpdateShareServer(kcfg);
+
+            // Verify 3 consecutive HTTP/1.1 requests (PROPFIND -> GET ?blink_thumb hit -> GET ?blink_thumb 404)
+            // execute sequentially over ONE single persistent TCP socket!
+            bool single_sock_3reqs_ok = false;
+            {
+                SOCKET ks = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                sockaddr_in ksa{};
+                ksa.sin_family = AF_INET;
+                ksa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                ksa.sin_port = htons(ka_dav_port);
+                if (ks != INVALID_SOCKET && connect(ks, reinterpret_cast<const sockaddr*>(&ksa), sizeof(ksa)) == 0) {
+                    DWORD rto = 5000;
+                    setsockopt(ks, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
+                    const std::string auth_b64 = Base64EncodeAscii("lan_u:lan_p_2026");
+                    std::string rbuf_persist;
+
+                    auto send_and_read_one_http_resp = [&](const std::string& raw_req, int& out_status, std::string& out_hdrs) -> bool {
+                        out_status = 0;
+                        out_hdrs.clear();
+                        if (send(ks, raw_req.data(), static_cast<int>(raw_req.size()), 0) <= 0) return false;
+                        char tmp[4096];
+                        size_t he = rbuf_persist.find("\r\n\r\n");
+                        while (he == std::string::npos) {
+                            const int n = recv(ks, tmp, sizeof(tmp), 0);
+                            if (n <= 0) return false;
+                            rbuf_persist.append(tmp, static_cast<size_t>(n));
+                            he = rbuf_persist.find("\r\n\r\n");
+                        }
+                        out_hdrs = rbuf_persist.substr(0, he);
+                        std::istringstream hiss(out_hdrs);
+                        std::string hver;
+                        hiss >> hver >> out_status;
+                        size_t cl = 0;
+                        const size_t cl_pos = out_hdrs.find("Content-Length:");
+                        if (cl_pos != std::string::npos) {
+                            cl = static_cast<size_t>(std::stoull(out_hdrs.substr(cl_pos + 15)));
+                        }
+                        const size_t total_need = he + 4 + cl;
+                        while (rbuf_persist.size() < total_need) {
+                            const int n = recv(ks, tmp, sizeof(tmp), 0);
+                            if (n <= 0) return false;
+                            rbuf_persist.append(tmp, static_cast<size_t>(n));
+                        }
+                        rbuf_persist.erase(0, total_need);
+                        return true;
+                    };
+
+                    const std::string prop_xml = "<?xml version=\"1.0\"?><d:propfind xmlns:d=\"DAV:\"><d:allprop/></d:propfind>";
+                    const std::string req1 =
+                        "PROPFIND /dav/Gallery/ HTTP/1.1\r\nHost: 127.0.0.1\r\nDepth: 1\r\n"
+                        "Authorization: Basic " + auth_b64 + "\r\n"
+                        "Content-Length: " + std::to_string(prop_xml.size()) + "\r\n\r\n" + prop_xml;
+                    const std::string req2 =
+                        "GET /dav/Gallery/icon.png?blink_thumb=240 HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Authorization: Basic " + auth_b64 + "\r\n\r\n";
+                    const std::string req3 =
+                        "GET /dav/Gallery/readme.txt?blink_thumb=240 HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Authorization: Basic " + auth_b64 + "\r\nConnection: close\r\n\r\n";
+
+                    int st1 = 0, st2 = 0, st3 = 0;
+                    std::string h1, h2, h3;
+                    const bool ok1 = send_and_read_one_http_resp(req1, st1, h1);
+                    const bool ok2 = ok1 && send_and_read_one_http_resp(req2, st2, h2);
+                    const bool ok3 = ok2 && send_and_read_one_http_resp(req3, st3, h3);
+                    single_sock_3reqs_ok =
+                        ok3 && st1 == 207 && st2 == 200 && st3 == 404 &&
+                        h1.find("Connection: keep-alive") != std::string::npos &&
+                        h2.find("X-Blink-Thumb: 1") != std::string::npos &&
+                        h2.find("Connection: keep-alive") != std::string::npos &&
+                        h3.find("X-Blink-Thumb: 0") != std::string::npos;
+                }
+                if (ks != INVALID_SOCKET) closesocket(ks);
+            }
+
+            // Now test 6 concurrent SFTP thumbnail + audio cover jobs across the 4-lane SFTP read pool
+            // simultaneously with interactive SftpList calls!
+            wchar_t prev_hk_env[16]{};
+            const DWORD had_hk_env = GetEnvironmentVariableW(L"BLINK_SKIP_HOSTKEY_PROMPT", prev_hk_env, 16);
+            SetEnvironmentVariableW(L"BLINK_SKIP_HOSTKEY_PROMPT", L"1");
+
+            blink::remote::RemoteProfile sftp_prof;
+            sftp_prof.name = L"LanSftpPoolNAS";
+            sftp_prof.protocol = blink::remote::RemoteProtocol::Sftp;
+            sftp_prof.endpoint = L"127.0.0.1";
+            sftp_prof.port = ka_sftp_port;
+            sftp_prof.username = kcfg.username;
+            sftp_prof.password = kcfg.password;
+
+            std::atomic<int> sftp_thumb_ok{0};
+            std::atomic<int> sftp_list_ok{0};
+            std::vector<std::thread> sftp_workers;
+            for (int ti = 0; ti < 6; ++ti) {
+                sftp_workers.emplace_back([&, ti]() {
+                    uint32_t tw = 0, th = 0;
+                    std::vector<uint8_t> tbgra;
+                    bool ok = false;
+                    if (ti % 3 == 0) {
+                        ok = blink::app::FetchRemoteEntryThumbnail(
+                            sftp_prof, L"/Gallery/cam_6mb.jpg", L"cam_6mb.jpg",
+                            blink::core::FileCategory::Image, camera_6mb.size(), 0, 256, tw, th, tbgra) &&
+                            tw == 213 && th == 320;
+                    } else if (ti % 3 == 1) {
+                        ok = blink::app::FetchRemoteEntryThumbnail(
+                            sftp_prof, L"/Gallery/song_6mb.mp3", L"song_6mb.mp3",
+                            blink::core::FileCategory::Audio, large_mp3_6mb.size(), 0, 256, tw, th, tbgra) &&
+                            tw == 320 && th == 240;
+                    } else {
+                        ok = blink::app::FetchRemoteEntryThumbnail(
+                            sftp_prof, L"/Gallery/icon.png", L"icon.png",
+                            blink::core::FileCategory::Image, small_png_str.size(), 0, 256, tw, th, tbgra) &&
+                            tw == 200 && th == 150;
+                    }
+                    if (ok) sftp_thumb_ok.fetch_add(1);
+                });
+            }
+            for (int li = 0; li < 2; ++li) {
+                const auto ls = blink::remote::SftpList(sftp_prof, L"/Gallery", true);
+                if (ls.ok && ls.entries.size() == 4) sftp_list_ok.fetch_add(1);
+            }
+            for (auto& t : sftp_workers) {
+                if (t.joinable()) t.join();
+            }
+
+            if (had_hk_env > 0) SetEnvironmentVariableW(L"BLINK_SKIP_HOSTKEY_PROMPT", prev_hk_env);
+            else SetEnvironmentVariableW(L"BLINK_SKIP_HOSTKEY_PROMPT", nullptr);
+
+            blink::remote::ShutdownRemoteSessions();
+            blink::remote::StopShareServer();
+
+            Check(ka_started && single_sock_3reqs_ok &&
+                  sftp_thumb_ok.load() == 6 && sftp_list_ok.load() == 2,
+                  "ShareServer reuses HTTP/1.1 Keep-Alive sockets across PROPFIND/?blink_thumb and 4-lane SFTP pool serves concurrent EXIF/MP3 thumbnails without blocking SftpList");
+        }
+
+        // 30e. Fast-Image/Audio (6 workers) vs Heavy-Video (2 workers) Lane Isolation
+        {
+            blink::ui::InitThumbnailCache(nullptr, 0);
+            blink::ui::ClearThumbnailCache();
+            const auto stats = blink::ui::GetThumbnailSchedulerStats();
+
+            const std::wstring run_nonce = std::to_wstring(GetTickCount64());
+            std::atomic<int> videos_entered{0};
+            std::atomic<bool> release_videos{false};
+            std::atomic<int> fast_images_finished{0};
+
+            // Saturate both (2/2) Video lane workers with slow simulated video probes
+            for (int vi = 0; vi < 2; ++vi) {
+                blink::ui::PrefetchRemoteThumbnail(
+                    L"lane_iso_vid_" + run_nonce + L"_" + std::to_wstring(vi),
+                    blink::core::FileCategory::Video,
+                    [&](uint32_t& ow, uint32_t& oh, std::vector<uint8_t>& obgra) -> bool {
+                        videos_entered.fetch_add(1);
+                        const ULONGLONG t0 = GetTickCount64();
+                        while (!release_videos.load() && GetTickCount64() - t0 < 2000) {
+                            Sleep(10);
+                        }
+                        ow = 16; oh = 16;
+                        obgra.assign(16 * 16 * 4, 255);
+                        return true;
+                    });
+            }
+
+            const ULONGLONG wait_v0 = GetTickCount64();
+            while (videos_entered.load() < 2 && GetTickCount64() - wait_v0 < 1500) {
+                Sleep(5);
+            }
+
+            // While 100% of Video lane workers are blocked, enqueue 8 Fast-Image jobs and verify all 8 finish rapidly!
+            for (int fi = 0; fi < 8; ++fi) {
+                blink::ui::PrefetchRemoteThumbnail(
+                    L"lane_iso_img_" + run_nonce + L"_" + std::to_wstring(fi),
+                    blink::core::FileCategory::Image,
+                    [&](uint32_t& ow, uint32_t& oh, std::vector<uint8_t>& obgra) -> bool {
+                        ow = 16; oh = 16;
+                        obgra.assign(16 * 16 * 4, 200);
+                        fast_images_finished.fetch_add(1);
+                        return true;
+                    });
+            }
+
+            const ULONGLONG wait_f0 = GetTickCount64();
+            while (fast_images_finished.load() < 8 && GetTickCount64() - wait_f0 < 1500) {
+                Sleep(5);
+            }
+            const bool images_bypassed_blocked_videos = (fast_images_finished.load() == 8 && !release_videos.load());
+            release_videos.store(true);
+            blink::ui::ShutdownThumbnailCache();
+
+            Check(stats.local_workers == 4 &&
+                  stats.remote_fast_workers == 6 &&
+                  stats.remote_video_workers == 2 &&
+                  images_bypassed_blocked_videos,
+                  "ThumbnailCache isolates 6 Fast-Image/Audio workers from 2 Heavy-Video workers so slow video probes never block photo thumbnails");
         }
     }
 

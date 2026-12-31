@@ -151,25 +151,34 @@ struct RemoteThumbJob {
     RemoteThumbJobFn fn;
 };
 
-constexpr size_t kLocalThumbWorkerCount = 2;
-constexpr size_t kRemoteThumbWorkerCount = 2;
+constexpr size_t kLocalThumbWorkerCount  = 4;
+constexpr size_t kRemoteFastWorkerCount  = 6; // Isolated fast lane for Images & Audio covers
+constexpr size_t kRemoteVideoWorkerCount = 2; // Isolated heavy lane for Media Foundation video keyframes
+
+constexpr size_t kMaxLocalPending       = 384;
+constexpr size_t kMaxRemoteFastPending  = 384;
+constexpr size_t kMaxRemoteVideoPending = 128;
 
 struct ThumbCacheState {
     std::mutex mtx;
     std::condition_variable cv;
-    std::condition_variable remote_cv;
+    std::condition_variable remote_fast_cv;
+    std::condition_variable remote_video_cv;
     std::unordered_map<std::wstring, ThumbEntry> entries;
     std::deque<ThumbJob> queue;
     std::vector<DelayedThumbJob> delayed_queue;
-    std::deque<RemoteThumbJob> remote_queue;
+    std::deque<RemoteThumbJob> remote_fast_queue;
+    std::deque<RemoteThumbJob> remote_video_queue;
     std::array<std::thread, kLocalThumbWorkerCount> workers;
-    std::array<std::thread, kRemoteThumbWorkerCount> remote_workers;
+    std::array<std::thread, kRemoteFastWorkerCount> remote_fast_workers;
+    std::array<std::thread, kRemoteVideoWorkerCount> remote_video_workers;
     bool running = false;
     bool stop = false;
     std::vector<std::pair<HWND, UINT>> notify_targets;
     ID2D1Device* last_device = nullptr;
     uint64_t tick_counter = 0;
     uint64_t last_notify_ms = 0;
+    uint64_t last_remote_notify_ms = 0;
 };
 
 ThumbCacheState& State() {
@@ -185,11 +194,12 @@ std::wstring ToLowerKey(const std::wstring& s) {
     return out;
 }
 
-std::wstring BuildCloudDiskCacheKey(const std::wstring& lower_path_key, uint64_t modified_ft) {
+std::wstring BuildPersistentLocalDiskCacheKey(const std::wstring& lower_path_key, uint64_t modified_ft) {
     return L"cld|" + lower_path_key + L"|" + std::to_wstring(modified_ft);
 }
 
 void SyncEntryDeviceLocked(ThumbCacheState& s, ID2D1DeviceContext* dc) {
+    if (!dc) return;
     ComPtr<ID2D1Device> cur_dev;
     dc->GetDevice(&cur_dev);
     if (s.last_device != cur_dev.Get()) {
@@ -254,8 +264,8 @@ bool ExtractBitmapToBgra(HBITMAP hbmp, uint32_t& out_w, uint32_t& out_h, std::ve
         for (size_t i = 0; i < out_bgra.size(); i += 4) {
             const uint32_t a = out_bgra[i + 3];
             out_bgra[i] = static_cast<uint8_t>((out_bgra[i] * a + 127) / 255);
-            out_bgra[i + 1] = static_cast<uint8_t>((out_bgra[i + 1] * a + 127) / 255);
-            out_bgra[i + 2] = static_cast<uint8_t>((out_bgra[i + 2] * a + 127) / 255);
+            out_bgra[i + 1] = static_cast<uint8_t>((out_bgra[i] * a + 127) / 255);
+            out_bgra[i + 2] = static_cast<uint8_t>((out_bgra[i] * a + 127) / 255);
         }
     }
 
@@ -266,6 +276,7 @@ bool ExtractBitmapToBgra(HBITMAP hbmp, uint32_t& out_w, uint32_t& out_h, std::ve
 
 ShellThumbExtractStatus FetchShellThumbnail(const std::wstring& path,
                                             bool cloud_offline,
+                                            bool cache_only,
                                             uint32_t& out_w,
                                             uint32_t& out_h,
                                             std::vector<uint8_t>& out_bgra) {
@@ -283,6 +294,20 @@ ShellThumbExtractStatus FetchShellThumbnail(const std::wstring& path,
         return ShellThumbExtractStatus::Failed;
     }
 
+    if (cache_only) {
+        HBITMAP cached_hbmp = nullptr;
+        const HRESULT cache_hr = factory->GetImage(
+            SIZE{320, 320},
+            static_cast<SIIGBF>(SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY | SIIGBF_BIGGERSIZEOK),
+            &cached_hbmp);
+        if (SUCCEEDED(cache_hr) && cached_hbmp) {
+            const bool ok = ExtractBitmapToBgra(cached_hbmp, out_w, out_h, out_bgra);
+            DeleteObject(cached_hbmp);
+            if (ok) return ShellThumbExtractStatus::Success;
+        }
+        return ClassifyShellThumbnailHResult(cache_hr);
+    }
+
     if (cloud_offline) {
         // 1. Instant 0ms probe in Windows Explorer's existing thumbcache_*.db
         HBITMAP cached_hbmp = nullptr;
@@ -297,10 +322,6 @@ ShellThumbExtractStatus FetchShellThumbnail(const std::wstring& path,
         }
 
         // 2. Invoke the Cloud Files sync root's registered StorageProvider ThumbnailProviderHandler
-        // (e.g., Microsoft OneDrive's cloud thumbnail endpoint). Windows thumbcache.dll natively
-        // inspects FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS and ONLY delegates to the cloud provider
-        // (returning WTS_E_EXTRACTIONPENDING 0x8004B205 while OneDrive fetches the ~15 KB thumbnail
-        // into thumbcache, or WTS_E_NOSTORAGEPROVIDERTHUMBNAILHANDLER 0x8004B207 if none exists)
         // WITHOUT opening/hydrating the dehydrated file on disk!
         HBITMAP cloud_hbmp = nullptr;
         const HRESULT cloud_hr = factory->GetImage(
@@ -373,11 +394,18 @@ void WorkerLoop() {
             if (s.stop) break;
         }
 
-        // Re-check live Win32 file attributes in case a file was dehydrated or newly hydrated
+        const bool is_slow_net_path = !job.is_folder_cover && !job.path.empty() &&
+                                      core::IsPotentiallySlowOrVirtualPath(job.path);
+
+        // Re-check live Win32 file attributes (and fill missing mtime for SMB/UNC disk cache)
         if (!job.is_folder_cover && !job.path.empty()) {
-            const DWORD live_attrs = GetFileAttributesW(job.path.c_str());
-            if (live_attrs != INVALID_FILE_ATTRIBUTES) {
-                job.cloud_offline = (live_attrs & kCloudDehydratedMask) != 0;
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (GetFileAttributesExW(job.path.c_str(), GetFileExInfoStandard, &fad)) {
+                job.cloud_offline = (fad.dwFileAttributes & kCloudDehydratedMask) != 0;
+                if (job.modified_ft == 0) {
+                    job.modified_ft = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                                      fad.ftLastWriteTime.dwLowDateTime;
+                }
             }
         }
 
@@ -391,34 +419,56 @@ void WorkerLoop() {
             bool cover_offline = false;
             const std::wstring media = FindNewestMediaInFolder(job.path, cover_cat, cover_offline);
             if (!media.empty()) {
-                const auto st = FetchShellThumbnail(media, cover_offline, w, h, bgra);
-                ok = (st == ShellThumbExtractStatus::Success);
-                if (!ok && st == ShellThumbExtractStatus::PendingAsync && job.retry_count < 6) {
-                    retry_pending = true;
-                } else if (!ok && !cover_offline) {
-                    if (cover_cat == core::FileCategory::Image) {
-                        ok = ExtractImageThumbnailFromFile(media, w, h, bgra);
-                    } else if (cover_cat == core::FileCategory::Video) {
-                        ok = ExtractVideoThumbnailFromUrl(media, 320, w, h, bgra);
+                const bool slow_cover = !cover_offline && core::IsPotentiallySlowOrVirtualPath(media);
+                if (slow_cover && cover_cat == core::FileCategory::Image) {
+                    ok = (FetchShellThumbnail(media, false, true, w, h, bgra) == ShellThumbExtractStatus::Success) ||
+                         ExtractImageThumbnailFromFile(media, w, h, bgra);
+                }
+                if (!ok) {
+                    const auto st = FetchShellThumbnail(media, cover_offline, false, w, h, bgra);
+                    ok = (st == ShellThumbExtractStatus::Success);
+                    if (!ok && st == ShellThumbExtractStatus::PendingAsync && job.retry_count < 6) {
+                        retry_pending = true;
+                    } else if (!ok && !cover_offline) {
+                        if (cover_cat == core::FileCategory::Image) {
+                            ok = ExtractImageThumbnailFromFile(media, w, h, bgra);
+                        } else if (cover_cat == core::FileCategory::Video) {
+                            ok = ExtractVideoThumbnailFromUrl(media, 320, w, h, bgra);
+                        }
                     }
                 }
             }
         } else {
-            const std::wstring disk_key = BuildCloudDiskCacheKey(job.key, job.modified_ft);
-            if (job.cloud_offline && job.retry_count == 0) {
+            const bool persist_to_ssd = job.cloud_offline || (is_slow_net_path && job.modified_ft != 0);
+            const std::wstring disk_key = BuildPersistentLocalDiskCacheKey(job.key, job.modified_ft);
+            if (persist_to_ssd && job.retry_count == 0) {
                 ok = detail::LoadDiskThumb(disk_key, w, h, bgra);
             }
+
+            // Fast SMB / UNC / Network-Drive lane: bypass 200-2000ms out-of-process Shell COM RPC
+            // over SMB by probing 0ms local thumbcache -> 128 KB single-read EXIF / WIC DCT decode!
+            if (!ok && is_slow_net_path && !job.cloud_offline) {
+                ok = (FetchShellThumbnail(job.path, false, true, w, h, bgra) == ShellThumbExtractStatus::Success);
+                if (!ok) {
+                    if (job.category == core::FileCategory::Image) {
+                        ok = ExtractImageThumbnailFromFile(job.path, w, h, bgra);
+                    } else if (job.category == core::FileCategory::Audio) {
+                        ok = ExtractAudioCoverThumbnailFromFile(job.path, w, h, bgra);
+                    }
+                }
+                if (ok && persist_to_ssd && w > 0 && h > 0) {
+                    detail::SaveDiskThumb(disk_key, w, h, bgra);
+                }
+            }
+
             if (!ok) {
-                const auto st = FetchShellThumbnail(job.path, job.cloud_offline, w, h, bgra);
+                const auto st = FetchShellThumbnail(job.path, job.cloud_offline, false, w, h, bgra);
                 ok = (st == ShellThumbExtractStatus::Success);
 
-                if (ok && job.cloud_offline && w > 0 && h > 0) {
+                if (ok && persist_to_ssd && w > 0 && h > 0) {
                     detail::SaveDiskThumb(disk_key, w, h, bgra);
                 } else if (!ok) {
                     if (!job.cloud_offline) {
-                        // Locally hydrated file (including hydrated OneDrive files where Shell
-                        // returned 0x8004B207 WTS_E_NOSTORAGEPROVIDERTHUMBNAILHANDLER or 0x8004B205):
-                        // decode directly via sharing-safe WIC / Media Foundation with 0 delay!
                         if (job.category == core::FileCategory::Image) {
                             ok = ExtractImageThumbnailFromFile(job.path, w, h, bgra);
                         } else if (job.category == core::FileCategory::Audio) {
@@ -429,6 +479,9 @@ void WorkerLoop() {
                             } else {
                                 ok = ExtractVideoThumbnailFromUrl(job.path, 320, w, h, bgra);
                             }
+                        }
+                        if (ok && persist_to_ssd && w > 0 && h > 0) {
+                            detail::SaveDiskThumb(disk_key, w, h, bgra);
                         }
                     } else if (st == ShellThumbExtractStatus::PendingAsync &&
                                job.retry_count < kMaxCloudThumbnailRetries) {
@@ -465,7 +518,7 @@ void WorkerLoop() {
                     it->second.bgra = std::move(bgra);
                     it->second.state = ThumbState::Ready;
                     const uint64_t now = GetTickCount64();
-                    if ((s.queue.empty() && s.delayed_queue.empty()) || now - s.last_notify_ms >= 32) {
+                    if ((s.queue.empty() && s.delayed_queue.empty()) || now - s.last_notify_ms >= 28) {
                         s.last_notify_ms = now;
                         targets_to_notify = s.notify_targets;
                     }
@@ -534,7 +587,7 @@ void DrawCloudOfflineThumbBadge(ID2D1DeviceContext* dc, const D2D1_RECT_F& dst) 
 }
 
 void EvictIfNeededLocked(ThumbCacheState& s) {
-    constexpr size_t kMaxEntries = 512;
+    constexpr size_t kMaxEntries = 1024;
     if (s.entries.size() <= kMaxEntries) return;
 
     std::vector<std::pair<uint64_t, std::wstring>> lru;
@@ -552,20 +605,21 @@ void EvictIfNeededLocked(ThumbCacheState& s) {
     }
 }
 
-void RemoteWorkerLoop() {
+void RemoteLaneWorkerLoop(bool is_video_lane) {
     const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const HRESULT mf_hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    const HRESULT mf_hr = is_video_lane ? MFStartup(MF_VERSION, MFSTARTUP_LITE) : E_NOTIMPL;
     auto& s = State();
-    uint64_t last_notify = 0;
+    auto& q = is_video_lane ? s.remote_video_queue : s.remote_fast_queue;
+    auto& cv = is_video_lane ? s.remote_video_cv : s.remote_fast_cv;
 
     for (;;) {
         RemoteThumbJob job;
         {
             std::unique_lock<std::mutex> lk(s.mtx);
-            s.remote_cv.wait(lk, [&] { return s.stop || !s.remote_queue.empty(); });
+            cv.wait(lk, [&] { return s.stop || !q.empty(); });
             if (s.stop) break;
-            job = std::move(s.remote_queue.back());
-            s.remote_queue.pop_back();
+            job = std::move(q.back());
+            q.pop_back();
         }
 
         uint32_t w = 0, h = 0;
@@ -589,8 +643,9 @@ void RemoteWorkerLoop() {
                     it->second.bgra = std::move(bgra);
                     it->second.state = ThumbState::Ready;
                     const uint64_t now = GetTickCount64();
-                    if (s.remote_queue.empty() || now - last_notify >= 40) {
-                        last_notify = now;
+                    if ((s.remote_fast_queue.empty() && s.remote_video_queue.empty()) ||
+                        now - s.last_remote_notify_ms >= 28) {
+                        s.last_remote_notify_ms = now;
                         targets_to_notify = s.notify_targets;
                     }
                 } else {
@@ -603,11 +658,97 @@ void RemoteWorkerLoop() {
         }
     }
 
-    if (SUCCEEDED(mf_hr)) MFShutdown();
+    if (is_video_lane && SUCCEEDED(mf_hr)) MFShutdown();
     if (SUCCEEDED(co_hr)) CoUninitialize();
 }
 
+void EnsureWorkersRunningLocked(ThumbCacheState& s) {
+    if (!s.running) {
+        s.stop = false;
+        s.running = true;
+        for (auto& w : s.workers) {
+            w = std::thread(WorkerLoop);
+        }
+        for (auto& rw : s.remote_fast_workers) {
+            rw = std::thread(RemoteLaneWorkerLoop, false);
+        }
+        for (auto& vw : s.remote_video_workers) {
+            vw = std::thread(RemoteLaneWorkerLoop, true);
+        }
+    }
+}
+
+bool DrawResolvedThumbBitmap(ID2D1DeviceContext* dc,
+                             ID2D1Bitmap1* bmp,
+                             const RectF& bounds,
+                             core::FileCategory category,
+                             bool is_cloud_offline,
+                             float corner_radius) {
+    if (!dc || !bmp) return false;
+    const float avail_w = bounds.Width();
+    const float avail_h = bounds.Height();
+    const D2D1_SIZE_F bsz = bmp->GetSize();
+    if (bsz.width <= 0.0f || bsz.height <= 0.0f) return false;
+
+    const float scale = std::min(avail_w / bsz.width, avail_h / bsz.height);
+    const float draw_w = bsz.width * scale;
+    const float draw_h = bsz.height * scale;
+    const float cx = (bounds.left + bounds.right) * 0.5f;
+    const float cy = (bounds.top + bounds.bottom) * 0.5f;
+    const D2D1_RECT_F dst{
+        cx - draw_w * 0.5f,
+        cy - draw_h * 0.5f,
+        cx + draw_w * 0.5f,
+        cy + draw_h * 0.5f
+    };
+
+    const float rad = std::min(corner_radius, std::min(draw_w, draw_h) * 0.25f);
+    if (avail_w >= 32.0f && avail_h >= 32.0f) {
+        ComPtr<ID2D1SolidColorBrush> br_backdrop;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0.50f, 0.54f, 0.62f, 0.12f), &br_backdrop)) && br_backdrop) {
+            dc->FillRoundedRectangle(D2D1::RoundedRect(dst, rad, rad), br_backdrop.Get());
+        }
+    }
+    D2D1_BITMAP_BRUSH_PROPERTIES1 bprops = D2D1::BitmapBrushProperties1(
+        D2D1_EXTEND_MODE_CLAMP,
+        D2D1_EXTEND_MODE_CLAMP,
+        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+    ComPtr<ID2D1BitmapBrush1> bbrush;
+    if (SUCCEEDED(dc->CreateBitmapBrush(bmp, &bprops, nullptr, &bbrush)) && bbrush) {
+        bbrush->SetTransform(
+            D2D1::Matrix3x2F::Scale(scale, scale) *
+            D2D1::Matrix3x2F::Translation(dst.left, dst.top));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(dst, rad, rad), bbrush.Get());
+    } else {
+        dc->DrawBitmap(bmp, dst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+    }
+
+    ComPtr<ID2D1SolidColorBrush> br_border;
+    if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.18f), &br_border)) && br_border) {
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(dst, rad, rad), br_border.Get(), 1.0f);
+    }
+
+    if (category == core::FileCategory::Video) {
+        DrawVideoPlayBadge(dc, dst);
+    }
+    if (is_cloud_offline) {
+        DrawCloudOfflineThumbBadge(dc, dst);
+    }
+    return true;
+}
+
 } // namespace
+
+ThumbnailSchedulerStats GetThumbnailSchedulerStats() noexcept {
+    auto& s = State();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    return {
+        kLocalThumbWorkerCount,
+        kRemoteFastWorkerCount,
+        kRemoteVideoWorkerCount,
+        s.entries.size()
+    };
+}
 
 void InitThumbnailCache(HWND notify_hwnd, UINT notify_msg) {
     auto& s = State();
@@ -625,16 +766,7 @@ void InitThumbnailCache(HWND notify_hwnd, UINT notify_msg) {
             s.notify_targets.emplace_back(notify_hwnd, notify_msg);
         }
     }
-    if (!s.running) {
-        s.stop = false;
-        s.running = true;
-        for (auto& w : s.workers) {
-            w = std::thread(WorkerLoop);
-        }
-        for (auto& rw : s.remote_workers) {
-            rw = std::thread(RemoteWorkerLoop);
-        }
-    }
+    EnsureWorkersRunningLocked(s);
 }
 
 void UnregisterThumbnailNotifyWindow(HWND notify_hwnd) {
@@ -650,31 +782,40 @@ void UnregisterThumbnailNotifyWindow(HWND notify_hwnd) {
 void ShutdownThumbnailCache() {
     auto& s = State();
     std::array<std::thread, kLocalThumbWorkerCount> to_join;
-    std::array<std::thread, kRemoteThumbWorkerCount> remote_to_join;
+    std::array<std::thread, kRemoteFastWorkerCount> remote_fast_to_join;
+    std::array<std::thread, kRemoteVideoWorkerCount> remote_video_to_join;
     {
         std::lock_guard<std::mutex> lk(s.mtx);
         s.stop = true;
         s.notify_targets.clear();
         s.queue.clear();
         s.delayed_queue.clear();
-        s.remote_queue.clear();
+        s.remote_fast_queue.clear();
+        s.remote_video_queue.clear();
         if (s.running) {
             for (size_t i = 0; i < kLocalThumbWorkerCount; ++i) {
                 to_join[i] = std::move(s.workers[i]);
             }
-            for (size_t i = 0; i < kRemoteThumbWorkerCount; ++i) {
-                remote_to_join[i] = std::move(s.remote_workers[i]);
+            for (size_t i = 0; i < kRemoteFastWorkerCount; ++i) {
+                remote_fast_to_join[i] = std::move(s.remote_fast_workers[i]);
+            }
+            for (size_t i = 0; i < kRemoteVideoWorkerCount; ++i) {
+                remote_video_to_join[i] = std::move(s.remote_video_workers[i]);
             }
             s.running = false;
         }
     }
     s.cv.notify_all();
-    s.remote_cv.notify_all();
+    s.remote_fast_cv.notify_all();
+    s.remote_video_cv.notify_all();
     for (auto& t : to_join) {
         if (t.joinable()) t.join();
     }
-    for (auto& rt : remote_to_join) {
+    for (auto& rt : remote_fast_to_join) {
         if (rt.joinable()) rt.join();
+    }
+    for (auto& vt : remote_video_to_join) {
+        if (vt.joinable()) vt.join();
     }
     {
         std::lock_guard<std::mutex> lk(s.mtx);
@@ -688,9 +829,102 @@ void ClearThumbnailCache() {
     std::lock_guard<std::mutex> lk(s.mtx);
     s.queue.clear();
     s.delayed_queue.clear();
-    s.remote_queue.clear();
+    s.remote_fast_queue.clear();
+    s.remote_video_queue.clear();
     s.entries.clear();
     s.last_device = nullptr;
+}
+
+bool IsMediaThumbnailKnown(const std::wstring& full_path, uint64_t modified_ft) {
+    if (full_path.empty()) return true;
+    const std::wstring key = ToLowerKey(full_path);
+    auto& s = State();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    auto it = s.entries.find(key);
+    if (it == s.entries.end()) return false;
+    if (it->second.state != ThumbState::Pending &&
+        modified_ft != 0 && it->second.modified_ft != 0 && it->second.modified_ft != modified_ft) {
+        return false;
+    }
+    return true;
+}
+
+bool IsRemoteThumbnailKnown(const std::wstring& cache_key) {
+    if (cache_key.empty()) return true;
+    const std::wstring key = L"rem:" + ToLowerKey(cache_key);
+    auto& s = State();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    return s.entries.find(key) != s.entries.end();
+}
+
+void PrefetchMediaThumbnail(
+    const std::wstring& full_path,
+    core::FileCategory category,
+    bool is_cloud_offline,
+    uint64_t modified_ft) {
+    if (full_path.empty()) return;
+    if (category != core::FileCategory::Video &&
+        category != core::FileCategory::Image &&
+        category != core::FileCategory::Audio) return;
+
+    const std::wstring key = ToLowerKey(full_path);
+    auto& s = State();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    if (!s.running) return;
+    auto it = s.entries.find(key);
+    if (it != s.entries.end()) {
+        if (it->second.state == ThumbState::Pending ||
+            modified_ft == 0 || it->second.modified_ft == 0 || it->second.modified_ft == modified_ft) {
+            return;
+        }
+        s.entries.erase(it);
+    }
+    if (s.queue.size() >= (kMaxLocalPending * 3) / 4) {
+        return; // Never evict visible pending items for background prefetch
+    }
+
+    ThumbEntry entry;
+    entry.state = ThumbState::Pending;
+    entry.modified_ft = modified_ft;
+    entry.lru_tick = ++s.tick_counter;
+    s.entries.emplace(key, std::move(entry));
+
+    // Push to front so LIFO workers (popping from back) always drain visible viewport items first!
+    s.queue.push_front({key, full_path, category, modified_ft, is_cloud_offline, false, 0});
+    s.cv.notify_one();
+}
+
+void PrefetchRemoteThumbnail(
+    const std::wstring& cache_key,
+    core::FileCategory category,
+    RemoteThumbJobFn fetch_fn) {
+    if (cache_key.empty() || !fetch_fn) return;
+    if (category != core::FileCategory::Video &&
+        category != core::FileCategory::Image &&
+        category != core::FileCategory::Audio) return;
+
+    const std::wstring key = L"rem:" + ToLowerKey(cache_key);
+    const bool is_video = (category == core::FileCategory::Video);
+    auto& s = State();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    EnsureWorkersRunningLocked(s);
+    if (s.entries.find(key) != s.entries.end()) return;
+
+    auto& q = is_video ? s.remote_video_queue : s.remote_fast_queue;
+    auto& cv = is_video ? s.remote_video_cv : s.remote_fast_cv;
+    const size_t max_q = is_video ? kMaxRemoteVideoPending : kMaxRemoteFastPending;
+    if (q.size() >= (max_q * 3) / 4) {
+        return;
+    }
+
+    ThumbEntry entry;
+    entry.state = ThumbState::Pending;
+    entry.lru_tick = ++s.tick_counter;
+    s.entries.emplace(key, std::move(entry));
+
+    // Push to front of lane deque so visible items (pushed to back) always preempt scroll-ahead prefetches!
+    q.push_front({key, std::move(fetch_fn)});
+    cv.notify_one();
 }
 
 bool TryDrawMediaThumbnail(
@@ -732,8 +966,7 @@ bool TryDrawMediaThumbnail(
             entry.lru_tick = ++s.tick_counter;
             s.entries.emplace(key, std::move(entry));
 
-            constexpr size_t kMaxPending = 256;
-            if (s.queue.size() >= kMaxPending) {
+            if (s.queue.size() >= kMaxLocalPending) {
                 const std::wstring dropped = s.queue.front().key;
                 s.queue.pop_front();
                 auto dit = s.entries.find(dropped);
@@ -748,139 +981,14 @@ bool TryDrawMediaThumbnail(
 
         ThumbEntry& entry = it->second;
         entry.lru_tick = ++s.tick_counter;
-        if (entry.state != ThumbState::Ready) return false;
-
-        if (!entry.bmp) {
-            if (entry.bgra.empty() || entry.width == 0 || entry.height == 0) {
-                s.entries.erase(it);
-                return false;
-            }
-            D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
-                D2D1_BITMAP_OPTIONS_NONE,
-                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-            const HRESULT hr = dc->CreateBitmap(
-                D2D1::SizeU(entry.width, entry.height),
-                entry.bgra.data(),
-                entry.width * 4,
-                &props,
-                &entry.bmp);
-            entry.bgra.clear();
-            entry.bgra.shrink_to_fit();
-            if (FAILED(hr) || !entry.bmp) {
-                entry.state = ThumbState::Failed;
-                return false;
-            }
-        }
-        bmp = entry.bmp;
-        EvictIfNeededLocked(s);
-    }
-
-    if (!bmp) return false;
-    const D2D1_SIZE_F bsz = bmp->GetSize();
-    if (bsz.width <= 0.0f || bsz.height <= 0.0f) return false;
-
-    const float scale = std::min(avail_w / bsz.width, avail_h / bsz.height);
-    const float draw_w = bsz.width * scale;
-    const float draw_h = bsz.height * scale;
-    const float cx = (bounds.left + bounds.right) * 0.5f;
-    const float cy = (bounds.top + bounds.bottom) * 0.5f;
-    const D2D1_RECT_F dst{
-        cx - draw_w * 0.5f,
-        cy - draw_h * 0.5f,
-        cx + draw_w * 0.5f,
-        cy + draw_h * 0.5f
-    };
-
-    const float rad = std::min(corner_radius, std::min(draw_w, draw_h) * 0.25f);
-    if (avail_w >= 32.0f && avail_h >= 32.0f) {
-        ComPtr<ID2D1SolidColorBrush> br_backdrop;
-        if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0.50f, 0.54f, 0.62f, 0.12f), &br_backdrop)) && br_backdrop) {
-            dc->FillRoundedRectangle(D2D1::RoundedRect(dst, rad, rad), br_backdrop.Get());
-        }
-    }
-    D2D1_BITMAP_BRUSH_PROPERTIES1 bprops = D2D1::BitmapBrushProperties1(
-        D2D1_EXTEND_MODE_CLAMP,
-        D2D1_EXTEND_MODE_CLAMP,
-        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-    ComPtr<ID2D1BitmapBrush1> bbrush;
-    if (SUCCEEDED(dc->CreateBitmapBrush(bmp.Get(), &bprops, nullptr, &bbrush)) && bbrush) {
-        bbrush->SetTransform(
-            D2D1::Matrix3x2F::Scale(scale, scale) *
-            D2D1::Matrix3x2F::Translation(dst.left, dst.top));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(dst, rad, rad), bbrush.Get());
-    } else {
-        dc->DrawBitmap(bmp.Get(), dst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-    }
-
-    ComPtr<ID2D1SolidColorBrush> br_border;
-    if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.18f), &br_border)) && br_border) {
-        dc->DrawRoundedRectangle(D2D1::RoundedRect(dst, rad, rad), br_border.Get(), 1.0f);
-    }
-
-    if (category == core::FileCategory::Video) {
-        DrawVideoPlayBadge(dc, dst);
-    }
-    if (is_cloud_offline) {
-        DrawCloudOfflineThumbBadge(dc, dst);
-    }
-    return true;
-}
-
-bool TryDrawRemoteThumbnail(
-    ID2D1DeviceContext* dc,
-    const RectF& bounds,
-    const std::wstring& cache_key,
-    core::FileCategory category,
-    float corner_radius,
-    RemoteThumbJobFn fetch_fn) {
-    if (!dc || cache_key.empty() || !fetch_fn) return false;
-    if (category != core::FileCategory::Video &&
-        category != core::FileCategory::Image &&
-        category != core::FileCategory::Audio) return false;
-    const float avail_w = bounds.Width();
-    const float avail_h = bounds.Height();
-    if (avail_w <= 4.0f || avail_h <= 4.0f) return false;
-
-    const std::wstring key = L"rem:" + ToLowerKey(cache_key);
-    ComPtr<ID2D1Bitmap1> bmp;
-
-    {
-        auto& s = State();
-        std::lock_guard<std::mutex> lk(s.mtx);
-        SyncEntryDeviceLocked(s, dc);
-
-        auto it = s.entries.find(key);
-        if (it == s.entries.end()) {
-            ThumbEntry entry;
-            entry.state = ThumbState::Pending;
-            entry.lru_tick = ++s.tick_counter;
-            s.entries.emplace(key, std::move(entry));
-
-            constexpr size_t kMaxPending = 96;
-            if (s.remote_queue.size() >= kMaxPending) {
-                const std::wstring dropped = s.remote_queue.front().key;
-                s.remote_queue.pop_front();
-                auto dit = s.entries.find(dropped);
-                if (dit != s.entries.end() && dit->second.state == ThumbState::Pending) {
-                    s.entries.erase(dit);
-                }
-            }
-            s.remote_queue.push_back({key, std::move(fetch_fn)});
-            s.remote_cv.notify_one();
-            return false;
-        }
-
-        ThumbEntry& entry = it->second;
-        entry.lru_tick = ++s.tick_counter;
         if (entry.state == ThumbState::Pending) {
-            // LIFO viewport promotion: if an item is actively being painted right now, keep it at the
-            // top (back) of remote_queue so fast scrolling always resolves visible items first!
-            if (s.remote_queue.size() > 1 && s.remote_queue.back().key != key) {
-                for (auto qit = s.remote_queue.begin(); qit != s.remote_queue.end(); ++qit) {
+            // Promote visible pending local/SMB job ahead of background scroll-ahead prefetches
+            if (s.queue.size() > 1 && s.queue.back().key != key) {
+                for (auto qit = s.queue.begin(); qit != s.queue.end(); ++qit) {
                     if (qit->key == key) {
-                        RemoteThumbJob promoted = std::move(*qit);
-                        s.remote_queue.erase(qit);
-                        s.remote_queue.push_back(std::move(promoted));
+                        ThumbJob promoted = std::move(*qit);
+                        s.queue.erase(qit);
+                        s.queue.push_back(std::move(promoted));
                         break;
                     }
                 }
@@ -914,52 +1022,141 @@ bool TryDrawRemoteThumbnail(
         EvictIfNeededLocked(s);
     }
 
-    if (!bmp) return false;
-    const D2D1_SIZE_F bsz = bmp->GetSize();
-    if (bsz.width <= 0.0f || bsz.height <= 0.0f) return false;
+    return DrawResolvedThumbBitmap(dc, bmp.Get(), bounds, category, is_cloud_offline, corner_radius);
+}
 
-    const float scale = std::min(avail_w / bsz.width, avail_h / bsz.height);
-    const float draw_w = bsz.width * scale;
-    const float draw_h = bsz.height * scale;
-    const float cx = (bounds.left + bounds.right) * 0.5f;
-    const float cy = (bounds.top + bounds.bottom) * 0.5f;
-    const D2D1_RECT_F dst{
-        cx - draw_w * 0.5f,
-        cy - draw_h * 0.5f,
-        cx + draw_w * 0.5f,
-        cy + draw_h * 0.5f
-    };
+bool TryDrawCachedRemoteThumbnail(
+    ID2D1DeviceContext* dc,
+    const RectF& bounds,
+    const std::wstring& cache_key,
+    core::FileCategory category,
+    float corner_radius,
+    bool& out_known) {
+    out_known = false;
+    if (!dc || cache_key.empty()) {
+        out_known = true;
+        return false;
+    }
+    if (category != core::FileCategory::Video &&
+        category != core::FileCategory::Image &&
+        category != core::FileCategory::Audio) {
+        out_known = true;
+        return false;
+    }
+    const float avail_w = bounds.Width();
+    const float avail_h = bounds.Height();
+    if (avail_w <= 4.0f || avail_h <= 4.0f) {
+        out_known = true;
+        return false;
+    }
 
-    const float rad = std::min(corner_radius, std::min(draw_w, draw_h) * 0.25f);
-    if (avail_w >= 32.0f && avail_h >= 32.0f) {
-        ComPtr<ID2D1SolidColorBrush> br_backdrop;
-        if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0.50f, 0.54f, 0.62f, 0.12f), &br_backdrop)) && br_backdrop) {
-            dc->FillRoundedRectangle(D2D1::RoundedRect(dst, rad, rad), br_backdrop.Get());
+    const std::wstring key = L"rem:" + ToLowerKey(cache_key);
+    const bool is_video = (category == core::FileCategory::Video);
+    ComPtr<ID2D1Bitmap1> bmp;
+
+    {
+        auto& s = State();
+        std::lock_guard<std::mutex> lk(s.mtx);
+        SyncEntryDeviceLocked(s, dc);
+
+        auto it = s.entries.find(key);
+        if (it == s.entries.end()) {
+            return false;
+        }
+        out_known = true;
+
+        ThumbEntry& entry = it->second;
+        entry.lru_tick = ++s.tick_counter;
+        if (entry.state == ThumbState::Pending) {
+            auto& q = is_video ? s.remote_video_queue : s.remote_fast_queue;
+            if (q.size() > 1 && q.back().key != key) {
+                for (auto qit = q.begin(); qit != q.end(); ++qit) {
+                    if (qit->key == key) {
+                        RemoteThumbJob promoted = std::move(*qit);
+                        q.erase(qit);
+                        q.push_back(std::move(promoted));
+                        break;
+                    }
+                }
+            }
+            return false;
+        }
+        if (entry.state != ThumbState::Ready) return false;
+
+        if (!entry.bmp) {
+            if (entry.bgra.empty() || entry.width == 0 || entry.height == 0) {
+                s.entries.erase(it);
+                out_known = false;
+                return false;
+            }
+            D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_NONE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            const HRESULT hr = dc->CreateBitmap(
+                D2D1::SizeU(entry.width, entry.height),
+                entry.bgra.data(),
+                entry.width * 4,
+                &props,
+                &entry.bmp);
+            entry.bgra.clear();
+            entry.bgra.shrink_to_fit();
+            if (FAILED(hr) || !entry.bmp) {
+                entry.state = ThumbState::Failed;
+                return false;
+            }
+        }
+        bmp = entry.bmp;
+        EvictIfNeededLocked(s);
+    }
+
+    return DrawResolvedThumbBitmap(dc, bmp.Get(), bounds, category, false, corner_radius);
+}
+
+bool TryDrawRemoteThumbnail(
+    ID2D1DeviceContext* dc,
+    const RectF& bounds,
+    const std::wstring& cache_key,
+    core::FileCategory category,
+    float corner_radius,
+    RemoteThumbJobFn fetch_fn) {
+    if (!dc || cache_key.empty() || !fetch_fn) return false;
+    bool known = false;
+    if (TryDrawCachedRemoteThumbnail(dc, bounds, cache_key, category, corner_radius, known)) {
+        return true;
+    }
+    if (known) {
+        return false;
+    }
+
+    const std::wstring key = L"rem:" + ToLowerKey(cache_key);
+    const bool is_video = (category == core::FileCategory::Video);
+    auto& s = State();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    EnsureWorkersRunningLocked(s);
+    SyncEntryDeviceLocked(s, dc);
+    if (s.entries.find(key) != s.entries.end()) {
+        return false;
+    }
+
+    ThumbEntry entry;
+    entry.state = ThumbState::Pending;
+    entry.lru_tick = ++s.tick_counter;
+    s.entries.emplace(key, std::move(entry));
+
+    auto& q = is_video ? s.remote_video_queue : s.remote_fast_queue;
+    auto& cv = is_video ? s.remote_video_cv : s.remote_fast_cv;
+    const size_t max_q = is_video ? kMaxRemoteVideoPending : kMaxRemoteFastPending;
+    if (q.size() >= max_q) {
+        const std::wstring dropped = q.front().key;
+        q.pop_front();
+        auto dit = s.entries.find(dropped);
+        if (dit != s.entries.end() && dit->second.state == ThumbState::Pending) {
+            s.entries.erase(dit);
         }
     }
-    D2D1_BITMAP_BRUSH_PROPERTIES1 bprops = D2D1::BitmapBrushProperties1(
-        D2D1_EXTEND_MODE_CLAMP,
-        D2D1_EXTEND_MODE_CLAMP,
-        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-    ComPtr<ID2D1BitmapBrush1> bbrush;
-    if (SUCCEEDED(dc->CreateBitmapBrush(bmp.Get(), &bprops, nullptr, &bbrush)) && bbrush) {
-        bbrush->SetTransform(
-            D2D1::Matrix3x2F::Scale(scale, scale) *
-            D2D1::Matrix3x2F::Translation(dst.left, dst.top));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(dst, rad, rad), bbrush.Get());
-    } else {
-        dc->DrawBitmap(bmp.Get(), dst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-    }
-
-    ComPtr<ID2D1SolidColorBrush> br_border;
-    if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.18f), &br_border)) && br_border) {
-        dc->DrawRoundedRectangle(D2D1::RoundedRect(dst, rad, rad), br_border.Get(), 1.0f);
-    }
-
-    if (category == core::FileCategory::Video) {
-        DrawVideoPlayBadge(dc, dst);
-    }
-    return true;
+    q.push_back({key, std::move(fetch_fn)});
+    cv.notify_one();
+    return false;
 }
 
 float GetCachedMediaAspectRatio(const std::wstring& full_path) {
@@ -994,7 +1191,7 @@ bool TryGetFolderCoverBitmap(ID2D1DeviceContext* dc, const std::wstring& folder_
         pending.state = ThumbState::Pending;
         pending.lru_tick = ++s.tick_counter;
         s.entries.emplace(key, std::move(pending));
-        if (s.queue.size() >= 256) {
+        if (s.queue.size() >= kMaxLocalPending) {
             const std::wstring dropped = s.queue.front().key;
             s.queue.pop_front();
             auto dit = s.entries.find(dropped);

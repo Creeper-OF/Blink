@@ -124,22 +124,34 @@ bool SendAll(SOCKET s, const char* data, size_t len) {
     return true;
 }
 
-void SendHttpText(SOCKET s, int code, const char* status, const char* content_type,
-                  const std::string& body, const std::string& extra_headers = {}) {
+const char* ConnectionHeaderBlock(bool keep_alive) noexcept {
+    return keep_alive
+        ? "Connection: keep-alive\r\nKeep-Alive: timeout=5, max=128\r\n"
+        : "Connection: close\r\n";
+}
+
+bool SendHttpText(SOCKET s, int code, const char* status, const char* content_type,
+                  const std::string& body, const std::string& extra_headers = {},
+                  bool keep_alive = false) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << code << " " << status << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
         << "Content-Length: " << body.size() << "\r\n"
-        << "Connection: close\r\n"
+        << ConnectionHeaderBlock(keep_alive)
         << extra_headers << "\r\n";
-    const std::string hdr = oss.str();
-    SendAll(s, hdr.data(), hdr.size());
-    if (!body.empty()) SendAll(s, body.data(), body.size());
+    std::string pkt = oss.str();
+    if (!body.empty() && body.size() <= 65536) {
+        pkt.append(body);
+        return SendAll(s, pkt.data(), pkt.size());
+    }
+    if (!SendAll(s, pkt.data(), pkt.size())) return false;
+    return body.empty() || SendAll(s, body.data(), body.size());
 }
 
-void SendUnauthorized(SOCKET s) {
-    SendHttpText(s, 401, "Unauthorized", "text/plain; charset=utf-8", "401 Unauthorized",
-                 "WWW-Authenticate: Basic realm=\"Blink File Share\", charset=\"UTF-8\"\r\n");
+bool SendUnauthorized(SOCKET s, bool keep_alive = false) {
+    return SendHttpText(s, 401, "Unauthorized", "text/plain; charset=utf-8", "401 Unauthorized",
+                        "WWW-Authenticate: Basic realm=\"Blink File Share\", charset=\"UTF-8\"\r\n",
+                        keep_alive);
 }
 
 void GracefulCloseHttpSocket(SOCKET s) {
@@ -334,8 +346,9 @@ bool ReceiveChunkedBodyToFile(SOCKET s, std::string leftover, HANDLE hf) {
     }
 }
 
-void SendFileWithRange(SOCKET s, const std::wstring& file_path, const std::wstring& download_name,
-                       const std::string& range_hdr, bool head_only, bool as_attachment) {
+bool SendFileWithRange(SOCKET s, const std::wstring& file_path, const std::wstring& download_name,
+                       const std::string& range_hdr, bool head_only, bool as_attachment,
+                       bool keep_alive = false) {
     DWORD sto = 120000;
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sto), sizeof(sto));
 
@@ -343,8 +356,7 @@ void SendFileWithRange(SOCKET s, const std::wstring& file_path, const std::wstri
                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (hf == INVALID_HANDLE_VALUE) {
-        SendHttpText(s, 404, "Not Found", "text/plain; charset=utf-8", "404 File Not Found");
-        return;
+        return SendHttpText(s, 404, "Not Found", "text/plain; charset=utf-8", "404 File Not Found", {}, keep_alive);
     }
     LARGE_INTEGER fsz{};
     GetFileSizeEx(hf, &fsz);
@@ -367,9 +379,9 @@ void SendFileWithRange(SOCKET s, const std::wstring& file_path, const std::wstri
             if (!b.empty()) end = _strtoui64(b.c_str(), nullptr, 10);
             if (start >= total) {
                 CloseHandle(hf);
-                SendHttpText(s, 416, "Range Not Satisfiable", "text/plain", "",
-                             "Content-Range: bytes */" + std::to_string(total) + "\r\n");
-                return;
+                return SendHttpText(s, 416, "Range Not Satisfiable", "text/plain", "",
+                                    "Content-Range: bytes */" + std::to_string(total) + "\r\n",
+                                    keep_alive);
             }
             if (end >= total) end = total - 1;
             if (end >= start) partial = true;
@@ -390,11 +402,15 @@ void SendFileWithRange(SOCKET s, const std::wstring& file_path, const std::wstri
         const std::string enc = detail::WideToUtf8(detail::UrlEncodePath(download_name));
         hdr << "Content-Disposition: attachment; filename*=UTF-8''" << enc << "\r\n";
     }
-    hdr << "Connection: close\r\n\r\n";
+    hdr << ConnectionHeaderBlock(keep_alive) << "\r\n";
     const std::string hs = hdr.str();
-    if (!SendAll(s, hs.data(), hs.size()) || head_only || send_len == 0) {
+    if (!SendAll(s, hs.data(), hs.size())) {
         CloseHandle(hf);
-        return;
+        return false;
+    }
+    if (head_only || send_len == 0) {
+        CloseHandle(hf);
+        return true;
     }
 
     LARGE_INTEGER off{};
@@ -410,6 +426,7 @@ void SendFileWithRange(SOCKET s, const std::wstring& file_path, const std::wstri
         rem -= got;
     }
     CloseHandle(hf);
+    return rem == 0;
 }
 
 std::string FormatHttpSize(uint64_t bytes) {
@@ -438,8 +455,8 @@ std::string DavResponseEntry(const std::wstring& href_path, const std::wstring& 
     return oss.str();
 }
 
-void HandleWebDavPropfind(SOCKET s, const ShareConfig& cfg, const std::wstring& sub_uri,
-                          int depth, const std::wstring& dav_prefix) {
+bool HandleWebDavPropfind(SOCKET s, const ShareConfig& cfg, const std::wstring& sub_uri,
+                          int depth, const std::wstring& dav_prefix, bool keep_alive) {
     std::ostringstream xml;
     xml << "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
         << "<D:multistatus xmlns:D=\"DAV:\">";
@@ -468,13 +485,11 @@ void HandleWebDavPropfind(SOCKET s, const ShareConfig& cfg, const std::wstring& 
     } else {
         std::wstring local;
         if (!ResolveShareSubpath(cfg, clean, local, nullptr)) {
-            SendHttpText(s, 404, "Not Found", "text/plain", "Not Found");
-            return;
+            return SendHttpText(s, 404, "Not Found", "text/plain", "Not Found", {}, keep_alive);
         }
         WIN32_FILE_ATTRIBUTE_DATA fad{};
         if (!GetFileAttributesExW(local.c_str(), GetFileExInfoStandard, &fad)) {
-            SendHttpText(s, 404, "Not Found", "text/plain", "Not Found");
-            return;
+            return SendHttpText(s, 404, "Not Found", "text/plain", "Not Found", {}, keep_alive);
         }
         const bool is_dir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         const size_t sl = clean.find_last_of(L'/');
@@ -499,10 +514,10 @@ void HandleWebDavPropfind(SOCKET s, const ShareConfig& cfg, const std::wstring& 
         }
     }
     xml << "</D:multistatus>";
-    SendHttpText(s, 207, "Multi-Status", "application/xml; charset=utf-8", xml.str(), "DAV: 1, 2\r\n");
+    return SendHttpText(s, 207, "Multi-Status", "application/xml; charset=utf-8", xml.str(), "DAV: 1, 2\r\n", keep_alive);
 }
 
-void HandleBrowserDir(SOCKET s, const ShareConfig& cfg, const std::wstring& sub_uri) {
+bool HandleBrowserDir(SOCKET s, const ShareConfig& cfg, const std::wstring& sub_uri, bool keep_alive) {
     std::wstring clean = sub_uri;
     while (!clean.empty() && clean.front() == L'/') clean.erase(clean.begin());
     while (!clean.empty() && clean.back() == L'/') clean.pop_back();
@@ -531,19 +546,16 @@ void HandleBrowserDir(SOCKET s, const ShareConfig& cfg, const std::wstring& sub_
     } else {
         std::wstring local;
         if (!ResolveShareSubpath(cfg, clean, local, nullptr)) {
-            SendHttpText(s, 404, "Not Found", "text/plain; charset=utf-8", "404 Not Found");
-            return;
+            return SendHttpText(s, 404, "Not Found", "text/plain; charset=utf-8", "404 Not Found", {}, keep_alive);
         }
         const DWORD attr = GetFileAttributesW(local.c_str());
         if (attr == INVALID_FILE_ATTRIBUTES) {
-            SendHttpText(s, 404, "Not Found", "text/plain; charset=utf-8", "404 Not Found");
-            return;
+            return SendHttpText(s, 404, "Not Found", "text/plain; charset=utf-8", "404 Not Found", {}, keep_alive);
         }
         if ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
             const size_t sl = clean.find_last_of(L'/');
             const std::wstring fname = (sl == std::wstring::npos) ? clean : clean.substr(sl + 1);
-            SendFileWithRange(s, local, fname, "", false, true);
-            return;
+            return SendFileWithRange(s, local, fname, "", false, true, keep_alive);
         }
         const size_t sl = clean.find_last_of(L'/');
         const std::string parent_href = (sl == std::wstring::npos)
@@ -579,27 +591,24 @@ void HandleBrowserDir(SOCKET s, const ShareConfig& cfg, const std::wstring& sub_
         }
     }
     html << "</div></div></body></html>";
-    SendHttpText(s, 200, "OK", "text/html; charset=utf-8", html.str());
+    return SendHttpText(s, 200, "OK", "text/html; charset=utf-8", html.str(), {}, keep_alive);
 }
 
-void HandleWebDavMoveOrCopy(SOCKET s, const ShareConfig& cfg, const std::wstring& src_sub,
+bool HandleWebDavMoveOrCopy(SOCKET s, const ShareConfig& cfg, const std::wstring& src_sub,
                             const std::string& dest_hdr, bool allow_overwrite,
-                            bool is_move, int depth) {
+                            bool is_move, int depth, bool keep_alive) {
     std::wstring src_local;
     ShareItem src_item;
     bool src_is_root = false;
     if (!ResolveShareSubpath(cfg, src_sub, src_local, &src_item, &src_is_root)) {
-        SendHttpText(s, 404, "Not Found", "text/plain", "Not Found");
-        return;
+        return SendHttpText(s, 404, "Not Found", "text/plain", "Not Found", {}, keep_alive);
     }
     const DWORD src_attr = GetFileAttributesW(src_local.c_str());
     if (src_attr == INVALID_FILE_ATTRIBUTES) {
-        SendHttpText(s, 404, "Not Found", "text/plain", "Not Found");
-        return;
+        return SendHttpText(s, 404, "Not Found", "text/plain", "Not Found", {}, keep_alive);
     }
     if (is_move && (src_is_root || src_item.read_only)) {
-        SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "只读共享或共享根目录禁止移动");
-        return;
+        return SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "只读共享或共享根目录禁止移动", {}, keep_alive);
     }
 
     const std::wstring dst_sub = ParseDestinationDavSubpath(dest_hdr);
@@ -607,41 +616,35 @@ void HandleWebDavMoveOrCopy(SOCKET s, const ShareConfig& cfg, const std::wstring
     ShareItem dst_item;
     bool dst_is_root = false;
     if (dst_sub.empty() || !ResolveShareSubpath(cfg, dst_sub, dst_local, &dst_item, &dst_is_root) || dst_is_root) {
-        SendHttpText(s, 400, "Bad Request", "text/plain; charset=utf-8", "无效的 Destination 目标路径");
-        return;
+        return SendHttpText(s, 400, "Bad Request", "text/plain; charset=utf-8", "无效的 Destination 目标路径", {}, keep_alive);
     }
     if (dst_item.read_only) {
-        SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "目标共享为只读，禁止写入");
-        return;
+        return SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "目标共享为只读，禁止写入", {}, keep_alive);
     }
 
     const bool src_is_dir = (src_attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
     if (_wcsicmp(src_local.c_str(), dst_local.c_str()) == 0 ||
         (src_is_dir && IsLocalSubPathOf(dst_local, src_local))) {
-        SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "无法移动或复制到自身或子目录中");
-        return;
+        return SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "无法移动或复制到自身或子目录中", {}, keep_alive);
     }
 
     const std::filesystem::path dst_fs_path(dst_local);
     std::error_code ec;
     if (dst_fs_path.has_parent_path() && !std::filesystem::exists(dst_fs_path.parent_path(), ec)) {
-        SendHttpText(s, 409, "Conflict", "text/plain; charset=utf-8", "目标父目录不存在");
-        return;
+        return SendHttpText(s, 409, "Conflict", "text/plain; charset=utf-8", "目标父目录不存在", {}, keep_alive);
     }
 
     const DWORD dst_attr = GetFileAttributesW(dst_local.c_str());
     const bool dst_existed = (dst_attr != INVALID_FILE_ATTRIBUTES);
     if (dst_existed && !allow_overwrite) {
-        SendHttpText(s, 412, "Precondition Failed", "text/plain; charset=utf-8",
-                     "目标文件或目录已存在 (Overwrite: F)");
-        return;
+        return SendHttpText(s, 412, "Precondition Failed", "text/plain; charset=utf-8",
+                            "目标文件或目录已存在 (Overwrite: F)", {}, keep_alive);
     }
 
     if (dst_existed) {
         std::filesystem::remove_all(dst_fs_path, ec);
         if (ec) {
-            SendHttpText(s, 500, "Internal Server Error", "text/plain; charset=utf-8", "无法覆盖已存在的目标项");
-            return;
+            return SendHttpText(s, 500, "Internal Server Error", "text/plain; charset=utf-8", "无法覆盖已存在的目标项", {}, keep_alive);
         }
     }
 
@@ -673,18 +676,18 @@ void HandleWebDavMoveOrCopy(SOCKET s, const ShareConfig& cfg, const std::wstring
     }
 
     if (!ok) {
-        SendHttpText(s, 500, "Internal Server Error", "text/plain; charset=utf-8",
-                     is_move ? "移动或重命名失败" : "复制失败");
-        return;
+        return SendHttpText(s, 500, "Internal Server Error", "text/plain; charset=utf-8",
+                            is_move ? "移动或重命名失败" : "复制失败", {}, keep_alive);
     }
-    SendHttpText(s, dst_existed ? 204 : 201, dst_existed ? "No Content" : "Created", "text/plain", "");
+    return SendHttpText(s, dst_existed ? 204 : 201, dst_existed ? "No Content" : "Created", "text/plain", "", {}, keep_alive);
 }
 
 // ---------------------------------------------------------------------------
 // Blink Dual-End WebDAV Fast Thumbnail Direct-Out (?blink_thumb=<px>)
 // - Server clamp: clamp(px, 64, 512)
 // - Mandatory response header: X-Blink-Thumb: 1 (200 OK) or X-Blink-Thumb: 0 (404 Not Found)
-// - Process-wide 128-entry / 12 MiB LRU cache keyed by lower_path|size|mtime|clamped_px
+// - Process-wide 512-entry / 32 MiB LRU cache keyed by lower_path|size|mtime|clamped_px
+// - HTTP/1.1 Keep-Alive persistent connection reuse + WIC native JPEG DCT scaling
 // ---------------------------------------------------------------------------
 struct ServerThumbLruEntry {
     std::string bytes;
@@ -704,8 +707,8 @@ ServerThumbLruState& ServerThumbLru() {
     return st;
 }
 
-constexpr size_t kMaxServerThumbLruEntries = 128;
-constexpr size_t kMaxServerThumbLruBytes   = 12ULL * 1024ULL * 1024ULL;
+constexpr size_t kMaxServerThumbLruEntries = 512;
+constexpr size_t kMaxServerThumbLruBytes   = 32ULL * 1024ULL * 1024ULL;
 constexpr size_t kMaxSingleThumbBytes      = 2ULL * 1024ULL * 1024ULL;
 
 bool TryParseBlinkThumbQueryPx(const std::string& query_raw, int& out_clamped_px) {
@@ -778,6 +781,64 @@ WICBitmapTransformOptions QueryServerExifTransform(IWICBitmapFrameDecode* frame)
     }
 }
 
+bool TryServerWicSourceTransformDct(IWICImagingFactory* fac,
+                                    IWICBitmapFrameDecode* frame,
+                                    UINT sw,
+                                    UINT sh,
+                                    UINT target_w,
+                                    UINT target_h,
+                                    ComPtr<IWICBitmap>& out_bmp,
+                                    UINT& out_dct_w,
+                                    UINT& out_dct_h,
+                                    std::vector<uint8_t>& backing_buf) {
+    out_bmp.Reset();
+    out_dct_w = 0;
+    out_dct_h = 0;
+    if (!fac || !frame || target_w == 0 || target_h == 0) return false;
+
+    ComPtr<IWICBitmapSourceTransform> xform;
+    if (FAILED(frame->QueryInterface(IID_PPV_ARGS(&xform))) || !xform) return false;
+
+    UINT cw = target_w;
+    UINT ch = target_h;
+    if (FAILED(xform->GetClosestSize(&cw, &ch)) || cw == 0 || ch == 0) return false;
+    if (cw >= sw && ch >= sh) return false;
+
+    WICPixelFormatGUID cfmt = GUID_WICPixelFormat32bppBGRA;
+    if (FAILED(xform->GetClosestPixelFormat(&cfmt))) return false;
+
+    ComPtr<IWICComponentInfo> cinfo;
+    ComPtr<IWICPixelFormatInfo> pfinfo;
+    UINT bpp = 0;
+    if (FAILED(fac->CreateComponentInfo(cfmt, &cinfo)) || !cinfo ||
+        FAILED(cinfo.As(&pfinfo)) || !pfinfo ||
+        FAILED(pfinfo->GetBitsPerPixel(&bpp)) || bpp == 0) {
+        return false;
+    }
+
+    const uint64_t stride64 = ((static_cast<uint64_t>(cw) * bpp + 31ULL) / 32ULL) * 4ULL;
+    const uint64_t total64 = stride64 * static_cast<uint64_t>(ch);
+    if (stride64 == 0 || total64 == 0 || total64 > 64ULL * 1024ULL * 1024ULL) return false;
+
+    const UINT stride = static_cast<UINT>(stride64);
+    backing_buf.resize(static_cast<size_t>(total64));
+    if (FAILED(xform->CopyPixels(nullptr, cw, ch, &cfmt, WICBitmapTransformRotate0,
+                                 stride, static_cast<UINT>(backing_buf.size()), backing_buf.data()))) {
+        backing_buf.clear();
+        return false;
+    }
+
+    if (FAILED(fac->CreateBitmapFromMemory(cw, ch, cfmt, stride,
+                                           static_cast<UINT>(backing_buf.size()),
+                                           backing_buf.data(), &out_bmp)) || !out_bmp) {
+        backing_buf.clear();
+        return false;
+    }
+    out_dct_w = cw;
+    out_dct_h = ch;
+    return true;
+}
+
 bool DecodeWicToStraightBgra(IWICImagingFactory* fac, IWICBitmapDecoder* dec, int max_px,
                              uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_bgra) {
     if (!fac || !dec || max_px <= 0) return false;
@@ -792,10 +853,44 @@ bool DecodeWicToStraightBgra(IWICImagingFactory* fac, IWICBitmapDecoder* dec, in
     UINT dh = std::max<UINT>(1, static_cast<UINT>(std::round(sh * sc)));
 
     ComPtr<IWICBitmapSource> src = frame;
-    if (dw != sw || dh != sh) {
+    UINT cur_w = sw;
+    UINT cur_h = sh;
+    std::vector<uint8_t> dct_backing;
+
+    const UINT u_max_px = static_cast<UINT>(max_px);
+    if (std::max(sw, sh) > u_max_px * 2) {
+        ComPtr<IWICBitmapSource> emb;
+        if (SUCCEEDED(frame->GetThumbnail(&emb)) && emb) {
+            UINT tw = 0, th = 0;
+            if (SUCCEEDED(emb->GetSize(&tw, &th)) && tw > 0 && th > 0 && std::max(tw, th) >= u_max_px) {
+                const double src_ar = static_cast<double>(sw) / static_cast<double>(sh);
+                const double emb_ar = static_cast<double>(tw) / static_cast<double>(th);
+                if (std::abs(src_ar - emb_ar) <= 0.03 * std::max(1.0, src_ar)) {
+                    src = emb;
+                    cur_w = tw;
+                    cur_h = th;
+                }
+            }
+        }
+    }
+
+    if (src.Get() == frame.Get() && std::max(sw, sh) >= u_max_px * 2) {
+        ComPtr<IWICBitmap> dct_bmp;
+        UINT dct_w = 0, dct_h = 0;
+        if (TryServerWicSourceTransformDct(fac, frame.Get(), sw, sh, dw, dh, dct_bmp, dct_w, dct_h, dct_backing)) {
+            src = dct_bmp;
+            cur_w = dct_w;
+            cur_h = dct_h;
+        }
+    }
+
+    if (dw != cur_w || dh != cur_h) {
         ComPtr<IWICBitmapScaler> scaler;
+        const WICBitmapInterpolationMode interp = (cur_w <= dw * 3 && cur_h <= dh * 3)
+            ? WICBitmapInterpolationModeHighQualityCubic
+            : WICBitmapInterpolationModeFant;
         if (SUCCEEDED(fac->CreateBitmapScaler(&scaler)) && scaler &&
-            SUCCEEDED(scaler->Initialize(frame.Get(), dw, dh, WICBitmapInterpolationModeFant))) {
+            SUCCEEDED(scaler->Initialize(src.Get(), dw, dh, interp))) {
             src = scaler;
         }
     }
@@ -1081,7 +1176,7 @@ bool GenerateServerThumbnailBytes(const std::wstring& local_path, bool is_cloud_
         }
     }
 
-    // 2. Direct WIC decoding with EXIF orientation for local hydrated images
+    // 2. Direct WIC decoding with EXIF orientation & native JPEG DCT block downscaling for local hydrated images
     if (!decoded && !is_cloud_offline && cat == core::FileCategory::Image) {
         const std::wstring open_p = ToLongPathForServer(local_path);
         HANDLE hf = CreateFileW(open_p.c_str(), GENERIC_READ,
@@ -1137,33 +1232,31 @@ bool GenerateServerThumbnailBytes(const std::wstring& local_path, bool is_cloud_
     return EncodeBgraToWicStreamBytes(fac.Get(), w, h, bgra, false, 0.65f, out_bytes, out_content_type);
 }
 
-void SendBlinkThumbNotFound(SOCKET s, bool head_only) {
+bool SendBlinkThumbNotFound(SOCKET s, bool head_only, bool keep_alive) {
     const std::string body = head_only ? std::string{} : std::string("No thumbnail");
     std::ostringstream oss;
     oss << "HTTP/1.1 404 Not Found\r\n"
         << "X-Blink-Thumb: 0\r\n"
         << "Content-Type: text/plain; charset=utf-8\r\n"
         << "Content-Length: " << (head_only ? 0 : body.size()) << "\r\n"
-        << "Connection: close\r\n\r\n";
-    const std::string hdr = oss.str();
-    SendAll(s, hdr.data(), hdr.size());
-    if (!body.empty()) SendAll(s, body.data(), body.size());
+        << ConnectionHeaderBlock(keep_alive) << "\r\n";
+    std::string pkt = oss.str();
+    if (!body.empty()) pkt.append(body);
+    return SendAll(s, pkt.data(), pkt.size());
 }
 
-void HandleWebDavBlinkThumb(SOCKET s, const ShareConfig& cfg, const std::wstring& sub,
-                            int clamped_px, bool head_only) {
+bool HandleWebDavBlinkThumb(SOCKET s, const ShareConfig& cfg, const std::wstring& sub,
+                            int clamped_px, bool head_only, bool keep_alive) {
     std::wstring local;
     if (!ResolveShareSubpath(cfg, sub, local, nullptr)) {
-        SendBlinkThumbNotFound(s, head_only);
-        return;
+        return SendBlinkThumbNotFound(s, head_only, keep_alive);
     }
 
     const std::wstring open_p = ToLongPathForServer(local);
     WIN32_FILE_ATTRIBUTE_DATA fad{};
     if (!GetFileAttributesExW(open_p.c_str(), GetFileExInfoStandard, &fad) ||
         (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        SendBlinkThumbNotFound(s, head_only);
-        return;
+        return SendBlinkThumbNotFound(s, head_only, keep_alive);
     }
 
     const uint64_t fsize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
@@ -1193,8 +1286,7 @@ void HandleWebDavBlinkThumb(SOCKET s, const ShareConfig& cfg, const std::wstring
     if (!hit_lru) {
         if (!GenerateServerThumbnailBytes(local, is_cloud_offline, clamped_px, thumb_bytes, content_type) ||
             thumb_bytes.empty() || thumb_bytes.size() > kMaxSingleThumbBytes) {
-            SendBlinkThumbNotFound(s, head_only);
-            return;
+            return SendBlinkThumbNotFound(s, head_only, keep_alive);
         }
         auto& lru = ServerThumbLru();
         std::lock_guard<std::mutex> lk(lru.mu);
@@ -1225,12 +1317,34 @@ void HandleWebDavBlinkThumb(SOCKET s, const ShareConfig& cfg, const std::wstring
         << "Content-Length: " << thumb_bytes.size() << "\r\n"
         << "Cache-Control: public, max-age=86400\r\n"
         << "Last-Modified: " << last_mod << "\r\n"
-        << "Connection: close\r\n\r\n";
-    const std::string hdr_s = hdr.str();
-    SendAll(s, hdr_s.data(), hdr_s.size());
-    if (!head_only) {
-        SendAll(s, thumb_bytes.data(), thumb_bytes.size());
+        << ConnectionHeaderBlock(keep_alive) << "\r\n";
+    std::string pkt = hdr.str();
+    if (!head_only && thumb_bytes.size() <= 131072) {
+        // Coalesce HTTP header + thumbnail payload into a single send() to eliminate Nagle + Delayed-ACK latency!
+        pkt.append(thumb_bytes);
+        return SendAll(s, pkt.data(), pkt.size());
     }
+    if (!SendAll(s, pkt.data(), pkt.size())) return false;
+    return head_only || SendAll(s, thumb_bytes.data(), thumb_bytes.size());
+}
+
+bool WaitReadableWithStopCheck(SOCKET s, int total_timeout_ms) {
+    int waited = 0;
+    while (waited < total_timeout_ms) {
+        if (!g_srv_running.load()) return false;
+        const int slice_ms = std::min(200, total_timeout_ms - waited);
+        fd_set rfds{};
+        FD_ZERO(&rfds);
+        FD_SET(s, &rfds);
+        timeval tv{};
+        tv.tv_sec = slice_ms / 1000;
+        tv.tv_usec = (slice_ms % 1000) * 1000;
+        const int rc = select(0, &rfds, nullptr, nullptr, &tv);
+        if (rc > 0) return true;
+        if (rc < 0) return false;
+        waited += slice_ms;
+    }
+    return false;
 }
 
 void HandleClientConnection(SOCKET s) {
@@ -1238,276 +1352,309 @@ void HandleClientConnection(SOCKET s) {
     DWORD sto = 30000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rto), sizeof(rto));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sto), sizeof(sto));
+    BOOL nodelay = TRUE;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
 
-    std::string req;
-    req.reserve(4096);
-    char chunk[2048]{};
-    size_t hdr_end = std::string::npos;
-    while (req.size() < 65536) {
-        const int n = recv(s, chunk, sizeof(chunk), 0);
-        if (n <= 0) break;
-        req.append(chunk, static_cast<size_t>(n));
-        hdr_end = req.find("\r\n\r\n");
-        if (hdr_end != std::string::npos) break;
-    }
-    if (hdr_end == std::string::npos) { closesocket(s); return; }
+    std::string recv_buf;
+    recv_buf.reserve(4096);
+    char chunk[4096]{};
 
-    std::istringstream iss(req.substr(0, hdr_end));
-    std::string method, raw_uri, ver;
-    iss >> method >> raw_uri >> ver;
-    if (method.empty() || raw_uri.empty()) { closesocket(s); return; }
-
-    const size_t qpos = raw_uri.find('?');
-    const std::string uri_path_enc = (qpos == std::string::npos) ? raw_uri : raw_uri.substr(0, qpos);
-    const std::string query_raw = (qpos == std::string::npos) ? std::string{} : raw_uri.substr(qpos + 1);
-    const std::wstring uri_path = detail::Utf8ToWide(UrlDecodeUtf8(uri_path_enc));
-    int blink_thumb_px = 240;
-    const bool has_blink_thumb = TryParseBlinkThumbQueryPx(query_raw, blink_thumb_px);
-
-    std::string auth_hdr, range_hdr, dest_hdr, overwrite_hdr, transfer_enc_hdr, if_none_match_hdr, expect_hdr;
-    int depth = 1;
-    uint64_t content_len = 0;
-    bool has_content_len = false;
-    std::string line;
-    std::getline(iss, line);
-    while (std::getline(iss, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        const size_t col = line.find(':');
-        if (col == std::string::npos) continue;
-        std::string k = line.substr(0, col);
-        std::string v = line.substr(col + 1);
-        while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
-        while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
-        if (_stricmp(k.c_str(), "Authorization") == 0) auth_hdr = v;
-        else if (_stricmp(k.c_str(), "Range") == 0) range_hdr = v;
-        else if (_stricmp(k.c_str(), "Depth") == 0) depth = (v == "0") ? 0 : 1;
-        else if (_stricmp(k.c_str(), "Content-Length") == 0) {
-            content_len = _strtoui64(v.c_str(), nullptr, 10);
-            has_content_len = true;
+    constexpr int kMaxKeepAliveReqs = 128;
+    for (int req_idx = 0; req_idx < kMaxKeepAliveReqs && g_srv_running.load(); ++req_idx) {
+        size_t hdr_end = recv_buf.find("\r\n\r\n");
+        if (hdr_end == std::string::npos && req_idx > 0) {
+            // Idle Keep-Alive wait (5s max, polled in 200ms slices so StopShareServer exits immediately)
+            if (!WaitReadableWithStopCheck(s, 5000)) break;
         }
-        else if (_stricmp(k.c_str(), "Transfer-Encoding") == 0) transfer_enc_hdr = v;
-        else if (_stricmp(k.c_str(), "Destination") == 0) dest_hdr = v;
-        else if (_stricmp(k.c_str(), "Overwrite") == 0) overwrite_hdr = v;
-        else if (_stricmp(k.c_str(), "If-None-Match") == 0) if_none_match_hdr = v;
-        else if (_stricmp(k.c_str(), "Expect") == 0) expect_hdr = v;
-    }
-
-    // Drain small non-PUT request bodies (e.g., PROPFIND/PROPPATCH/LOCK XML) before responding
-    // so closing the socket never triggers a Winsock TCP RST on unread SO_RCVBUF bytes.
-    const size_t hdr_body_off = hdr_end + 4;
-    if (method != "PUT" && has_content_len && content_len > 0 && content_len <= 1048576) {
-        while ((req.size() - hdr_body_off) < content_len) {
-            const size_t need = static_cast<size_t>(content_len - (req.size() - hdr_body_off));
-            const int n = recv(s, chunk, static_cast<int>(std::min(need, sizeof(chunk))), 0);
+        while (hdr_end == std::string::npos && recv_buf.size() < 65536) {
+            const int n = recv(s, chunk, sizeof(chunk), 0);
             if (n <= 0) break;
-            req.append(chunk, static_cast<size_t>(n));
+            recv_buf.append(chunk, static_cast<size_t>(n));
+            hdr_end = recv_buf.find("\r\n\r\n");
         }
-    }
+        if (hdr_end == std::string::npos) break;
 
-    ShareConfig cfg;
-    {
-        std::lock_guard<std::mutex> lock(g_srv_mu);
-        cfg = g_srv_cfg;
-    }
+        std::istringstream iss(recv_buf.substr(0, hdr_end));
+        std::string method, raw_uri, ver;
+        iss >> method >> raw_uri >> ver;
+        if (method.empty() || raw_uri.empty()) break;
 
-    // 1. Single-file temporary direct browser download link: /t/<token>/<filename>
-    if (uri_path.starts_with(L"/t/")) {
-        const std::wstring rest = uri_path.substr(3);
-        const size_t sl = rest.find(L'/');
-        const std::wstring tok = (sl == std::wstring::npos) ? rest : rest.substr(0, sl);
-        const TempFileLink* match = nullptr;
-        for (const auto& tl : cfg.temp_links) {
-            if (tl.token == tok) { match = &tl; break; }
+        const size_t qpos = raw_uri.find('?');
+        const std::string uri_path_enc = (qpos == std::string::npos) ? raw_uri : raw_uri.substr(0, qpos);
+        const std::string query_raw = (qpos == std::string::npos) ? std::string{} : raw_uri.substr(qpos + 1);
+        const std::wstring uri_path = detail::Utf8ToWide(UrlDecodeUtf8(uri_path_enc));
+        int blink_thumb_px = 240;
+        const bool has_blink_thumb = TryParseBlinkThumbQueryPx(query_raw, blink_thumb_px);
+
+        std::string auth_hdr, range_hdr, dest_hdr, overwrite_hdr, transfer_enc_hdr, if_none_match_hdr, expect_hdr, conn_hdr;
+        int depth = 1;
+        uint64_t content_len = 0;
+        bool has_content_len = false;
+        std::string line;
+        std::getline(iss, line);
+        while (std::getline(iss, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const size_t col = line.find(':');
+            if (col == std::string::npos) continue;
+            std::string k = line.substr(0, col);
+            std::string v = line.substr(col + 1);
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+            while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
+            if (_stricmp(k.c_str(), "Authorization") == 0) auth_hdr = v;
+            else if (_stricmp(k.c_str(), "Range") == 0) range_hdr = v;
+            else if (_stricmp(k.c_str(), "Depth") == 0) depth = (v == "0") ? 0 : 1;
+            else if (_stricmp(k.c_str(), "Content-Length") == 0) {
+                content_len = _strtoui64(v.c_str(), nullptr, 10);
+                has_content_len = true;
+            }
+            else if (_stricmp(k.c_str(), "Transfer-Encoding") == 0) transfer_enc_hdr = v;
+            else if (_stricmp(k.c_str(), "Destination") == 0) dest_hdr = v;
+            else if (_stricmp(k.c_str(), "Overwrite") == 0) overwrite_hdr = v;
+            else if (_stricmp(k.c_str(), "If-None-Match") == 0) if_none_match_hdr = v;
+            else if (_stricmp(k.c_str(), "Expect") == 0) expect_hdr = v;
+            else if (_stricmp(k.c_str(), "Connection") == 0) conn_hdr = v;
         }
-        if (!match) {
-            SendHttpText(s, 404, "Not Found", "text/plain; charset=utf-8", "临时分享链接不存在或已失效");
+
+        const bool is_http11 = (ver == "HTTP/1.1");
+        bool keep_alive =
+            (req_idx + 1 < kMaxKeepAliveReqs) &&
+            g_srv_running.load() &&
+            ((is_http11 && !StrContainsCaseInsensitive(conn_hdr, "close")) ||
+             (!is_http11 && StrContainsCaseInsensitive(conn_hdr, "keep-alive")));
+
+        if (method == "PUT" || uri_path.starts_with(L"/t/") ||
+            StrContainsCaseInsensitive(transfer_enc_hdr, "chunked") ||
+            (has_content_len && content_len > 1048576)) {
+            keep_alive = false;
+        }
+
+        // Drain small non-PUT request bodies (e.g., PROPFIND/PROPPATCH/LOCK XML) cleanly while preserving
+        // any pipelined bytes belonging to the next Keep-Alive request!
+        const size_t hdr_body_off = hdr_end + 4;
+        std::string req;
+        if (method == "PUT") {
+            req = std::move(recv_buf);
+            recv_buf.clear();
         } else {
-            SendFileWithRange(s, match->local_path, match->file_name, range_hdr, method == "HEAD", true);
+            const size_t body_need = (has_content_len && content_len <= 1048576) ? static_cast<size_t>(content_len) : 0;
+            bool body_drained = true;
+            while ((recv_buf.size() - hdr_body_off) < body_need) {
+                const size_t rem_body = body_need - (recv_buf.size() - hdr_body_off);
+                const int n = recv(s, chunk, static_cast<int>(std::min(rem_body, sizeof(chunk))), 0);
+                if (n <= 0) { body_drained = false; break; }
+                recv_buf.append(chunk, static_cast<size_t>(n));
+            }
+            if (!body_drained) break;
+            recv_buf.erase(0, hdr_body_off + body_need);
         }
-        GracefulCloseHttpSocket(s);
-        return;
-    }
 
-    // 2. All folder/drive endpoints require independent Blink Basic Auth when require_auth == true
-    if (!CheckBasicAuth(cfg, auth_hdr)) {
-        SendUnauthorized(s);
-        GracefulCloseHttpSocket(s);
-        return;
-    }
-
-    // 3. WebDAV endpoint (/dav/... OR root WebDAV mount http://ip:port/ with full RFC 4918 Class 2 verbs!)
-    const bool explicit_dav_uri = (uri_path == L"/dav" || uri_path.starts_with(L"/dav/"));
-    const bool is_dav_method = (method == "PROPFIND" || method == "PROPPATCH" || method == "OPTIONS" ||
-                                method == "MKCOL" || method == "PUT" || method == "DELETE" ||
-                                method == "MOVE" || method == "COPY" || method == "LOCK" || method == "UNLOCK");
-    const bool is_root_dav_get = cfg.enable_webdav &&
-                                 (method == "GET" || method == "HEAD") &&
-                                 !explicit_dav_uri &&
-                                 (has_blink_thumb || (uri_path != L"/" && !uri_path.starts_with(L"/browse")));
-    if (explicit_dav_uri || (cfg.enable_webdav && is_dav_method) || is_root_dav_get) {
-        if (!cfg.enable_webdav) {
-            SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "WebDAV 文件共享未启用（当前为仅浏览器下载模式）");
-            GracefulCloseHttpSocket(s);
-            return;
+        ShareConfig cfg;
+        {
+            std::lock_guard<std::mutex> lock(g_srv_mu);
+            cfg = g_srv_cfg;
         }
-        const std::wstring dav_prefix = explicit_dav_uri ? L"/dav" : L"";
-        const std::wstring sub = ExtractDavSubpathFromUri(uri_path);
-        if (method == "OPTIONS") {
-            SendHttpText(s, 200, "OK", "text/plain", "",
-                         "DAV: 1, 2\r\nAllow: OPTIONS, PROPFIND, PROPPATCH, GET, HEAD, PUT, MKCOL, DELETE, MOVE, COPY, LOCK, UNLOCK\r\nMS-Author-Via: DAV\r\n");
-        } else if (method == "PROPFIND") {
-            HandleWebDavPropfind(s, cfg, sub, depth, dav_prefix);
-        } else if (method == "PROPPATCH") {
-            const std::string href_u8 = detail::WideToUtf8(detail::UrlEncodePath(uri_path.empty() ? L"/" : uri_path));
-            const std::string body_xml =
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
-                "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>" + XmlEscape(href_u8) +
-                "</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>";
-            SendHttpText(s, 207, "Multi-Status", "application/xml; charset=utf-8", body_xml, "DAV: 1, 2\r\n");
-        } else if (method == "LOCK") {
-            const std::string tok = "opaquelocktoken:blink-" + detail::WideToUtf8(GenerateShareToken().substr(0, 16));
-            const std::string href_u8 = detail::WideToUtf8(detail::UrlEncodePath(uri_path.empty() ? L"/" : uri_path));
-            const std::string lock_xml =
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
-                "<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>"
-                "<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope>"
-                "<D:depth>infinity</D:depth><D:timeout>Second-3600</D:timeout>"
-                "<D:locktoken><D:href>" + tok + "</D:href></D:locktoken>"
-                "<D:lockroot><D:href>" + XmlEscape(href_u8) + "</D:href></D:lockroot>"
-                "</D:activelock></D:lockdiscovery></D:prop>";
-            SendHttpText(s, 200, "OK", "application/xml; charset=utf-8", lock_xml,
-                         "DAV: 1, 2\r\nLock-Token: <" + tok + ">\r\n");
-        } else if (method == "UNLOCK") {
-            SendHttpText(s, 204, "No Content", "text/plain", "", "DAV: 1, 2\r\n");
-        } else if (method == "GET" || method == "HEAD") {
-            if (has_blink_thumb) {
-                HandleWebDavBlinkThumb(s, cfg, sub, blink_thumb_px, method == "HEAD");
+
+        // 1. Single-file temporary direct browser download link: /t/<token>/<filename>
+        if (uri_path.starts_with(L"/t/")) {
+            const std::wstring rest = uri_path.substr(3);
+            const size_t sl = rest.find(L'/');
+            const std::wstring tok = (sl == std::wstring::npos) ? rest : rest.substr(0, sl);
+            const TempFileLink* match = nullptr;
+            for (const auto& tl : cfg.temp_links) {
+                if (tl.token == tok) { match = &tl; break; }
+            }
+            if (!match) {
+                SendHttpText(s, 404, "Not Found", "text/plain; charset=utf-8", "临时分享链接不存在或已失效", {}, false);
             } else {
-                std::wstring local;
-                if (!ResolveShareSubpath(cfg, sub, local, nullptr)) {
-                    SendHttpText(s, 404, "Not Found", "text/plain", "Not Found");
-                } else {
-                    const DWORD attr = GetFileAttributesW(local.c_str());
-                    if (attr == INVALID_FILE_ATTRIBUTES) {
-                        SendHttpText(s, 404, "Not Found", "text/plain", "Not Found");
-                    } else if (attr & FILE_ATTRIBUTE_DIRECTORY) {
-                        HandleBrowserDir(s, cfg, sub);
-                    } else {
-                        SendFileWithRange(s, local, L"", range_hdr, method == "HEAD", false);
-                    }
-                }
+                SendFileWithRange(s, match->local_path, match->file_name, range_hdr, method == "HEAD", true, false);
             }
-        } else if (method == "MOVE" || method == "COPY") {
-            const bool allow_overwrite = (_stricmp(overwrite_hdr.c_str(), "F") != 0);
-            HandleWebDavMoveOrCopy(s, cfg, sub, dest_hdr, allow_overwrite, method == "MOVE", depth);
-        } else if (method == "MKCOL" || method == "DELETE" || method == "PUT") {
-            std::wstring local;
-            ShareItem item;
-            bool is_share_root = false;
-            if (!ResolveShareSubpath(cfg, sub, local, &item, &is_share_root)) {
-                SendHttpText(s, 404, "Not Found", "text/plain", "Not Found");
-            } else if (item.read_only || (method == "DELETE" && is_share_root)) {
-                SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "只读共享禁止写入");
-            } else if (method == "MKCOL") {
-                const bool ok = CreateDirectoryW(local.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
-                SendHttpText(s, ok ? 201 : 405, ok ? "Created" : "Method Not Allowed", "text/plain", "");
-            } else if (method == "DELETE") {
-                std::error_code ec;
-                const bool ok = std::filesystem::remove_all(local, ec) > 0 && !ec;
-                SendHttpText(s, ok ? 204 : 404, ok ? "No Content" : "Not Found", "text/plain", "");
-            } else if (method == "PUT") {
-                const bool existed = (GetFileAttributesW(local.c_str()) != INVALID_FILE_ATTRIBUTES);
-                if (existed && if_none_match_hdr == "*") {
-                    SendHttpText(s, 412, "Precondition Failed", "text/plain; charset=utf-8", "412 Precondition Failed");
-                } else {
-                    if (StrContainsCaseInsensitive(expect_hdr, "100-continue")) {
-                        const char kCont[] = "HTTP/1.1 100 Continue\r\n\r\n";
-                        SendAll(s, kCont, sizeof(kCont) - 1);
-                    }
-                    DWORD put_rto = 120000;
-                    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&put_rto), sizeof(put_rto));
-
-                    HANDLE hf = CreateFileW(local.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                    if (hf == INVALID_HANDLE_VALUE) {
-                        const DWORD err = GetLastError();
-                        SendHttpText(s, (err == ERROR_PATH_NOT_FOUND) ? 409 : 500,
-                                     (err == ERROR_PATH_NOT_FOUND) ? "Conflict" : "Internal Server Error",
-                                     "text/plain", "Cannot create file");
-                    } else {
-                        const size_t body_off = hdr_end + 4;
-                        const bool is_chunked = StrContainsCaseInsensitive(transfer_enc_hdr, "chunked");
-                        bool stream_ok = true;
-                        if (is_chunked) {
-                            const std::string leftover = (body_off < req.size()) ? req.substr(body_off) : std::string{};
-                            stream_ok = ReceiveChunkedBodyToFile(s, leftover, hf);
-                        } else if (has_content_len) {
-                            uint64_t written_total = 0;
-                            if (body_off < req.size() && content_len > 0) {
-                                DWORD w = 0;
-                                const size_t take = static_cast<size_t>(std::min<uint64_t>(req.size() - body_off, content_len));
-                                if (!WriteFile(hf, req.data() + body_off, static_cast<DWORD>(take), &w, nullptr) || w != take) {
-                                    stream_ok = false;
-                                }
-                                written_total += w;
-                            }
-                            std::vector<char> buf(65536);
-                            while (stream_ok && written_total < content_len) {
-                                const int want = static_cast<int>(std::min<uint64_t>(content_len - written_total, buf.size()));
-                                const int n = recv(s, buf.data(), want, 0);
-                                if (n <= 0) { stream_ok = false; break; }
-                                DWORD w = 0;
-                                if (!WriteFile(hf, buf.data(), static_cast<DWORD>(n), &w, nullptr) || w != static_cast<DWORD>(n)) {
-                                    stream_ok = false;
-                                    break;
-                                }
-                                written_total += w;
-                            }
-                        } else {
-                            // Read until EOF when neither Transfer-Encoding: chunked nor Content-Length was supplied
-                            if (body_off < req.size()) {
-                                DWORD w = 0;
-                                const DWORD take = static_cast<DWORD>(req.size() - body_off);
-                                if (!WriteFile(hf, req.data() + body_off, take, &w, nullptr) || w != take) {
-                                    stream_ok = false;
-                                }
-                            }
-                            std::vector<char> buf(65536);
-                            while (stream_ok) {
-                                const int n = recv(s, buf.data(), static_cast<int>(buf.size()), 0);
-                                if (n == 0) break;
-                                if (n < 0) { stream_ok = false; break; }
-                                DWORD w = 0;
-                                if (!WriteFile(hf, buf.data(), static_cast<DWORD>(n), &w, nullptr) || w != static_cast<DWORD>(n)) {
-                                    stream_ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        CloseHandle(hf);
-                        if (!stream_ok) {
-                            if (!existed) DeleteFileW(local.c_str());
-                            SendHttpText(s, 400, "Bad Request", "text/plain", "Incomplete upload stream");
-                        } else {
-                            SendHttpText(s, 201, "Created", "text/plain", "");
-                        }
-                    }
-                }
-            }
-        } else {
-            SendHttpText(s, 405, "Method Not Allowed", "text/plain", "");
+            break;
         }
-        GracefulCloseHttpSocket(s);
-        return;
+
+        // 2. All folder/drive endpoints require independent Blink Basic Auth when require_auth == true
+        if (!CheckBasicAuth(cfg, auth_hdr)) {
+            if (!SendUnauthorized(s, keep_alive) || !keep_alive) break;
+            continue;
+        }
+
+        bool send_ok = false;
+
+        // 3. WebDAV endpoint (/dav/... OR root WebDAV mount http://ip:port/ with full RFC 4918 Class 2 verbs!)
+        const bool explicit_dav_uri = (uri_path == L"/dav" || uri_path.starts_with(L"/dav/"));
+        const bool is_dav_method = (method == "PROPFIND" || method == "PROPPATCH" || method == "OPTIONS" ||
+                                    method == "MKCOL" || method == "PUT" || method == "DELETE" ||
+                                    method == "MOVE" || method == "COPY" || method == "LOCK" || method == "UNLOCK");
+        const bool is_root_dav_get = cfg.enable_webdav &&
+                                     (method == "GET" || method == "HEAD") &&
+                                     !explicit_dav_uri &&
+                                     (has_blink_thumb || (uri_path != L"/" && !uri_path.starts_with(L"/browse")));
+        if (explicit_dav_uri || (cfg.enable_webdav && is_dav_method) || is_root_dav_get) {
+            if (!cfg.enable_webdav) {
+                SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "WebDAV 文件共享未启用（当前为仅浏览器下载模式）", {}, false);
+                break;
+            }
+            const std::wstring dav_prefix = explicit_dav_uri ? L"/dav" : L"";
+            const std::wstring sub = ExtractDavSubpathFromUri(uri_path);
+            if (method == "OPTIONS") {
+                send_ok = SendHttpText(s, 200, "OK", "text/plain", "",
+                    "DAV: 1, 2\r\nAllow: OPTIONS, PROPFIND, PROPPATCH, GET, HEAD, PUT, MKCOL, DELETE, MOVE, COPY, LOCK, UNLOCK\r\nMS-Author-Via: DAV\r\n",
+                    keep_alive);
+            } else if (method == "PROPFIND") {
+                send_ok = HandleWebDavPropfind(s, cfg, sub, depth, dav_prefix, keep_alive);
+            } else if (method == "PROPPATCH") {
+                const std::string href_u8 = detail::WideToUtf8(detail::UrlEncodePath(uri_path.empty() ? L"/" : uri_path));
+                const std::string body_xml =
+                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                    "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>" + XmlEscape(href_u8) +
+                    "</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>";
+                send_ok = SendHttpText(s, 207, "Multi-Status", "application/xml; charset=utf-8", body_xml, "DAV: 1, 2\r\n", keep_alive);
+            } else if (method == "LOCK") {
+                const std::string tok = "opaquelocktoken:blink-" + detail::WideToUtf8(GenerateShareToken().substr(0, 16));
+                const std::string href_u8 = detail::WideToUtf8(detail::UrlEncodePath(uri_path.empty() ? L"/" : uri_path));
+                const std::string lock_xml =
+                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                    "<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>"
+                    "<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope>"
+                    "<D:depth>infinity</D:depth><D:timeout>Second-3600</D:timeout>"
+                    "<D:locktoken><D:href>" + tok + "</D:href></D:locktoken>"
+                    "<D:lockroot><D:href>" + XmlEscape(href_u8) + "</D:href></D:lockroot>"
+                    "</D:activelock></D:lockdiscovery></D:prop>";
+                send_ok = SendHttpText(s, 200, "OK", "application/xml; charset=utf-8", lock_xml,
+                                       "DAV: 1, 2\r\nLock-Token: <" + tok + ">\r\n", keep_alive);
+            } else if (method == "UNLOCK") {
+                send_ok = SendHttpText(s, 204, "No Content", "text/plain", "", "DAV: 1, 2\r\n", keep_alive);
+            } else if (method == "GET" || method == "HEAD") {
+                if (has_blink_thumb) {
+                    send_ok = HandleWebDavBlinkThumb(s, cfg, sub, blink_thumb_px, method == "HEAD", keep_alive);
+                } else {
+                    std::wstring local;
+                    if (!ResolveShareSubpath(cfg, sub, local, nullptr)) {
+                        send_ok = SendHttpText(s, 404, "Not Found", "text/plain", "Not Found", {}, keep_alive);
+                    } else {
+                        const DWORD attr = GetFileAttributesW(local.c_str());
+                        if (attr == INVALID_FILE_ATTRIBUTES) {
+                            send_ok = SendHttpText(s, 404, "Not Found", "text/plain", "Not Found", {}, keep_alive);
+                        } else if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+                            send_ok = HandleBrowserDir(s, cfg, sub, keep_alive);
+                        } else {
+                            send_ok = SendFileWithRange(s, local, L"", range_hdr, method == "HEAD", false, keep_alive);
+                        }
+                    }
+                }
+            } else if (method == "MOVE" || method == "COPY") {
+                const bool allow_overwrite = (_stricmp(overwrite_hdr.c_str(), "F") != 0);
+                send_ok = HandleWebDavMoveOrCopy(s, cfg, sub, dest_hdr, allow_overwrite, method == "MOVE", depth, keep_alive);
+            } else if (method == "MKCOL" || method == "DELETE" || method == "PUT") {
+                std::wstring local;
+                ShareItem item;
+                bool is_share_root = false;
+                if (!ResolveShareSubpath(cfg, sub, local, &item, &is_share_root)) {
+                    send_ok = SendHttpText(s, 404, "Not Found", "text/plain", "Not Found", {}, keep_alive);
+                } else if (item.read_only || (method == "DELETE" && is_share_root)) {
+                    send_ok = SendHttpText(s, 403, "Forbidden", "text/plain; charset=utf-8", "只读共享禁止写入", {}, keep_alive);
+                } else if (method == "MKCOL") {
+                    const bool ok = CreateDirectoryW(local.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+                    send_ok = SendHttpText(s, ok ? 201 : 405, ok ? "Created" : "Method Not Allowed", "text/plain", "", {}, keep_alive);
+                } else if (method == "DELETE") {
+                    std::error_code ec;
+                    const bool ok = std::filesystem::remove_all(local, ec) > 0 && !ec;
+                    send_ok = SendHttpText(s, ok ? 204 : 404, ok ? "No Content" : "Not Found", "text/plain", "", {}, keep_alive);
+                } else if (method == "PUT") {
+                    keep_alive = false;
+                    const bool existed = (GetFileAttributesW(local.c_str()) != INVALID_FILE_ATTRIBUTES);
+                    if (existed && if_none_match_hdr == "*") {
+                        SendHttpText(s, 412, "Precondition Failed", "text/plain; charset=utf-8", "412 Precondition Failed", {}, false);
+                    } else {
+                        if (StrContainsCaseInsensitive(expect_hdr, "100-continue")) {
+                            const char kCont[] = "HTTP/1.1 100 Continue\r\n\r\n";
+                            SendAll(s, kCont, sizeof(kCont) - 1);
+                        }
+                        DWORD put_rto = 120000;
+                        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&put_rto), sizeof(put_rto));
+
+                        HANDLE hf = CreateFileW(local.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        if (hf == INVALID_HANDLE_VALUE) {
+                            const DWORD err = GetLastError();
+                            SendHttpText(s, (err == ERROR_PATH_NOT_FOUND) ? 409 : 500,
+                                         (err == ERROR_PATH_NOT_FOUND) ? "Conflict" : "Internal Server Error",
+                                         "text/plain", "Cannot create file", {}, false);
+                        } else {
+                            const size_t body_off = hdr_body_off;
+                            const bool is_chunked = StrContainsCaseInsensitive(transfer_enc_hdr, "chunked");
+                            bool stream_ok = true;
+                            if (is_chunked) {
+                                const std::string leftover = (body_off < req.size()) ? req.substr(body_off) : std::string{};
+                                stream_ok = ReceiveChunkedBodyToFile(s, leftover, hf);
+                            } else if (has_content_len) {
+                                uint64_t written_total = 0;
+                                if (body_off < req.size() && content_len > 0) {
+                                    DWORD w = 0;
+                                    const size_t take = static_cast<size_t>(std::min<uint64_t>(req.size() - body_off, content_len));
+                                    if (!WriteFile(hf, req.data() + body_off, static_cast<DWORD>(take), &w, nullptr) || w != take) {
+                                        stream_ok = false;
+                                    }
+                                    written_total += w;
+                                }
+                                std::vector<char> buf(65536);
+                                while (stream_ok && written_total < content_len) {
+                                    const int want = static_cast<int>(std::min<uint64_t>(content_len - written_total, buf.size()));
+                                    const int n = recv(s, buf.data(), want, 0);
+                                    if (n <= 0) { stream_ok = false; break; }
+                                    DWORD w = 0;
+                                    if (!WriteFile(hf, buf.data(), static_cast<DWORD>(n), &w, nullptr) || w != static_cast<DWORD>(n)) {
+                                        stream_ok = false;
+                                        break;
+                                    }
+                                    written_total += w;
+                                }
+                            } else {
+                                if (body_off < req.size()) {
+                                    DWORD w = 0;
+                                    const DWORD take = static_cast<DWORD>(req.size() - body_off);
+                                    if (!WriteFile(hf, req.data() + body_off, take, &w, nullptr) || w != take) {
+                                        stream_ok = false;
+                                    }
+                                }
+                                std::vector<char> buf(65536);
+                                while (stream_ok) {
+                                    const int n = recv(s, buf.data(), static_cast<int>(buf.size()), 0);
+                                    if (n == 0) break;
+                                    if (n < 0) { stream_ok = false; break; }
+                                    DWORD w = 0;
+                                    if (!WriteFile(hf, buf.data(), static_cast<DWORD>(n), &w, nullptr) || w != static_cast<DWORD>(n)) {
+                                        stream_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            CloseHandle(hf);
+                            if (!stream_ok) {
+                                if (!existed) DeleteFileW(local.c_str());
+                                SendHttpText(s, 400, "Bad Request", "text/plain", "Incomplete upload stream", {}, false);
+                            } else {
+                                SendHttpText(s, 201, "Created", "text/plain", "", {}, false);
+                            }
+                        }
+                    }
+                }
+            } else {
+                send_ok = SendHttpText(s, 405, "Method Not Allowed", "text/plain", "", {}, keep_alive);
+            }
+            if (!keep_alive || !send_ok) break;
+            continue;
+        }
+
+        // 4. Browser HTML5 download interface (/ or /browse/...)
+        std::wstring browse_sub = L"/";
+        if (uri_path.starts_with(L"/browse")) browse_sub = uri_path.substr(7);
+        if (method == "GET" || method == "HEAD") {
+            send_ok = HandleBrowserDir(s, cfg, browse_sub, keep_alive);
+        } else {
+            send_ok = SendHttpText(s, 405, "Method Not Allowed", "text/plain", "", {}, keep_alive);
+        }
+        if (!keep_alive || !send_ok) break;
     }
 
-    // 4. Browser HTML5 download interface (/ or /browse/...)
-    std::wstring browse_sub = L"/";
-    if (uri_path.starts_with(L"/browse")) browse_sub = uri_path.substr(7);
-    if (method == "GET" || method == "HEAD") {
-        HandleBrowserDir(s, cfg, browse_sub);
-    } else {
-        SendHttpText(s, 405, "Method Not Allowed", "text/plain", "");
-    }
     GracefulCloseHttpSocket(s);
 }
 

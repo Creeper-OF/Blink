@@ -1,5 +1,5 @@
 #ifndef BLINK_VERSION_WSTR
-#define BLINK_VERSION_WSTR L"2.9.7"
+#define BLINK_VERSION_WSTR L"2.9.22"
 #endif
 #include "Blink/Remote/RemoteClient.h"
 #include "RemoteInternal.h"
@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <fstream>
 #include <functional>
 #include <mutex>
@@ -506,6 +507,18 @@ std::string ExtractTagValue(const std::string& xml, const std::string& tag_local
     return {};
 }
 
+bool TryParseContentRangeTotal(const wchar_t* cr, uint64_t& out_total) noexcept {
+    out_total = 0;
+    if (!cr || !*cr) return false;
+    const wchar_t* slash = std::wcschr(cr, L'/');
+    if (!slash || !*(slash + 1) || *(slash + 1) == L'*') return false;
+    wchar_t* endp = nullptr;
+    const uint64_t v = _wcstoui64(slash + 1, &endp, 10);
+    if (endp == slash + 1) return false;
+    out_total = v;
+    return true;
+}
+
 } // namespace
 
 namespace detail {
@@ -552,7 +565,7 @@ HINTERNET AcquirePooledWinHttpConnect(const std::wstring& host, INTERNET_PORT po
         sess = WinHttpOpen(L"BlinkV2/" BLINK_VERSION_WSTR, access,
                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!sess) return nullptr;
-        DWORD max_conns = 16;
+        DWORD max_conns = 24;
         WinHttpSetOption(sess, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &max_conns, sizeof(max_conns));
     }
 
@@ -578,6 +591,193 @@ void ShutdownWinHttpPool() {
         WinHttpCloseHandle(pool.sess_auto_proxy);
         pool.sess_auto_proxy = nullptr;
     }
+}
+
+RemotePartialReadResult WebDavReadHeaderBytes(
+    const RemoteProfile& prof,
+    const std::wstring& remote_path,
+    size_t max_bytes) {
+    RemotePartialReadResult out;
+    const size_t cap = std::clamp<size_t>(max_bytes, 1, 16ULL * 1024ULL * 1024ULL);
+    const auto base = ResolveWebDavEndpoint(prof);
+    if (!base.ok) return out;
+    if (!base.is_https && !prof.allow_http) return out;
+
+    std::wstring cur_url = BuildTargetUrl(base, remote_path);
+    const ParsedUrl orig = ParseEndpointUrl(cur_url);
+    if (!orig.ok) return out;
+
+    bool retried_stale = false;
+    for (int hop = 0; hop < 4; ++hop) {
+        ParsedUrl u = ParseEndpointUrl(cur_url);
+        if (!u.ok) break;
+        if (hop == 0 && prof.port > 0 && !u.explicit_port_in_url) {
+            u.port = prof.port;
+        }
+        if (orig.is_https && !u.is_https) break;
+
+        HINTERNET hConn = AcquirePooledWinHttpConnect(u.host, u.port, u.is_https);
+        if (!hConn) {
+            out.disconnected = true;
+            break;
+        }
+
+        const DWORD req_flags = u.is_https ? WINHTTP_FLAG_SECURE : 0;
+        HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", u.path.c_str(), nullptr,
+                                            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, req_flags);
+        if (!hReq) break;
+
+        WinHttpSetTimeouts(hReq, 3000, 4000, 10000, 12000);
+        DWORD disable_red = WINHTTP_DISABLE_REDIRECTS;
+        WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disable_red, sizeof(disable_red));
+
+        if (u.is_https && prof.allow_self_signed) {
+            DWORD sec = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                        SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+            WinHttpSetOption(hReq, WINHTTP_OPTION_SECURITY_FLAGS, &sec, sizeof(sec));
+        }
+
+        std::wstring hdrs = L"Range: bytes=0-" + std::to_wstring(cap - 1) + L"\r\n";
+        const bool same_host = (_wcsicmp(u.host.c_str(), orig.host.c_str()) == 0 && u.port == orig.port);
+        if (same_host && !prof.username.empty()) {
+            const std::string creds = WideToUtf8(prof.username) + ":" + WideToUtf8(prof.password);
+            hdrs += L"Authorization: Basic " + Utf8ToWide(Base64Encode(creds)) + L"\r\n";
+        }
+        WinHttpAddRequestHeaders(hReq, hdrs.c_str(), static_cast<DWORD>(-1),
+                                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+
+        if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+            !WinHttpReceiveResponse(hReq, nullptr)) {
+            const DWORD err = GetLastError();
+            WinHttpCloseHandle(hReq);
+            if (!retried_stale && (err == ERROR_WINHTTP_CONNECTION_ERROR || err == ERROR_WINHTTP_RESEND_REQUEST)) {
+                retried_stale = true;
+                --hop;
+                continue;
+            }
+            out.disconnected = true;
+            break;
+        }
+
+        DWORD status = 0, st_sz = sizeof(status);
+        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &st_sz, WINHTTP_NO_HEADER_INDEX);
+        out.status_code = status;
+
+        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+            wchar_t loc[2048]{};
+            DWORD loc_sz = sizeof(loc);
+            if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                                    loc, &loc_sz, WINHTTP_NO_HEADER_INDEX)) {
+                cur_url = loc;
+                if (!cur_url.starts_with(L"http://") && !cur_url.starts_with(L"https://")) {
+                    const std::wstring scheme = u.is_https ? L"https://" : L"http://";
+                    cur_url = scheme + u.host + L":" + std::to_wstring(u.port) +
+                              (cur_url.starts_with(L"/") ? cur_url : (L"/" + cur_url));
+                }
+                WinHttpCloseHandle(hReq);
+                continue;
+            }
+        }
+
+        if (status == 416) {
+            wchar_t cr_buf[128]{};
+            DWORD cr_sz = sizeof(cr_buf);
+            uint64_t total_len = 0;
+            if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_HEADER_NAME_BY_INDEX,
+                                    cr_buf, &cr_sz, WINHTTP_NO_HEADER_INDEX) &&
+                TryParseContentRangeTotal(cr_buf, total_len) && total_len == 0) {
+                WinHttpCloseHandle(hReq);
+                out.ok = true;
+                out.is_complete_file = true;
+                out.total_file_size = 0;
+                return out;
+            }
+            WinHttpCloseHandle(hReq);
+            return out;
+        }
+
+        if (status != 200 && status != 206) {
+            out.auth_failed = (status == 401);
+            out.not_found = (status == 404);
+            WinHttpCloseHandle(hReq);
+            return out;
+        }
+
+        uint64_t cr_total = 0;
+        bool has_cr_total = false;
+        if (status == 206) {
+            wchar_t cr_buf[128]{};
+            DWORD cr_sz = sizeof(cr_buf);
+            if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_HEADER_NAME_BY_INDEX,
+                                    cr_buf, &cr_sz, WINHTTP_NO_HEADER_INDEX)) {
+                has_cr_total = TryParseContentRangeTotal(cr_buf, cr_total);
+            }
+        }
+
+        uint64_t cl_len = 0;
+        bool has_cl = false;
+        {
+            wchar_t cl_buf[64]{};
+            DWORD cl_sz = sizeof(cl_buf);
+            if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                                    cl_buf, &cl_sz, WINHTTP_NO_HEADER_INDEX)) {
+                cl_len = _wcstoui64(cl_buf, nullptr, 10);
+                has_cl = true;
+            }
+        }
+
+        const size_t reserve_n = has_cl
+            ? static_cast<size_t>(std::min<uint64_t>(cl_len, cap))
+            : std::min<size_t>(cap, 131072);
+        out.bytes.reserve(reserve_n);
+
+        char buf[32768];
+        DWORD avail = 0;
+        bool reached_eof = false;
+        while (out.bytes.size() < cap) {
+            if (!WinHttpQueryDataAvailable(hReq, &avail)) break;
+            if (avail == 0) {
+                reached_eof = true;
+                break;
+            }
+            const size_t rem_cap = cap - out.bytes.size();
+            const DWORD want = static_cast<DWORD>(std::min<size_t>(static_cast<size_t>(avail), std::min<size_t>(sizeof(buf), rem_cap)));
+            DWORD got = 0;
+            if (!WinHttpReadData(hReq, buf, want, &got)) break;
+            if (got == 0) {
+                reached_eof = true;
+                break;
+            }
+            out.bytes.append(buf, got);
+        }
+
+        // If status == 206 (or 200 with Content-Length <= cap), draining cleanly preserves the warm Keep-Alive socket!
+        // If a naive server ignored Range and returned 200 OK with megabytes remaining, closing hReq aborts immediately!
+        WinHttpCloseHandle(hReq);
+
+        out.ok = true;
+        if (status == 206) {
+            if (has_cr_total) {
+                out.total_file_size = cr_total;
+                out.is_complete_file = (out.bytes.size() >= cr_total);
+            } else {
+                out.is_complete_file = (out.bytes.size() < cap);
+                if (out.is_complete_file) out.total_file_size = out.bytes.size();
+            }
+        } else { // 200 OK
+            if (has_cl) {
+                out.total_file_size = cl_len;
+                out.is_complete_file = (cl_len <= cap && out.bytes.size() == cl_len);
+            } else {
+                out.is_complete_file = (reached_eof && out.bytes.size() < cap);
+                if (out.is_complete_file) out.total_file_size = out.bytes.size();
+            }
+        }
+        return out;
+    }
+    return out;
 }
 
 RemoteOpResult WebDavDownloadStream(
@@ -1085,7 +1285,13 @@ WebDavThumbFetchResult WebDavFetchBlinkThumbnail(const RemoteProfile& prof,
         }
 
         if (xthumb == L"0") {
-            // Peer explicitly speaks ?blink_thumb, and this specific file has no server thumbnail
+            // Peer explicitly speaks ?blink_thumb, and this specific file has no server thumbnail.
+            // Drain tiny 404 body (<= 256 B) before closing hReq so WinHTTP returns the Keep-Alive socket to pool!
+            char drain[256];
+            DWORD davail = 0, dgot = 0;
+            if (WinHttpQueryDataAvailable(hReq, &davail) && davail > 0 && davail <= sizeof(drain)) {
+                WinHttpReadData(hReq, drain, davail, &dgot);
+            }
             WinHttpCloseHandle(hReq);
             set_capability(WebDavThumbCapability::Supported);
             res.outcome = WebDavThumbFetchOutcome::NoThumbOnServer;

@@ -5,6 +5,7 @@
 #include "PropertiesDialog.h"
 #include "RemoteDialog.h"
 #include "RemoteManagerDialog.h"
+#include "RemoteThumbnailPipeline.h"
 #include "ShareManagerDialog.h"
 
 #include "Blink/FileOps/RecycleBinOps.h"
@@ -3070,8 +3071,18 @@ bool BlinkWindow::TryDrawEntryThumbnail(ID2D1DeviceContext* dc, const ui::RectF&
         return ui::TryDrawMediaThumbnail(dc, bounds, full_path, category, is_cloud_offline, false, corner_radius, modified_ft);
     }
 
-    const remote::RemoteProfile prof = remotes_[static_cast<size_t>(pane_remote_idx)];
     const std::wstring cache_key = BuildEntryThumbCacheKey(pane_remote_idx, full_path, size_bytes, modified_ft);
+
+    // Zero-allocation fast path when thumbnail is already Ready, Pending (promoted to LIFO head), or Failed!
+    bool already_known = false;
+    if (ui::TryDrawCachedRemoteThumbnail(dc, bounds, cache_key, category, corner_radius, already_known)) {
+        return true;
+    }
+    if (already_known) {
+        return false;
+    }
+
+    const remote::RemoteProfile prof = remotes_[static_cast<size_t>(pane_remote_idx)];
     const float dpi_scale = std::clamp(host_.Dpi() / 96.0f, 1.0f, 3.0f);
     const int target_px = std::clamp(
         static_cast<int>(std::ceil(std::max(bounds.Width(), bounds.Height()) * dpi_scale * 1.25f)),
@@ -3081,50 +3092,42 @@ bool BlinkWindow::TryDrawEntryThumbnail(ID2D1DeviceContext* dc, const ui::RectF&
         dc, bounds, cache_key, category, corner_radius,
         [prof, full_path, file_name, category, size_bytes, modified_ft, target_px](
             uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_bgra) -> bool {
-            // 1. 0-network fast path if already saved locally!
-            std::wstring saved_local;
-            if (remote::ResolveVerifiedSavedRemoteFile(prof, full_path, size_bytes, modified_ft, saved_local)) {
-                if (category == core::FileCategory::Image &&
-                    ui::ExtractImageThumbnailFromFile(saved_local, out_w, out_h, out_bgra)) {
-                    return true;
-                }
-                if (category == core::FileCategory::Audio &&
-                    ui::ExtractAudioCoverThumbnailFromFile(saved_local, out_w, out_h, out_bgra)) {
-                    return true;
-                }
-            }
+            return FetchRemoteEntryThumbnail(
+                prof, full_path, file_name, category, size_bytes, modified_ft, target_px,
+                out_w, out_h, out_bgra);
+        });
+}
 
-            // 2. Blink Dual-End WebDAV Fast Thumbnail Direct-Out (?blink_thumb=<px>)
-            //    Works across images (including >20 MB RAW/8K), 4K videos, and MP3/FLAC embedded covers
-            //    in single-digit milliseconds, with instant 0-body circuit-breaker on 3rd-party WebDAV!
-            if (prof.protocol == remote::RemoteProtocol::WebDav) {
-                const auto bt = remote::WebDavFetchBlinkThumbnail(prof, full_path, target_px);
-                if (bt.outcome == remote::WebDavThumbFetchOutcome::Hit) {
-                    return ui::ExtractImageThumbnailFromMemory(
-                        bt.image_bytes.data(), bt.image_bytes.size(), out_w, out_h, out_bgra);
-                }
-                if (bt.outcome == remote::WebDavThumbFetchOutcome::NoThumbOnServer) {
-                    return false;
-                }
-            }
+void BlinkWindow::PrefetchEntryThumbnail(const std::wstring& full_path, const std::wstring& file_name,
+                                         core::FileCategory category, uint64_t size_bytes,
+                                         bool is_cloud_offline, int pane_remote_idx,
+                                         uint64_t modified_ft, int target_px) {
+    if (category != core::FileCategory::Video &&
+        category != core::FileCategory::Image &&
+        category != core::FileCategory::Audio) {
+        return;
+    }
+    if (pane_remote_idx < 0 || pane_remote_idx >= static_cast<int>(remotes_.size())) {
+        if (!ui::IsMediaThumbnailKnown(full_path, modified_ft)) {
+            ui::PrefetchMediaThumbnail(full_path, category, is_cloud_offline, modified_ft);
+        }
+        return;
+    }
 
-            // 3. Client-side streaming fallback (SFTP or 3rd-party WebDAV servers)
-            if (category == core::FileCategory::Video) {
-                const std::wstring url = remote::RegisterRemoteStreamUrl(prof, full_path, file_name, size_bytes);
-                if (url.empty()) return false;
-                return ui::ExtractVideoThumbnailFromUrl(url, 320, out_w, out_h, out_bgra);
-            }
-            if (category == core::FileCategory::Image) {
-                constexpr uint64_t kMaxRemoteImgBytes = 20ULL * 1024ULL * 1024ULL;
-                if (size_bytes > kMaxRemoteImgBytes) return false;
-                std::string img_bytes;
-                if (!remote::RemoteDownloadToMemory(prof, full_path, img_bytes, kMaxRemoteImgBytes).ok ||
-                    img_bytes.empty()) {
-                    return false;
-                }
-                return ui::ExtractImageThumbnailFromMemory(img_bytes.data(), img_bytes.size(), out_w, out_h, out_bgra);
-            }
-            return false;
+    const std::wstring cache_key = BuildEntryThumbCacheKey(pane_remote_idx, full_path, size_bytes, modified_ft);
+    if (ui::IsRemoteThumbnailKnown(cache_key)) {
+        return;
+    }
+
+    const remote::RemoteProfile prof = remotes_[static_cast<size_t>(pane_remote_idx)];
+    const int clamped_target = std::clamp(target_px, 240, 384);
+    ui::PrefetchRemoteThumbnail(
+        cache_key, category,
+        [prof, full_path, file_name, category, size_bytes, modified_ft, clamped_target](
+            uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_bgra) -> bool {
+            return FetchRemoteEntryThumbnail(
+                prof, full_path, file_name, category, size_bytes, modified_ft, clamped_target,
+                out_w, out_h, out_bgra);
         });
 }
 
