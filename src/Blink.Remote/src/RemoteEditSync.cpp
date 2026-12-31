@@ -69,29 +69,37 @@ bool HasContentOrMetaChangedFromSynced(const LocalFileSignature& cur,
     return true;
 }
 
+bool IsFileCurrentlyWriteLocked(const std::wstring& path) noexcept {
+    if (path.empty()) return false;
+    HANDLE hp = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hp != INVALID_HANDLE_VALUE) {
+        CloseHandle(hp);
+        return false;
+    }
+    const DWORD err = GetLastError();
+    return (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION);
+}
+
 LocalFileSignature ProbeLocalFileSignature(const std::wstring& path,
                                            bool compute_small_hash,
-                                           bool& out_write_locked) {
+                                           bool& out_write_locked,
+                                           bool check_write_lock = false) {
     LocalFileSignature sig;
     out_write_locked = false;
     if (path.empty()) return sig;
 
-    // 1. First probe with FILE_SHARE_READ only: if this succeeds, no process currently holds
-    //    GENERIC_WRITE on the file (guaranteeing standard editors have finished CloseHandle).
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        const DWORD err = GetLastError();
-        if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) {
-            out_write_locked = true;
-            h = CreateFileW(path.c_str(), GENERIC_READ,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                            nullptr, OPEN_EXISTING,
-                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        }
-    }
+    // Open with full FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE so background hashing
+    // NEVER blocks concurrent editor Ctrl+S saves!
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         return sig;
+    }
+    if (check_write_lock) {
+        out_write_locked = IsFileCurrentlyWriteLocked(path);
     }
 
     BY_HANDLE_FILE_INFORMATION bhfi{};
@@ -499,6 +507,7 @@ size_t RunSyncSweepPass(bool force_immediate) {
         uint64_t gen = 0;
         std::wstring local_path;
         uint32_t settle_ms = 220;
+        LocalFileSignature synced_sig;
     };
     std::vector<ProbeTarget> probes;
     {
@@ -506,7 +515,7 @@ size_t RunSyncSweepPass(bool force_immediate) {
         probes.reserve(g_sessions.size());
         for (const auto& [k, s] : g_sessions) {
             if (s.upload_in_flight) continue;
-            probes.push_back({k, s.generation, s.local_path, s.settle_ms});
+            probes.push_back({k, s.generation, s.local_path, s.settle_ms, s.synced_sig});
         }
     }
 
@@ -522,7 +531,13 @@ size_t RunSyncSweepPass(bool force_immediate) {
     outcomes.reserve(probes.size());
     for (const auto& p : probes) {
         bool locked = false;
-        LocalFileSignature sig = ProbeLocalFileSignature(p.local_path, true, locked);
+        LocalFileSignature sig = ProbeLocalFileSignature(p.local_path, true, locked, false);
+        if (!force_immediate && sig.exists) {
+            bool meta_only_dummy = false;
+            if (HasContentOrMetaChangedFromSynced(sig, p.synced_sig, meta_only_dummy)) {
+                locked = IsFileCurrentlyWriteLocked(p.local_path);
+            }
+        }
         outcomes.push_back({p.key, p.gen, sig, locked});
     }
 

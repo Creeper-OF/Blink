@@ -68,8 +68,19 @@ void Check(bool cond, const char* name) {
 }
 
 void TouchFile(const std::wstring& path, const std::string& content) {
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    f.write(content.data(), static_cast<std::streamsize>(content.size()));
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                               nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            if (!content.empty()) {
+                WriteFile(h, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
+            }
+            CloseHandle(h);
+            return;
+        }
+        Sleep(5);
+    }
 }
 
 std::string ReadAllBytes(const std::wstring& path) {
@@ -4583,8 +4594,13 @@ int wmain(int argc, wchar_t** argv) {
             blink::remote::WatchOpenedRemoteFile(0, prof, L"/EditNAS/shutdown_flush.txt", L"shutdown_flush.txt", local_shut, 50);
 
             // Hold GENERIC_WRITE handle open (simulating slow multi-chunk save in progress) for 130ms (> 50ms normal settle, < 480ms persistent-lock threshold)
-            HANDLE hWrite = CreateFileW(local_shut.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
-                                        nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            HANDLE hWrite = INVALID_HANDLE_VALUE;
+            for (int open_try = 0; open_try < 6; ++open_try) {
+                hWrite = CreateFileW(local_shut.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                     nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hWrite != INVALID_HANDLE_VALUE) break;
+                Sleep(5);
+            }
             const std::string part1 = "PARTIAL_";
             const std::string part2 = "COMPLETE_PAYLOAD_ON_EXIT";
             DWORD wr1 = 0, wr2 = 0;
