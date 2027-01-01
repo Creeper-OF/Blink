@@ -446,8 +446,6 @@ private:
     void CloseTabAt(int tab_idx, bool record_history = true);
     void DuplicateTabAt(int tab_idx);
     void ReopenLastClosedTab();
-    void TryMergeIntoOtherBlinkWindow();
-    void UpdateTabMergeHintDuringMove();
     void RunPostFirstFrameInit();
     void DrainPendingExternalRequests();
     void PrewarmSpareWindow();
@@ -477,6 +475,12 @@ private:
                                core::FileCategory category, uint64_t size_bytes,
                                bool is_cloud_offline, float corner_radius = 6.0f,
                                int pane_remote_idx = -1, uint64_t modified_ft = 0);
+    uint64_t ThumbnailViewportOwnerId(int pane_idx) const noexcept {
+        return (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this)) << 2) |
+               static_cast<uint64_t>(pane_idx & 3);
+    }
+    void TouchEntryThumbnailIfPending(const std::wstring& full_path, uint64_t size_bytes,
+                                      int pane_remote_idx, uint64_t modified_ft) const noexcept;
     void PrefetchEntryThumbnail(const std::wstring& full_path, const std::wstring& file_name,
                                 core::FileCategory category, uint64_t size_bytes,
                                 bool is_cloud_offline, int pane_remote_idx,

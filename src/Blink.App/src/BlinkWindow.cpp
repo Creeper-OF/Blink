@@ -1,4 +1,5 @@
 #include "BlinkWindow.h"
+#include "TabDockGeometry.h"
 #include "Blink/Agent/AgentBridge.h"
 #include <fstream>
 #include <sstream>
@@ -814,14 +815,8 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_MOVING:
-            UpdateTabMergeHintDuringMove();
             return DefWindowProcW(hwnd_, msg, wp, lp);
         case WM_EXITSIZEMOVE:
-            if (merge_hint_active_) {
-                merge_hint_active_ = false;
-                status_toast_.clear();
-            }
-            TryMergeIntoOtherBlinkWindow();
             return 0;
         case kMsgExternalOpen:
             DrainPendingExternalRequests();
@@ -1484,19 +1479,34 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 tw.panes[1].view_mode = settings_.default_view;
                 tw.panes[0].group_by = settings_.group_by;
                 tw.panes[1].group_by = settings_.group_by;
+
+                std::wstring body = payload;
+                if ((body.starts_with(L"LV|") || body.starts_with(L"RV|")) && body.size() >= 7) {
+                    const bool is_rem_v = (body[0] == L'R');
+                    const size_t p1 = body.find(L'|', 3);
+                    const size_t p2 = (p1 != std::wstring::npos) ? body.find(L'|', p1 + 1) : std::wstring::npos;
+                    if (p1 != std::wstring::npos && p2 != std::wstring::npos) {
+                        const int vm_i = _wtoi(body.substr(3, p1 - 3).c_str());
+                        const int gb_i = _wtoi(body.substr(p1 + 1, p2 - p1 - 1).c_str());
+                        if (vm_i >= 0 && vm_i <= 3) tw.panes[0].view_mode = static_cast<core::ViewMode>(vm_i);
+                        if (gb_i >= 0 && gb_i <= 4) tw.panes[0].group_by = static_cast<core::GroupByMode>(gb_i);
+                        body = (is_rem_v ? L"R|" : L"L|") + body.substr(p2 + 1);
+                    }
+                }
+
                 tabs_.push_back(std::move(tw));
                 active_tab_ = static_cast<int>(tabs_.size()) - 1;
-                if (payload.size() >= 2 && payload[0] == L'R' && payload[1] == L'|') {
-                    const size_t sep = payload.find(L'|', 2);
-                    const int ridx = (sep != std::wstring::npos) ? _wtoi(payload.substr(2, sep - 2).c_str()) : -1;
-                    const std::wstring rdir = (sep != std::wstring::npos) ? payload.substr(sep + 1) : L"/";
+                if (body.size() >= 2 && body[0] == L'R' && body[1] == L'|') {
+                    const size_t sep = body.find(L'|', 2);
+                    const int ridx = (sep != std::wstring::npos) ? _wtoi(body.substr(2, sep - 2).c_str()) : -1;
+                    const std::wstring rdir = (sep != std::wstring::npos) ? body.substr(sep + 1) : L"/";
                     if (ridx >= 0 && ridx < static_cast<int>(remotes_.size())) {
                         BrowseRemoteProfileInPane(active_tab_, 0, ridx, rdir, true);
                     }
-                } else if (payload.size() >= 2 && payload[0] == L'L' && payload[1] == L'|') {
-                    NavigatePane(active_tab_, 0, payload.substr(2), true);
-                } else if (!payload.empty()) {
-                    NavigatePane(active_tab_, 0, payload, true);
+                } else if (body.size() >= 2 && body[0] == L'L' && body[1] == L'|') {
+                    NavigatePane(active_tab_, 0, body.substr(2), true);
+                } else if (!body.empty()) {
+                    NavigatePane(active_tab_, 0, body, true);
                 }
                 WakeWindowToFront();
                 SyncPaneWatchers();
@@ -1556,6 +1566,8 @@ LRESULT BlinkWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             shell_menu_bridge_.Shutdown();
             pane_watchers_[0].Stop();
             pane_watchers_[1].Stop();
+            ui::InvalidateThumbnailViewportOwner(ThumbnailViewportOwnerId(0));
+            ui::InvalidateThumbnailViewportOwner(ThumbnailViewportOwnerId(1));
             if (hwnd_) {
                 ui::UnregisterIconNotifyWindow(hwnd_);
                 ui::UnregisterThumbnailNotifyWindow(hwnd_);
@@ -1981,25 +1993,9 @@ void BlinkWindow::OnMouseMove(float x, float y) {
             const std::wstring title = (dragging_tab_ < static_cast<int>(tabs_.size()))
                 ? tabs_[static_cast<size_t>(dragging_tab_)].Active().DisplayTitle()
                 : L"Blink";
-            struct EnumCtx { HWND self; POINT pt; HWND target; };
-            EnumCtx ectx{hwnd_, pt, nullptr};
-            EnumWindows([](HWND hw, LPARAM lp) -> BOOL {
-                auto* c = reinterpret_cast<EnumCtx*>(lp);
-                if (hw == c->self || !IsWindowVisible(hw) || IsIconic(hw)) return TRUE;
-                wchar_t cls[64]{};
-                if (GetClassNameW(hw, cls, 64) == 0 || wcscmp(cls, L"BlinkV2MainWindowClass") != 0) return TRUE;
-                RECT wr{};
-                if (!GetWindowRect(hw, &wr)) return TRUE;
-                const float dpi_sc = static_cast<float>(GetDpiForWindow(hw)) / 96.0f;
-                const int strip_h = static_cast<int>((40.0f + 48.0f) * dpi_sc);
-                if (c->pt.x >= wr.left && c->pt.x <= wr.right && c->pt.y >= wr.top - 16 && c->pt.y <= wr.top + strip_h) {
-                    c->target = hw;
-                    return FALSE;
-                }
-                return TRUE;
-            }, reinterpret_cast<LPARAM>(&ectx));
+            const HWND target_tab_bar_hwnd = FindTargetBlinkTabBarWindow(hwnd_, tab_ghost_hwnd_, pt);
             const bool was_ghost = tab_ghost_active_;
-            ShowOrUpdateTabGhost(pt, title, ectx.target != nullptr);
+            ShowOrUpdateTabGhost(pt, title, target_tab_bar_hwnd != nullptr);
             if (!was_ghost) Render();
             return;
         }
@@ -2323,36 +2319,22 @@ void BlinkWindow::OnLButtonUp(float x, float y) {
     if (was_ghost && finished_tab >= 0 && finished_tab < static_cast<int>(tabs_.size())) {
         POINT pt{};
         GetCursorPos(&pt);
-        struct EnumCtx { HWND self; POINT pt; HWND target; };
-        EnumCtx ectx{hwnd_, pt, nullptr};
-        EnumWindows([](HWND hw, LPARAM lp) -> BOOL {
-            auto* c = reinterpret_cast<EnumCtx*>(lp);
-            if (hw == c->self || !IsWindowVisible(hw) || IsIconic(hw)) return TRUE;
-            wchar_t cls[64]{};
-            if (GetClassNameW(hw, cls, 64) == 0 || wcscmp(cls, L"BlinkV2MainWindowClass") != 0) return TRUE;
-            RECT wr{};
-            if (!GetWindowRect(hw, &wr)) return TRUE;
-            const float dpi_sc = static_cast<float>(GetDpiForWindow(hw)) / 96.0f;
-            const int strip_h = static_cast<int>((40.0f + 48.0f) * dpi_sc);
-            if (c->pt.x >= wr.left && c->pt.x <= wr.right && c->pt.y >= wr.top - 16 && c->pt.y <= wr.top + strip_h) {
-                c->target = hw;
-                return FALSE;
-            }
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&ectx));
-        if (ectx.target) {
+        const HWND target_tab_bar_hwnd = FindTargetBlinkTabBarWindow(hwnd_, nullptr, pt);
+        if (target_tab_bar_hwnd) {
             const auto& p = tabs_[static_cast<size_t>(finished_tab)].Active();
+            const std::wstring vm_gb = std::to_wstring(static_cast<int>(p.view_mode)) + L"|" +
+                                       std::to_wstring(static_cast<int>(p.group_by)) + L"|";
             std::wstring payload = IsPaneRemote(p)
-                ? (L"R|" + std::to_wstring(p.remote_idx) + L"|" + p.remote_dir)
-                : (L"L|" + p.current_path);
+                ? (L"RV|" + vm_gb + std::to_wstring(p.remote_idx) + L"|" + p.remote_dir)
+                : (L"LV|" + vm_gb + p.current_path);
             COPYDATASTRUCT cds{};
             cds.dwData = 0x424C4B34u;
             cds.cbData = static_cast<DWORD>((payload.size() + 1) * sizeof(wchar_t));
             cds.lpData = const_cast<wchar_t*>(payload.c_str());
             DWORD_PTR res = 0;
-            if (SendMessageTimeoutW(ectx.target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+            if (SendMessageTimeoutW(target_tab_bar_hwnd, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
                                     SMTO_ABORTIFHUNG, 1500, &res) && res == TRUE) {
-                ForceWindowToForeground(ectx.target);
+                ForceWindowToForeground(target_tab_bar_hwnd);
                 if (tabs_.size() > 1) {
                     CloseTabAt(finished_tab, false);
                 } else if (opts_.is_primary_instance) {
@@ -5968,7 +5950,7 @@ void BlinkWindow::ReopenLastClosedTab() {
     Render();
 }
 
-void BlinkWindow::DetachTabToNewWindow(int tab_idx, POINT screen_pt, bool begin_drag_move) {
+void BlinkWindow::DetachTabToNewWindow(int tab_idx, POINT screen_pt, bool /*begin_drag_move*/) {
     if (tabs_.size() <= 1 || tab_idx < 0 || tab_idx >= static_cast<int>(tabs_.size())) return;
     const auto& src = tabs_[static_cast<size_t>(tab_idx)].Active();
     StartupOptions copts;
@@ -5984,71 +5966,7 @@ void BlinkWindow::DetachTabToNewWindow(int tab_idx, POINT screen_pt, bool begin_
     copts.initial_x = screen_pt.x - 160;
     copts.initial_y = screen_pt.y - 18;
     CloseTabAt(tab_idx, false);
-    BlinkWindow* child = SpawnInProcessWindowWithOptions(std::move(copts));
-    if (child && child->hwnd_ && begin_drag_move && (GetKeyState(VK_LBUTTON) & 0x8000)) {
-        SendMessageW(child->hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(screen_pt.x, screen_pt.y));
-    }
-}
-
-static HWND FindMergeTargetBlinkWindow(HWND self, POINT pt) {
-    struct EnumCtx { HWND self; POINT pt; HWND target; };
-    EnumCtx ctx{self, pt, nullptr};
-    EnumWindows([](HWND hw, LPARAM lp) -> BOOL {
-        auto* c = reinterpret_cast<EnumCtx*>(lp);
-        if (hw == c->self || !IsWindowVisible(hw) || IsIconic(hw)) return TRUE;
-        wchar_t cls[64]{};
-        if (GetClassNameW(hw, cls, 64) == 0) return TRUE;
-        if (wcscmp(cls, L"BlinkV2MainWindowClass") != 0) return TRUE;
-        RECT wr{};
-        if (!GetWindowRect(hw, &wr)) return TRUE;
-        const float dpi_sc = static_cast<float>(GetDpiForWindow(hw)) / 96.0f;
-        const int strip_h = static_cast<int>((40.0f + 48.0f) * dpi_sc);
-        if (c->pt.x >= wr.left && c->pt.x <= wr.right &&
-            c->pt.y >= wr.top - 16 && c->pt.y <= wr.top + strip_h) {
-            c->target = hw;
-            return FALSE;
-        }
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&ctx));
-    return ctx.target;
-}
-
-void BlinkWindow::UpdateTabMergeHintDuringMove() {
-    if (tabs_.size() != 1 || !hwnd_) return;
-    POINT pt{};
-    GetCursorPos(&pt);
-    const bool over_target = (FindMergeTargetBlinkWindow(hwnd_, pt) != nullptr);
-    if (over_target != merge_hint_active_) {
-        merge_hint_active_ = over_target;
-        status_toast_ = over_target ? L"松开鼠标即可合并到目标窗口标签栏" : L"";
-        Render();
-    }
-}
-
-void BlinkWindow::TryMergeIntoOtherBlinkWindow() {
-    if (tabs_.size() != 1 || !hwnd_) return;
-    POINT pt{};
-    GetCursorPos(&pt);
-    HWND target = FindMergeTargetBlinkWindow(hwnd_, pt);
-    if (!target) return;
-    const auto& p = tabs_[0].Active();
-    std::wstring payload = IsPaneRemote(p)
-        ? (L"R|" + std::to_wstring(p.remote_idx) + L"|" + p.remote_dir)
-        : (L"L|" + p.current_path);
-    COPYDATASTRUCT cds{};
-    cds.dwData = 0x424C4B34u;
-    cds.cbData = static_cast<DWORD>((payload.size() + 1) * sizeof(wchar_t));
-    cds.lpData = const_cast<wchar_t*>(payload.c_str());
-    DWORD_PTR res = 0;
-    if (SendMessageTimeoutW(target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
-                            SMTO_ABORTIFHUNG, 1500, &res) && res == TRUE) {
-        ForceWindowToForeground(target);
-        if (opts_.is_primary_instance) {
-            ShowWindow(hwnd_, SW_HIDE);
-        } else {
-            PostMessageW(hwnd_, WM_CLOSE, 0, 0);
-        }
-    }
+    SpawnInProcessWindowWithOptions(std::move(copts));
 }
 
 } // namespace blink::app

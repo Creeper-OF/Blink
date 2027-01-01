@@ -81,6 +81,7 @@ struct RemoteHeaderOrFullResult {
     bool not_found = false;
     bool disconnected = false;
     bool auth_failed = false;
+    bool cancelled = false;
     bool stopped_after_header = false;
     bool is_complete_file = false;
     uint32_t status_code = 0;
@@ -189,7 +190,8 @@ RemoteHeaderOrFullResult RemoteReadHeaderOrResumeFull(
     size_t header_bytes,
     uint64_t max_full_bytes,
     uint64_t known_file_size,
-    const RemoteHeaderInspectCallback& should_resume_full);
+    const RemoteHeaderInspectCallback& should_resume_full,
+    RemoteProgressCallback progress = nullptr);
 
 // In-memory & zero-%TEMP% 64-128 KB streaming pipeline transfers
 RemoteOpResult RemoteDownloadToMemory(const RemoteProfile& prof, const std::wstring& remote_path,

@@ -379,7 +379,9 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
 
     hits_.push_back({b, HitKind::PaneActivate, pane_idx, 0});
 
+    const uint64_t vp_owner_id = ThumbnailViewportOwnerId(pane_idx);
     if (pane.current_path.empty() && !pane.is_search_view) {
+        ui::InvalidateThumbnailViewportOwner(vp_owner_id);
         pane.viewport_rect = b;
         pane.max_scroll = 0.0f;
         RenderHomeView(dc, pane_idx, b);
@@ -473,20 +475,31 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
     const float vp_h = std::max(1.0f, vp.Height());
 
     if (pane.is_loading) {
+        ui::InvalidateThumbnailViewportOwner(vp_owner_id);
         draw_text(L"正在加载目录...", vp, fmt_center_.Get(), br_muted.Get());
         return;
     }
     if (!pane.error_message.empty()) {
+        ui::InvalidateThumbnailViewportOwner(vp_owner_id);
         draw_text(L"无法打开目录：" + pane.error_message, vp, fmt_center_.Get(), br_muted.Get());
         return;
     }
     if (pane.visible_indices.empty() && pane.groups.empty()) {
+        ui::InvalidateThumbnailViewportOwner(vp_owner_id);
         const wchar_t* empty_lbl = !pane.filter_text.empty()
             ? L"没有匹配筛选条件的文件"
             : (pane.IsRecycleBin() ? L"回收站为空" : L"此文件夹为空");
         draw_text(empty_lbl, vp, fmt_center_.Get(), br_muted.Get());
         return;
     }
+
+    // Strict two-phase viewport epoch guard: stamps strictly visible items (tier 0) in top-to-bottom
+    // reading order and atomically commits on scope exit so scrolled-past jobs evict/abort in 0 ms!
+    ui::ScopedThumbnailViewportPass thumb_vp_pass(vp_owner_id);
+    const auto is_in_visible_vp = [&](const ui::RectF& r) noexcept -> bool {
+        return (r.bottom > vp.top + 0.5f) && (r.top < vp.bottom - 0.5f) &&
+               (r.right > vp.left + 0.5f) && (r.left < vp.right - 0.5f);
+    };
 
     // Universal viewport hit-box clipper: guarantees partially scrolled items & headers in ANY view
     // (Grid, PhotoWall, Details, Compact) NEVER spill hit rects into the Tab Bar, Toolbar, or Status Bar!
@@ -780,6 +793,7 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
                 const float cw = std::max(56.0f, row.h * ratios[static_cast<size_t>(vi)]);
                 const ui::RectF cr{cx, cy, cx + cw, cy + row.h};
                 cx += cw + gap;
+                if (!is_in_visible_vp(cr)) continue;
 
                 const int hidx = push_vp_hit(cr, HitKind::FileItem, vi);
                 const bool sel = pane.selected[static_cast<size_t>(vi)] != 0;
@@ -828,9 +842,10 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
         const int cols = std::max(1, static_cast<int>(vp.Width() / cell_w));
 
         auto draw_grid_cell = [&](int vi, int c, float row_screen_y) {
-            const auto& e = pane.entries[pane.visible_indices[static_cast<size_t>(vi)]];
             const ui::RectF cr{vp.left + c * cell_w + 4.0f, row_screen_y + 4.0f,
                                vp.left + (c + 1) * cell_w - 4.0f, row_screen_y + cell_h - 4.0f};
+            if (!is_in_visible_vp(cr)) return;
+            const auto& e = pane.entries[pane.visible_indices[static_cast<size_t>(vi)]];
             const int hidx = push_vp_hit(cr, HitKind::FileItem, vi);
             const bool sel = pane.selected[static_cast<size_t>(vi)] != 0;
             const bool hov = (hidx >= 0 && hidx == hovered_hit_);
@@ -966,8 +981,9 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
         const float row_r = show_cols ? cols_right : (vp.right - 4.0f);
 
         auto draw_list_row = [&](int vi, float ry) {
-            const auto& e = pane.entries[pane.visible_indices[static_cast<size_t>(vi)]];
             const ui::RectF rr{vp.left + 2.0f, ry + 1.0f, row_r, ry + row_h - 1.0f};
+            if (!is_in_visible_vp(rr)) return;
+            const auto& e = pane.entries[pane.visible_indices[static_cast<size_t>(vi)]];
             const int hidx = push_vp_hit(rr, HitKind::FileItem, vi);
             const bool hov = (hidx >= 0 && hidx == hovered_hit_);
 
@@ -1193,11 +1209,16 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
         }
     }
 
-    // Scroll-ahead & scroll-behind background thumbnail prefetch across all 4 view modes!
-    // Pre-warms ~1.25 screens below and 0.5 screen above the current viewport at low priority (deque front)
-    // so scrolling reveals ready thumbnails at 0ms without competing with visible items (deque back).
+    // Scroll-velocity-gated background thumbnail prefetch across all 4 view modes:
+    //   - During active scroll motion (|target - value| > 1.5 DIP), suppresses new off-screen jobs so
+    //     100% of worker & SFTP/WebDAV bandwidth serves visible tier-0 items, while touching already-Pending
+    //     items in the scroll direction so incoming downloads stay warm.
+    //   - Once settled, pre-warms near-viewport items at tier 1 (nearest-to-viewport first).
     if (total > 0) {
         const float cur_sy = std::clamp(pane.scroll_y.value, 0.0f, pane.max_scroll);
+        const float scroll_delta = pane.scroll_y.target - pane.scroll_y.value;
+        const bool scroll_moving = std::abs(scroll_delta) > 1.5f;
+
         const float dpi_sc = std::clamp(host_.Dpi() / 96.0f, 1.0f, 3.0f);
         float est_dim_dip = 32.0f * zoom;
         if (pane.view_mode == core::ViewMode::PhotoWall) {
@@ -1210,48 +1231,65 @@ void BlinkWindow::RenderPane(ID2D1DeviceContext* dc, int pane_idx, const ui::Rec
         const int prefetch_px = std::clamp(static_cast<int>(std::ceil(est_dim_dip * dpi_sc * 1.25f)), 240, 384);
 
         const float ahead_top = cur_sy + vp_h;
-        const float ahead_bottom = cur_sy + vp_h * 2.25f;
+        const float ahead_bottom = cur_sy + vp_h * 2.0f;
         const float behind_top = std::max(0.0f, cur_sy - vp_h * 0.5f);
 
-        // Binary-search first item below the visible viewport bottom
-        auto it_below = std::lower_bound(pane.vis_item_top.begin(), pane.vis_item_top.end(), ahead_top);
-        int fast_ahead_budget = 32;
-        int video_ahead_budget = 4;
-        for (size_t vi = static_cast<size_t>(it_below - pane.vis_item_top.begin());
-             vi < total && (fast_ahead_budget > 0 || video_ahead_budget > 0);
-             ++vi) {
-            if (pane.vis_item_height[vi] <= 0.0f) continue;
-            if (pane.vis_item_top[vi] > ahead_bottom) break;
-            const auto& e = pane.entries[pane.visible_indices[vi]];
-            if (e.is_directory) continue;
-            if (e.category == core::FileCategory::Image || e.category == core::FileCategory::Audio) {
-                if (fast_ahead_budget <= 0) continue;
-                --fast_ahead_budget;
-                PrefetchEntryThumbnail(pane.FullPathAtVisible(static_cast<int>(vi)), e.name, e.category,
-                                       e.size_bytes, e.is_cloud_offline, pane.remote_idx, e.modified_ft, prefetch_px);
-            } else if (e.category == core::FileCategory::Video) {
-                if (video_ahead_budget <= 0) continue;
-                --video_ahead_budget;
-                PrefetchEntryThumbnail(pane.FullPathAtVisible(static_cast<int>(vi)), e.name, e.category,
-                                       e.size_bytes, e.is_cloud_offline, pane.remote_idx, e.modified_ft, prefetch_px);
+        if (!scroll_moving || scroll_delta >= 0.0f) {
+            auto it_below = std::lower_bound(pane.vis_item_top.begin(), pane.vis_item_top.end(), ahead_top);
+            int fast_ahead_budget = scroll_moving ? 24 : 20;
+            int video_ahead_budget = scroll_moving ? 2 : 2;
+            for (size_t vi = static_cast<size_t>(it_below - pane.vis_item_top.begin());
+                 vi < total && (fast_ahead_budget > 0 || video_ahead_budget > 0);
+                 ++vi) {
+                if (pane.vis_item_height[vi] <= 0.0f) continue;
+                if (pane.vis_item_top[vi] > ahead_bottom) break;
+                const auto& e = pane.entries[pane.visible_indices[vi]];
+                if (e.is_directory) continue;
+                if (e.category == core::FileCategory::Image || e.category == core::FileCategory::Audio) {
+                    if (fast_ahead_budget <= 0) continue;
+                    --fast_ahead_budget;
+                    if (scroll_moving) {
+                        TouchEntryThumbnailIfPending(pane.FullPathAtVisible(static_cast<int>(vi)),
+                                                     e.size_bytes, pane.remote_idx, e.modified_ft);
+                    } else {
+                        PrefetchEntryThumbnail(pane.FullPathAtVisible(static_cast<int>(vi)), e.name, e.category,
+                                               e.size_bytes, e.is_cloud_offline, pane.remote_idx, e.modified_ft, prefetch_px);
+                    }
+                } else if (e.category == core::FileCategory::Video) {
+                    if (video_ahead_budget <= 0) continue;
+                    --video_ahead_budget;
+                    if (scroll_moving) {
+                        TouchEntryThumbnailIfPending(pane.FullPathAtVisible(static_cast<int>(vi)),
+                                                     e.size_bytes, pane.remote_idx, e.modified_ft);
+                    } else {
+                        PrefetchEntryThumbnail(pane.FullPathAtVisible(static_cast<int>(vi)), e.name, e.category,
+                                               e.size_bytes, e.is_cloud_offline, pane.remote_idx, e.modified_ft, prefetch_px);
+                    }
+                }
             }
         }
 
-        // Prefetch up to 12 fast image/audio items immediately above the viewport top for reverse scrolling
-        auto it_above = std::lower_bound(pane.vis_item_top.begin(), pane.vis_item_top.end(), cur_sy);
-        int fast_behind_budget = 12;
-        for (size_t step = static_cast<size_t>(it_above - pane.vis_item_top.begin());
-             step > 0 && fast_behind_budget > 0;
-             --step) {
-            const size_t vi = step - 1;
-            if (pane.vis_item_height[vi] <= 0.0f) continue;
-            if (pane.vis_item_top[vi] + pane.vis_item_height[vi] < behind_top) break;
-            const auto& e = pane.entries[pane.visible_indices[vi]];
-            if (e.is_directory) continue;
-            if (e.category == core::FileCategory::Image || e.category == core::FileCategory::Audio) {
-                --fast_behind_budget;
-                PrefetchEntryThumbnail(pane.FullPathAtVisible(static_cast<int>(vi)), e.name, e.category,
-                                       e.size_bytes, e.is_cloud_offline, pane.remote_idx, e.modified_ft, prefetch_px);
+        if (!scroll_moving || scroll_delta < 0.0f) {
+            auto it_above = std::lower_bound(pane.vis_item_top.begin(), pane.vis_item_top.end(), cur_sy);
+            int fast_behind_budget = scroll_moving ? 16 : 8;
+            for (size_t step = static_cast<size_t>(it_above - pane.vis_item_top.begin());
+                 step > 0 && fast_behind_budget > 0;
+                 --step) {
+                const size_t vi = step - 1;
+                if (pane.vis_item_height[vi] <= 0.0f) continue;
+                if (pane.vis_item_top[vi] + pane.vis_item_height[vi] < behind_top) break;
+                const auto& e = pane.entries[pane.visible_indices[vi]];
+                if (e.is_directory) continue;
+                if (e.category == core::FileCategory::Image || e.category == core::FileCategory::Audio) {
+                    --fast_behind_budget;
+                    if (scroll_moving) {
+                        TouchEntryThumbnailIfPending(pane.FullPathAtVisible(static_cast<int>(vi)),
+                                                     e.size_bytes, pane.remote_idx, e.modified_ft);
+                    } else {
+                        PrefetchEntryThumbnail(pane.FullPathAtVisible(static_cast<int>(vi)), e.name, e.category,
+                                               e.size_bytes, e.is_cloud_offline, pane.remote_idx, e.modified_ft, prefetch_px);
+                    }
+                }
             }
         }
     }

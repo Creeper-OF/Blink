@@ -41,7 +41,8 @@ RemoteHeaderOrFullResult WebDavReadHeaderOrResumeFull(
     size_t header_bytes,
     uint64_t max_full_bytes,
     uint64_t known_file_size,
-    const RemoteHeaderInspectCallback& should_resume_full);
+    const RemoteHeaderInspectCallback& should_resume_full,
+    RemoteProgressCallback progress = nullptr);
 
 RemoteOpResult WebDavDownloadStream(
     const RemoteProfile& prof,

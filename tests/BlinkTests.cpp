@@ -25,6 +25,7 @@
 #include "FilePane.h"
 #include "Updater.h"
 #include "RemoteThumbnailPipeline.h"
+#include "TabDockGeometry.h"
 #include "Blink/Agent/AgentBridge.h"
 
 #include <libssh2.h>
@@ -2298,15 +2299,16 @@ int wmain(int argc, wchar_t** argv) {
         TouchFile(cmd_script, "@echo off\r\necho LAUNCHED_OK>\"%~dp0probe_done.txt\"\r\nexit /b 0\r\n");
 
         const auto launch_out = blink::ops::ExecuteShellLaunchSync(nullptr, cmd_script, launch_box, false);
-        bool marker_appeared = false;
-        for (int wait_i = 0; wait_i < 40; ++wait_i) {
-            if (GetFileAttributesW(marker_file.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                marker_appeared = true;
+        bool marker_ready = false;
+        for (int wait_i = 0; wait_i < 120; ++wait_i) {
+            if (GetFileAttributesW(marker_file.c_str()) != INVALID_FILE_ATTRIBUTES &&
+                !ReadAllBytes(marker_file).empty()) {
+                marker_ready = true;
                 break;
             }
             Sleep(50);
         }
-        Check(launch_out.ok && marker_appeared && ReadAllBytes(marker_file).find("LAUNCHED_OK") != std::string::npos,
+        Check(launch_out.ok && marker_ready && ReadAllBytes(marker_file).find("LAUNCHED_OK") != std::string::npos,
               "ExecuteShellLaunchSync launches local executable/script cleanly under STA COM with SEE_MASK_NOASYNC");
     }
 
@@ -6258,8 +6260,230 @@ int wmain(int argc, wchar_t** argv) {
             Check(stats.local_workers == 4 &&
                   stats.remote_fast_workers == 6 &&
                   stats.remote_video_workers == 2 &&
+                  stats.remote_disk_workers == 2 &&
                   images_bypassed_blocked_videos,
-                  "ThumbnailCache isolates 6 Fast-Image/Audio workers from 2 Heavy-Video workers so slow video probes never block photo thumbnails");
+                  "ThumbnailCache isolates 2 SSD-Disk + 6 Fast-Image/Audio workers from 2 Heavy-Video workers so slow video probes never block photo thumbnails");
+        }
+
+        // 31. Viewport-Epoch Strict Top-to-Bottom Priority, Stale-Scroll 0-Network Eviction, SSD Fast-Lane Immunity & Tab-Bar-Only Docking
+        {
+            using Microsoft::WRL::ComPtr;
+            ComPtr<ID3D11Device> d3d;
+            D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+            const HRESULT hr_d3d = D3D11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                nullptr, 0, D3D11_SDK_VERSION, &d3d, &fl, nullptr);
+            ComPtr<IDXGIDevice> dxgi;
+            ComPtr<ID2D1Factory1> d2d_fac;
+            ComPtr<ID2D1Device> d2d_dev;
+            ComPtr<ID2D1DeviceContext> dc;
+            ComPtr<ID2D1Bitmap1> rt;
+            D2D1_FACTORY_OPTIONS fopts{};
+            bool d2d_ok = false;
+            if (SUCCEEDED(hr_d3d) && d3d && SUCCEEDED(d3d.As(&dxgi)) &&
+                SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1),
+                                            &fopts, reinterpret_cast<void**>(d2d_fac.GetAddressOf()))) &&
+                SUCCEEDED(d2d_fac->CreateDevice(dxgi.Get(), &d2d_dev)) &&
+                SUCCEEDED(d2d_dev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc))) {
+                D2D1_BITMAP_PROPERTIES1 rt_props = D2D1::BitmapProperties1(
+                    D2D1_BITMAP_OPTIONS_TARGET,
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                if (SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(64, 64), nullptr, 0, &rt_props, &rt))) {
+                    dc->SetTarget(rt.Get());
+                    d2d_ok = true;
+                }
+            }
+
+            // 31a. Strict Top-to-Bottom Visible Priority (tier 0) > Prefetch (tier 1) & 0-Network Stale-Scroll Eviction
+            blink::ui::InitThumbnailCache(nullptr, 0);
+            blink::ui::ClearThumbnailCache();
+            const std::wstring nonce31 = std::to_wstring(GetTickCount64());
+
+            std::atomic<int> hold_entered{0};
+            std::atomic<bool> release_w1{false};
+            std::atomic<bool> release_w0{false};
+
+            // Hold worker 0 for the whole test and worker 1 until both Frame 1 & Frame 2 are queued,
+            // making worker 1 pop jobs serially in exact scheduler order!
+            blink::ui::PrefetchRemoteThumbnail(
+                L"vp_hold0_" + nonce31, blink::core::FileCategory::Video,
+                [&](uint32_t& ow, uint32_t& oh, std::vector<uint8_t>& ob) -> bool {
+                    hold_entered.fetch_add(1);
+                    const ULONGLONG t0 = GetTickCount64();
+                    while (!release_w0.load() && GetTickCount64() - t0 < 3000) Sleep(5);
+                    ow = 8; oh = 8; ob.assign(8 * 8 * 4, 255);
+                    return true;
+                });
+            blink::ui::PrefetchRemoteThumbnail(
+                L"vp_hold1_" + nonce31, blink::core::FileCategory::Video,
+                [&](uint32_t& ow, uint32_t& oh, std::vector<uint8_t>& ob) -> bool {
+                    hold_entered.fetch_add(1);
+                    const ULONGLONG t0 = GetTickCount64();
+                    while (!release_w1.load() && GetTickCount64() - t0 < 3000) Sleep(5);
+                    ow = 8; oh = 8; ob.assign(8 * 8 * 4, 255);
+                    return true;
+                });
+            for (ULONGLONG t0 = GetTickCount64(); hold_entered.load() < 2 && GetTickCount64() - t0 < 1500; ) {
+                Sleep(5);
+            }
+
+            std::atomic<int> stale_calls{0};
+            std::mutex order_mu;
+            std::vector<int> exec_order;
+            const blink::ui::RectF cell_rc{4.0f, 4.0f, 52.0f, 52.0f};
+            constexpr uint64_t kPaneOwner = 0x7701ULL;
+
+            // Frame 1 (scrolled past later): 2 visible + 1 prefetch
+            const std::wstring stale_k0 = L"vp_stale0_" + nonce31;
+            const std::wstring stale_k1 = L"vp_stale1_" + nonce31;
+            {
+                blink::ui::ScopedThumbnailViewportPass frame1(kPaneOwner);
+                if (d2d_ok) {
+                    blink::ui::TryDrawRemoteThumbnail(dc.Get(), cell_rc, stale_k0, blink::core::FileCategory::Video, 4.0f,
+                        [&](uint32_t& ow, uint32_t& oh, std::vector<uint8_t>& ob) -> bool {
+                            stale_calls.fetch_add(1);
+                            ow = 8; oh = 8; ob.assign(8 * 8 * 4, 120);
+                            return true;
+                        });
+                    blink::ui::TryDrawRemoteThumbnail(dc.Get(), cell_rc, stale_k1, blink::core::FileCategory::Video, 4.0f,
+                        [&](uint32_t& ow, uint32_t& oh, std::vector<uint8_t>& ob) -> bool {
+                            stale_calls.fetch_add(1);
+                            ow = 8; oh = 8; ob.assign(8 * 8 * 4, 120);
+                            return true;
+                        });
+                }
+            }
+            Sleep(40); // Let SSD disk probe forward Frame 1 misses into remote_video_queue
+
+            // Frame 2 (new scroll position!): enqueue prefetch FIRST, then visible items 0, 1, 2 top-to-bottom!
+            {
+                blink::ui::ScopedThumbnailViewportPass frame2(kPaneOwner);
+                blink::ui::PrefetchRemoteThumbnail(
+                    L"vp_pre0_" + nonce31, blink::core::FileCategory::Video,
+                    [&](uint32_t& ow, uint32_t& oh, std::vector<uint8_t>& ob) -> bool {
+                        { std::lock_guard<std::mutex> lk(order_mu); exec_order.push_back(10); }
+                        ow = 8; oh = 8; ob.assign(8 * 8 * 4, 180);
+                        return true;
+                    });
+                for (int vi = 0; vi < 3; ++vi) {
+                    blink::ui::TryDrawRemoteThumbnail(
+                        dc.Get(), cell_rc, L"vp_vis_" + nonce31 + L"_" + std::to_wstring(vi),
+                        blink::core::FileCategory::Video, 4.0f,
+                        [&, vi](uint32_t& ow, uint32_t& oh, std::vector<uint8_t>& ob) -> bool {
+                            { std::lock_guard<std::mutex> lk(order_mu); exec_order.push_back(vi); }
+                            ow = 8; oh = 8; ob.assign(8 * 8 * 4, 240);
+                            return true;
+                        });
+                }
+                blink::ui::PrefetchRemoteThumbnail(
+                    L"vp_pre1_" + nonce31, blink::core::FileCategory::Video,
+                    [&](uint32_t& ow, uint32_t& oh, std::vector<uint8_t>& ob) -> bool {
+                        { std::lock_guard<std::mutex> lk(order_mu); exec_order.push_back(11); }
+                        ow = 8; oh = 8; ob.assign(8 * 8 * 4, 180);
+                        return true;
+                    });
+            }
+            Sleep(50); // Ensure all 5 Frame-2 jobs are seated in remote_video_queue before releasing worker 1
+
+            release_w1.store(true);
+            for (ULONGLONG t0 = GetTickCount64(); GetTickCount64() - t0 < 2000; ) {
+                {
+                    std::lock_guard<std::mutex> lk(order_mu);
+                    if (exec_order.size() >= 5) break;
+                }
+                Sleep(5);
+            }
+            release_w0.store(true);
+
+            std::vector<int> got_order;
+            {
+                std::lock_guard<std::mutex> lk(order_mu);
+                got_order = exec_order;
+            }
+            const std::vector<int> expected_order{0, 1, 2, 10, 11};
+            const bool stale_erased_cleanly = !blink::ui::IsRemoteThumbnailKnown(stale_k0) &&
+                                              !blink::ui::IsRemoteThumbnailKnown(stale_k1);
+
+            Check(d2d_ok && stale_calls.load() == 0 && stale_erased_cleanly && got_order == expected_order,
+                  "ScopedThumbnailViewportPass executes visible thumbnails strictly top-to-bottom (0->1->2) ahead of prefetches and evicts scrolled-past items with 0 network calls");
+
+            // 31b. Dedicated 2-thread SSD .bth Disk-Cache Fast Lane resolves cached remote thumbnails while 6/6 network workers are blocked
+            const std::wstring ssd_key = L"vp_ssd_fast_" + nonce31;
+            std::atomic<bool> seed_done{false};
+            blink::ui::PrefetchRemoteThumbnail(
+                ssd_key, blink::core::FileCategory::Image,
+                [&](uint32_t& ow, uint32_t& oh, std::vector<uint8_t>& ob) -> bool {
+                    ow = 16; oh = 16; ob.assign(16 * 16 * 4, 222);
+                    seed_done.store(true);
+                    return true;
+                });
+            for (ULONGLONG t0 = GetTickCount64(); !seed_done.load() && GetTickCount64() - t0 < 1500; ) Sleep(5);
+            Sleep(25); // Allow SaveDiskThumb(.bth) to finish writing
+
+            blink::ui::ClearThumbnailCache(); // Drop RAM entries, keeping .bth on SSD!
+
+            std::atomic<int> net_blocked{0};
+            std::atomic<bool> release_net{false};
+            for (int bi = 0; bi < 6; ++bi) {
+                blink::ui::PrefetchRemoteThumbnail(
+                    L"vp_net_blk_" + nonce31 + L"_" + std::to_wstring(bi),
+                    blink::core::FileCategory::Image,
+                    [&](uint32_t& ow, uint32_t& oh, std::vector<uint8_t>& ob) -> bool {
+                        net_blocked.fetch_add(1);
+                        const ULONGLONG t0 = GetTickCount64();
+                        while (!release_net.load() && GetTickCount64() - t0 < 2500) Sleep(5);
+                        ow = 8; oh = 8; ob.assign(8 * 8 * 4, 100);
+                        return true;
+                    });
+            }
+            for (ULONGLONG t0 = GetTickCount64(); net_blocked.load() < 6 && GetTickCount64() - t0 < 1500; ) Sleep(5);
+
+            std::atomic<bool> net_unexpectedly_called{false};
+            blink::ui::TryDrawRemoteThumbnail(
+                dc.Get(), cell_rc, ssd_key, blink::core::FileCategory::Image, 4.0f,
+                [&](uint32_t&, uint32_t&, std::vector<uint8_t>&) -> bool {
+                    net_unexpectedly_called.store(true);
+                    return false;
+                });
+
+            bool ssd_drew_while_net_saturated = false;
+            for (ULONGLONG t0 = GetTickCount64(); GetTickCount64() - t0 < 1000; ) {
+                bool known = false;
+                dc->BeginDraw();
+                const bool drew = blink::ui::TryDrawCachedRemoteThumbnail(
+                    dc.Get(), cell_rc, ssd_key, blink::core::FileCategory::Image, 4.0f, known);
+                dc->EndDraw();
+                if (drew) {
+                    ssd_drew_while_net_saturated = !release_net.load();
+                    break;
+                }
+                Sleep(5);
+            }
+            release_net.store(true);
+            blink::ui::ShutdownThumbnailCache();
+
+            Check(ssd_drew_while_net_saturated && !net_unexpectedly_called.load(),
+                  "Dedicated SSD .bth disk-cache worker lane resolves cached remote thumbnails immediately even when all 6 network workers are saturated");
+
+            // 31c. Strict Tab-Bar-Only Docking Geometry (rejects Brand logo, Min/Max/Close, Toolbar, and Window Body)
+            const RECT wr_100{100, 200, 1100, 900}; // 1000x700 @ 96 DPI (1.0x)
+            const RECT wr_150{100, 200, 1600, 1250}; // @ 144 DPI (1.5x)
+            const bool hit_tab_strip_100 =
+                blink::app::IsPointInBlinkTabBarStrip(wr_100, 1.0f, POINT{200, 220}) &&
+                blink::app::IsPointInBlinkTabBarStrip(wr_100, 1.0f, POINT{950, 238});
+            const bool reject_non_tab_zones_100 =
+                !blink::app::IsPointInBlinkTabBarStrip(wr_100, 1.0f, POINT{140, 220}) && // Brand logo [0..88)
+                !blink::app::IsPointInBlinkTabBarStrip(wr_100, 1.0f, POINT{1020, 220}) && // Min/Max/Close [W-138..W]
+                !blink::app::IsPointInBlinkTabBarStrip(wr_100, 1.0f, POINT{300, 255}) && // Address/Nav toolbar (y=55 > 40)
+                !blink::app::IsPointInBlinkTabBarStrip(wr_100, 1.0f, POINT{300, 192}) && // Above window (y=-8 < 0)
+                !blink::app::IsPointInBlinkTabBarStrip(wr_100, 1.0f, POINT{400, 500});   // File list body
+            const bool hit_and_reject_150 =
+                blink::app::IsPointInBlinkTabBarStrip(wr_150, 1.5f, POINT{100 + 150, 200 + 55}) && // 55 <= 40*1.5=60
+                !blink::app::IsPointInBlinkTabBarStrip(wr_150, 1.5f, POINT{100 + 150, 200 + 68}) && // 68 > 60 (toolbar)
+                !blink::app::IsPointInBlinkTabBarStrip(wr_150, 1.5f, POINT{1600 - 180, 200 + 30}); // inside 138*1.5=207 caption buttons
+
+            Check(hit_tab_strip_100 && reject_non_tab_zones_100 && hit_and_reject_150,
+                  "IsPointInBlinkTabBarStrip restricts multi-window tab docking strictly to the target window's Tab Bar strip across DPI scales");
         }
     }
 

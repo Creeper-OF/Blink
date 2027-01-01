@@ -798,8 +798,13 @@ RemoteHeaderOrFullResult WebDavReadHeaderOrResumeFull(
     size_t header_bytes,
     uint64_t max_full_bytes,
     uint64_t known_file_size,
-    const RemoteHeaderInspectCallback& should_resume_full) {
+    const RemoteHeaderInspectCallback& should_resume_full,
+    RemoteProgressCallback progress) {
     RemoteHeaderOrFullResult res;
+    if (progress && !progress(0, known_file_size)) {
+        res.cancelled = true;
+        return res;
+    }
     const RemotePartialReadResult hdr = WebDavReadHeaderBytes(prof, remote_path, header_bytes, known_file_size);
     res.wire_bytes_transferred += hdr.bytes.size();
     res.status_code = hdr.status_code;
@@ -817,6 +822,12 @@ RemoteHeaderOrFullResult WebDavReadHeaderOrResumeFull(
     if (res.is_complete_file) {
         res.ok = true;
         res.stopped_after_header = true;
+        return res;
+    }
+
+    if (progress && !progress(res.bytes.size(), res.total_file_size)) {
+        res.bytes.clear();
+        res.cancelled = true;
         return res;
     }
 
@@ -842,8 +853,13 @@ RemoteHeaderOrFullResult WebDavReadHeaderOrResumeFull(
     if (res.total_file_size > resume_off) {
         tail_buf.reserve(static_cast<size_t>(res.total_file_size - resume_off));
     }
+    bool user_cancelled = false;
     const std::function<bool(const void*, size_t, uint64_t)> tail_sink =
         [&](const void* data, size_t len, uint64_t /*total_hint*/) -> bool {
+            if (progress && !progress(resume_off + tail_buf.size() + len, res.total_file_size)) {
+                user_cancelled = true;
+                return false;
+            }
             if (tail_buf.size() + len > max_full_bytes) return false;
             tail_buf.append(static_cast<const char*>(data), len);
             return true;
@@ -852,6 +868,11 @@ RemoteHeaderOrFullResult WebDavReadHeaderOrResumeFull(
     const auto http = ExecuteWinHttp(prof, L"GET", url, range_hdr, nullptr, 0, nullptr, nullptr, &tail_sink);
     res.wire_bytes_transferred += tail_buf.size();
     res.status_code = http.status;
+    if (user_cancelled) {
+        res.bytes.clear();
+        res.cancelled = true;
+        return res;
+    }
 
     if (http.ok && http.status == 206) {
         if (res.bytes.size() + tail_buf.size() > max_full_bytes) return res;

@@ -63,6 +63,10 @@ struct ThumbEntry {
     std::vector<uint8_t> bgra;
     ComPtr<ID2D1Bitmap1> bmp;
     uint64_t lru_tick = 0;
+    uint64_t sched_owner = 0;
+    uint64_t sched_epoch = 0;
+    uint8_t sched_tier = 0;   // 0 = Visible viewport item, 1 = Background scroll-ahead prefetch
+    uint32_t sched_seq = 0;   // 0, 1, 2... top-to-bottom (visible) or nearest-first (prefetch)
 };
 
 struct ThumbJob {
@@ -73,6 +77,7 @@ struct ThumbJob {
     bool cloud_offline = false;
     bool is_folder_cover = false;
     uint8_t retry_count = 0;
+    uint64_t enqueue_seq = 0;
 };
 
 struct DelayedThumbJob {
@@ -148,28 +153,48 @@ std::wstring FindNewestMediaInFolder(const std::wstring& folder_path,
 
 struct RemoteThumbJob {
     std::wstring key;
+    bool is_video = false;
+    uint64_t enqueue_seq = 0;
     RemoteThumbJobFn fn;
 };
 
 constexpr size_t kLocalThumbWorkerCount  = 4;
-constexpr size_t kRemoteFastWorkerCount  = 6; // Isolated fast lane for Images & Audio covers
-constexpr size_t kRemoteVideoWorkerCount = 2; // Isolated heavy lane for Media Foundation video keyframes
+constexpr size_t kRemoteDiskWorkerCount  = 2; // Dedicated 0-wait local SSD .bth cache probe lane (never touches sockets!)
+constexpr size_t kRemoteFastWorkerCount  = 6; // Isolated fast network lane for Images & Audio covers
+constexpr size_t kRemoteVideoWorkerCount = 2; // Isolated heavy network lane for Media Foundation video keyframes
 
 constexpr size_t kMaxLocalPending       = 384;
+constexpr size_t kMaxRemoteDiskPending  = 512;
 constexpr size_t kMaxRemoteFastPending  = 384;
 constexpr size_t kMaxRemoteVideoPending = 128;
+
+thread_local uint64_t tl_vp_owner = 0;
+thread_local uint64_t tl_vp_epoch = 0;
+thread_local uint32_t tl_vp_vis_seq = 0;
+thread_local uint32_t tl_vp_pre_seq = 0;
+thread_local const std::wstring* tl_worker_active_key = nullptr;
+
+struct ActiveWorkerKeyGuard {
+    explicit ActiveWorkerKeyGuard(const std::wstring* k) noexcept { tl_worker_active_key = k; }
+    ~ActiveWorkerKeyGuard() noexcept { tl_worker_active_key = nullptr; }
+};
 
 struct ThumbCacheState {
     std::mutex mtx;
     std::condition_variable cv;
+    std::condition_variable remote_disk_cv;
     std::condition_variable remote_fast_cv;
     std::condition_variable remote_video_cv;
     std::unordered_map<std::wstring, ThumbEntry> entries;
+    std::unordered_map<uint64_t, uint64_t> staged_owner_epoch;
+    std::unordered_map<uint64_t, uint64_t> committed_owner_epoch;
     std::deque<ThumbJob> queue;
     std::vector<DelayedThumbJob> delayed_queue;
+    std::deque<RemoteThumbJob> remote_disk_queue;
     std::deque<RemoteThumbJob> remote_fast_queue;
     std::deque<RemoteThumbJob> remote_video_queue;
     std::array<std::thread, kLocalThumbWorkerCount> workers;
+    std::array<std::thread, kRemoteDiskWorkerCount> remote_disk_workers;
     std::array<std::thread, kRemoteFastWorkerCount> remote_fast_workers;
     std::array<std::thread, kRemoteVideoWorkerCount> remote_video_workers;
     bool running = false;
@@ -177,6 +202,8 @@ struct ThumbCacheState {
     std::vector<std::pair<HWND, UINT>> notify_targets;
     ID2D1Device* last_device = nullptr;
     uint64_t tick_counter = 0;
+    uint64_t enqueue_counter = 0;
+    uint32_t unscoped_seq = 0;
     uint64_t last_notify_ms = 0;
     uint64_t last_remote_notify_ms = 0;
 };
@@ -184,6 +211,133 @@ struct ThumbCacheState {
 ThumbCacheState& State() {
     static ThumbCacheState s;
     return s;
+}
+
+bool IsEntryStaleLocked(const ThumbCacheState& s, const ThumbEntry& e) noexcept {
+    if (e.sched_owner == 0) return false;
+    auto it = s.committed_owner_epoch.find(e.sched_owner);
+    if (it == s.committed_owner_epoch.end()) return false;
+    return e.sched_epoch < it->second;
+}
+
+void StampEntryForVisibleLocked(ThumbCacheState& s, ThumbEntry& entry) noexcept {
+    if (tl_vp_owner != 0) {
+        if (entry.sched_owner == tl_vp_owner && entry.sched_epoch == tl_vp_epoch && entry.sched_tier == 0) {
+            return;
+        }
+        entry.sched_owner = tl_vp_owner;
+        entry.sched_epoch = tl_vp_epoch;
+        entry.sched_tier = 0;
+        entry.sched_seq = tl_vp_vis_seq++;
+    } else {
+        entry.sched_owner = 0;
+        entry.sched_epoch = 0;
+        entry.sched_tier = 0;
+        entry.sched_seq = ++s.unscoped_seq;
+    }
+}
+
+void StampEntryForPrefetchLocked(ThumbCacheState& s, ThumbEntry& entry) noexcept {
+    if (tl_vp_owner != 0) {
+        if (entry.sched_owner == tl_vp_owner && entry.sched_epoch == tl_vp_epoch && entry.sched_tier == 0) {
+            return;
+        }
+        entry.sched_owner = tl_vp_owner;
+        entry.sched_epoch = tl_vp_epoch;
+        entry.sched_tier = 1;
+        entry.sched_seq = tl_vp_pre_seq++;
+    } else {
+        entry.sched_owner = 0;
+        entry.sched_epoch = 0;
+        entry.sched_tier = 1;
+        entry.sched_seq = ++s.unscoped_seq;
+    }
+}
+
+template <typename JobT>
+bool PopBestJobLocked(ThumbCacheState& s, std::deque<JobT>& q, JobT& out_job) {
+    if (q.empty()) return false;
+
+    size_t best_idx = q.size();
+    uint8_t best_tier = 255;
+    uint32_t best_seq = UINT32_MAX;
+    uint64_t best_enq = UINT64_MAX;
+
+    size_t write_idx = 0;
+    for (size_t i = 0; i < q.size(); ++i) {
+        auto eit = s.entries.find(q[i].key);
+        if (eit == s.entries.end() || eit->second.state != ThumbState::Pending) {
+            continue;
+        }
+        if (IsEntryStaleLocked(s, eit->second)) {
+            s.entries.erase(eit);
+            continue;
+        }
+        const uint8_t tier = eit->second.sched_tier;
+        const uint32_t seq = eit->second.sched_seq;
+        const uint64_t enq = q[i].enqueue_seq;
+        if (write_idx != i) {
+            q[write_idx] = std::move(q[i]);
+        }
+        if (best_idx == q.size() ||
+            tier < best_tier ||
+            (tier == best_tier && (seq < best_seq || (seq == best_seq && enq < best_enq)))) {
+            best_idx = write_idx;
+            best_tier = tier;
+            best_seq = seq;
+            best_enq = enq;
+        }
+        ++write_idx;
+    }
+    q.resize(write_idx);
+    if (best_idx >= q.size()) {
+        return false;
+    }
+    out_job = std::move(q[best_idx]);
+    q.erase(q.begin() + static_cast<std::ptrdiff_t>(best_idx));
+    return true;
+}
+
+template <typename JobT>
+void TrimQueueForInsertLocked(ThumbCacheState& s, std::deque<JobT>& q, size_t max_q) {
+    if (q.size() < max_q) return;
+
+    size_t write_idx = 0;
+    for (size_t i = 0; i < q.size(); ++i) {
+        auto eit = s.entries.find(q[i].key);
+        if (eit == s.entries.end() || eit->second.state != ThumbState::Pending) {
+            continue;
+        }
+        if (IsEntryStaleLocked(s, eit->second)) {
+            s.entries.erase(eit);
+            continue;
+        }
+        if (write_idx != i) {
+            q[write_idx] = std::move(q[i]);
+        }
+        ++write_idx;
+    }
+    q.resize(write_idx);
+    if (q.size() < max_q || q.empty()) return;
+
+    size_t worst_idx = 0;
+    uint8_t worst_tier = 0;
+    uint32_t worst_seq = 0;
+    for (size_t i = 0; i < q.size(); ++i) {
+        auto eit = s.entries.find(q[i].key);
+        const uint8_t tier = (eit != s.entries.end()) ? eit->second.sched_tier : 255;
+        const uint32_t seq = (eit != s.entries.end()) ? eit->second.sched_seq : UINT32_MAX;
+        if (i == 0 || tier > worst_tier || (tier == worst_tier && seq >= worst_seq)) {
+            worst_idx = i;
+            worst_tier = tier;
+            worst_seq = seq;
+        }
+    }
+    auto dit = s.entries.find(q[worst_idx].key);
+    if (dit != s.entries.end() && dit->second.state == ThumbState::Pending) {
+        s.entries.erase(dit);
+    }
+    q.erase(q.begin() + static_cast<std::ptrdiff_t>(worst_idx));
 }
 
 std::wstring ToLowerKey(const std::wstring& s) {
@@ -362,6 +516,20 @@ void WorkerLoop() {
                 if (s.stop) break;
                 const uint64_t now_ms = GetTickCount64();
 
+                for (size_t di = 0; di < s.delayed_queue.size(); ) {
+                    auto eit = s.entries.find(s.delayed_queue[di].job.key);
+                    if (eit == s.entries.end() || eit->second.state != ThumbState::Pending) {
+                        s.delayed_queue.erase(s.delayed_queue.begin() + static_cast<std::ptrdiff_t>(di));
+                        continue;
+                    }
+                    if (IsEntryStaleLocked(s, eit->second)) {
+                        s.entries.erase(eit);
+                        s.delayed_queue.erase(s.delayed_queue.begin() + static_cast<std::ptrdiff_t>(di));
+                        continue;
+                    }
+                    ++di;
+                }
+
                 auto earliest_it = s.delayed_queue.end();
                 for (auto dit = s.delayed_queue.begin(); dit != s.delayed_queue.end(); ++dit) {
                     if (dit->due_tick_ms <= now_ms) {
@@ -378,10 +546,7 @@ void WorkerLoop() {
                     s.delayed_queue.erase(earliest_it);
                     break;
                 }
-                if (!s.queue.empty()) {
-                    // LIFO: prioritize the most recently rendered (currently visible) thumbnails
-                    job = std::move(s.queue.back());
-                    s.queue.pop_back();
+                if (PopBestJobLocked(s, s.queue, job)) {
                     break;
                 }
                 if (earliest_it != s.delayed_queue.end()) {
@@ -392,6 +557,17 @@ void WorkerLoop() {
                 }
             }
             if (s.stop) break;
+        }
+
+        ActiveWorkerKeyGuard active_guard(&job.key);
+        if (IsCurrentThumbnailJobCancelled()) {
+            std::lock_guard<std::mutex> lk(s.mtx);
+            auto it = s.entries.find(job.key);
+            if (it != s.entries.end() && it->second.state == ThumbState::Pending &&
+                (s.stop || IsEntryStaleLocked(s, it->second))) {
+                s.entries.erase(it);
+            }
+            continue;
         }
 
         const bool is_slow_net_path = !job.is_folder_cover && !job.path.empty() &&
@@ -518,10 +694,12 @@ void WorkerLoop() {
                     it->second.bgra = std::move(bgra);
                     it->second.state = ThumbState::Ready;
                     const uint64_t now = GetTickCount64();
-                    if ((s.queue.empty() && s.delayed_queue.empty()) || now - s.last_notify_ms >= 28) {
+                    if ((s.queue.empty() && s.delayed_queue.empty()) || now - s.last_notify_ms >= 16) {
                         s.last_notify_ms = now;
                         targets_to_notify = s.notify_targets;
                     }
+                } else if (s.stop || IsEntryStaleLocked(s, it->second)) {
+                    s.entries.erase(it);
                 } else {
                     it->second.state = ThumbState::Failed;
                 }
@@ -605,6 +783,56 @@ void EvictIfNeededLocked(ThumbCacheState& s) {
     }
 }
 
+void RemoteDiskWorkerLoop() {
+    auto& s = State();
+    for (;;) {
+        RemoteThumbJob job;
+        {
+            std::unique_lock<std::mutex> lk(s.mtx);
+            s.remote_disk_cv.wait(lk, [&] { return s.stop || !s.remote_disk_queue.empty(); });
+            if (s.stop) break;
+            if (!PopBestJobLocked(s, s.remote_disk_queue, job)) {
+                continue;
+            }
+        }
+
+        uint32_t w = 0, h = 0;
+        std::vector<uint8_t> bgra;
+        const bool hit = detail::LoadDiskThumb(job.key, w, h, bgra);
+
+        std::vector<std::pair<HWND, UINT>> targets_to_notify;
+        {
+            std::lock_guard<std::mutex> lk(s.mtx);
+            auto it = s.entries.find(job.key);
+            if (it != s.entries.end() && it->second.state == ThumbState::Pending) {
+                if (hit && w > 0 && h > 0) {
+                    it->second.width = w;
+                    it->second.height = h;
+                    it->second.bgra = std::move(bgra);
+                    it->second.state = ThumbState::Ready;
+                    const uint64_t now = GetTickCount64();
+                    if (s.remote_disk_queue.empty() || now - s.last_remote_notify_ms >= 16) {
+                        s.last_remote_notify_ms = now;
+                        targets_to_notify = s.notify_targets;
+                    }
+                } else if (s.stop || IsEntryStaleLocked(s, it->second)) {
+                    s.entries.erase(it);
+                } else {
+                    auto& net_q = job.is_video ? s.remote_video_queue : s.remote_fast_queue;
+                    auto& net_cv = job.is_video ? s.remote_video_cv : s.remote_fast_cv;
+                    const size_t max_net_q = job.is_video ? kMaxRemoteVideoPending : kMaxRemoteFastPending;
+                    TrimQueueForInsertLocked(s, net_q, max_net_q);
+                    net_q.push_back(std::move(job));
+                    net_cv.notify_one();
+                }
+            }
+        }
+        if (!targets_to_notify.empty()) {
+            BroadcastThumbReady(targets_to_notify);
+        }
+    }
+}
+
 void RemoteLaneWorkerLoop(bool is_video_lane) {
     const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const HRESULT mf_hr = is_video_lane ? MFStartup(MF_VERSION, MFSTARTUP_LITE) : E_NOTIMPL;
@@ -618,14 +846,16 @@ void RemoteLaneWorkerLoop(bool is_video_lane) {
             std::unique_lock<std::mutex> lk(s.mtx);
             cv.wait(lk, [&] { return s.stop || !q.empty(); });
             if (s.stop) break;
-            job = std::move(q.back());
-            q.pop_back();
+            if (!PopBestJobLocked(s, q, job)) {
+                continue;
+            }
         }
 
+        ActiveWorkerKeyGuard active_guard(&job.key);
         uint32_t w = 0, h = 0;
         std::vector<uint8_t> bgra;
-        bool ok = detail::LoadDiskThumb(job.key, w, h, bgra);
-        if (!ok && job.fn) {
+        bool ok = false;
+        if (!IsCurrentThumbnailJobCancelled() && job.fn) {
             ok = job.fn(w, h, bgra);
             if (ok && w > 0 && h > 0) {
                 detail::SaveDiskThumb(job.key, w, h, bgra);
@@ -636,18 +866,20 @@ void RemoteLaneWorkerLoop(bool is_video_lane) {
         {
             std::lock_guard<std::mutex> lk(s.mtx);
             auto it = s.entries.find(job.key);
-            if (it != s.entries.end()) {
+            if (it != s.entries.end() && it->second.state == ThumbState::Pending) {
                 if (ok && w > 0 && h > 0) {
                     it->second.width = w;
                     it->second.height = h;
                     it->second.bgra = std::move(bgra);
                     it->second.state = ThumbState::Ready;
                     const uint64_t now = GetTickCount64();
-                    if ((s.remote_fast_queue.empty() && s.remote_video_queue.empty()) ||
-                        now - s.last_remote_notify_ms >= 28) {
+                    if ((s.remote_disk_queue.empty() && s.remote_fast_queue.empty() && s.remote_video_queue.empty()) ||
+                        now - s.last_remote_notify_ms >= 16) {
                         s.last_remote_notify_ms = now;
                         targets_to_notify = s.notify_targets;
                     }
+                } else if (s.stop || IsEntryStaleLocked(s, it->second)) {
+                    s.entries.erase(it);
                 } else {
                     it->second.state = ThumbState::Failed;
                 }
@@ -668,6 +900,9 @@ void EnsureWorkersRunningLocked(ThumbCacheState& s) {
         s.running = true;
         for (auto& w : s.workers) {
             w = std::thread(WorkerLoop);
+        }
+        for (auto& dw : s.remote_disk_workers) {
+            dw = std::thread(RemoteDiskWorkerLoop);
         }
         for (auto& rw : s.remote_fast_workers) {
             rw = std::thread(RemoteLaneWorkerLoop, false);
@@ -739,6 +974,58 @@ bool DrawResolvedThumbBitmap(ID2D1DeviceContext* dc,
 
 } // namespace
 
+ScopedThumbnailViewportPass::ScopedThumbnailViewportPass(uint64_t owner_id) noexcept
+    : owner_id_(owner_id),
+      prev_owner_(tl_vp_owner),
+      prev_epoch_(tl_vp_epoch),
+      prev_vis_seq_(tl_vp_vis_seq),
+      prev_pre_seq_(tl_vp_pre_seq) {
+    if (owner_id_ != 0) {
+        auto& s = State();
+        std::lock_guard<std::mutex> lk(s.mtx);
+        epoch_ = ++s.staged_owner_epoch[owner_id_];
+    }
+    tl_vp_owner = owner_id_;
+    tl_vp_epoch = epoch_;
+    tl_vp_vis_seq = 0;
+    tl_vp_pre_seq = 0;
+}
+
+ScopedThumbnailViewportPass::~ScopedThumbnailViewportPass() noexcept {
+    if (owner_id_ != 0 && epoch_ != 0) {
+        auto& s = State();
+        std::lock_guard<std::mutex> lk(s.mtx);
+        uint64_t& cur = s.committed_owner_epoch[owner_id_];
+        if (epoch_ > cur) {
+            cur = epoch_;
+        }
+    }
+    tl_vp_owner = prev_owner_;
+    tl_vp_epoch = prev_epoch_;
+    tl_vp_vis_seq = prev_vis_seq_;
+    tl_vp_pre_seq = prev_pre_seq_;
+}
+
+void InvalidateThumbnailViewportOwner(uint64_t owner_id) noexcept {
+    if (owner_id == 0) return;
+    auto& s = State();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    const uint64_t ep = ++s.staged_owner_epoch[owner_id];
+    s.committed_owner_epoch[owner_id] = ep;
+}
+
+bool IsCurrentThumbnailJobCancelled() noexcept {
+    if (!tl_worker_active_key) return false;
+    auto& s = State();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    if (s.stop) return true;
+    auto it = s.entries.find(*tl_worker_active_key);
+    if (it == s.entries.end() || it->second.state != ThumbState::Pending) {
+        return true;
+    }
+    return IsEntryStaleLocked(s, it->second);
+}
+
 ThumbnailSchedulerStats GetThumbnailSchedulerStats() noexcept {
     auto& s = State();
     std::lock_guard<std::mutex> lk(s.mtx);
@@ -746,7 +1033,8 @@ ThumbnailSchedulerStats GetThumbnailSchedulerStats() noexcept {
         kLocalThumbWorkerCount,
         kRemoteFastWorkerCount,
         kRemoteVideoWorkerCount,
-        s.entries.size()
+        s.entries.size(),
+        kRemoteDiskWorkerCount
     };
 }
 
@@ -782,6 +1070,7 @@ void UnregisterThumbnailNotifyWindow(HWND notify_hwnd) {
 void ShutdownThumbnailCache() {
     auto& s = State();
     std::array<std::thread, kLocalThumbWorkerCount> to_join;
+    std::array<std::thread, kRemoteDiskWorkerCount> remote_disk_to_join;
     std::array<std::thread, kRemoteFastWorkerCount> remote_fast_to_join;
     std::array<std::thread, kRemoteVideoWorkerCount> remote_video_to_join;
     {
@@ -790,11 +1079,15 @@ void ShutdownThumbnailCache() {
         s.notify_targets.clear();
         s.queue.clear();
         s.delayed_queue.clear();
+        s.remote_disk_queue.clear();
         s.remote_fast_queue.clear();
         s.remote_video_queue.clear();
         if (s.running) {
             for (size_t i = 0; i < kLocalThumbWorkerCount; ++i) {
                 to_join[i] = std::move(s.workers[i]);
+            }
+            for (size_t i = 0; i < kRemoteDiskWorkerCount; ++i) {
+                remote_disk_to_join[i] = std::move(s.remote_disk_workers[i]);
             }
             for (size_t i = 0; i < kRemoteFastWorkerCount; ++i) {
                 remote_fast_to_join[i] = std::move(s.remote_fast_workers[i]);
@@ -806,10 +1099,14 @@ void ShutdownThumbnailCache() {
         }
     }
     s.cv.notify_all();
+    s.remote_disk_cv.notify_all();
     s.remote_fast_cv.notify_all();
     s.remote_video_cv.notify_all();
     for (auto& t : to_join) {
         if (t.joinable()) t.join();
+    }
+    for (auto& dt : remote_disk_to_join) {
+        if (dt.joinable()) dt.join();
     }
     for (auto& rt : remote_fast_to_join) {
         if (rt.joinable()) rt.join();
@@ -829,6 +1126,7 @@ void ClearThumbnailCache() {
     std::lock_guard<std::mutex> lk(s.mtx);
     s.queue.clear();
     s.delayed_queue.clear();
+    s.remote_disk_queue.clear();
     s.remote_fast_queue.clear();
     s.remote_video_queue.clear();
     s.entries.clear();
@@ -857,6 +1155,28 @@ bool IsRemoteThumbnailKnown(const std::wstring& cache_key) {
     return s.entries.find(key) != s.entries.end();
 }
 
+void TouchPendingMediaThumbnail(const std::wstring& full_path) noexcept {
+    if (full_path.empty() || tl_vp_owner == 0) return;
+    const std::wstring key = ToLowerKey(full_path);
+    auto& s = State();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    auto it = s.entries.find(key);
+    if (it != s.entries.end() && it->second.state == ThumbState::Pending) {
+        StampEntryForPrefetchLocked(s, it->second);
+    }
+}
+
+void TouchPendingRemoteThumbnail(const std::wstring& cache_key) noexcept {
+    if (cache_key.empty() || tl_vp_owner == 0) return;
+    const std::wstring key = L"rem:" + ToLowerKey(cache_key);
+    auto& s = State();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    auto it = s.entries.find(key);
+    if (it != s.entries.end() && it->second.state == ThumbState::Pending) {
+        StampEntryForPrefetchLocked(s, it->second);
+    }
+}
+
 void PrefetchMediaThumbnail(
     const std::wstring& full_path,
     core::FileCategory category,
@@ -873,24 +1193,27 @@ void PrefetchMediaThumbnail(
     if (!s.running) return;
     auto it = s.entries.find(key);
     if (it != s.entries.end()) {
-        if (it->second.state == ThumbState::Pending ||
-            modified_ft == 0 || it->second.modified_ft == 0 || it->second.modified_ft == modified_ft) {
+        if (it->second.state == ThumbState::Pending) {
+            StampEntryForPrefetchLocked(s, it->second);
+            return;
+        }
+        if (modified_ft == 0 || it->second.modified_ft == 0 || it->second.modified_ft == modified_ft) {
             return;
         }
         s.entries.erase(it);
     }
     if (s.queue.size() >= (kMaxLocalPending * 3) / 4) {
-        return; // Never evict visible pending items for background prefetch
+        return;
     }
 
     ThumbEntry entry;
     entry.state = ThumbState::Pending;
     entry.modified_ft = modified_ft;
     entry.lru_tick = ++s.tick_counter;
+    StampEntryForPrefetchLocked(s, entry);
     s.entries.emplace(key, std::move(entry));
 
-    // Push to front so LIFO workers (popping from back) always drain visible viewport items first!
-    s.queue.push_front({key, full_path, category, modified_ft, is_cloud_offline, false, 0});
+    s.queue.push_back({key, full_path, category, modified_ft, is_cloud_offline, false, 0, ++s.enqueue_counter});
     s.cv.notify_one();
 }
 
@@ -908,23 +1231,29 @@ void PrefetchRemoteThumbnail(
     auto& s = State();
     std::lock_guard<std::mutex> lk(s.mtx);
     EnsureWorkersRunningLocked(s);
-    if (s.entries.find(key) != s.entries.end()) return;
+    auto it = s.entries.find(key);
+    if (it != s.entries.end()) {
+        if (it->second.state == ThumbState::Pending) {
+            StampEntryForPrefetchLocked(s, it->second);
+        }
+        return;
+    }
 
-    auto& q = is_video ? s.remote_video_queue : s.remote_fast_queue;
-    auto& cv = is_video ? s.remote_video_cv : s.remote_fast_cv;
-    const size_t max_q = is_video ? kMaxRemoteVideoPending : kMaxRemoteFastPending;
-    if (q.size() >= (max_q * 3) / 4) {
+    const auto& net_q = is_video ? s.remote_video_queue : s.remote_fast_queue;
+    const size_t max_net_q = is_video ? kMaxRemoteVideoPending : kMaxRemoteFastPending;
+    if (s.remote_disk_queue.size() >= (kMaxRemoteDiskPending * 3) / 4 ||
+        net_q.size() >= (max_net_q * 3) / 4) {
         return;
     }
 
     ThumbEntry entry;
     entry.state = ThumbState::Pending;
     entry.lru_tick = ++s.tick_counter;
+    StampEntryForPrefetchLocked(s, entry);
     s.entries.emplace(key, std::move(entry));
 
-    // Push to front of lane deque so visible items (pushed to back) always preempt scroll-ahead prefetches!
-    q.push_front({key, std::move(fetch_fn)});
-    cv.notify_one();
+    s.remote_disk_queue.push_back({key, is_video, ++s.enqueue_counter, std::move(fetch_fn)});
+    s.remote_disk_cv.notify_one();
 }
 
 bool TryDrawMediaThumbnail(
@@ -964,17 +1293,11 @@ bool TryDrawMediaThumbnail(
             entry.state = ThumbState::Pending;
             entry.modified_ft = modified_ft;
             entry.lru_tick = ++s.tick_counter;
-            s.entries.emplace(key, std::move(entry));
+            StampEntryForVisibleLocked(s, entry);
 
-            if (s.queue.size() >= kMaxLocalPending) {
-                const std::wstring dropped = s.queue.front().key;
-                s.queue.pop_front();
-                auto dit = s.entries.find(dropped);
-                if (dit != s.entries.end() && dit->second.state == ThumbState::Pending) {
-                    s.entries.erase(dit);
-                }
-            }
-            s.queue.push_back({key, full_path, category, modified_ft, is_cloud_offline, false, 0});
+            TrimQueueForInsertLocked(s, s.queue, kMaxLocalPending);
+            s.entries.emplace(key, std::move(entry));
+            s.queue.push_back({key, full_path, category, modified_ft, is_cloud_offline, false, 0, ++s.enqueue_counter});
             s.cv.notify_one();
             return false;
         }
@@ -982,17 +1305,7 @@ bool TryDrawMediaThumbnail(
         ThumbEntry& entry = it->second;
         entry.lru_tick = ++s.tick_counter;
         if (entry.state == ThumbState::Pending) {
-            // Promote visible pending local/SMB job ahead of background scroll-ahead prefetches
-            if (s.queue.size() > 1 && s.queue.back().key != key) {
-                for (auto qit = s.queue.begin(); qit != s.queue.end(); ++qit) {
-                    if (qit->key == key) {
-                        ThumbJob promoted = std::move(*qit);
-                        s.queue.erase(qit);
-                        s.queue.push_back(std::move(promoted));
-                        break;
-                    }
-                }
-            }
+            StampEntryForVisibleLocked(s, entry);
             return false;
         }
         if (entry.state != ThumbState::Ready) return false;
@@ -1051,7 +1364,6 @@ bool TryDrawCachedRemoteThumbnail(
     }
 
     const std::wstring key = L"rem:" + ToLowerKey(cache_key);
-    const bool is_video = (category == core::FileCategory::Video);
     ComPtr<ID2D1Bitmap1> bmp;
 
     {
@@ -1068,17 +1380,7 @@ bool TryDrawCachedRemoteThumbnail(
         ThumbEntry& entry = it->second;
         entry.lru_tick = ++s.tick_counter;
         if (entry.state == ThumbState::Pending) {
-            auto& q = is_video ? s.remote_video_queue : s.remote_fast_queue;
-            if (q.size() > 1 && q.back().key != key) {
-                for (auto qit = q.begin(); qit != q.end(); ++qit) {
-                    if (qit->key == key) {
-                        RemoteThumbJob promoted = std::move(*qit);
-                        q.erase(qit);
-                        q.push_back(std::move(promoted));
-                        break;
-                    }
-                }
-            }
+            StampEntryForVisibleLocked(s, entry);
             return false;
         }
         if (entry.state != ThumbState::Ready) return false;
@@ -1134,28 +1436,23 @@ bool TryDrawRemoteThumbnail(
     std::lock_guard<std::mutex> lk(s.mtx);
     EnsureWorkersRunningLocked(s);
     SyncEntryDeviceLocked(s, dc);
-    if (s.entries.find(key) != s.entries.end()) {
+    auto existing = s.entries.find(key);
+    if (existing != s.entries.end()) {
+        if (existing->second.state == ThumbState::Pending) {
+            StampEntryForVisibleLocked(s, existing->second);
+        }
         return false;
     }
 
     ThumbEntry entry;
     entry.state = ThumbState::Pending;
     entry.lru_tick = ++s.tick_counter;
-    s.entries.emplace(key, std::move(entry));
+    StampEntryForVisibleLocked(s, entry);
 
-    auto& q = is_video ? s.remote_video_queue : s.remote_fast_queue;
-    auto& cv = is_video ? s.remote_video_cv : s.remote_fast_cv;
-    const size_t max_q = is_video ? kMaxRemoteVideoPending : kMaxRemoteFastPending;
-    if (q.size() >= max_q) {
-        const std::wstring dropped = q.front().key;
-        q.pop_front();
-        auto dit = s.entries.find(dropped);
-        if (dit != s.entries.end() && dit->second.state == ThumbState::Pending) {
-            s.entries.erase(dit);
-        }
-    }
-    q.push_back({key, std::move(fetch_fn)});
-    cv.notify_one();
+    TrimQueueForInsertLocked(s, s.remote_disk_queue, kMaxRemoteDiskPending);
+    s.entries.emplace(key, std::move(entry));
+    s.remote_disk_queue.push_back({key, is_video, ++s.enqueue_counter, std::move(fetch_fn)});
+    s.remote_disk_cv.notify_one();
     return false;
 }
 
@@ -1190,19 +1487,15 @@ bool TryGetFolderCoverBitmap(ID2D1DeviceContext* dc, const std::wstring& folder_
         ThumbEntry pending;
         pending.state = ThumbState::Pending;
         pending.lru_tick = ++s.tick_counter;
+        StampEntryForVisibleLocked(s, pending);
+
+        TrimQueueForInsertLocked(s, s.queue, kMaxLocalPending);
         s.entries.emplace(key, std::move(pending));
-        if (s.queue.size() >= kMaxLocalPending) {
-            const std::wstring dropped = s.queue.front().key;
-            s.queue.pop_front();
-            auto dit = s.entries.find(dropped);
-            if (dit != s.entries.end() && dit->second.state == ThumbState::Pending) {
-                s.entries.erase(dit);
-            }
-        }
         ThumbJob job;
         job.key = key;
         job.path = folder_path;
         job.is_folder_cover = true;
+        job.enqueue_seq = ++s.enqueue_counter;
         s.queue.push_back(std::move(job));
         s.cv.notify_one();
         return false;
@@ -1210,6 +1503,10 @@ bool TryGetFolderCoverBitmap(ID2D1DeviceContext* dc, const std::wstring& folder_
 
     auto& entry = it->second;
     entry.lru_tick = ++s.tick_counter;
+    if (entry.state == ThumbState::Pending) {
+        StampEntryForVisibleLocked(s, entry);
+        return false;
+    }
     if (entry.state != ThumbState::Ready) return false;
 
     if (!entry.bmp) {

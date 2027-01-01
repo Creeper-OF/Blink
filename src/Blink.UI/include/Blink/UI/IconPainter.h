@@ -135,8 +135,31 @@ struct ThumbnailSchedulerStats {
     size_t remote_fast_workers = 0;
     size_t remote_video_workers = 0;
     size_t cached_entries = 0;
+    size_t remote_disk_workers = 0;
 };
 ThumbnailSchedulerStats GetThumbnailSchedulerStats() noexcept;
+
+// Scoped per-pane viewport epoch guard: stamps all visible items drawn within the pass in strict
+// top-to-bottom reading order (tier 0) ahead of scroll-ahead prefetches (tier 1), and atomically
+// commits the epoch on scope exit so scrolled-past off-screen jobs evict/abort in 0 ms.
+class ScopedThumbnailViewportPass {
+public:
+    explicit ScopedThumbnailViewportPass(uint64_t owner_id) noexcept;
+    ~ScopedThumbnailViewportPass() noexcept;
+    ScopedThumbnailViewportPass(const ScopedThumbnailViewportPass&) = delete;
+    ScopedThumbnailViewportPass& operator=(const ScopedThumbnailViewportPass&) = delete;
+
+private:
+    uint64_t owner_id_ = 0;
+    uint64_t epoch_ = 0;
+    uint64_t prev_owner_ = 0;
+    uint64_t prev_epoch_ = 0;
+    uint32_t prev_vis_seq_ = 0;
+    uint32_t prev_pre_seq_ = 0;
+};
+
+void InvalidateThumbnailViewportOwner(uint64_t owner_id) noexcept;
+bool IsCurrentThumbnailJobCancelled() noexcept;
 
 // Initializes, registers/unregisters multi-window notification targets, and shuts down the
 // background worker pools for local/SMB Shell & WIC/MF thumbnails and multi-lane remote thumbnails.
@@ -188,6 +211,8 @@ bool TryDrawRemoteThumbnail(
 // and are automatically promoted to top priority the moment they scroll into view.
 bool IsMediaThumbnailKnown(const std::wstring& full_path, uint64_t modified_ft = 0);
 bool IsRemoteThumbnailKnown(const std::wstring& cache_key);
+void TouchPendingMediaThumbnail(const std::wstring& full_path) noexcept;
+void TouchPendingRemoteThumbnail(const std::wstring& cache_key) noexcept;
 
 void PrefetchMediaThumbnail(
     const std::wstring& full_path,

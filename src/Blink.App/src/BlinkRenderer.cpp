@@ -975,6 +975,7 @@ void BlinkWindow::Render() {
         render_pane_gliding(0, {pane_left, body_top + 6.0f, mid, body_bottom - 6.0f}, ws.active_pane == 0);
         render_pane_gliding(1, {mid + 8.0f, body_top + 6.0f, pane_right, body_bottom - 6.0f}, ws.active_pane == 1);
     } else {
+        ui::InvalidateThumbnailViewportOwner(ThumbnailViewportOwnerId(1));
         render_pane_gliding(0, {pane_left, body_top + 6.0f, pane_right, body_bottom - 6.0f}, true);
     }
     if (preview_w > 4.0f) {

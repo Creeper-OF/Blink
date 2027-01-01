@@ -136,11 +136,15 @@ inline bool FetchRemoteEntryThumbnail(
         const bool is_non_exif_fmt =
             (ext == L"png" || ext == L"gif" || ext == L"bmp" || ext == L"webp" || ext == L"ico");
 
+        const auto keep_going = [](uint64_t /*done*/, uint64_t /*total*/) -> bool {
+            return !ui::IsCurrentThumbnailJobCancelled();
+        };
+
         // Fast bypass: formats lacking JPEG EXIF APP1 IFD1 thumbnails (> 128 KB) stream directly in 1 shot (0 redundant bytes)
         if (is_non_exif_fmt && size_bytes > kFastImageHeaderBytes) {
-            if (size_bytes > kMaxRemoteImgBytes) return false;
+            if (size_bytes > kMaxRemoteImgBytes || ui::IsCurrentThumbnailJobCancelled()) return false;
             std::string img_bytes;
-            if (!remote::RemoteDownloadToMemory(prof, full_path, img_bytes, kMaxRemoteImgBytes).ok ||
+            if (!remote::RemoteDownloadToMemory(prof, full_path, img_bytes, kMaxRemoteImgBytes, keep_going).ok ||
                 img_bytes.empty()) {
                 return false;
             }
@@ -153,7 +157,7 @@ inline bool FetchRemoteEntryThumbnail(
         const auto rr = remote::RemoteReadHeaderOrResumeFull(
             prof, full_path, kFastImageHeaderBytes, kMaxRemoteImgBytes, size_bytes,
             [&](const std::string& hdr_bytes, bool is_complete, uint64_t /*total_sz*/) -> bool {
-                if (is_complete) return false;
+                if (is_complete || ui::IsCurrentThumbnailJobCancelled()) return false;
                 if (is_non_exif_fmt) return true; // Unknown size_bytes turned out > 128 KB non-EXIF: resume tail
                 if (!hdr_bytes.empty() &&
                     ui::ExtractImageThumbnailFromHeaderBytes(
@@ -161,14 +165,15 @@ inline bool FetchRemoteEntryThumbnail(
                     decoded_from_exif = true;
                     return false; // EXIF IFD1 hit! Close handle immediately without downloading tail!
                 }
-                return true; // No EXIF preview: seamlessly continue reading [128 KB .. EOF) on same handle / tail Range!
-            });
+                return !ui::IsCurrentThumbnailJobCancelled(); // Seamlessly continue reading [128 KB .. EOF) if still in viewport!
+            },
+            keep_going);
         if (out_wire_bytes) *out_wire_bytes += rr.wire_bytes_transferred;
         if (decoded_from_exif) {
             if (out_header_fast_hit) *out_header_fast_hit = true;
             return true;
         }
-        if (!rr.ok || rr.bytes.empty() || !rr.is_complete_file) {
+        if (rr.cancelled || !rr.ok || rr.bytes.empty() || !rr.is_complete_file) {
             return false;
         }
         if (rr.stopped_after_header) {

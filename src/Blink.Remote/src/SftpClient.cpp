@@ -988,13 +988,18 @@ RemoteHeaderOrFullResult RemoteReadHeaderOrResumeFull(
     size_t header_bytes,
     uint64_t max_full_bytes,
     uint64_t known_file_size,
-    const RemoteHeaderInspectCallback& should_resume_full) {
+    const RemoteHeaderInspectCallback& should_resume_full,
+    RemoteProgressCallback progress) {
     if (prof.protocol == RemoteProtocol::WebDav) {
         return detail::WebDavReadHeaderOrResumeFull(
-            prof, remote_path, header_bytes, max_full_bytes, known_file_size, should_resume_full);
+            prof, remote_path, header_bytes, max_full_bytes, known_file_size, should_resume_full, std::move(progress));
     }
 
     RemoteHeaderOrFullResult res;
+    if (progress && !progress(0, known_file_size)) {
+        res.cancelled = true;
+        return res;
+    }
     const size_t cap = std::clamp<size_t>(header_bytes, 1, 16ULL * 1024ULL * 1024ULL);
     const std::string rpath_utf8 = WideToUtf8(NormalizeRemotePath(remote_path));
 
@@ -1086,6 +1091,13 @@ RemoteHeaderOrFullResult RemoteReadHeaderOrResumeFull(
             return res;
         }
 
+        if (progress && !progress(res.bytes.size(), res.total_file_size)) {
+            libssh2_sftp_close(fh);
+            res.bytes.clear();
+            res.cancelled = true;
+            return res;
+        }
+
         const bool want_tail = should_resume_full && should_resume_full(res.bytes, false, res.total_file_size);
         if (!want_tail) {
             libssh2_sftp_close(fh);
@@ -1105,9 +1117,14 @@ RemoteHeaderOrFullResult RemoteReadHeaderOrResumeFull(
 
         // Seamlessly continue reading [res.bytes.size() .. EOF) on the SAME open fh!
         bool exceeded_max = false;
+        bool aborted_mid_tail = false;
         for (;;) {
             if (has_size && res.bytes.size() >= res.total_file_size) {
                 eof_reached = true;
+                break;
+            }
+            if (progress && !progress(res.bytes.size(), res.total_file_size)) {
+                aborted_mid_tail = true;
                 break;
             }
             const size_t want = (have_exact_eof && res.total_file_size > res.bytes.size())
@@ -1132,6 +1149,11 @@ RemoteHeaderOrFullResult RemoteReadHeaderOrResumeFull(
         }
 
         libssh2_sftp_close(fh);
+        if (aborted_mid_tail) {
+            res.bytes.clear();
+            res.cancelled = true;
+            return res;
+        }
         if (read_err) {
             slot.active_key_hash.store(0, std::memory_order_relaxed);
             slot.sess.Close();

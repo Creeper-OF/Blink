@@ -3098,6 +3098,16 @@ bool BlinkWindow::TryDrawEntryThumbnail(ID2D1DeviceContext* dc, const ui::RectF&
         });
 }
 
+void BlinkWindow::TouchEntryThumbnailIfPending(const std::wstring& full_path, uint64_t size_bytes,
+                                               int pane_remote_idx, uint64_t modified_ft) const noexcept {
+    if (pane_remote_idx < 0 || pane_remote_idx >= static_cast<int>(remotes_.size())) {
+        ui::TouchPendingMediaThumbnail(full_path);
+        return;
+    }
+    const std::wstring cache_key = BuildEntryThumbCacheKey(pane_remote_idx, full_path, size_bytes, modified_ft);
+    ui::TouchPendingRemoteThumbnail(cache_key);
+}
+
 void BlinkWindow::PrefetchEntryThumbnail(const std::wstring& full_path, const std::wstring& file_name,
                                          core::FileCategory category, uint64_t size_bytes,
                                          bool is_cloud_offline, int pane_remote_idx,
